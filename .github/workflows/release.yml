@@ -1,12 +1,17 @@
 # Push to the `release` branch and this does the rest: test, build, sign, notarize, publish.
-# The version comes from app.sh and its notes from CHANGELOG.md. Started by hand it's a rehearsal, which
-# needs no secrets and publishes nothing.
+# The version comes from app.sh and its notes from CHANGELOG.md. Started by hand it publishes nothing:
+# it's a rehearsal without secrets or, with `full`, everything up to publishing.
 name: Release
 
 on:
   push:
     branches: [release]
   workflow_dispatch:
+    inputs:
+      full:
+        description: Sign and notarize too
+        type: boolean
+        default: false
 
 permissions: {}
 concurrency:
@@ -14,6 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  FULL: ${{ github.event_name == 'push' || inputs.full }}
   BLOOD: 0.0.19
   BLOOD_SHA: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
 
@@ -30,7 +36,7 @@ jobs:
           persist-credentials: false
 
       - name: Check that this can be released
-        if: github.event_name == 'push'
+        if: env.FULL == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PRIVATE: ${{ github.event.repository.private }}
@@ -58,11 +64,11 @@ jobs:
           blood test bloodwork
 
       - name: Rehearse
-        if: github.event_name != 'push'
+        if: env.FULL != 'true'
         run: ./release.sh --rehearse
 
       - name: Unlock what signs the app
-        if: github.event_name == 'push'
+        if: env.FULL == 'true'
         env:
           CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -83,7 +89,7 @@ jobs:
           xcrun notarytool store-credentials release --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id SHW95KHG42
 
       - name: Build, sign and notarize
-        if: github.event_name == 'push'
+        if: env.FULL == 'true'
         env:
           BLOODWORK_NOTARY: release
           SPARKLE_KEY: ${{ secrets.SPARKLE_KEY }}
@@ -106,5 +112,5 @@ jobs:
           retention-days: ${{ github.event_name == 'push' && 90 || 3 }}
 
       - name: Lock up
-        if: always() && github.event_name == 'push'
+        if: always() && env.FULL == 'true'
         run: security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true

@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 – Unreleased – Your disk's bloodwork
+## 1.0.0 – 2026-12-24 – Your disk's bloodwork
 
 The first release of **Bloodwork**, a native Mac app that maps all your git repositories.
 
