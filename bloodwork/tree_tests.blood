@@ -1,0 +1,84 @@
+namespace bloodwork
+
+/// Builds a piece by hand: `kids` are the subfolders of the one job.
+priv fn listing(id: u32, deep: bool, own: i64, files: u32, kids: [str]) -> Piece {
+    let p = Piece { ids: [id], deep: [deep] }
+    p.rows.push(Found { up: 0u32, name_at: 0u32, name_len: 0u32, own, files, listed: true, kids_from: 1u32, kids_to: (kids.len() + 1).to_u32() })
+    for k in kids {
+        p.rows.push(Found { up: 0u32, name_at: p.names.len().to_u32(), name_len: k.len().to_u32() })
+        for b in std.bytes.of_str(k) { p.names.push(b) }
+    }
+    p
+}
+
+test "sizes add up to the root and follow later changes" {
+    let t = Tree.new("/r")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 10, 1u32, ["a", "b"]), mut more)
+    assert more.len() == 2
+    let a = t.child(0u32, "a")
+    let b = t.child(0u32, "b")
+    more.clear()
+    let _ = t.merge(listing(a, true, 100, 2u32, ["deep"]), mut more)
+    let deep = t.child(a, "deep")
+    let _ = t.merge(listing(deep, true, 7, 1u32, []), mut more)
+    let _ = t.merge(listing(b, true, 5, 1u32, []), mut more)
+    assert t.dirs[0].total == 122
+    assert t.dirs[a.to_u64()].total == 107
+    assert t.files == 5
+    let change = t.merge(listing(deep, false, 3, 1u32, []), mut more)
+    assert change == -4
+    assert t.dirs[a.to_u64()].total == 103
+}
+
+test "a shallow listing keeps known folders, drops missing ones and queues new ones" {
+    let t = Tree.new("/r")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 0, 0u32, ["keep", "gone"]), mut more)
+    let keep = t.child(0u32, "keep")
+    let gone = t.child(0u32, "gone")
+    let _ = t.merge(listing(keep, true, 50, 1u32, []), mut more)
+    let _ = t.merge(listing(gone, true, 30, 1u32, ["below"]), mut more)
+    let _ = t.merge(listing(t.child(gone, "below"), true, 4, 1u32, []), mut more)
+    assert t.dirs[0].total == 84
+    more.clear()
+    let change = t.merge(listing(0u32, false, 1, 1u32, ["new", "keep"]), mut more)
+    assert change == -33
+    assert t.dirs[0].total == 51
+    assert t.child(0u32, "keep") == keep
+    assert t.child(0u32, "gone") == NONE
+    assert more.len() == 1
+    assert more[0] == t.child(0u32, "new")
+    assert t.live == 3
+    assert t.files == 2
+}
+
+test "a folder that can't be read keeps its last known size" {
+    let t = Tree.new("/r")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 9, 1u32, ["a"]), mut more)
+    let _ = t.merge(listing(t.child(0u32, "a"), true, 40, 1u32, []), mut more)
+    let refused = Piece { ids: [0u32], deep: [false] }
+    refused.rows.push(Found { up: 0u32, name_at: 0u32, name_len: 0u32, listed: true, blocked: true })
+    assert t.merge(refused, mut more) == 0
+    assert t.dirs[0].total == 49
+    assert t.blocked == 1
+}
+
+test "locate stops at the deepest known folder and rejects paths outside the root" {
+    let t = Tree.new("/r")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 0, 0u32, ["a"]), mut more)
+    let a = t.child(0u32, "a")
+    assert t.locate("/r/a/") == (a, true)
+    assert t.locate("/r/a/new/file") == (a, false)
+    assert t.locate("/r") == (0u32, true)
+    assert t.locate("/rx/a").0 == NONE
+}
+
+test "links and clones are charged a share that adds up to the file" {
+    assert charge(4096, 4096, 1u32, 1u32) == 4096
+    assert charge(4096, 4096, 2u32, 1u32) == 2048
+    // Two clones that share 80 of 100 bytes: 20 private each plus half of the shared part.
+    assert charge(100, 20, 1u32, 2u32) == 60
+}

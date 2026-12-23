@@ -1,0 +1,149 @@
+/// The files of a folder, drawn as cells of their own. The index only knows how much a folder's files
+/// take together, so their names and sizes are read when someone gets close enough to see them.
+namespace bloodwork
+
+/// A cell that stands for one file. `Drawn.leaf` says which.
+pub const LEAF: u32 = 0xFFFF_FFFCu32
+/// Files drawn one by one. Smaller ones share a cell, whose `leaf` is `NONE`.
+priv const MOST_LEAVES: u64 = 220
+
+pub struct Leaf { pub name: str, pub bytes: i64 }
+
+/// What's known about one folder's files, biggest first.
+pub struct Leaves {
+    pub files: Vec<Leaf> = []
+    pub kids: Vec<Kid> = []
+    /// Files in the shared cell, and what they take.
+    pub rest: u64 = 0
+    pub rest_bytes: i64 = 0
+    /// What the index said about the folder when they were read.
+    own: i64 = 0
+    count: u32 = 0
+    pub born: u64 = 0
+    pub turned: u64 = 0
+}
+
+/// Groups of file types with the colour of their cells.
+priv const SORTS: [(str, u32, str); 13] = [
+    ("Script", 0x2c66a8, " ts tsx mts cts js jsx mjs cjs svelte vue astro "),
+    ("Code", 0x3f56b0, " rs go c h cc cpp hpp m mm swift java kt cs py rb php lua zig blood sh zsh "),
+    ("Shader", 0x6a4db8, " wgsl glsl hlsl vert frag shader metal cginc "),
+    ("Page", 0x9a5a2e, " html htm css scss sass less "),
+    ("Document", 0x3d7a4e, " md mdx txt pdf rst doc docx rtf "),
+    ("Data", 0x7d6b2a, " json jsonl yaml yml toml xml csv sql plist lock db sqlite "),
+    ("Picture", 0xa0427c, " png jpg jpeg gif webp avif svg ico tif tiff bmp heic psd exr hdr ktx2 "),
+    ("Video", 0x8a3a5c, " mp4 mov webm mkv avi "),
+    ("Sound", 0x7a3f96, " wav mp3 ogg flac aac m4a "),
+    ("3D model", 0x1f7f86, " glb gltf fbx obj blend stl usd usda usdc usdz ply splat spz vrm "),
+    ("Font", 0x6b5a8c, " ttf otf woff woff2 "),
+    ("Archive", 0x7a5230, " zip gz tar tgz xz 7z dmg pkg pack br zst "),
+    ("Program", 0x4c5866, " o a so dylib dll exe wasm node bin rlib rmeta class jar pyc idx map "),
+]
+
+priv fn ending(name: str) -> str {
+    let raw = std.bytes.of_str(name)
+    let at = raw.len()
+    while at > 0 && raw[at - 1] != '.' { at -= 1 }
+    if at < 2 { "" } else { lower(std.text.from_utf8_lossy(raw[at..raw.len()])) }
+}
+
+/// What kind of file a name is, and its colour.
+pub fn type_of(name: str) -> (str, u32) {
+    let end = ending(name)
+    if end != "" { for s in SORTS { if s.2.contains(" $end ") { return (s.0.clone(), s.1) } } }
+    ("File", 0x46586au32)
+}
+
+/// Packs a folder's files into the unit circle.
+pub fn pack_leaves(move files: Vec<Leaf>, own: i64, count: u32) -> Leaves {
+    files.sort_by_key({ f => -f.bytes })
+    let out = Leaves { own, count }
+    let bytes: Vec<i64> = []
+    for i in 0..files.len() {
+        if i < MOST_LEAVES { bytes.push(files[i].bytes) } else { out.rest += 1; out.rest_bytes += files[i].bytes }
+    }
+    let shown = bytes.len()
+    if out.rest > 0 { bytes.push(out.rest_bytes) }
+    let spots = pack(folder_radii(bytes))
+    for i in 0..bytes.len() {
+        let look = if i < shown {
+            Look { tint: blend(0x414f60u32, type_of(files[i].name).1, 0.85, 1.0), phase: (seed_of(std.bytes.of_str(files[i].name)) * TAU).to_f32() }
+        } else { Look { tint: 0x2a3440 } }
+        out.kids.push(Kid { id: if i < shown { i.to_u32() } else { NONE }, weight: bytes[i], spot: spots[i], look })
+    }
+    files.truncate(shown)
+    out.files = move files
+    out
+}
+
+/// The files of folder `id`, if they've been read.
+pub fn DiskMap.leaves_of(m: DiskMap, id: u32) -> Option<u64> {
+    try { .Some(m.shelf_at.get(id)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Finds them for drawing, and asks for them when they're missing or no longer right.
+pub fn DiskMap.want_leaves(mut m: DiskMap, t: Tree, id: u32) -> Option<u64> {
+    let d = t.dirs[id.to_u64()]
+    let known = m.leaves_of(id)
+    if known is .Some(k) { if m.shelf[k].own == t.own(id) && m.shelf[k].count == d.files { return known } }
+    if !m.wanted.contains(id) { m.wanted.push(id) }
+    known
+}
+
+/// Takes what was read from disk about folder `id`.
+pub fn DiskMap.put_leaves(mut m: DiskMap, t: Tree, id: u32, move files: Vec<Leaf>) {
+    if id.to_u64() >= t.dirs.len() || t.is_free(id) { return }
+    let d = t.dirs[id.to_u64()]
+    let packed = pack_leaves(move files, t.own(id), d.files)
+    if m.leaves_of(id) is .Some(k) {
+        for n in mut packed.kids {
+            n.was = Spot { x: n.spot.x, y: n.spot.y, r: 0.0 }
+            if n.id == NONE { continue }
+            for o in m.shelf[k].kids { if o.id != NONE { if m.shelf[k].files[o.id.to_u64()].name == packed.files[n.id.to_u64()].name { n.was = o.spot; break } } }
+        }
+        packed.born = m.shelf[k].born
+        packed.turned = m.now
+        m.shelf[k] = move packed
+        return
+    }
+    packed.born = m.now
+    m.shelf_at.insert(id, m.shelf.len())
+    m.shelf.push(move packed)
+}
+
+/// The file a drawn cell stands for.
+pub fn DiskMap.leaf(m: DiskMap, d: Drawn) -> Option<Leaf> {
+    if d.id != LEAF || d.leaf == NONE { return .None }
+    let .Some(k) = m.leaves_of(d.up) else { return .None }
+    if d.leaf.to_u64() >= m.shelf[k].files.len() { return .None }
+    .Some(m.shelf[k].files[d.leaf.to_u64()].clone())
+}
+
+/// Reads folders for the map, and whatever else the window asks for, until told to stop. It sleeps
+/// until then.
+pub fn run_leaves(study: Mutex<Study>, words: str) needs { DiskSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    let git = find_git()
+    loop {
+        let (stop, ask, more) = study.with { mut s => (s.stop, std.mem.take(mut s.folders), std.mem.take(mut s.ask)) }
+        if stop { return }
+        if ask.len() == 0 && more.len() == 0 { EventSys.nap(); continue }
+        for a in ask {
+            let files = list_files(std.bytes.of_str(a.1))
+            study.with { mut s => s.leaves.push((a.0, files.clone())) }
+        }
+        // While someone types, only the last words matter, and they shouldn't wait for git.
+        let last: str = ""
+        for m in more { if m is .Said(q) { last = q.clone() } }
+        if last != "" {
+            let goals = said_goals(study, words, last)
+            study.with { mut s => s.answers.push(Answer { to: .Said(last.clone()), goals: goals.clone() }) }
+            DesktopSys.send('l')
+        }
+        for m in more {
+            if m is .Said(_) { continue }
+            let a = answer_to(m, git)
+            study.with { mut s => s.answers.push(a.clone()) }
+        }
+        DesktopSys.send('l')
+    }
+}

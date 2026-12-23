@@ -1,0 +1,392 @@
+/// Where on the disk space went. The index knows one folder, but a disk also fills up elsewhere:
+/// with memory that was moved to it, temporary files and caches. Those places are looked at now and
+/// then, so the menu can say what grew.
+namespace bloodwork
+
+/// How big places were at a time. Both lists are numbers of `Places.names`.
+pub struct Look_ { pub at: i64, pub used: i64, pub parents: Vec<u32> = [], pub sizes: Vec<(u32, i64)> = [] }
+
+pub struct Places {
+    names: Vec<str> = []
+    at: Map<str, u32> = Map.new<str, u32>()
+    /// Oldest first.
+    pub looks: Vec<Look_> = []
+    /// When the slow ones were last looked at.
+    pub slow_at: i64 = 0
+}
+
+/// Whether the ones that take long are due.
+pub fn Places.slow_due(p: Places, now: i64) -> bool { p.looks.len() == 0 || now < p.slow_at || now - p.slow_at >= 86_400 }
+
+/// Takes over what the last look said about `skipped`, and about what's right inside of them.
+pub fn Places.carry(p: Places, skipped: Vec<str>, mut to: Vec<str>, mut sizes: Vec<(str, i64)>) {
+    if p.looks.len() == 0 { return }
+    let last = p.looks[p.looks.len() - 1]
+    for x in last.parents { let name = p.names[x.to_u64()]; if skipped.contains(name) { to.push(name.clone()) } }
+    for q in last.sizes { let name = p.names[q.0.to_u64()]; if skipped.contains(name) || skipped.contains(parent_path(name)) { sizes.push((name.clone(), q.1)) } }
+}
+
+/// What changed most since a time, and what changed without anyone knowing where.
+/// `inside` is the only folder it's about, if it isn't about the whole disk.
+pub struct Moved { pub since: i64 = 0, pub inside: str = "", pub rows: Vec<(str, i64)> = [], pub rest: i64 = 0,
+    /// What's to say about each row.
+    pub notes: Vec<str> = []
+    /// Which of them the map can show. The rest is for the Finder.
+    pub mapped: Vec<bool> = [] }
+
+/// Memory that macOS moved to the disk. It has a volume of its own.
+pub const SWAP: str = "/System/Volumes/VM"
+
+priv const LOOK_S: i64 = 3 * 3600
+/// Sooner when this much came, but not more often than this.
+priv const SOON_BYTES: i64 = 3_000_000_000
+priv const SOON_S: i64 = 600
+/// Smaller places aren't kept, so one that comes up from below this seems to have grown by all it has.
+pub const LEAST_PLACE: i64 = 20_000_000
+/// Less than this isn't worth a line.
+pub const LEAST_MOVE: i64 = 50_000_000
+priv const PLACES_MAGIC: u64 = 0x3130_4357_534E_454Cu64
+
+priv fn Places.number(mut p: Places, name: str) -> u32 {
+    let known = p.at.get(name) ?? NONE
+    if known != NONE { return known }
+    let k = p.names.len().to_u32()
+    p.names.push(name.clone())
+    p.at.insert(name.clone(), k)
+    k
+}
+
+/// Whether it's time to look again.
+pub fn Places.due(p: Places, now: i64, used: i64) -> bool {
+    if p.looks.len() == 0 { return true }
+    let last = p.looks[p.looks.len() - 1]
+    let age = now - last.at
+    let much = used - last.used
+    age < 0 || age >= LOOK_S || (p.looks.len() == 1 && age >= SOON_S) || (age >= SOON_S && (much > SOON_BYTES || much < -SOON_BYTES))
+}
+
+/// Keeps what was found below `parents`: every look of two days, then one a day for a month.
+pub fn Places.add(mut p: Places, at: i64, used: i64, parents: Vec<str>, sizes: Vec<(str, i64)>) {
+    while p.looks.len() > 0 && p.looks[p.looks.len() - 1].at >= at { let n = p.looks.len() - 1; p.looks.truncate(n) }
+    let l = Look_ { at, used }
+    for q in parents { l.parents.push(p.number(q)) }
+    for s in sizes { l.sizes.push((p.number(s.0), s.1)) }
+    p.looks.push(move l)
+    let kept: Vec<Look_> = []
+    let day: i64 = -1
+    for q in std.mem.take(mut p.looks) {
+        let age = at - q.at
+        if age > 32 * 86_400 { continue }
+        if age > 2 * 86_400 { if q.at / 86_400 == day { continue }; day = q.at / 86_400 }
+        kept.push(q.clone())
+    }
+    p.looks = move kept
+}
+
+priv fn parent_path(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    std.text.from_utf8_lossy(raw[0..(std.bytes.rfind_byte(raw, '/') ?? 0)])
+}
+
+/// What changed most in the last `span` seconds, `most` places of it.
+pub fn Places.moved(p: Places, span: i64, most: u64) -> Moved {
+    let n = p.looks.len()
+    if n < 2 { return Moved {} }
+    let now = p.looks[n - 1]
+    let i = n - 2
+    while i > 0 && now.at - p.looks[i].at < span { i -= 1 }
+    let then = p.looks[i]
+    let was: Map<u32, i64> = Map.new<u32, i64>()
+    for s in then.sizes { was.insert(s.0, s.1) }
+    let known: Map<str, bool> = Map.new<str, bool>()
+    for q in then.parents { known.insert(p.names[q.to_u64()].clone(), true) }
+    let out = Moved { since: then.at }
+    for s in now.sizes {
+        let name = p.names[s.0.to_u64()]
+        let old = was.get(s.0) ?? -1
+        // Somewhere nobody looked then, it may have been as big already.
+        if old < 0 && !(known.get(parent_path(name)) ?? false) { continue }
+        let more = s.1 - std.num.max(old, 0)
+        if more >= LEAST_MOVE || more <= -LEAST_MOVE { out.rows.push((name.clone(), more)) }
+        was.insert(s.0, 0)
+    }
+    // What's left was there then and isn't now, if anyone looked.
+    let looked: Map<str, bool> = Map.new<str, bool>()
+    for q in now.parents { looked.insert(p.names[q.to_u64()].clone(), true) }
+    for s in then.sizes {
+        let name = p.names[s.0.to_u64()]
+        let old = was.get(s.0) ?? 0
+        if old >= LEAST_MOVE && (looked.get(parent_path(name)) ?? false) { out.rows.push((name.clone(), -old)) }
+    }
+    out.rows.sort_by_key({ r => -std.num.max(r.1, -r.1) })
+    // Growth is what needs a look, so up to three lines are kept for it.
+    let grown: u64 = 0
+    for r in out.rows { if r.1 > 0 { grown += 1 } }
+    let shrunk = most - std.num.min(std.num.min(grown, 3), most / 2)
+    let (kept, less): (Vec<(str, i64)>, u64) = ([], 0)
+    for r in out.rows {
+        if kept.len() == most { break }
+        if r.1 < 0 { if less == shrunk { continue }; less += 1 }
+        kept.push(r.clone())
+    }
+    out.rows = move kept
+    out.rest = now.used - then.used
+    for r in out.rows { out.rest -= r.1 }
+    out
+}
+
+pub fn Places.pack(p: Places) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    // Names nobody uses anymore stay behind.
+    let q = Places {}
+    for l in p.looks {
+        let (parents, sizes): (Vec<str>, Vec<(str, i64)>) = ([], [])
+        for x in l.parents { parents.push(p.names[x.to_u64()].clone()) }
+        for s in l.sizes { sizes.push((p.names[s.0.to_u64()].clone(), s.1)) }
+        q.looks.push(Look_ { at: l.at, used: l.used, parents: [], sizes: [] })
+        let k = q.looks.len() - 1
+        for x in parents { let c = q.number(x); q.looks[k].parents.push(c) }
+        for s in sizes { let c = q.number(s.0); q.looks[k].sizes.push((c, s.1)) }
+    }
+    b.push_u64_le(PLACES_MAGIC)
+    b.push_u64_le(p.slow_at.to_u64())
+    b.push_u64_le(q.names.len())
+    for name in q.names { let raw = std.bytes.of_str(name); b.push_u64_le(raw.len()); b.push_bytes(raw) }
+    b.push_u64_le(q.looks.len())
+    for l in q.looks {
+        b.push_u64_le(l.at.to_u64()); b.push_u64_le(l.used.to_u64()); b.push_u64_le(l.parents.len()); b.push_u64_le(l.sizes.len())
+        for x in l.parents { b.push_u64_le(x.to_u64()) }
+        for s in l.sizes { b.push_u64_le(s.0.to_u64()); b.push_u64_le(s.1.to_u64()) }
+    }
+    // The end says that it's all there.
+    b.push_u64_le(PLACES_MAGIC)
+    b
+}
+
+priv struct Reading { at: u64 = 0, bad: bool = false }
+priv fn Reading.next(mut r: Reading, raw: [u8]) -> u64 {
+    if r.bad || r.at + 8 > raw.len() { r.bad = true; return 0 }
+    r.at += 8
+    std.bytes.load_u64_le(raw, r.at - 8)
+}
+
+/// Empty when the file is no good.
+pub fn Places.unpack(raw: [u8]) -> Places {
+    if raw.len() < 32 || std.bytes.load_u64_le(raw, 0) != PLACES_MAGIC || std.bytes.load_u64_le(raw, raw.len() - 8) != PLACES_MAGIC { return Places {} }
+    let p = Places {}
+    let r = Reading { at: 8 }
+    p.slow_at = r.next(raw).to_i64()
+    let names = r.next(raw)
+    for _i in 0..names {
+        let n = r.next(raw)
+        if r.bad || n > raw.len() - r.at { return Places {} }
+        let _ = p.number(std.text.from_utf8_lossy(raw[r.at..(r.at + n)]))
+        r.at += n
+    }
+    let looks = r.next(raw)
+    for _i in 0..looks {
+        let l = Look_ { at: r.next(raw).to_i64(), used: r.next(raw).to_i64() }
+        let (parents, sizes) = (r.next(raw), r.next(raw))
+        if r.bad || parents > raw.len() / 8 || sizes > raw.len() / 16 { return Places {} }
+        for _k in 0..parents { let c = r.next(raw); if c >= p.names.len() { return Places {} }; l.parents.push(c.to_u32()) }
+        for _k in 0..sizes { let c = r.next(raw); let s = r.next(raw).to_i64(); if c >= p.names.len() { return Places {} }; l.sizes.push((c.to_u32(), s)) }
+        if r.bad { return Places {} }
+        p.looks.push(move l)
+    }
+    p
+}
+
+/// Places with a lot in them that rarely changes. Once a day is enough.
+pub fn slow_parents(home: str) -> Vec<str> { ["$home/Library/Application Support", "$home/Library/Developer/Xcode", "/Library/Developer", "/opt/homebrew", "/Applications"] }
+
+/// Folders whose insides tend to grow. Nothing in here makes macOS ask for permission.
+pub fn growing_parents(home: str, temp: str) -> Vec<str> {
+    let out: Vec<str> = ["$home/Library/Caches", "$home/Library/Logs", "$home/.cache", "/private/tmp", "/private/var/log", "/Library/Caches"]
+    // macOS gives everyone a hidden folder for temporary files, and one beside it for caches.
+    let raw = std.bytes.of_str(temp)
+    let end = raw.len()
+    while end > 0 && raw[end - 1] == '/' { end -= 1 }
+    let base = std.text.from_utf8_lossy(raw[0..(std.bytes.rfind_byte(raw[0..end], '/') ?? 0)])
+    if base.contains("/var/folders/") { for k in ["T", "C"] { out.push("${if base.starts_with("/private") { "" } else { "/private" }}$base/$k") } }
+    out
+}
+
+/// Hidden folders of the home folder, where tools keep their things.
+priv fn hidden_ones(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(home)? } catch { std.sys.IoError { .. } => [] }
+    for e in all { if e.kind == .Dir && e.name.starts_with(".") && e.name != ".Trash" && e.name != ".cache" { out.push("$home/${e.name}") } }
+    out
+}
+
+/// The size of a folder, and of each one in it. It takes its time, so nothing else has to.
+priv fn weigh(path: str, study: Mutex<Study>) -> Option<Index> needs { DiskSys, std.tasks.Tasks, std.sys.Clock } {
+    let .Some(ix) = Index.open(std.bytes.of_str(path)) else { return .None }
+    while ix.busy() {
+        if study.with({ mut s => s.stop }) { return .None }
+        let jobs = ix.deal()
+        let pieces = read_round(jobs, ix.dev, 1)
+        let _ = ix.settle(pieces)
+        std.time.sleep(std.time.millis(1))
+    }
+    .Some(move ix)
+}
+
+/// What a look found, and the places it left out because they take long.
+priv struct Found_ { parents: Vec<str>, sizes: Vec<(str, i64)>, skipped: Vec<str> }
+
+/// Looks at all places. Those inside the index are known already.
+priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, study: Mutex<Study>) -> Option<Found_> needs { DiskSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let (parents, sizes): (Vec<str>, Vec<(str, i64)>) = ([], [])
+    let root = live.with { mut l => std.text.from_utf8_lossy(l.index.tree.root) }
+    let below = if root == "/" { root.clone() } else { "$root/" }
+    let alone = hidden_ones(home)
+    let all = growing_parents(home, temp)
+    for h in alone { all.push(h.clone()) }
+    // Agents write to these two all day. The others hardly change.
+    let lazy = slow_parents(home)
+    for q in lazy { all.push(q.clone()) }
+    for h in alone { if !h.ends_with("/.codex") && !h.ends_with("/.claude") { lazy.push(h.clone()) } }
+    let skipped: Vec<str> = []
+    // What's in the index's own folder, or in the home folder when that's inside of it.
+    all.push(if home.starts_with(below) { home.clone() } else { root.clone() })
+    for i in 0..all.len() {
+        let path = all[i]
+        if study.with({ mut s => s.stop }) { return .None }
+        let single = alone.contains(path)
+        if path == root || path.starts_with(below) {
+            let found = live.with { mut l =>
+                let t = l.index.tree
+                let (id, whole) = t.locate(std.bytes.of_str(path))
+                let out: Vec<(str, i64)> = []
+                if whole && single { out.push((path.clone(), t.dirs[id.to_u64()].total)) }
+                else if whole {
+                    let kid = t.dirs[id.to_u64()].first
+                    while kid != NONE { if t.dirs[kid.to_u64()].total >= LEAST_PLACE { out.push((path_str(t, kid), t.dirs[kid.to_u64()].total)) }; kid = t.dirs[kid.to_u64()].next }
+                }
+                out
+            }
+            for f in found { if f.1 >= LEAST_PLACE && !sizes.any({ s => s.0 == f.0 }) { sizes.push(f.clone()) } }
+        } else if !slow && lazy.contains(path) { skipped.push(path.clone()); continue }
+        else if weigh(path, study) is .Some(ix) {
+            let t = ix.tree
+            if single { if t.dirs[0].total >= LEAST_PLACE { sizes.push((path.clone(), t.dirs[0].total)) } }
+            else {
+                let kid = t.dirs[0].first
+                while kid != NONE { if t.dirs[kid.to_u64()].total >= LEAST_PLACE { sizes.push((path_str(t, kid), t.dirs[kid.to_u64()].total)) }; kid = t.dirs[kid.to_u64()].next }
+            }
+        } else { continue }
+        // One that comes and goes is known by the home folder having been looked at.
+        parents.push(if single { home.clone() } else { path.clone() })
+    }
+    let swap: i64 = 0
+    for f in list_files(std.bytes.of_str(SWAP)) { swap += f.bytes }
+    parents.push(parent_path(SWAP))
+    sizes.push((SWAP, swap))
+    .Some(Found_ { parents, sizes, skipped })
+}
+
+/// Looks around until told to stop, and keeps what it found at `keep`.
+pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, keep: str) needs { DiskSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let old: Vec<u8> = try { std.sys.Fs.read(keep)? } catch { std.sys.IoError { .. } => [] }
+    let known = Places.unpack(old)
+    let told = false
+    loop {
+        if study.with({ mut s => s.stop }) { return }
+        let (ready, used) = live.with { mut l => (l.phase == .Live, l.growth.used()) }
+        let now = std.time.wall_ns() / 1_000_000_000
+        let look = ready && used > 0 && known.due(now, used)
+        if look {
+            let slow = known.slow_due(now)
+            if look_around(live, home, temp, slow, study) is .Some(f) {
+                let (parents, sizes) = (f.parents.clone(), f.sizes.clone())
+                known.carry(f.skipped, mut parents, mut sizes)
+                known.add(now, used, parents, sizes)
+                if slow { known.slow_at = now }
+                // Without it the menu starts over with what grew.
+                try { std.sys.Fs.write_atomic(keep, known.pack().view_of())? } catch { std.sys.IoError { .. } => {} }
+                DesktopSys.trim()
+            } else { continue }
+        }
+        if (look || !told) && known.looks.len() > 0 {
+            told = true
+            let m: Vec<Moved> = []
+            for span in SPANS { m.push(known.moved(span, 5)) }
+            live.with { mut l => l.moved = m.clone(); l.version += 1 }
+            // The menu shouldn't wait for it, also when nobody sees the window.
+            DesktopSys.send('m')
+        }
+        std.time.sleep(std.time.millis(400))
+    }
+}
+pub const SPANS: [i64; 3] = [86_400, 604_800, 2_592_000]
+
+/// What a place is called in the menu.
+pub fn place_name(path: str) -> str {
+    if path == SWAP { return "Memory moved to disk" }
+    let raw = std.bytes.of_str(path)
+    std.text.from_utf8_lossy(raw[((std.bytes.rfind_byte(raw, '/') ?? 0) + 1)..raw.len()])
+}
+
+/// Folders that programs fill, and what with.
+priv const FILLED: [(str, str); 16] = [("node_modules", "packages"), (".blood", "build files"), ("target", "build files"), ("build", "build files"), ("dist", "build files"), ("DerivedData", "build files"), (".next", "build files"), (".svelte-kit", "build files"), ("Library", "Unity's import cache"), (".venv", "Python packages"), ("venv", "Python packages"), (".cache", "caches"), (".git", "git history"), (".worktrees", "worktrees"), ("worktrees", "worktrees"), ("logs", "logs")]
+
+/// Says what fills a place whose growth is mostly at `below`.
+pub fn mostly_text(below: str) -> str {
+    if below == "" { return "" }
+    let parts = below.split("/")
+    let kind = ""
+    // The outermost one says it best: packages have build folders too.
+    for p in parts { for f in FILLED { if kind == "" && f.0 == p { kind = "${f.1} " } } }
+    let short = if parts.len() > 2 && below.len() > 20 { "${parts[0]}/…/${parts[parts.len() - 1]}" } else { below.clone() }
+    "Mostly ${kind}in $short"
+}
+
+/// Says where a place is, or what sort of place, when nothing more is known about it.
+pub fn place_text(path: str, home: str) -> str {
+    if path == SWAP { return "Swap files, made when memory runs out" }
+    let up = parent_path(path)
+    if up.starts_with("/private/var/folders/") { return if up.ends_with("/C") { "Cache" } else { "Temporary files" } }
+    if up == "/private/tmp" { return "Temporary files in /tmp" }
+    let where_ = if up == home { "your home folder" } else if up.starts_with("$home/") { "~${std.text.from_utf8_lossy(std.bytes.of_str(up)[home.len()..up.len()])}" } else { up.clone() }
+    if up.ends_with("/Caches") || up.ends_with("/.cache") { "Cache in $where_" } else { "In $where_" }
+}
+
+/// Fills in the notes. Only the index knows what's inside of a place, and only since its baseline, so
+/// that's told when most of the growth is from since then.
+pub fn Moved.explain(mut m: Moved, t: Tree, home: str) {
+    m.notes = []
+    m.mapped = []
+    for r in m.rows {
+        let (id, whole) = t.locate(std.bytes.of_str(r.0))
+        m.mapped.push(whole)
+        let said = ""
+        if whole && id != NONE && r.1 > 0 {
+            let d = t.dirs[id.to_u64()]
+            if (d.total - d.base) * 2 >= r.1 { said = mostly_text(t.mostly(id)) }
+        }
+        m.notes.push(if said == "" { place_text(r.0, home) } else { said })
+    }
+}
+
+/// How big the dot of a place is in the icon and the menu, from 0 to 100: a bit for the least that's
+/// told, and all of the cell from 10 GB. Every ten times more adds as much.
+pub fn cell_level(bytes: i64) -> i64 {
+    if bytes < LEAST_MOVE { return 0 }
+    let least = LEAST_MOVE.to_f64()
+    let part = std.f64.ln(bytes.to_f64() / least) / std.f64.ln(10_000_000_000.0 / least)
+    (20.0 + 80.0 * std.f64.min(1.0, part) + 0.5).to_i64()
+}
+
+/// The menu's lists, one per span: a time, then a name, change, path, note, dot size and
+/// whether the map has it per line.
+pub fn moved_text(all: Vec<Moved>) -> str {
+    let out = ""
+    for m in all {
+        out = "$out${m.since}\t${m.inside}\n"
+        for i in 0..m.rows.len() { let r = m.rows[i]; out = "$out${place_name(r.0)}\t${growth_text(r.1)}\t${r.0}\t${if i < m.notes.len() { m.notes[i].clone() } else { "" }}\t${cell_level(r.1)}\t${if i < m.mapped.len() && m.mapped[i] { "map" } else { "" }}\n" }
+        if m.since != 0 && m.rows.len() > 0 && (m.rest > 100_000_000 || m.rest < -100_000_000) { out = "${out}Everything else\t${growth_text(m.rest)}\t\tSmaller changes, and places it can't look at\t${cell_level(m.rest)}\t\n" }
+        out = "$out\u{1}"
+    }
+    out
+}

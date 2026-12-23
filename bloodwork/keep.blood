@@ -1,0 +1,236 @@
+/// What was worked out about the projects, kept between launches: who uses whom, what git said, the
+/// file lists, and what every text is about. All of it is checked again after the start, so a file
+/// that's old, cut short or damaged only costs time.
+namespace bloodwork
+
+priv const PROJECTS_MAGIC: u64 = 0x3130_4A50_534E_454Cu64
+priv const SESSIONS_MAGIC: u64 = 0x3230_5345_534E_454Cu64
+priv const STUDY_MAGIC: u64 = 0x3130_5453_534E_454Cu64
+
+priv fn put_text(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len().to_u32()); b.push_bytes(std.bytes.of_str(s)) }
+priv fn put_block(mut b: std.bytes.Bytes, raw: [u8]) { b.push_u64_le(raw.len()); b.push_bytes(raw) }
+priv fn put_flag(mut b: std.bytes.Bytes, on: bool) { b.push_byte(if on { 1u8 } else { 0u8 }) }
+/// Exact to a millionth, which is more than a weight or a scale needs.
+priv fn put_share(mut b: std.bytes.Bytes, x: f64) { b.push_u64_le((x * 1_000_000_000_000.0 + 0.5).to_u64()) }
+
+/// Reads back what the functions above wrote. Past the end everything is empty and `ok` is off.
+pub struct Eye { at: u64 = 0, ok: bool = true }
+
+pub fn Eye.span(mut e: Eye, raw: [u8], n: u64) -> (u64, u64) {
+    if !e.ok || n > raw.len() - e.at { e.ok = false; return (0, 0) }
+    let from = e.at
+    e.at += n
+    (from, from + n)
+}
+pub fn Eye.whole(mut e: Eye, raw: [u8]) -> u64 { let (a, b) = e.span(raw, 8); if b == 0 { 0 } else { std.bytes.load_u64_le(raw, a) } }
+pub fn Eye.short(mut e: Eye, raw: [u8]) -> u32 { let (a, b) = e.span(raw, 4); if b == 0 { 0u32 } else { std.bytes.load_u32_le(raw, a) } }
+pub fn Eye.flag(mut e: Eye, raw: [u8]) -> bool { let (a, b) = e.span(raw, 1); b != 0 && raw[a] != 0u8 }
+pub fn Eye.text(mut e: Eye, raw: [u8]) -> str { let n = e.short(raw).to_u64(); let (a, b) = e.span(raw, n); std.text.from_utf8_lossy(raw[a..b]) }
+pub fn Eye.share(mut e: Eye, raw: [u8]) -> f64 { e.whole(raw).to_f64() / 1_000_000_000_000.0 }
+/// How many things follow. More than there are bytes left means it's damaged.
+pub fn Eye.count(mut e: Eye, raw: [u8]) -> u64 {
+    let n = e.whole(raw)
+    if n > raw.len() - e.at { e.ok = false; return 0 }
+    n
+}
+
+priv fn put_vectors(mut b: std.bytes.Bytes, v: Vectors) {
+    put_block(mut b, v.cells.view_of())
+    b.push_u64_le(v.scales.len())
+    for x in v.scales { put_share(mut b, x) }
+}
+pub fn Eye.vectors(mut e: Eye, raw: [u8]) -> Vectors {
+    let n = e.count(raw)
+    let (a, b) = e.span(raw, n)
+    let v = Vectors {}
+    v.cells.push_bytes(raw[a..b])
+    for _i in 0..e.count(raw) { v.scales.push(e.share(raw)) }
+    v
+}
+
+priv fn eco_number(e: Eco) -> u8 { match e { .Npm => 0, .Cargo => 1, .Go => 2, .Python => 3 } }
+priv fn eco_of(n: u32) -> Eco { if n == 1u32 { .Cargo } else if n == 2u32 { .Go } else if n == 3u32 { .Python } else { .Npm } }
+
+/// Everything about the projects that takes reading files to know. Sizes come from the index, and
+/// where everything goes is quick to work out again.
+pub fn Projects.pack(p: Projects) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(1_048_576)
+    b.push_u64_le(PROJECTS_MAGIC)
+    b.push_u64_le(p.list.len())
+    for q in p.list {
+        put_text(mut b, q.path); put_text(mut b, q.name); put_text(mut b, q.kind); put_text(mut b, q.host)
+        put_text(mut b, q.owner); put_text(mut b, q.repository); put_text(mut b, q.about)
+        b.push_u32_le(q.kinds)
+        put_flag(mut b, q.mine)
+        b.push_u64_le(q.linked)
+        b.push_u64_le(q.terms.len())
+        for t in q.terms { put_text(mut b, t) }
+        b.push_u64_le(q.needs_.len())
+        for n in q.needs_ { b.push_byte(eco_number(n.eco)); put_text(mut b, n.name); put_text(mut b, n.want); put_text(mut b, n.have); put_flag(mut b, n.dev) }
+    }
+    b.push_u64_le(p.links.len())
+    for l in p.links { b.push_u32_le(l.user); b.push_u32_le(l.used); put_share(mut b, l.weight); put_share(mut b, l.cost) }
+    put_vectors(mut b, p.vectors)
+    b
+}
+
+/// Reads them back for the index as it is now. `.None` when one of them is gone, or the file is no good.
+pub fn Projects.unpack(raw: [u8], t: Tree) -> Option<Projects> {
+    let e = Eye {}
+    if e.whole(raw) != PROJECTS_MAGIC { return .None }
+    let out = Projects {}
+    for _i in 0..e.count(raw) {
+        let path = e.text(raw)
+        let (id, exact) = t.locate(std.bytes.of_str(path))
+        if !e.ok || !exact || id == NONE { return .None }
+        let q = Project { id, path, name: e.text(raw), bytes: t.dirs[id.to_u64()].total }
+        q.kind = e.text(raw); q.host = e.text(raw); q.owner = e.text(raw); q.repository = e.text(raw); q.about = e.text(raw)
+        q.kinds = e.short(raw)
+        q.mine = e.flag(raw)
+        q.linked = e.whole(raw)
+        for _k in 0..e.count(raw) { q.terms.push(e.text(raw)) }
+        for _k in 0..e.count(raw) {
+            let (a, b) = e.span(raw, 1)
+            let eco = eco_of(if b == 0 { 0u32 } else { raw[a].to_u32() })
+            q.needs_.push(Need { eco, name: e.text(raw), want: e.text(raw), have: e.text(raw), dev: e.flag(raw) })
+        }
+        out.list.push(move q)
+    }
+    for _i in 0..e.count(raw) {
+        let l = Link { user: e.short(raw), used: e.short(raw), weight: e.share(raw), cost: e.share(raw) }
+        if l.user.to_u64() >= out.list.len() || l.used.to_u64() >= out.list.len() { return .None }
+        out.links.push(l)
+    }
+    out.vectors = e.vectors(raw)
+    if !e.ok || e.at != raw.len() || out.list.len() == 0 { return .None }
+    out.packages = group_packages(asked_for(out.list))
+    .Some(move out)
+}
+
+/// What the study knows about one project.
+pub struct Known {
+    pub path: str = ""
+    pub git: Git = Git {}
+    pub files: FileList = FileList {}
+    pub about: Vec<u32> = []
+    pub vectors: Vectors = Vectors {}
+}
+
+pub fn pack_known(all: Vec<Known>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(4_194_304)
+    put_known_head(mut b, all.len())
+    for k in all { put_known(mut b, k) }
+    b
+}
+
+pub fn put_known_head(mut b: std.bytes.Bytes, many: u64) { b.push_u64_le(STUDY_MAGIC); b.push_u64_le(many) }
+
+pub fn put_known(mut b: std.bytes.Bytes, k: Known) {
+    put_text(mut b, k.path)
+    let g = k.git
+    put_flag(mut b, g.known)
+    put_text(mut b, g.head); put_text(mut b, g.branch); put_text(mut b, g.upstream); put_text(mut b, g.default)
+    for n in [g.ahead, g.behind, g.staged, g.unstaged, g.untracked, g.conflicted, g.default_ahead, g.default_behind] { b.push_u64_le(n) }
+    put_flag(mut b, g.unpublished)
+    b.push_u64_le(g.commits.len())
+    for c in g.commits { b.push_u64_le(c.at.to_u64()); put_text(mut b, c.id); put_text(mut b, c.who); put_text(mut b, c.title) }
+    b.push_u64_le(g.changes.len())
+    for c in g.changes { put_text(mut b, c.mark); put_text(mut b, c.path) }
+    // Whole paths, and where each starts.
+    let all = std.bytes.Bytes.new()
+    let starts: Vec<u32> = [0u32]
+    for i in 0..k.files.len() { k.files.put(i, mut all); starts.push(all.len().to_u32()) }
+    put_block(mut b, all.view_of())
+    b.push_u64_le(starts.len())
+    for x in starts { b.push_u32_le(x) }
+    b.push_u64_le(k.about.len())
+    for x in k.about { b.push_u32_le(x) }
+    put_vectors(mut b, k.vectors)
+}
+
+/// Empty when the file is no good.
+pub fn unpack_known(raw: [u8]) -> Vec<Known> {
+    let e = Eye {}
+    if e.whole(raw) != STUDY_MAGIC { return [] }
+    let out: Vec<Known> = []
+    for _i in 0..e.count(raw) {
+        let k = Known { path: e.text(raw) }
+        k.git.known = e.flag(raw)
+        k.git.head = e.text(raw); k.git.branch = e.text(raw); k.git.upstream = e.text(raw); k.git.default = e.text(raw)
+        k.git.ahead = e.whole(raw); k.git.behind = e.whole(raw); k.git.staged = e.whole(raw); k.git.unstaged = e.whole(raw)
+        k.git.untracked = e.whole(raw); k.git.conflicted = e.whole(raw); k.git.default_ahead = e.whole(raw); k.git.default_behind = e.whole(raw)
+        k.git.unpublished = e.flag(raw)
+        for _n in 0..e.count(raw) { k.git.commits.push(Commit { at: e.whole(raw).to_i64(), id: e.text(raw), who: e.text(raw), title: e.text(raw) }) }
+        for _n in 0..e.count(raw) { k.git.changes.push(Change { mark: e.text(raw), path: e.text(raw) }) }
+        let n = e.count(raw)
+        let (a, b) = e.span(raw, n)
+        let last: u64 = 0
+        let many = e.count(raw)
+        if many == 0 { return [] }
+        for f in 0..many {
+            let x = e.short(raw).to_u64()
+            if x < last || x > n { return [] }
+            if f > 0 { k.files.add(raw[(a + last)..(a + x)]) }
+            last = x
+        }
+        if !e.ok { return [] }
+        k.files = k.files.fitted()
+        for _n in 0..e.count(raw) { let x = e.short(raw); if x.to_u64() >= k.files.len() { return [] }; k.about.push(x) }
+        k.vectors = e.vectors(raw)
+        if !e.ok || k.vectors.scales.len() != k.about.len() { return [] }
+        out.push(move k)
+    }
+    if e.at != raw.len() { return [] }
+    out
+}
+
+/// Sessions without what anybody said, except for how each of them starts.
+pub fn pack_sessions(all: Vec<Session>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(4_194_304)
+    put_sessions_head(mut b, all.len())
+    for s in all { put_session(mut b, s) }
+    b
+}
+
+pub fn put_sessions_head(mut b: std.bytes.Bytes, many: u64) { b.push_u64_le(SESSIONS_MAGIC); b.push_u64_le(many) }
+
+pub fn put_session(mut b: std.bytes.Bytes, s: Session) {
+    put_flag(mut b, s.teller == .Claude)
+    put_text(mut b, s.file); put_text(mut b, s.id); put_text(mut b, s.parent); put_text(mut b, s.title); put_text(mut b, s.cwd)
+    b.push_u64_le(s.done); b.push_u64_le(s.changed.to_u64())
+    b.push_u64_le(s.places.len())
+    for p in s.places { put_text(mut b, p) }
+    b.push_u64_le(s.asks.len())
+    for a in s.asks { put_text(mut b, a) }
+    put_vectors(mut b, s.about)
+    b.push_u64_le(s.steps.len())
+    for t in s.steps { b.push_u64_le(t.at.to_u64()); b.push_u64_le(t.line); b.push_u32_le(t.place); b.push_u32_le(t.kind.to_u32() | (t.outcome.to_u32() << 8u32)) }
+}
+
+/// Empty when the file is no good.
+pub fn unpack_sessions(raw: [u8]) -> Vec<Session> {
+    let e = Eye {}
+    if e.whole(raw) != SESSIONS_MAGIC { return [] }
+    let out: Vec<Session> = []
+    for _i in 0..e.count(raw) {
+        let s = Session { teller: if e.flag(raw) { .Claude } else { .Codex } }
+        s.file = e.text(raw); s.id = e.text(raw); s.parent = e.text(raw); s.title = e.text(raw); s.cwd = e.text(raw)
+        s.done = e.whole(raw); s.changed = e.whole(raw).to_i64()
+        for _k in 0..e.count(raw) { s.places.push(e.text(raw)) }
+        for _k in 0..e.count(raw) { s.asks.push(e.text(raw)) }
+        s.about = e.vectors(raw)
+        let n = e.count(raw)
+        s.steps = Vec.with_capacity(n)
+        for _k in 0..n {
+            let t = Step { at: e.whole(raw).to_i64(), line: e.whole(raw), place: e.short(raw), kind: 0u8 }
+            let k = e.short(raw)
+            t.kind = (k & 255u32).to_u8(); t.outcome = ((k >> 8u32) & 255u32).to_u8()
+            if !e.ok || t.place.to_u64() >= s.places.len() || t.kind > HANDOFF || t.outcome > UNCHANGED { return [] }
+            s.steps.push(t)
+        }
+        if s.steps.len() > 0 { s.began = s.steps[0].at; s.ended = s.steps[s.steps.len() - 1].at }
+        out.push(move s)
+    }
+    if !e.ok || e.at != raw.len() { return [] }
+    out
+}

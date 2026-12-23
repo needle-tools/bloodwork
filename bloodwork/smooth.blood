@@ -1,0 +1,75 @@
+/// Nothing on the map appears, vanishes or jumps: values glide to where they should be.
+namespace bloodwork
+
+/// `is` on its way to `want` after `ms`. `tau` is how long about two thirds of the way takes.
+pub fn glide(is: f64, want: f64, ms: f64, tau: f64) -> f64 {
+    let next = want + (is - want) * std.f64.exp(-ms / tau)
+    if std.f64.abs(want - next) < 0.004 { want } else { next }
+}
+
+/// Like `glide`, but it also starts gently: a spring that never swings past `want`. Takes and gives
+/// back its place and its speed.
+pub fn spring(is: f64, speed: f64, want: f64, ms: f64, tau: f64) -> (f64, f64) {
+    let off = is - want
+    let push = speed + off / tau
+    let fall = std.f64.exp(-ms / tau)
+    let next = (off + push * ms) * fall
+    let pace = (speed - push * ms / tau) * fall
+    if std.f64.abs(next) < 0.004 && std.f64.abs(pace) * tau < 0.02 { (want, 0.0) } else { (want + next, pace) }
+}
+
+/// Slow at both ends, from 0 to 1.
+pub fn smooth(part: f64) -> f64 {
+    let t = std.f64.max(0.0, std.f64.min(1.0, part))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How visible things are that come and go, by key. What nobody asks for anymore fades out.
+pub struct Fader {
+    keys: Vec<u64> = []
+    at: Vec<f64> = []
+    want: Vec<bool> = []
+}
+
+/// Starts a round of asking.
+pub fn Fader.begin(mut f: Fader) { for w in mut f.want { w = false } }
+
+pub fn Fader.ask(mut f: Fader, key: u64) {
+    if f.keys.find_index({ k => k == key }) is .Some(i) { f.want[i] = true; return }
+    f.keys.push(key); f.at.push(0.0); f.want.push(true)
+}
+
+pub fn Fader.of(f: Fader, key: u64) -> f64 { for i in 0..f.keys.len() { if f.keys[i] == key { return f.at[i] } }; 0.0 }
+
+/// Moves everything on by `ms`. True while something is still on its way.
+pub fn Fader.step(mut f: Fader, ms: f64, tau: f64) -> bool {
+    let moving = false
+    let n: u64 = 0
+    for i in 0..f.keys.len() {
+        let to = if f.want[i] { 1.0 } else { 0.0 }
+        let at = glide(f.at[i], to, ms, tau)
+        if at != to { moving = true }
+        if at == 0.0 && !f.want[i] { continue }
+        let (key, want) = (f.keys[i], f.want[i])
+        f.keys[n] = key; f.at[n] = at; f.want[n] = want
+        n += 1
+    }
+    f.keys.truncate(n); f.at.truncate(n); f.want.truncate(n)
+    moving
+}
+
+/// Something that's the same cell from one frame to the next, whatever its place in the list.
+pub fn Drawn.key(d: Drawn) -> u64 {
+    let real = d.id != FILES && d.id != REST && d.id != LEAF
+    ((if real { NONE } else { d.up }).to_u64() << 32) | (if d.id == LEAF { d.leaf } else { d.id }).to_u64()
+}
+
+/// The most one frame may zoom: a slow frame must not skip the moment in which a cell opens.
+priv const MAX_ZOOM_STEP: f64 = 0.14
+
+/// How much of the zoom that's left (as a logarithm) to do in a frame of `ms` milliseconds.
+pub fn zoom_step(left: f64, ms: f64) -> f64 {
+    if std.f64.abs(left) < 0.0008 { return left }
+    let step = left * (1.0 - std.f64.exp(-ms / 45.0))
+    std.f64.max(-MAX_ZOOM_STEP, std.f64.min(MAX_ZOOM_STEP, step))
+}

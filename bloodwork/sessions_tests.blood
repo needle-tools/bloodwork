@@ -1,0 +1,90 @@
+namespace bloodwork
+
+pub fn told_lines(lines: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for l in lines { for b in std.bytes.of_str(l) { out.push(b) }; out.push(10u8) }
+    out
+}
+
+test "a JSON string ends at its own quote, not at an escaped one" {
+    let raw = std.bytes.of_str("\"a\\\"b\\\\\" rest")
+    assert string_end(raw, 0) == 8
+    assert plain_text(raw, 1, 7, 100) == "a\"b\\"
+}
+
+test "fields are found whatever comes before them" {
+    let raw = std.bytes.of_str("{\"skip\": {\"x\": [1, \"}\", {\"y\": 2}]}, \"n\": -12.5, \"want\": \"yes\"}")
+    let .Some(at) = field(raw, 0, b"want") else { assert false; return }
+    assert text_at(raw, at, 100) == "yes"
+    assert field(raw, 0, b"x") is .None
+    assert field(raw, 0, b"gone") is .None
+}
+
+test "text that stops halfway is no field and no crash" {
+    for cut in ["{\"a\": \"b", "{\"a\"", "{\"a\": {\"b\": [1, 2", "{", "", "{\"a\\"] {
+        assert field(std.bytes.of_str(cut), 0, b"want") is .None
+    }
+}
+
+test "times are read as milliseconds" {
+    assert time_of(std.bytes.of_str("1970-01-02T00:00:01.250Z")) == 86_401_250i64
+    assert time_of(std.bytes.of_str("2024-02-29T12:00:00Z")) == 1_709_208_000_000i64
+    assert time_of(std.bytes.of_str("soon")) == 0i64
+}
+
+test "a Codex session tells what was asked, read, changed and committed" {
+    let raw = told_lines([
+        "{\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"s1\",\"cwd\":\"/w/app\",\"parent_thread_id\":\"p0\"}}",
+        "{\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the map\"}]}}}",
+        "{\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"cat a.ts\"],\"cwd\":\"file:///w/app\",\"parsed_cmd\":[{\"type\":\"read\",\"cmd\":\"cat a.ts\",\"path\":\"src/a.ts\"}],\"exit_code\":0,\"status\":\"completed\"}}}",
+        "{\"timestamp\":\"2026-01-01T00:00:03.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"FileChange\",\"changes\":{\"/w/app/src/a.ts\":{\"type\":\"update\",\"unified_diff\":\"@@\"},\"/w/app/b.ts\":{\"type\":\"add\"}},\"status\":\"completed\"}}}",
+        "{\"timestamp\":\"2026-01-01T00:00:04.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"git commit -m x\"],\"cwd\":\"file:///w/app\",\"parsed_cmd\":[{\"type\":\"unknown\",\"cmd\":\"git commit -m x\"}],\"aggregated_output\":\"[main 1a2b3c4] x\",\"exit_code\":0}}}",
+        "{\"timestamp\":\"2026-01-01T00:00:05.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"content\":\"git push\"}}",
+    ])
+    let s = Session {}
+    s.read_more(raw, .Codex)
+    assert s.id == "s1" && s.parent == "p0" && s.title == "Fix the map"
+    assert s.steps.len() == 5
+    assert s.steps[0].kind == PROMPT && s.steps[1].kind == READ && s.steps[2].kind == EDIT && s.steps[3].kind == EDIT && s.steps[4].kind == COMMIT
+    assert s.place(s.steps[1]) == "/w/app/src/a.ts" && s.steps[1].place == s.steps[2].place
+    assert s.place(s.steps[3]) == "/w/app/b.ts" && s.place(s.steps[4]) == "/w/app"
+    assert s.steps[4].outcome == DONE
+    assert s.steps[1].at - s.steps[0].at == 1000i64
+    assert s.done == raw.len()
+}
+
+test "a Claude session does too, and a failed edit counts as failed" {
+    let raw = told_lines([
+        "{\"parentUuid\":null,\"message\":{\"role\":\"user\",\"content\":\"Make it quick\"},\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/w/app\",\"sessionId\":\"c1\"}",
+        "{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/w/app/a.ts\"}},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/w/app/a.ts\",\"old_string\":\"x\"}}]},\"type\":\"assistant\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"cwd\":\"/w/app\"}",
+        "{\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"is_error\":true,\"content\":\"no match\"}]},\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"cwd\":\"/w/app\"}",
+        "{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"Bash\",\"input\":{\"command\":\"git add . && git push\"}}]},\"type\":\"assistant\",\"timestamp\":\"2026-01-01T00:00:03.000Z\",\"cwd\":\"/w/app\"}",
+        "{\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t3\",\"content\":\"Everything up-to-date\"}]},\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:04.000Z\",\"cwd\":\"/w/app\"}",
+    ])
+    let s = Session {}
+    s.read_more(raw, .Claude)
+    assert s.id == "c1" && s.title == "Make it quick"
+    assert s.steps.len() == 4
+    assert s.steps[1].kind == READ && s.steps[2].kind == EDIT && s.steps[2].outcome == FAILED
+    assert s.steps[3].kind == PUSH && s.steps[3].outcome == UNCHANGED
+}
+
+test "reading on from where it stopped gives the same as reading at once, and half a line waits" {
+    let raw = told_lines([
+        "{\"message\":{\"role\":\"user\",\"content\":\"One\"},\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/w\",\"sessionId\":\"c1\"}",
+        "{\"message\":{\"role\":\"user\",\"content\":\"Two\"},\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"cwd\":\"/w\",\"sessionId\":\"c1\"}",
+    ])
+    let s = Session {}
+    s.read_more(raw[0..(raw.len() - 20)], .Claude)
+    assert s.steps.len() == 1
+    s.read_more(raw, .Claude)
+    assert s.steps.len() == 2 && s.title == "One" && s.done == raw.len()
+}
+
+test "what a command reads and writes" {
+    let got = paths_in("cd /w/app && sed -n 1,20p src/a.ts | grep -n 'x y' > out/b.txt; cat ../c.md 2>/dev/null", "/")
+    assert got.len() == 3
+    assert got[0].0 == "/w/app/src/a.ts" && got[0].1 == READ
+    assert got[1].0 == "/w/app/out/b.txt" && got[1].1 == EDIT
+    assert got[2].0 == "/w/c.md" && got[2].1 == READ
+}

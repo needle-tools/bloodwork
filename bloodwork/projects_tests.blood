@@ -1,0 +1,71 @@
+namespace bloodwork
+
+test "paths resolve against the manifest's folder" {
+    assert joined("/a/b/c", "../d") == "/a/b/d"
+    assert joined("/a/b", "./x/../y") == "/a/b/y"
+    assert joined("/a/b", "/z") == "/z"
+}
+
+test "projects that use each other sit together, and none overlap" {
+    let all = Projects {}
+    for i in 0..60u32 {
+        all.list.push(Project { id: i + 1u32, path: "/r/p$i", name: "p$i", bytes: 1_000_000 * (i.to_i64() + 1) * (i.to_i64() + 1) })
+    }
+    all.links.push(Link { user: 0u32, used: 59u32 })
+    all.links.push(Link { user: 1u32, used: 59u32 })
+    place_projects(mut all, "/r", 0.5)
+    assert all.spots.len() == 60
+    for i in 0..60u64 {
+        let a = all.spots[i].spot
+        assert std.f64.hypot(a.x, a.y) + a.r <= 1.0
+        for j in (i + 1)..60u64 {
+            let b = all.spots[j].spot
+            assert std.f64.hypot(a.x - b.x, a.y - b.y) >= a.r + b.r
+        }
+    }
+}
+
+test "a project uses another by package name or by folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-projects", |dir: str| {
+            for name in ["app", "lib", "tool"] { std.sys.Fs.create_dir("$dir/$name")? }
+            std.sys.Fs.write("$dir/app/package.json", std.bytes.of_str("{\"name\":\"app\",\"dependencies\":{\"@x/lib\":\"^1\",\"t\":\"file:../tool\"}}"))?
+            std.sys.Fs.write("$dir/lib/package.json", std.bytes.of_str("{\"name\":\"@x/lib\",\"dependencies\":{\"three\":\"1\"}}"))?
+            let all = Projects {}
+            let i: u32 = 0
+            for name in ["app", "lib", "tool"] {
+                all.list.push(Project { id: i, path: "$dir/$name", name: name.clone(), places: [(i, "$dir/$name")] })
+                i += 1u32
+            }
+            link_projects(mut all)
+            assert all.links.len() == 2
+            assert all.links[0].user == 0u32 && all.links[0].used == 1u32
+            assert all.links[1].used == 2u32
+            assert all.list[0].kind == "Node.js" && all.list[1].kind == "Three.js"
+        })?
+    }
+}
+
+test "submodules join their project, and a copy of a known checkout links to it" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-modules", |dir: str| {
+            let t = Tree.new(std.bytes.of_str(dir))
+            let more: Vec<u32> = []
+            let _ = t.merge(listing(0u32, true, 0, 0u32, ["app", "stb"]), mut more)
+            let _ = t.merge(listing(t.child(0u32, "app"), true, 10, 1u32, [".git", "stb", "gui"]), mut more)
+            let _ = t.merge(listing(t.child(0u32, "stb"), true, 10, 1u32, [".git"]), mut more)
+            for name in ["app", "stb"] {
+                std.sys.Fs.create_dir("$dir/$name")?
+                std.sys.Fs.create_dir("$dir/$name/.git")?
+                std.sys.Fs.write("$dir/$name/.git/config", std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/me/$name.git\n[bloodwork]\nowners = me\n"))?
+            }
+            for name in ["stb", "gui"] { let _ = t.merge(listing(t.child(t.child(0u32, "app"), name), true, 1000, 1u32, []), mut more) }
+            std.sys.Fs.write("$dir/app/.gitmodules", std.bytes.of_str("[submodule \"s\"]\npath = stb\nurl = ../stb.git\n[submodule \"g\"]\npath = gui\nurl = https://github.com/other/gui\n[submodule \"x\"]\npath = gone\nurl = y\n"))?
+            let all = Projects { list: find_projects(t) }
+            add_modules(t, mut all)
+            assert all.list.len() == 3 && all.links.len() == 2
+            assert all.list[2].name == "gui" && all.list[2].owner == "other" && !all.list[2].mine
+            assert all.list[0].mine && all.list[1].mine
+        })?
+    }
+}

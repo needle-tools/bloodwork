@@ -1,0 +1,144 @@
+/// Colours for code from gpu-lexer: one small learned model for every language, run on the GPU by
+/// `native/lexer.c`. This half cuts the text into tokens, exactly as the model was trained on.
+namespace bloodwork
+
+pub shareable extern service LexSys {
+    /// Gets the GPU ready. Slow, so not for the ui's thread.
+    @target(os: "macos")
+    fn open_lexer() = "bloodwork_lexer_open";
+    @target(os: "macos")
+    fn lexer_ready() -> u64 = "bloodwork_lexer_ready";
+    @target(os: "macos")
+    fn run_lexer(tokens: [u32], mut out: [u8]) -> u64 = "bloodwork_lexer_run";
+}
+
+/// What the model can say about a token.
+pub const PLAIN: u8 = 0
+pub const COMMENT: u8 = 1
+pub const STRING: u8 = 2
+pub const NUMBER: u8 = 3
+pub const KEYWORD: u8 = 4
+pub const TYPE_NAME: u8 = 5
+pub const FUNCTION_NAME: u8 = 6
+pub const CONSTANT: u8 = 7
+pub const OPERATOR: u8 = 8
+
+/// Text as the model reads it: two words for each token, and the byte where it ends.
+pub struct Tokens {
+    pub words: Vec<u32> = []
+    pub ends: Vec<u32> = []
+}
+
+priv const LEX_WORD: u32 = 0
+priv const LEX_GAP: u32 = 1
+priv const LEX_BREAK: u32 = 2
+priv const LEX_SIGN: u32 = 3
+priv const LEX_LOW: u64 = 0xFFFF_FFFF
+
+/// What kind of token a letter is part of. Everything outside ASCII counts as a word.
+priv fn sort_of(b: u8) -> u32 {
+    if b >= 0x80u8 || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' { LEX_WORD }
+    else if b == 10 || b == 13 { LEX_BREAK }
+    else if b == 9 || b == 11 || b == 12 || b == 32 { LEX_GAP }
+    else { LEX_SIGN }
+}
+
+/// Which letters a word has: small, capital, digit, or underscore.
+priv fn letters_of(b: u32) -> u32 {
+    if b >= 97 && b <= 122 { 1 } else if b >= 65 && b <= 90 { 2 } else if b >= 48 && b <= 57 { 4 } else if b == 95 { 8 } else { 0 }
+}
+
+/// Pairs of signs that mean something together, as the first times 128 plus the second: two slashes,
+/// comment start and end, two dashes, fat arrow, two colons, closing tag, two opening braces, dollar and
+/// brace, two closing braces, thin arrow, two question marks, question mark and dot, empty tag.
+priv const LEX_PAIRS: [u32; 14] = [6063, 6058, 5423, 5805, 7870, 7482, 7727, 15867, 4731, 16125, 5822, 8127, 8110, 7742]
+
+/// Which pair two letters are, numbered from 1.
+priv fn pair_of(a: u32, b: u32) -> u32 {
+    let key = a * 128 + b
+    for i in 0..14 { if LEX_PAIRS[i] == key { return i.to_u32() + 1 } }
+    0
+}
+
+pub fn Tokens.of(raw: [u8]) -> Tokens {
+    let t = Tokens {}
+    let first = true
+    let last: u32 = 0
+    let last_sort: u32 = 9
+    let i: u64 = 0
+    while i < raw.len() {
+        let from = i
+        let b = raw[i]
+        i += 1
+        let sort = sort_of(b)
+        // Letters outside ASCII all read as an underscore.
+        let c = if b >= 0x80u8 { 95u32 } else { b.to_u32() }
+        let end = c
+        let about: u32 = if first { 16 } else { 0 }
+        let word = sort | (c << 5)
+        // The model counts letters the way JavaScript does: two for those past the first 65,536.
+        let size: u32 = if b >= 0xF0u8 { 2 } else { 1 }
+        if sort == LEX_WORD {
+            let h1 = ((0x811C_9DC5u64 ^ c.to_u64()) * 16777619) & LEX_LOW
+            let h2 = ((0x9E37_79B9u64 ^ c.to_u64()) * 2246822519) & LEX_LOW
+            about |= letters_of(c)
+            if size == 2 { h1 = ((h1 ^ 95) * 16777619) & LEX_LOW; h2 = ((h2 ^ 95) * 2246822519) & LEX_LOW }
+            while i < raw.len() && sort_of(raw[i]) == LEX_WORD {
+                let n = raw[i]
+                i += 1
+                if n >= 0x80u8 && n < 0xC0u8 { continue }
+                let m = if n >= 0x80u8 { 95u32 } else { n.to_u32() }
+                let times: u32 = if n >= 0xF0u8 { 2 } else { 1 }
+                for _k in 0..times { h1 = ((h1 ^ m.to_u64()) * 16777619) & LEX_LOW; h2 = ((h2 ^ m.to_u64()) * 2246822519) & LEX_LOW }
+                size += times
+                about |= letters_of(m)
+                end = m
+            }
+            word |= (h1 & 255).to_u32() << 19
+            about |= (h2 & 127).to_u32() << 15
+        } else if sort == LEX_GAP {
+            if b == 9 { about |= 32 }
+            while i < raw.len() && sort_of(raw[i]) == LEX_GAP { if raw[i] == 9 { about |= 32 }; end = raw[i].to_u32(); i += 1; size += 1 }
+        } else if sort == LEX_BREAK {
+            if b == 13 && i < raw.len() && raw[i] == 10 { end = 10; i += 1; size += 1 }
+            first = true
+        } else if b == 92 { about |= 64 }
+        if sort == LEX_WORD || sort == LEX_SIGN { first = false }
+        let log: u32 = 0
+        while log < 7 && size >> (log + 1) != 0 { log += 1 }
+        word |= (log << 2) | (end << 12)
+        // How it meets the token before it, told to both.
+        if from > 0 {
+            let pair = pair_of(last, c)
+            about |= pair << 7
+            let back = pair << 11
+            if sort == LEX_SIGN || last_sort == LEX_SIGN {
+                let mix = 1 + ((((last.to_u64() + 1) * 131) ^ c.to_u64()) % 31).to_u32()
+                about |= mix << 22
+                back |= mix << 27
+            }
+            let k = t.words.len() - 1
+            t.words[k] |= back
+        }
+        t.words.push(word)
+        t.words.push(about)
+        t.ends.push(i.to_u32())
+        last = end
+        last_sort = sort
+    }
+    t
+}
+
+/// What every byte of a text is, or nothing when the GPU isn't ready or can't.
+pub fn kinds_of(raw: [u8]) -> Vec<u8> needs { LexSys } {
+    if raw.len() == 0 || LexSys.lexer_ready() == 0 { return [] }
+    let t = Tokens.of(raw)
+    let said: Vec<u8> = Vec.filled(t.ends.len(), 0u8)
+    if LexSys.run_lexer(t.words, mut said) == 0 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..t.ends.len() {
+        let kind = said[i] & 15u8
+        while out.len() < t.ends[i].to_u64() { out.push(if kind > OPERATOR { PLAIN } else { kind }) }
+    }
+    out
+}

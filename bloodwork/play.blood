@@ -1,0 +1,598 @@
+/// Plays a `Reel` on the map: lights up what's touched, draws the way from one place to the next, and
+/// lets the view follow.
+namespace bloodwork
+
+/// The room below the map for the ruler and its words.
+pub const REEL_H: f32 = 84.0
+priv const RULER_H: f32 = 34.0
+pub const WROTE: u32 = 0xffb479
+pub const LOOKED: u32 = 0x93c7ff
+pub const SAID: u32 = 0xf1f6f6
+pub const KEPT_: u32 = 0xace777
+pub const GONE: u32 = 0xf2a0b5
+
+pub fn kind_tint(kind: u8) -> u32 {
+    if kind == READ { LOOKED } else if kind == PROMPT || kind == HANDOFF { SAID } else if kind == COMMIT || kind == PUSH { KEPT_ } else if kind == REMOVED { GONE } else { WROTE }
+}
+
+pub fn kind_verb(kind: u8) -> str {
+    if kind == PROMPT { "Asked" } else if kind == READ { "Read" } else if kind == EDIT { "Changed" } else if kind == COMMIT { "Committed" } else if kind == PUSH { "Pushed" }
+    else if kind == HANDOFF { "Handed over" } else if kind == ADDED { "Added" } else { "Removed" }
+}
+
+/// What the reel adds to a frame, by place in the map's list of cells.
+pub struct Scene_ { pub heat: Vec<f64> = [], pub there: Vec<f64> = [], pub wires: Vec<Wire> = [] }
+
+/// Where a place is on screen: the cells that stand for it, and how much each of them does. As a cell
+/// opens it hands over to the one inside it.
+@derive(Copy)
+priv struct Stand { x: f64 = 0.0, y: f64 = 0.0, sum: f64 = 0.0, cells: [u64; 3] = [0u64; 3], parts: [f64; 3] = [0.0f64; 3], n: u64 = 0 }
+
+priv fn stand_of(t: Tree, m: DiskMap, at: Map<u64, u64>, folder: u32, file: str) -> Stand {
+    let s = Stand {}
+    if folder == NONE || t.is_free(folder) { return s }
+    let left: f64 = 1.0
+    let up = folder
+    let leaf = NONE
+    if file != "" { if m.leaves_of(folder) is .Some(k) { if m.shelf[k].files.find_index({ f => f.name == file }) is .Some(i) { leaf = i.to_u32() } } }
+    let first = leaf != NONE
+    while s.n < 3 && left > 0.02 {
+        if !first && up == NONE { break }
+        let key = if first { (folder.to_u64() << 32) | leaf.to_u64() } else { (NONE.to_u64() << 32) | up.to_u64() }
+        let i = at.get(key) ?? NOWHERE
+        if i != NOWHERE {
+            let d = m.cells[i]
+            let part = left * std.f64.max(0.0, std.f64.min(1.0, d.alpha))
+            s.cells[s.n] = i; s.parts[s.n] = part; s.n += 1
+            s.x += d.x * part; s.y += d.y * part; s.sum += part
+            left -= part
+        }
+        if first { first = false } else { up = t.dirs[up.to_u64()].up }
+    }
+    if s.sum > 0.0 { s.x /= s.sum; s.y /= s.sum }
+    s
+}
+
+/// Works out this frame of the reel.
+pub fn App.reel_on(s: App, t: Tree, m: DiskMap) -> Scene_ {
+    let out = Scene_ {}
+    let r = s.reel
+    if s.reeled <= 0.0 || r.beats.len() == 0 || r.spots.len() != r.places.len() { return out }
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..m.cells.len() { at.insert(m.cells[i].key(), i) }
+    out.heat = Vec.filled(m.cells.len(), 0.0f64)
+    if r.what is .Past(_) {
+        for d in m.cells {
+            let key = if d.id == LEAF { if m.leaf(d) is .Some(f) { born_key(d.up, f.name) } else { 0 } } else if d.id == FILES || d.id == REST { 0 } else { born_key(d.id, "") }
+            out.there.push(if key == 0 { 1.0 } else { r.there(key) })
+        }
+    }
+    let known: Map<u32, u64> = Map.new<u32, u64>()
+    let stands: Vec<Stand> = []
+    let last = r.in_trail()
+    for i in last {
+        let light = r.light(i)
+        if light <= 0.004 || !r.counts(i) { continue }
+        let b = r.beats[i]
+        let (x, y, n) = (0.0f64, 0.0f64, 0.0f64)
+        let kind = r.touches[b.first.to_u64()].kind
+        let many = std.num.min(b.end - b.first, 60u32)
+        for k in b.first..(b.first + many) {
+            let c = r.touches[k.to_u64()]
+            if (c.kind == READ && !r.reads) || (is_write(c.kind) && !r.writes) { continue }
+            let j = known.get(c.place) ?? NOWHERE
+            if j == NOWHERE {
+                j = stands.len()
+                known.insert(c.place, j)
+                stands.push(stand_of(t, m, at, r.spots[c.place.to_u64()].0, r.spots[c.place.to_u64()].1))
+            }
+            let d = stands[j]
+            if d.sum < 0.05 { continue }
+            x += d.x; y += d.y; n += 1.0
+            if c.kind == PROMPT || c.kind == HANDOFF { continue }
+            let sign = if c.kind == READ || c.kind == REMOVED { -1.0 } else { 1.0 }
+            for q in 0..d.n {
+                let had = out.heat[d.cells[q]]
+                let now = sign * light * d.parts[q]
+                // The stronger one shows.
+                if std.f64.abs(now) > std.f64.abs(had) { out.heat[d.cells[q]] = now }
+            }
+        }
+        if n == 0.0 { continue }
+        let to = Pt { x: x / n, y: y / n }
+        let tint = kind_tint(kind)
+        let fresh = smooth(1.0 - std.f64.abs(r.cursor - i.to_f64()) / 1.5)
+        if r.before(i) is .Some(p) {
+            let from = place_now(t, m, at, r, p, mut known, mut stands)
+            if from is .Some(a) { fly_line(mut out.wires, a, to, smooth(r.cursor - i.to_f64() + 1.0), light * s.reeled * 0.85, fresh, tint, i, m) }
+        }
+        // Where it touches more than one place, a thin line to each.
+        if many > 1u32 && many <= 24u32 {
+            for k in b.first..(b.first + many) {
+                let j = known.get(r.touches[k.to_u64()].place) ?? NOWHERE
+                if j == NOWHERE { continue }
+                if stands[j].sum >= 0.05 { push_line(mut out.wires, to, Pt { x: stands[j].x, y: stands[j].y }, 0.8, light * 0.5 * s.reeled, kind_tint(r.touches[k.to_u64()].kind), m) }
+            }
+        }
+    }
+    out
+}
+
+/// Where the beat before is, whether it's lit or not.
+priv fn place_now(t: Tree, m: DiskMap, at: Map<u64, u64>, r: Reel, i: u64, mut known: Map<u32, u64>, mut stands: Vec<Stand>) -> Option<Pt> {
+    let b = r.beats[i]
+    let (x, y, n) = (0.0f64, 0.0f64, 0.0f64)
+    for k in b.first..(b.first + std.num.min(b.end - b.first, 60u32)) {
+        let c = r.touches[k.to_u64()]
+        if (c.kind == READ && !r.reads) || (is_write(c.kind) && !r.writes) { continue }
+        let j = known.get(c.place) ?? NOWHERE
+        if j == NOWHERE { j = stands.len(); known.insert(c.place, j); stands.push(stand_of(t, m, at, r.spots[c.place.to_u64()].0, r.spots[c.place.to_u64()].1)) }
+        if stands[j].sum < 0.05 { continue }
+        x += stands[j].x; y += stands[j].y; n += 1.0
+    }
+    if n == 0.0 { .None } else { .Some(Pt { x: x / n, y: y / n }) }
+}
+
+/// A curve from `a` to `b`, drawn up to `part` of the way, with a light at its tip while it's new.
+priv fn fly_line(mut out: Vec<Wire>, a: Pt, b: Pt, part: f64, alpha: f64, fresh: f64, tint: u32, seed: u64, m: DiskMap) {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let far = std.f64.hypot(dx, dy)
+    let side = if seed % 2 == 0 { 0.17 } else { -0.17 }
+    let tip = b
+    if far > 3.0 && part > 0.0 {
+        let p: [Pt; 4] = [a, Pt { x: a.x + dx / 3.0 - dy * side, y: a.y + dy / 3.0 + dx * side }, Pt { x: a.x + dx / 1.5 - dy * side, y: a.y + dy / 1.5 + dx * side }, b]
+        // The first part of a curve is a curve too.
+        let ab = mix_pt(p[0], p[1], part)
+        let bc = mix_pt(p[1], p[2], part)
+        let cd = mix_pt(p[2], p[3], part)
+        let abc = mix_pt(ab, bc, part)
+        tip = mix_pt(abc, mix_pt(bc, cd, part), part)
+        let (x0, x1) = (std.f64.min(a.x, b.x) - far * 0.2, std.f64.max(a.x, b.x) + far * 0.2)
+        let (y0, y1) = (std.f64.min(a.y, b.y) - far * 0.2, std.f64.max(a.y, b.y) + far * 0.2)
+        if x1 > 0.0 && y1 > 0.0 && x0 < m.w && y0 < m.h {
+            out.push(Wire { x0: a.x.to_f32(), y0: a.y.to_f32(), x1: ab.x.to_f32(), y1: ab.y.to_f32(), x2: abc.x.to_f32(), y2: abc.y.to_f32(), x3: tip.x.to_f32(), y3: tip.y.to_f32(), width: (1.0 + 0.9 * fresh).to_f32(), alpha: alpha.to_f32(), from: blend(tint, 0x0a0e11u32, 0.45, 1.0), to: tint, glow: (0.35 * fresh).to_f32() })
+        }
+    }
+    if fresh > 0.02 {
+        push_line(mut out, tip, tip, 5.5 * fresh + 1.0, alpha * 0.28 * fresh, tint, m)
+        push_line(mut out, tip, tip, 2.2 * fresh + 0.8, alpha * fresh, 0xffffffu32, m)
+    }
+}
+
+priv fn mix_pt(a: Pt, b: Pt, part: f64) -> Pt { Pt { x: a.x + (b.x - a.x) * part, y: a.y + (b.y - a.y) * part } }
+
+/// Moves the reel, its light and the view on by a frame.
+pub fn App.play_on(mut s: App, t: Tree, version: u64, ms: f64) needs { DesktopSys } {
+    let on: f64 = if s.reel.what != .Nothing { 1.0 } else { 0.0 }
+    s.reeled = glide(s.reeled, on, ms, 110.0)
+    if s.reeled != on { s.fading = true }
+    if on == 0.0 { if s.reeled == 0.0 && s.reel.beats.len() > 0 { s.reel = Reel {} }; return }
+    if s.reel.run(if s.headless { 0.0 } else { ms }) { s.fading = true }
+    let i = s.reel.now()
+    if i != s.beaten {
+        s.beaten = i
+        // Faster than this it would only be noise.
+        if s.settings.sound > 0.0 && !s.headless && s.reel.pace <= 20.0 { DesktopSys.play_pulse(0.3 + 0.4 * (i % 7).to_f64() / 7.0, if s.reel.beats[i].end > s.reel.beats[i].first && is_write(s.reel.touches[s.reel.beats[i].first.to_u64()].kind) { 0.25 } else { 0.7 }) }
+    }
+    if !s.reel.follow || s.reel.pace > 50.0 || s.flying || s.pressed || (!s.reel.playing && s.reel.cursor == s.reel.aim && !s.headless) { return }
+    let b = s.reel.beats[i]
+    if b.first == b.end { return }
+    let folder = s.reel.spots[s.reel.touches[b.first.to_u64()].place.to_u64()].0
+    if folder == NONE || t.is_free(folder) { return }
+    let home = if s.mode == .Disk { s.disk.home() } else { s.graph.home() }
+    let to = if s.mode == .Disk { s.disk.frame(t, folder, version) } else { s.graph.frame(t, folder, version) }
+    // Close enough to see what's touched, with enough around it to see where that is.
+    to.zoom = std.f64.max(home.zoom, std.f64.min(to.zoom * 0.34, home.zoom * 60.0))
+    let cam = if s.mode == .Disk { s.disk.cam } else { s.graph.cam }
+    let part = if s.headless { 1.0 } else { 1.0 - std.f64.exp(-ms / std.f64.max(420.0, 1400.0 / s.reel.pace)) }
+    // Straight there in both, since where it's going keeps changing.
+    let next = Camera { zoom: cam.zoom * std.f64.pow(to.zoom / cam.zoom, part), x: cam.x + (to.x - cam.x) * part, y: cam.y + (to.y - cam.y) * part }
+    if s.mode == .Disk { s.disk.cam = next } else { s.graph.cam = next }
+    s.fading = true
+}
+
+/// Starts to play something. `from` is the line of the transcript to start at, or 0.
+pub fn App.tell(mut s: App, what: Told, from: u64, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys } {
+    s.jump = false; s.theme = false; s.filters_open = false; s.reader.open = false
+    if what == .Nothing { return }
+    s.start_at = from
+    if what is .Past(_) {} else { s.past_open = false }
+    if what is .Past(i) {
+        if i >= s.full.list.len() { return }
+        s.awaited = what
+        s.doing = "Reading history"
+        let root = s.full.list[i].path.clone()
+        let branch = s.branch.clone()
+        study.with { mut u => u.ask.push(.Commits { project: i, root: root.clone(), branch: branch.clone() }) }
+        EventSys.nudge()
+        return
+    }
+    let r = Reel { what }
+    let root = live.with { mut l => std.text.from_utf8_lossy(l.index.tree.root) }
+    study.with { mut u =>
+        if what is .One(i) { if i < u.sessions.len() {
+            r.title = u.sessions[i].title.clone()
+            r.add_session(u.sessions[i], 0u32, root)
+            let lane: u32 = 1
+            for k in u.briefs[i].kids { r.add_session(u.sessions[k], lane, root); lane += 1u32 }
+        } } else {
+            r.title = "Everything agents did"
+            for k in 0..u.sessions.len() { r.add_session(u.sessions[k], k.to_u32(), root) }
+        }
+    }
+    r.order()
+    s.start(move r, live)
+}
+
+/// Shows a reel that has all its beats.
+pub fn App.start(mut s: App, move r: Reel, live: Mutex<Live>) {
+    if r.beats.len() == 0 { s.say("Nothing in it happened below this folder."); return }
+    live.with { mut l => r.settle(l.index.tree) }
+    r.set_tempo()
+    r.follow = r.what is .One(_)
+    if s.start_at != 0 { for i in 0..r.beats.len() { if r.beats[i].source >= s.start_at && r.beats[i].lane == 0u32 { r.cursor = i.to_f64(); r.aim = r.cursor; break } } }
+    if s.start_time != 0 { r.cursor = r.nearest(s.start_time).to_f64(); r.aim = r.cursor }
+    r.playing = !s.headless && s.start_at == 0 && s.start_time == 0
+    s.start_at = 0; s.start_time = 0
+    s.cast = Vec.filled(s.projects.list.len(), false)
+    let part: Vec<bool> = Vec.filled(s.full.list.len(), false)
+    live.with { mut l =>
+        let t = l.index.tree
+        let seen: Map<u32, bool> = Map.new<u32, bool>()
+        for p in r.spots {
+            let at = p.0
+            while at != NONE {
+                if seen.get(at) ?? false { break }
+                seen.insert(at, true)
+                let k = s.by_id.get(at) ?? NOWHERE
+                if k != NOWHERE { part[k] = true; break }
+                at = t.dirs[at.to_u64()].up
+            }
+        }
+    }
+    for i in 0..s.projects.list.len() { if s.projects.list[i].of < part.len() { s.cast[i] = part[s.projects.list[i].of] } }
+    s.awaited = .Nothing
+    s.beaten = u64.MAX
+    s.selected = 0u32; s.file = ""
+    s.peek = true
+    let past = r.what
+    s.reel = move r
+    s.rearrange()
+    if s.headless && s.flying { s.arrive() }
+    s.listed += 1
+    if past is .Past(i) {
+        // A repository fills the view while its past goes by.
+        let id = s.full.list[i].id
+        if s.mode == .Projects && s.scope_ != .All && s.project_of(id) is .None { return }
+        live.with { mut l => let to = if s.mode == .Disk { s.disk.frame(l.index.tree, id, l.version) } else { s.graph.frame(l.index.tree, id, l.version) }; s.fly_to(to) }
+        if s.headless { s.arrive() }
+    }
+}
+
+/// All that's shown in about a minute, but never slower than one can follow.
+pub fn Reel.set_tempo(mut r: Reel) {
+    let whole = r.many().to_f64() / 60.0
+    r.pace = PACES[0]
+    for p in PACES { if p <= std.f64.max(2.0, whole * 1.3) { r.pace = p } }
+    if r.what is .One(_) { r.pace = std.f64.min(r.pace, 5.0) }
+    r.trail = std.f64.max(25.0, r.pace * 1.6)
+}
+
+/// Shows another part of the past, and plays it from its start.
+pub fn App.show_when(mut s: App, w: When) {
+    let (from, until) = w.span(s.now_s)
+    if !s.reel.narrow(from, until) { s.say("No commits then."); return }
+    if w.year() != s.reel.time.year() { s.past_months = s.reel.months(w.year()) }
+    s.reel.time = w
+    s.reel.rule()
+    s.reel.set_tempo()
+    s.reel.playing = false
+    s.reel.aim = s.reel.low.to_f64()
+    s.reel.cursor = std.f64.max(s.reel.low.to_f64(), std.f64.min(s.reel.last().to_f64(), s.reel.cursor))
+    s.reel.then = !s.headless
+}
+
+/// Goes to a beat, and shows everything if it's outside of the part that's shown.
+pub fn App.seek_beat(mut s: App, i: u64) {
+    s.reel.playing = false; s.reel.then = false
+    if i < s.reel.low || i > s.reel.last() { s.reel.low = 0; s.reel.high = u64.MAX; s.reel.time = .Always; s.reel.rule() }
+    s.reel.aim = i.to_f64()
+}
+
+/// Goes back to the map as it is now.
+pub fn App.untell(mut s: App) {
+    s.reel.what = .Nothing; s.reel.playing = false; s.past_open = false; s.branch = ""
+    s.peek = false; s.listed += 1
+}
+
+pub const PACES: [f64; 9] = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 200.0, 1000.0, 5000.0]
+priv const TRAILS: [f64; 6] = [10.0, 25.0, 100.0, 250.0, 1000.0, 1.0e9]
+
+pub fn Reel.faster(mut r: Reel) {
+    let next = PACES[0]
+    for p in PACES { if p > r.pace { next = p; break } }
+    r.pace = next
+    r.trail = std.f64.max(r.trail, r.pace * 1.6)
+}
+pub fn Reel.longer(mut r: Reel) {
+    let next = TRAILS[0]
+    for p in TRAILS { if p > r.trail { next = p; break } }
+    r.trail = next
+}
+pub fn Reel.hop(mut r: Reel, by: i64) {
+    r.playing = false; r.then = false
+    let i = r.aim.to_i64()
+    loop {
+        i += by
+        if i < r.low.to_i64() || i > r.last().to_i64() { return }
+        if r.counts(i.to_u64()) { r.aim = i.to_f64(); return }
+    }
+}
+
+/// Where the ruler starts, and how long it is.
+pub fn App.ruler_at(s: App) -> (f32, f32) {
+    let left: f32 = if s.browse && !s.map_only { BROWSE_W } else { 0.0 }
+    let right: f32 = if s.has_panel() { PANEL_W } else { 0.0 }
+    (left + 20.0, std.f32.max(60.0, s.w - left - right - 40.0))
+}
+pub fn App.on_ruler(s: App, x: f32, y: f32) -> bool {
+    let (a, w) = s.ruler_at()
+    s.reel.what != .Nothing && !s.jump && !s.reader.open && y > s.h - RULER_H - 14.0 && x > a - 8.0 && x < a + w + 8.0
+}
+pub fn App.scrub(mut s: App, x: f32) {
+    let (a, w) = s.ruler_at()
+    s.reel.then = false
+    s.reel.aim = s.reel.low.to_f64() + std.f64.max(0.0, std.f64.min(1.0, ((x - a) / w).to_f64())) * (s.reel.many() - 1).to_f64()
+}
+
+/// Asks for what's behind the beat that's shown.
+pub fn App.evidence(mut s: App, study: Mutex<Study>) needs { EventSys } {
+    if s.reel.what == .Nothing { return }
+    let b = s.reel.beats[s.reel.now()]
+    s.reel.playing = false; s.reel.aim = s.reel.cursor
+    let ask: Ask = if s.reel.what is .Past(i) { .Patch { root: s.full.list[i].path.clone(), id: s.reel.commits[b.source].id.clone() } } else { .Line { file: s.reel.files[b.lane.to_u64()].clone(), at: b.source, codex: s.reel.files[b.lane.to_u64()].contains("/rollout-") } }
+    study.with { mut u => u.ask.push(ask.clone()) }
+    EventSys.nudge()
+}
+
+/// Takes what the study read for the window.
+pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { LexSys } {
+    let known = s.told_of
+    let (got, fresh, told_of) = study.with { mut u =>
+        let b: Option<Vec<Brief>> = if u.told_of != known { .Some(u.briefs.clone()) } else { .None }
+        (std.mem.take(mut u.answers), b, u.told_of)
+    }
+    s.told_of = told_of
+    if fresh is .Some(b) { s.briefs = b.clone(); s.listed += 1 }
+    for a in got {
+        match a.to {
+            .Commits { project, root, branch } => {
+                if s.awaited != .Past(project) || branch != s.branch { continue }
+                s.awaited = .Nothing
+                s.doing = ""
+                if a.history.commits.len() == 0 { s.say("This project has no commits to show."); continue }
+                let r = Reel { what: .Past(project), title: s.full.list[project].name.clone(), branch: branch.clone(), branches: a.history.branches.clone() }
+                r.add_history(a.history, root)
+                s.find_along(mut r, root, study)
+                s.past_years = r.years(); s.past_months = []
+                s.start(move r, live)
+            }
+            .Said(q) => s.take_said(q, a.goals)
+            .Patch { root: _, id } => s.show_text("$id.diff", a.text)
+            .Line { file: _, at: _, codex: _ } => s.show_text(if a.text.starts_with("diff ") || a.text.contains("\ndiff ") { "step.diff" } else { "step.md" }, if a.text == "" { "There's nothing more to read about this step." } else { a.text.clone() })
+        }
+    }
+}
+
+/// Finds who worked beside the commits of the project at `root`.
+priv fn App.find_along(s: App, mut r: Reel, root: str, study: Mutex<Study>) {
+    study.with { mut u => for i in 0..s.briefs.len() {
+        if i >= u.sessions.len() { break }
+        // What a session handed over is part of it.
+        if s.briefs[i].inner || !s.briefs[i].at.any({ a => a.0 == root }) { continue }
+        let hits = alongside(r, u.sessions[i], root)
+        if hits.len() > 0 { r.along.push(Along { session: i, title: s.briefs[i].title.clone(), hits }) }
+    } }
+}
+
+/// The project of the full list that a path is in, the deepest one.
+pub fn App.project_at(s: App, path: str) -> Option<u64> {
+    let (best, long_) = (NOWHERE, 0u64)
+    for i in 0..s.full.list.len() {
+        let p = s.full.list[i].path
+        if p.len() > long_ && (path == p || path.starts_with("$p/")) { best = i; long_ = p.len() }
+    }
+    if best == NOWHERE { .None } else { .Some(best) }
+}
+
+priv fn App.show_text(mut s: App, name: str, text: str) needs { LexSys } {
+    s.reader = Reader { open: true, project: NOWHERE, title: s.reel.title.clone() }
+    s.reader.fill(name, std.bytes.of_str(text))
+    // The model for code doesn't know patches. These colours do.
+    s.reader.learned = name.ends_with(".diff")
+}
+
+/// The start of a text, as much as fits in `most` letters.
+pub fn shorter(text: str, most: u64) -> str {
+    if text.char_count() <= most { return text.clone() }
+    let raw = std.bytes.of_str(text)
+    let (i, n) = (0u64, 0u64)
+    while i < raw.len() && n < most - 1 { i += 1; while i < raw.len() && raw[i] & 0xC0u8 == 0x80u8 { i += 1 }; n += 1 }
+    "${std.text.from_utf8_lossy(raw[0..i])}…"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn past_time(ms: i64) -> str {
+    let d = std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 })
+    "${d.date.year}-${two(d.date.month.to_i64())}-${two(d.date.day.to_i64())}"
+}
+
+/// How long something took.
+pub fn long(ms: i64) -> str { let m = ms / 60_000; if m < 1 { "under a minute" } else if m < 120 { "$m min" } else if m < 2880 { "${m / 60} h" } else { "${m / 1440} days" } }
+
+/// The side panel while something is played.
+pub fn App.describe_reel(s: App) -> Panel {
+    let r = s.reel
+    let p = Panel { title: r.title.clone() }
+    if r.beats.len() == 0 { return p }
+    let i = r.now()
+    let b = r.beats[i]
+    if r.what is .Past(k) {
+        let c = r.commits[b.source]
+        p.title = c.title.clone()
+        p.path = "${c.who}, ${past_time(c.at * 1000)}"
+        p.size = c.id.clone()
+        p.facts = "Commit ${count_text(i + 1 - std.num.min(i, r.low))} of ${count_text(r.many())} in ${r.title}${if r.time == .Always { "" } else { ", ${r.time.words()}" }}"
+        r.tell_beside(i, mut p)
+        let n = b.end - b.first
+        if n > 0u32 { p.heads.push((p.rows.len(), if n == 1u32 { "1 file" } else { "${count_text(n.to_u64())} files" })) }
+        let root = s.full.list[k].path.len() + 1
+        let first = p.rows.len()
+        for q in b.first..b.end {
+            if p.rows.len() - first >= 40 { break }
+            let t = r.touches[q.to_u64()]
+            let path = std.bytes.of_str(r.places[t.place.to_u64()])
+            p.rows.push(Row { name: std.text.from_utf8_lossy(path[root..path.len()]), value: lower(kind_verb(t.kind)), color: kind_tint(t.kind), go: .Some(.Evidence) })
+        }
+        return p
+    }
+    p.path = "${past_time(b.at)}, step ${count_text(i + 1)} of ${count_text(r.beats.len())}"
+    if r.what is .One(k) { if k < s.briefs.len() {
+        let a = s.briefs[k]
+        p.size = "${count_text(a.edits)} changes"
+        p.facts = "${if a.teller == .Claude { "Claude" } else { "Codex" }}, ${long(a.ended - a.began)}, ${count_text(a.commits)} commits"
+    } } else { p.size = "${count_text(r.files.len())} sessions"; p.facts = r.names[b.lane.to_u64()].clone() }
+    p.heads.push((0, kind_verb(r.touches[b.first.to_u64()].kind)))
+    for q in b.first..b.end {
+        if p.rows.len() >= 12 { break }
+        let t = r.touches[q.to_u64()]
+        let path = r.places[t.place.to_u64()]
+        let raw = std.bytes.of_str(path)
+        let cut = std.bytes.rfind_byte(raw, '/') ?? 0
+        p.rows.push(Row { name: std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()]), value: "", color: kind_tint(t.kind), go: .Some(.Evidence) })
+    }
+    // A commit is also a part of its project's history.
+    for q in b.first..b.end {
+        let t = r.touches[q.to_u64()]
+        if t.kind != COMMIT { continue }
+        if s.project_at(r.places[t.place.to_u64()]) is .Some(x) { p.rows.push(Row { name: "Show in the history of ${s.full.list[x].name}", value: "", go: .Some(.TellTime(.Past(x), b.at)) }); break }
+    }
+    if r.what is .One(k) { if k < s.briefs.len() {
+        let a = s.briefs[k]
+        if a.at.len() > 0 { p.heads.push((p.rows.len(), "Worked in")) }
+        for j in 0..a.at.len() {
+            if j >= 8 { break }
+            let q = s.full.list.find_index({ x => x.path == a.at[j].0 })
+            p.rows.push(Row { name: if q is .Some(x) { s.full.list[x].name.clone() } else { a.at[j].0.clone() }, value: count_text(a.at[j].1), share: share(a.at[j].1.to_i64(), a.at[0].1.to_i64()) })
+        }
+        if a.kids.len() > 0 { p.heads.push((p.rows.len(), "Handed over to")) }
+        for j in 0..a.kids.len() { if j < 12 && a.kids[j] < s.briefs.len() { p.rows.push(Row { name: s.briefs[a.kids[j]].title.clone(), value: long(s.briefs[a.kids[j]].ended - s.briefs[a.kids[j]].began), go: .Some(.Tell(.One(a.kids[j]))) }) } }
+    } }
+    p
+}
+
+/// Who worked beside commit `i`: first who made it.
+priv fn Reel.tell_beside(r: Reel, i: u64, mut p: Panel) {
+    let (made, near): (Vec<Row>, Vec<Row>) = ([], [])
+    for a in r.along {
+        let k = a.hits.find_index({ h => h.0.to_u64() == i }) ?? NOWHERE
+        if k == NOWHERE { continue }
+        let row = Row { name: a.title.clone(), value: "", color: SAID, go: .Some(.TellTime(.One(a.session), r.beats[i].at)) }
+        if a.hits[k].1 { made.push(move row) } else { near.push(move row) }
+    }
+    if made.len() > 0 { p.heads.push((p.rows.len(), "Committed by")); for m in made { p.rows.push(m.clone()) } }
+    if near.len() > 0 { p.heads.push((p.rows.len(), "At work then")); for m in near { if p.rows.len() < 12 { p.rows.push(m.clone()) } } }
+}
+
+/// The last sessions that worked in a project, and its whole history.
+pub fn App.tell_sessions(s: App, q: Project, mut p: Panel) {
+    let first = p.rows.len()
+    for i in 0..s.briefs.len() {
+        if p.rows.len() - first >= 5 { break }
+        let b = s.briefs[i]
+        if b.inner || !b.at.any({ a => a.0 == q.path }) { continue }
+        p.rows.push(Row { name: b.title.clone(), value: ago(b.ended / 1000, s.now_s), go: .Some(.Tell(.One(i))) })
+    }
+    if p.rows.len() > first { p.heads.push((first, "Agent sessions")) }
+}
+
+pub fn App.commit_goals(s: App) -> Vec<Goal> {
+    let out: Vec<Goal> = []
+    let n = s.reel.commits.len()
+    for k in 0..n { let i = n - 1 - k; let c = s.reel.commits[i]; out.push(Goal { name: shorter(c.title, 74), about: "${c.who}, ${ago(c.at, s.now_s)}", icon: "clock", go: .Seek(i) }) }
+    out
+}
+
+/// Sessions in which someone asked about something: by its words, then by its meaning.
+pub fn session_goals(u: Study, query: str, ask: Vector, now: i64) -> Vec<Goal> {
+    let words_ = words_in(query)
+    let found: Vec<(u64, u64, f64)> = []
+    for i in 0..u.sessions.len() {
+        if i >= u.briefs.len() || u.briefs[i].inner { continue }
+        let q = u.sessions[i]
+        let best: (u64, f64) = (0, 0.0)
+        for k in 0..q.asks.len() {
+            let score: f64 = 0.0
+            let low_ = lower(q.asks[k])
+            if !words_.any({ w => !low_.contains(w) }) { score = 1.0 }
+            if ask.scale > 0.0 && k < q.about.scales.len() { if q.about.scales[k] > 0.0 { let near = q.about.near(ask, k); if near > 0.34 || score > 0.0 { score += near } } }
+            if score > best.1 { best = (k, score) }
+        }
+        if best.1 > 0.0 { found.push((i, best.0, best.1)) }
+    }
+    found.sort_by_key({ f => (-f.2 * 10_000.0).to_i64() })
+    let out: Vec<Goal> = []
+    for f in found {
+        if out.len() >= 5 { break }
+        let q = u.sessions[f.0]
+        // The line of that question, to start there.
+        let (line, k) = (0u64, 0u64)
+        for t in q.steps { if t.kind == PROMPT { if k == f.1 { line = t.line; break }; k += 1 } }
+        out.push(Goal { name: shorter(first_line(q.asks[f.1]), 74), about: "${if q.teller == .Claude { "Claude" } else { "Codex" }}, ${ago(q.ended / 1000, now)}", icon: "clock", go: .TellFrom(f.0, line) })
+    }
+    out
+}
+
+/// Sessions in which someone said or ran something.
+pub fn said_goals(study: Mutex<Study>, words: str, query: str) -> Vec<Goal> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    let recent: Map<u64, f64> = Map.new<u64, f64>()
+    study.with { mut u => for s in u.sessions { recent.insert(mark_of(std.bytes.of_str(s.file)), 1.0 / (1.0 + std.f64.max(0.0, (now - s.ended / 1000).to_f64()) / 1_209_600.0)) } }
+    let m = map_file(words)
+    let found = find_said(m.view_of(), query, recent, 6)
+    unmap(move m)
+    study.with { mut u =>
+        let out: Vec<Goal> = []
+        for f in found {
+            let .Some(i) = u.sessions.find_index({ s => mark_of(std.bytes.of_str(s.file)) == f.key }) else { continue }
+            let q = u.sessions[i]
+            let who = if f.who == BY_USER { "You" } else if f.who == BY_SHELL { "Ran" } else if q.teller == .Claude { "Claude" } else { "Codex" }
+            out.push(Goal { name: shorter(f.text, 74), about: "$who, ${ago(q.ended / 1000, now)}${if f.times > 1 { ", ${f.times}×" } else { "" }}", icon: "clock", go: .Quote(i, f.line) })
+        }
+        out
+    }
+}
+
+priv const SAID_HEAD: str = "Said in sessions"
+
+/// Puts what was found below everything else, where nothing has to move for it.
+pub fn App.take_said(mut s: App, query: str, goals: Vec<Goal>) {
+    if !s.jump || std.text.trim(s.query) != query { return }
+    s.quotes = goals.clone()
+    s.show_quotes()
+}
+
+/// Until there's an answer for the new words, the one for the last ones stays.
+pub fn App.show_quotes(mut s: App) {
+    if s.found.find_index({ g => g.head == SAID_HEAD }) is .Some(i) { s.found.truncate(i) }
+    s.append(SAID_HEAD, s.quotes)
+    if s.chosen >= s.found.len() { s.chosen = 0 }
+}
+
+/// Asks for a snapshot to open.
+pub fn App.choose_shot(mut s: App) needs { DesktopSys } {
+    let raw = std.bytes.Bytes.zeroed(4096)
+    let n = DesktopSys.choose_shot(mut raw.slice_mut(0, 4096))
+    if n > 0 { s.next_shot = std.text.from_utf8_lossy(raw.view_of()[0..n]) }
+}

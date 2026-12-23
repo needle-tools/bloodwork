@@ -1,0 +1,85 @@
+namespace bloodwork
+
+priv fn sample() -> Tree {
+    let t = Tree.new("/r")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 10, 1u32, ["a", "b", "gone"]), mut more)
+    let _ = t.merge(listing(t.child(0u32, "a"), true, 100, 2u32, ["deep"]), mut more)
+    let _ = t.merge(listing(t.child(t.child(0u32, "a"), "deep"), true, 7, 3u32, []), mut more)
+    t.rebase()
+    let _ = t.merge(listing(t.child(0u32, "b"), true, 5, 1u32, []), mut more)
+    let _ = t.merge(listing(0u32, false, 10, 1u32, ["a", "b"]), mut more)
+    t
+}
+
+test "a snapshot comes back with the same folders, sizes, growth and place" {
+    let t = sample()
+    let place = Place { event: 42, log_a: 7, log_b: 9, based: 1_700_000_000 }
+    let .Some((back, at)) = Tree.load(t.save(place).view_of()) else { assert false }
+    assert at == place
+    assert back.dirs[0].total == 122
+    assert back.dirs[0].base == 117
+    assert back.live == t.live
+    assert back.files == t.files
+    let path = std.bytes.Bytes.new()
+    back.path(back.child(back.child(0u32, "a"), "deep"), mut path)
+    assert std.bytes.eq(path, "/r/a/deep")
+}
+
+test "a slot freed before saving is used again after loading" {
+    let .Some((back, _at)) = Tree.load(sample().save(Place {}).view_of()) else { assert false }
+    let slots = back.dirs.len()
+    let more: Vec<u32> = []
+    let _ = back.merge(listing(0u32, false, 10, 1u32, ["a", "b", "new"]), mut more)
+    assert back.dirs.len() == slots
+}
+
+test "a cut or damaged snapshot is refused" {
+    let good = sample().save(Place {})
+    let raw = good.view_of()
+    assert Tree.load(raw[0..(raw.len() - 1)]) is .None
+    assert Tree.load(raw[0..10]) is .None
+    // Point the root's first child at itself.
+    let bad = sample().save(Place {})
+    bad.put_u32_le(72 + 2 + 20, 0u32)
+    assert Tree.load(bad.view_of()) is .None
+}
+
+priv fn event(mut out: std.bytes.Bytes, id: u64, flags: u32, path: str) {
+    out.push_u64_le(id)
+    out.push_u32_le(flags)
+    out.push_u32_le(path.len().to_u32())
+    out.push_str(path)
+}
+
+test "events queue each known folder once and note where the log stands" {
+    let ix = Index { tree: sample(), dev: 0u32 }
+    let a = ix.tree.child(0u32, "a")
+    let raw = std.bytes.Bytes.new()
+    event(mut raw, 5, 0u32, "/r/a/")
+    event(mut raw, 6, 0u32, "/r/a/")
+    event(mut raw, 7, 0u32, "/r/a/brand/new/")
+    event(mut raw, 8, 0u32, "/elsewhere/")
+    event(mut raw, 9, 1u32, "/r/b/")
+    event(mut raw, 10, 0x10u32, "/r")
+    let heard = ix.hear(raw.view_of())
+    assert heard.last == 10
+    assert heard.caught_up
+    assert !heard.reset
+    assert ix.shallow.len() == 1
+    assert ix.shallow[0] == a
+    assert ix.again.len() == 1
+    assert ix.again[0] == ix.tree.child(0u32, "b")
+}
+
+test "the data volume's own mount point means the same folders" {
+    let t = Tree.new("/")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 0, 0u32, ["Users"]), mut more)
+    let ix = Index { tree: t, dev: 0u32 }
+    let raw = std.bytes.Bytes.new()
+    event(mut raw, 1, 0u32, "/System/Volumes/Data/Users/")
+    let _ = ix.hear(raw.view_of())
+    assert ix.shallow.len() == 1
+    assert ix.shallow[0] == ix.tree.child(0u32, "Users")
+}

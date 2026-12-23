@@ -1,0 +1,170 @@
+/// Which part of a repository's past is shown: the branch, the time, and who worked beside it.
+namespace bloodwork
+
+/// A part of the past, in the calendar's own words.
+@derive(Copy, Eq)
+pub enum When { Always, Days(i64), Year(i64), Month(i64, i64) }
+
+priv const ONE_DAY: i64 = 86_400
+
+/// Days from 1970 to a date.
+pub fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    // Years that start in March have their odd day at the end.
+    let y = if month <= 2 { year - 1 } else { year }
+    let age = (if y >= 0 { y } else { y - 399 }) / 400
+    let of_age = y - age * 400
+    let of_year = (153 * (month + (if month > 2 { -3 } else { 9 })) + 2) / 5 + day - 1
+    age * 146_097 + of_age * 365 + of_age / 4 - of_age / 100 + of_year - 719_468
+}
+
+/// The year and month of a second.
+pub fn month_of(at: i64) -> (i64, i64) {
+    let d = std.time.utc(std.time.Timestamp { ns: at * 1_000_000_000 })
+    (d.date.year.to_i64(), d.date.month.to_i64())
+}
+
+/// From when to when, in seconds. The end isn't part of it.
+pub fn When.span(w: When, now: i64) -> (i64, i64) {
+    match w {
+        .Always => (i64.MIN, i64.MAX)
+        // Clocks of other machines may be a little ahead.
+        .Days(n) => (now - n * ONE_DAY, i64.MAX)
+        .Year(y) => (day_number(y, 1, 1) * ONE_DAY, day_number(y + 1, 1, 1) * ONE_DAY)
+        .Month(y, m) => (day_number(y, m, 1) * ONE_DAY, (if m == 12 { day_number(y + 1, 1, 1) } else { day_number(y, m + 1, 1) }) * ONE_DAY)
+    }
+}
+
+pub const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+pub fn When.words(w: When) -> str {
+    match w {
+        .Always => "all time"
+        .Days(n) => if n <= 7 { "last week" } else if n <= 31 { "last month" } else { "last year" }
+        .Year(y) => "$y"
+        .Month(y, m) => "${MONTHS[(m - 1).to_u64()]} $y"
+    }
+}
+
+/// 0 when it isn't about a year.
+pub fn When.year(w: When) -> i64 { match w { .Year(y) => y, .Month(y, _) => y, _ => 0 } }
+
+pub struct Branch { pub full: str, pub id: str, pub at: i64, pub here: bool }
+
+/// The question to git that gives what `read_branches` takes, the latest first.
+pub const BRANCH_ARGS: [str; 5] = ["for-each-ref", "--sort=-committerdate", "--format=%(refname)%02%(objectname)%02%(committerdate:unix)%02%(HEAD)", "refs/heads", "refs/remotes"]
+
+/// Git's full name of a branch, which can't be mistaken for an option.
+pub fn is_ref(name: str) -> bool { name.starts_with("refs/heads/") || name.starts_with("refs/remotes/") }
+
+pub fn Branch.name(b: Branch) -> str {
+    let raw = std.bytes.of_str(b.full)
+    std.text.from_utf8_lossy(raw[(if b.full.starts_with("refs/heads/") { 11u64 } else { 13u64 })..raw.len()])
+}
+
+pub fn read_branches(raw: [u8]) -> Vec<Branch> {
+    let all: Vec<Branch> = []
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split("\u{2}") { parts.push(p.clone()) }
+        if parts.len() < 4 || !is_ref(parts[0]) || parts[0].ends_with("/HEAD") { continue }
+        all.push(Branch { full: parts[0].clone(), id: parts[1].clone(), at: (parts[2].parse_u64() ?? 0).to_i64(), here: parts[3] == "*" })
+    }
+    // The copy of a branch on the server that's at the same commit adds nothing.
+    let own: Map<str, str> = Map.new<str, str>()
+    for b in all { if b.full.starts_with("refs/heads/") { own.insert(b.name(), b.id.clone()) } }
+    let out: Vec<Branch> = []
+    for b in all {
+        if b.full.starts_with("refs/remotes/") {
+            let name = b.name()
+            let raw_ = std.bytes.of_str(name)
+            let cut = std.bytes.find_byte(raw_, 0, raw_.len(), '/')
+            if cut < raw_.len() { if (own.get(std.text.from_utf8_lossy(raw_[(cut + 1)..raw_.len()])) ?? "") == b.id { continue } }
+        }
+        out.push(b.clone())
+    }
+    out.sort_by_key({ b => if b.here { i64.MIN } else { -b.at } })
+    out
+}
+
+/// Shows only what happened from `from` until before `until`, in seconds. False when that's nothing.
+pub fn Reel.narrow(mut r: Reel, from: i64, until: i64) -> bool {
+    let (low, high) = (NOWHERE, 0u64)
+    for i in 0..r.beats.len() {
+        let at = r.beats[i].at / 1000
+        if at < from || at >= until { continue }
+        if low == NOWHERE { low = i }
+        high = i
+    }
+    if low == NOWHERE { return false }
+    r.low = low
+    r.high = high
+    true
+}
+
+/// The years something happened in, the latest first.
+pub fn Reel.years(r: Reel) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for b in r.beats { let y = month_of(b.at / 1000).0; if !out.contains(y) { out.push(y) } }
+    out.sort_by_key({ y => -y })
+    out
+}
+
+pub fn Reel.months(r: Reel, year: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for b in r.beats { let (y, m) = month_of(b.at / 1000); if y == year && !out.contains(m) { out.push(m) } }
+    out.sort_by_key({ m => m })
+    out
+}
+
+/// The beat closest to a time, in milliseconds.
+pub fn Reel.nearest(r: Reel, at: i64) -> u64 {
+    let (best, far) = (0u64, i64.MAX)
+    for i in 0..r.beats.len() {
+        let d = if r.beats[i].at > at { r.beats[i].at - at } else { at - r.beats[i].at }
+        if d < far { best = i; far = d }
+    }
+    best
+}
+
+/// A session that worked beside commits: which ones, and whether it made them.
+pub struct Along { pub session: u64, pub title: str, pub hits: Vec<(u32, bool)> }
+
+/// How long before a commit someone has to have worked to be beside it.
+priv const BESIDE_MS: i64 = 1_800_000
+/// Git notes the second a commit is made. Hooks can take a while until then.
+priv const MAKING_MS: i64 = 120_000
+
+/// The commits that session `s` worked beside in the project at `root`.
+pub fn alongside(r: Reel, s: Session, root: str) -> Vec<(u32, bool)> {
+    let here: Vec<bool> = []
+    for p in s.places { here.push(p == root || p.starts_with("$root/")) }
+    // Its steps there, in the order of time.
+    let (work, made): (Vec<i64>, Vec<i64>) = ([], [])
+    for t in s.steps {
+        if !here[t.place.to_u64()] { continue }
+        work.push(t.at)
+        if t.kind == COMMIT { made.push(t.at) }
+    }
+    let out: Vec<(u32, bool)> = []
+    if work.len() == 0 { return out }
+    work.sort_by_key({ t => t })
+    made.sort_by_key({ t => t })
+    for i in 0..r.beats.len() {
+        let at = r.beats[i].at
+        // The second is cut off, so what happened within it is still before.
+        let end = at + 999
+        let k = before_or_at(work, end)
+        if k == 0 { continue }
+        if at - work[k - 1] > BESIDE_MS { continue }
+        let m = before_or_at(made, end)
+        out.push((i.to_u32(), m > 0 && at - made[if m > 0 { m - 1 } else { 0 }] < MAKING_MS))
+    }
+    out
+}
+
+/// How many of `sorted` are not after `at`.
+priv fn before_or_at(sorted: Vec<i64>, at: i64) -> u64 {
+    let (a, b) = (0u64, sorted.len())
+    while a < b { let m = (a + b) / 2; if sorted[m] <= at { a = m + 1 } else { b = m } }
+    a
+}

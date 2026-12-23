@@ -1,0 +1,106 @@
+namespace bloodwork
+
+priv fn near(a: f64, b: f64, slack: f64) -> bool { std.f64.abs(a - b) <= slack }
+
+test "packed circles never overlap and stay inside the unit circle" {
+    let radii: Vec<f64> = []
+    for i in 0..40u64 { radii.push(100.0 / (i.to_f64() + 1.0)) }
+    let spots = pack(radii)
+    assert spots.len() == 40
+    for i in 0..40u64 {
+        assert std.f64.hypot(spots[i].x, spots[i].y) + spots[i].r <= 1.0
+        for j in (i + 1)..40u64 {
+            assert std.f64.hypot(spots[i].x - spots[j].x, spots[i].y - spots[j].y) >= spots[i].r + spots[j].r
+        }
+    }
+    // Sizes keep their proportions.
+    assert near(spots[0].r / spots[9].r, 10.0, 0.0001)
+}
+
+test "a cell shows its folders once it is big enough, and its own files" {
+    let t = sample()
+    let m = DiskMap {}
+    m.layout(t, 1)
+    // The root, a, b and the root's files. "a" is wide open too, with "deep" and its files.
+    assert m.cells[0].id == 0u32
+    let ids: Vec<u32> = []
+    for c in m.cells { ids.push(c.id) }
+    assert ids.contains(t.child(0u32, "a"))
+    assert ids.contains(t.child(t.child(0u32, "a"), "deep"))
+    assert ids.contains(FILES)
+    m.cam.zoom = 40.0
+    m.layout(t, 1)
+    assert m.cells.len() == 1
+}
+
+test "the innermost cell is the one under the pointer" {
+    let t = sample()
+    let m = DiskMap {}
+    m.layout(t, 1)
+    let deep = t.child(t.child(0u32, "a"), "deep")
+    for c in m.cells {
+        if c.id != deep { continue }
+        let .Some(hit) = m.hit(c.x, c.y) else { assert false }
+        assert m.cells[hit].id == deep
+    }
+    assert m.hit(-500.0, -500.0) is .None
+}
+
+test "zooming keeps the point under the pointer in place" {
+    let m = DiskMap {}
+    let at = (150.0 - m.w / 2.0) / m.cam.zoom + m.cam.x
+    m.zoom_at(150.0, 220.0, 3.0)
+    assert near((150.0 - m.w / 2.0) / m.cam.zoom + m.cam.x, at, 0.000001)
+}
+
+test "framing a folder puts it in the middle at a readable size" {
+    let t = sample()
+    let m = DiskMap {}
+    let deep = t.child(t.child(0u32, "a"), "deep")
+    let start = m.cam
+    let end = m.frame(t, deep, 1)
+    assert near(start.towards(end, 0.0).zoom, start.zoom, 0.001)
+    m.cam = start.towards(end, 1.0)
+    m.layout(t, 1)
+    let seen = false
+    for c in m.cells {
+        if c.id != deep { continue }
+        seen = true
+        assert near(c.x, m.w / 2.0, 0.01) && near(c.y, m.h / 2.0, 0.01)
+        assert near(c.r, 276.0, 0.01)
+    }
+    assert seen
+}
+
+test "with projects as outermost cells, framing finds a folder inside one" {
+    let t = sample()
+    let a = t.child(0u32, "a")
+    let deep = t.child(a, "deep")
+    let m = DiskMap {}
+    m.tops.push(Kid { id: a, weight: 10, spot: Spot { x: 0.5, y: 0.25, r: 0.1 } })
+    m.cam = m.frame(t, deep, 1)
+    m.layout(t, 1)
+    assert m.cells[0].id == a
+    let seen = false
+    for c in m.cells { if c.id == deep { seen = near(c.x, m.w / 2.0, 0.01) && near(c.y, m.h / 2.0, 0.01) } }
+    assert seen
+}
+
+test "packing the most cells one folder can show takes a few milliseconds" {
+    let radii: Vec<f64> = []
+    for i in 0..162u64 { radii.push(1000.0 / (i.to_f64() + 3.0)) }
+    provide { std.sys.Host } {
+        let timer = std.time.Timer.start()
+        let spots = pack(radii)
+        std.sys.Stdio.eprintln("packed ${spots.len()} in ${timer.elapsed_ns() / 1000} us")
+        assert spots.len() == 162
+    }
+}
+
+test "everything is centred in what the panels leave free" {
+    let m = DiskMap { w: 1000.0, h: 700.0, left: 200.0, right: 300.0, top: 100.0 }
+    let home = m.home()
+    assert std.f64.abs(m.cx() - home.x * home.zoom - 450.0) < 0.001 && std.f64.abs(m.cy() - home.y * home.zoom - 400.0) < 0.001
+    // All of it fits between them.
+    assert m.home().zoom * 2.0 <= 500.0
+}

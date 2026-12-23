@@ -1,0 +1,162 @@
+/// What git says about a checkout. Only reads: it takes no locks and runs none of the repository's
+/// own hooks or helpers.
+namespace bloodwork
+
+pub struct Commit { pub at: i64, pub id: str, pub who: str, pub title: str }
+
+/// A file with changes: M, A, D and so on, "?" for new ones and "!" for conflicts.
+pub struct Change { pub mark: str, pub path: str }
+
+pub struct Git {
+    /// Git has answered.
+    pub known: bool = false
+    pub head: str = ""
+    pub branch: str = ""
+    pub upstream: str = ""
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    /// The branch has commits that no remote has, and no upstream to count them against.
+    pub unpublished: bool = false
+    pub staged: u64 = 0
+    pub unstaged: u64 = 0
+    pub untracked: u64 = 0
+    pub conflicted: u64 = 0
+    /// The repository's main branch, and how the checkout compares with it.
+    pub default: str = ""
+    pub default_ahead: u64 = 0
+    pub default_behind: u64 = 0
+    pub commits: Vec<Commit> = []
+    pub changes: Vec<Change> = []
+}
+
+priv const MOST_CHANGES: u64 = 200
+priv const MOST_OUTPUT: u64 = 8_388_608
+priv const GIT_NS: u64 = 30_000_000_000
+
+/// Files that aren't as the last commit left them.
+pub fn Git.local(g: Git) -> u64 { g.staged + g.unstaged + g.untracked + g.conflicted }
+pub fn Git.synced(g: Git) -> bool { g.upstream != "" && g.ahead == 0 && g.behind == 0 && g.local() == 0 }
+pub fn Git.last(g: Git) -> i64 { if g.commits.len() > 0 { g.commits[0].at } else { 0 } }
+
+/// The rest of a line after a number of words.
+priv fn after_words(line: str, words: u64) -> str {
+    let raw = std.bytes.of_str(line)
+    let left = words
+    for i in 0..raw.len() {
+        if raw[i] != ' ' { continue }
+        left -= 1
+        if left == 0 { return std.text.from_utf8_lossy(raw[(i + 1)..raw.len()]) }
+    }
+    ""
+}
+
+/// `git status --porcelain=v2 --branch -z`
+pub fn Git.read_status(mut g: Git, raw: [u8]) {
+    for line in std.text.from_utf8_lossy(raw).split("\0") {
+        if line.starts_with("# branch.oid ") { if !line.ends_with("(initial)") { g.head = after_words(line, 2) }; continue }
+        if line.starts_with("# branch.head ") { if !line.ends_with("(detached)") { g.branch = after_words(line, 2) }; continue }
+        if line.starts_with("# branch.upstream ") { g.upstream = after_words(line, 2); continue }
+        if line.starts_with("# branch.ab ") {
+            for n in after_words(line, 2).split(" ") {
+                let digits = n.replace("+", "").replace("-", "").parse_u64() ?? 0
+                if n.starts_with("+") { g.ahead = digits } else { g.behind = digits }
+            }
+            continue
+        }
+        let mark: str = "?"
+        let path: str = ""
+        if line.starts_with("? ") { g.untracked += 1; path = after_words(line, 1) }
+        else if line.starts_with("u ") { g.conflicted += 1; mark = "!"; path = after_words(line, 10) }
+        else if line.starts_with("1 ") || line.starts_with("2 ") {
+            let l = std.bytes.of_str(line)
+            if l[2] != '.' { g.staged += 1; mark = std.text.from_utf8_lossy(l[2..3]) }
+            if l[3] != '.' { g.unstaged += 1; mark = std.text.from_utf8_lossy(l[3..4]) }
+            path = after_words(line, if l[0] == '1' { 8 } else { 9 })
+        }
+        if path != "" && g.changes.len() < MOST_CHANGES { g.changes.push(Change { mark, path }) }
+    }
+}
+
+/// Lines of name, what it points to, date, and how far ahead and behind it is of HEAD.
+pub fn Git.read_refs(mut g: Git, raw: [u8]) {
+    let best: u64 = 99
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split("\0") { parts.push(p.clone()) }
+        if parts.len() < 4 { continue }
+        let rank: u64 = match parts[0] {
+            "refs/remotes/origin/HEAD" => 0
+            "refs/heads/main" => 1
+            "refs/remotes/origin/main" => 2
+            "refs/heads/master" => 3
+            "refs/remotes/origin/master" => 4
+            _ => 9
+        }
+        if rank >= best { continue }
+        best = rank
+        let name = if parts[1] != "" { parts[1].clone() } else { parts[0].clone() }
+        g.default = name.replace("refs/remotes/origin/", "").replace("refs/heads/", "")
+        let counts: Vec<u64> = []
+        for n in parts[3].split(" ") { counts.push(n.parse_u64() ?? 0) }
+        if counts.len() == 2 { g.default_behind = counts[0]; g.default_ahead = counts[1] }
+    }
+}
+
+/// `git log` with a line per commit: time, short id, author and title.
+pub fn Git.read_log(mut g: Git, raw: [u8]) {
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split("\0") { parts.push(p.clone()) }
+        if parts.len() < 4 { continue }
+        g.commits.push(Commit { at: (parts[0].parse_u64() ?? 0).to_i64(), id: parts[1].clone(), who: parts[2].clone(), title: parts[3].clone() })
+    }
+}
+
+/// The newest git around: Homebrew's when it's there, else the one that comes with macOS. Apps
+/// started from Finder don't have Homebrew on their PATH.
+pub fn find_git() -> str needs { std.sys.Fs } {
+    for p in ["/opt/homebrew/bin/git", "/usr/local/bin/git"] { if std.sys.Fs.exists(p) ?? false { return p.clone() } }
+    "/usr/bin/git"
+}
+
+/// Runs git in a folder. None when it fails, which is normal for some questions, like asking about
+/// HEAD before the first commit.
+pub fn git_in(program: str, dir: str, args: [str]) -> Option<Vec<u8>> needs { std.sys.Process } { git_up_to(program, dir, args, MOST_OUTPUT) }
+
+/// The same with room for an answer of `most` bytes.
+pub fn git_up_to(program: str, dir: str, args: [str], most: u64) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", dir.clone()] { std.sys.arg(mut c, a) }
+    for a in args { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, GIT_NS)
+    try {
+        let out = std.sys.run_bytes(c, most)?
+        let fine = match out.status { .Code { code } => code == 0u8, _ => false }
+        if fine { .Some(out.stdout) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn read_git(program: str, dir: str) -> Git needs { std.sys.Process } {
+    let g = Git {}
+    let .Some(status) = git_in(program, dir, ["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=dirty"]) else { return g }
+    g.read_status(status)
+    g.known = true
+    if g.head == "" { return g }
+    if git_in(program, dir, ["log", "-12", "--format=%ct%x00%h%x00%an%x00%s"]) is .Some(raw) { g.read_log(raw) }
+    if git_in(program, dir, ["for-each-ref", "--format=%(refname)%00%(symref)%00%(committerdate:unix)%00%(ahead-behind:HEAD)", "refs/remotes/origin/HEAD", "refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"]) is .Some(raw) { g.read_refs(raw) }
+    if g.branch != "" && g.upstream == "" {
+        if git_in(program, dir, ["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"]) is .Some(raw) { g.unpublished = raw.len() > 0 }
+    }
+    g
+}
+
+/// How long ago something was, in one unit.
+pub fn ago(at: i64, now: i64) -> str {
+    let s = now - at
+    if s < 60 { return "now" }
+    if s < 3600 { return "${s / 60} min" }
+    if s < 86_400 { return "${s / 3600} h" }
+    if s < 86_400 * 30 { return "${s / 86_400} d" }
+    if s < 86_400 * 365 { return "${s / (86_400 * 30)} mo" }
+    "${s / (86_400 * 365)} y"
+}

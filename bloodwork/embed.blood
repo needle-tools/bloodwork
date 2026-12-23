@@ -1,0 +1,221 @@
+/// Turns text into vectors whose directions say what it's about, so things can be compared by
+/// meaning. The model is a table: a text's vector is the average of the rows of its word pieces.
+/// `pack-model.py` writes the file.
+namespace bloodwork
+
+pub const FNV: u64 = 0xCBF2_9CE4_8422_2325u64
+priv const MODEL_HEAD: u64 = 24
+priv const LONGEST: u64 = 100
+
+pub struct Model {
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    count: u64 = 0
+    pub dim: u64 = 0
+    slots: u64 = 0
+    /// Where each part of the file starts.
+    starts: u64 = 0
+    text: u64 = 0
+    scales: u64 = 0
+    cells: u64 = 0
+}
+
+/// One text's vector: signed bytes, and what to multiply them by to get length 1.
+pub struct Vector { pub cells: std.bytes.Bytes = std.bytes.Bytes.new(), pub scale: f64 = 0.0 }
+
+/// Many vectors of one length, back to back.
+pub struct Vectors { pub cells: std.bytes.Bytes = std.bytes.Bytes.new(), pub scales: Vec<f64> = [] }
+
+@overflow(wrap)
+pub fn piece_hash(from: u64, raw: [u8]) -> u64 {
+    let h = from
+    for c in raw { h = (h ^ c.to_u64()) * 0x100_0000_01B3u64 }
+    h
+}
+
+pub fn Model.open(move raw: std.bytes.Bytes) -> Option<Model> {
+    let size = raw.len()
+    let r = raw.view_of()
+    if size < MODEL_HEAD || !std.bytes.eq(r[0..8], std.bytes.of_str("BLOODEM1")) { return .None }
+    let count = std.bytes.load_u32_le(r, 8).to_u64()
+    let dim = std.bytes.load_u32_le(r, 12).to_u64()
+    let slots = std.bytes.load_u32_le(r, 16).to_u64()
+    let text_len = std.bytes.load_u32_le(r, 20).to_u64()
+    let starts = MODEL_HEAD + slots * 4
+    let text = starts + (count + 1) * 4
+    let scales = text + text_len
+    let cells = scales + count * 4
+    // Vectors are compared 16 numbers at a time.
+    if count == 0 || dim == 0 || dim % 16 != 0 || slots <= count || slots & (slots - 1) != 0 || size != cells + count * dim { return .None }
+    .Some(Model { raw, count, dim, slots, starts, text, scales, cells })
+}
+
+/// The model at `path`, or an empty one: without it, everything but likeness and search by meaning works.
+pub fn read_model(path: str) -> Model needs { std.sys.Fs } {
+    try { Model.open(std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)) ?? Model {} } catch { std.sys.IoError { .. } => Model {} }
+}
+
+priv fn Model.find(m: Model, hash: u64, inner: bool, piece: [u8]) -> Option<u32> {
+    let r = m.raw.view_of()
+    let at = hash & (m.slots - 1)
+    loop {
+        let entry = std.bytes.load_u32_le(r, MODEL_HEAD + at * 4)
+        if entry == 0u32 { return .None }
+        let k = entry.to_u64() - 1
+        let a = m.text + std.bytes.load_u32_le(r, m.starts + k * 4).to_u64()
+        let b = m.text + std.bytes.load_u32_le(r, m.starts + k * 4 + 4).to_u64()
+        let from = if inner { a + 2 } else { a }
+        if b - a == piece.len() + from - a && (!inner || (r[a] == '#' && r[a + 1] == '#')) && std.bytes.eq(r[from..b], piece) { return .Some(entry - 1u32) }
+        at = (at + 1) & (m.slots - 1)
+    }
+}
+
+/// Adds the pieces of one lower-case word: the longest known start, then the longest known
+/// continuation, and so on. Nothing when any part of it can't be spelled.
+priv fn Model.spell(m: Model, word: [u8], mut out: Vec<u32>) {
+    if word.len() == 0 || word.len() > LONGEST { return }
+    let before = out.len()
+    let from: u64 = 0
+    let ends: [u64; 101] = [0u64; 101]
+    while from < word.len() {
+        // The hash of every start of what's left, so each length is only one lookup.
+        let hash = if from == 0 { FNV } else { piece_hash(FNV, std.bytes.of_str("##")) }
+        for i in from..word.len() { hash = piece_hash(hash, word[i..(i + 1)]); ends[i + 1] = hash }
+        let to = word.len()
+        let hit: Option<u32> = .None
+        while to > from {
+            // Never between the bytes of one character.
+            if to == word.len() || word[to] & 0xC0 != 0x80 {
+                hit = m.find(ends[to], from > 0, word[from..to])
+                if hit is .Some(_) { break }
+            }
+            to -= 1
+        }
+        let .Some(id) = hit else { out.truncate(before); return }
+        out.push(id)
+        from = to
+    }
+}
+
+/// The letter without its accent, for the ones European languages use.
+priv fn plain(c: u32) -> u32 {
+    let table = std.bytes.of_str("aaaaaa\0ceeeeiiii\0nooooo\0\0uuuuy\0\0")
+    if c >= 0xE0u32 && c <= 0xFFu32 {
+        if c == 0xFFu32 { return 0x79u32 }
+        let p = table[(c - 0xE0u32).to_u64()]
+        if p != 0 { return p.to_u32() }
+    }
+    c
+}
+
+/// The ids of a text's word pieces.
+pub fn Model.pieces(m: Model, s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let word = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 0x80 {
+            i += 1
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { word.push_byte(b); continue }
+            if b >= 'A' && b <= 'Z' { word.push_byte(b + 32); continue }
+            m.spell(word.view_of(), mut out)
+            word.clear()
+            // Punctuation is a word of its own.
+            if b > ' ' && b != 0x7F { m.spell(raw[(i - 1)..i], mut out) }
+            continue
+        }
+        let wide = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+        let end = if i + wide < raw.len() { i + wide } else { raw.len() }
+        let c = std.text.scalar_at(s, i)
+        let mark = c >= 0x300u32 && c <= 0x36Fu32
+        let alone = (c >= 0x4E00u32 && c <= 0x9FFFu32) || (c >= 0x3400u32 && c <= 0x4DBFu32) || (c >= 0x2010u32 && c <= 0x2027u32) || (c >= 0x3001u32 && c <= 0x3011u32)
+        let space = c == 0xA0u32 || (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x3000u32
+        if alone || space {
+            m.spell(word.view_of(), mut out)
+            word.clear()
+            if alone { m.spell(raw[i..end], mut out) }
+        } else if !mark {
+            let _ = word.push_scalar(if c < 0xD800u32 { plain(std.text.lower_char(std.text.Char(c))) } else { c })
+        }
+        i = end
+    }
+    m.spell(word.view_of(), mut out)
+    out
+}
+
+/// `glTFExporter` as `gl TF Exporter`, since the model only knows separate words.
+pub fn spaced(name: str) -> str {
+    let raw = std.bytes.of_str(name)
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let up = raw[i] >= 'A' && raw[i] <= 'Z'
+        if up && i > 0 {
+            let before = raw[i - 1]
+            let low_before = (before >= 'a' && before <= 'z') || (before >= '0' && before <= '9')
+            let up_before = before >= 'A' && before <= 'Z'
+            let low_after = i + 1 < raw.len() && raw[i + 1] >= 'a' && raw[i + 1] <= 'z'
+            if low_before || (up_before && low_after) { out.push_byte(' ') }
+        }
+        out.push_byte(raw[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn Model.encode(m: Model, s: str) -> Vector {
+    let sum: Vec<f32> = Vec.filled(m.dim, 0.0f32)
+    let r = m.raw.view_of()
+    for id in m.pieces(s) {
+        let k = id.to_u64()
+        let scale = f32.from_bits(std.bytes.load_u32_le(r, m.scales + k * 4))
+        let at = m.cells + k * m.dim
+        let row = r[at..(at + m.dim)]
+        for i in 0..m.dim {
+            let c = row[i].to_i32()
+            sum[i] += (if c > 127i32 { c - 256i32 } else { c }).to_f32() * scale
+        }
+    }
+    pack_vector(sum)
+}
+
+/// Shrinks a vector to bytes, whatever its length was.
+pub fn pack_vector(sum: [f32]) -> Vector {
+    let most: f64 = 0.0
+    let square: f64 = 0.0
+    for v in sum { let x = v.to_f64(); most = std.f64.max(most, std.f64.abs(x)); square += x * x }
+    let out = Vector {}
+    for v in sum {
+        let q = if most > 0.0 { std.f64.round(v.to_f64() / most * 127.0).to_i32() } else { 0i32 }
+        out.cells.push_byte((if q < 0i32 { q + 256i32 } else { q }).to_u8())
+    }
+    if square > 0.0 { out.scale = most / 127.0 / std.f64.sqrt(square) }
+    out
+}
+
+pub fn Vectors.add(mut v: Vectors, one: Vector) {
+    v.cells.push_bytes(one.cells.view_of())
+    v.scales.push(one.scale)
+}
+
+/// How close a vector is to number `i`: 1 for the same meaning, around 0 for unrelated.
+pub fn Vectors.near(v: Vectors, one: Vector, i: u64) -> f64 {
+    let dim = one.cells.len()
+    dot(one.cells.view_of(), v.cells.view_of(), i * dim, dim).to_f64() * one.scale * v.scales[i]
+}
+
+/// How close numbers `i` and `k` are.
+pub fn Vectors.pair(v: Vectors, i: u64, k: u64) -> f64 {
+    let dim = v.cells.len() / v.scales.len()
+    let all = v.cells.view_of()
+    dot(all[(i * dim)..(i * dim + dim)], all, k * dim, dim).to_f64() * v.scales[i] * v.scales[k]
+}
+
+priv fn dot(a: [u8], b: [u8], at: u64, dim: u64) -> i32 {
+    let sum = std.simd.i32x4.splat(0i32)
+    let i: u64 = 0
+    while i < dim {
+        sum = std.simd.i8x16.sdot(sum, std.simd.i8x16.load(a, i), std.simd.i8x16.load(b, at + i))
+        i += 16
+    }
+    std.simd.i32x4.reduce_add(sum)
+}

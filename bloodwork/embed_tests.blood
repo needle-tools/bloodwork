@@ -1,0 +1,75 @@
+namespace bloodwork
+
+/// A model with a few word pieces, each pointing along its own axis.
+priv fn small_model() -> Model {
+    let words = ["font", "edit", "##or", "render", "##er", "-", "cafe", "3", "##d", "日", "δ", "русский"]
+    let b = std.bytes.Bytes.new()
+    let slots: u64 = 32
+    let text: str = ""
+    let starts: Vec<u32> = [0u32]
+    let table: Vec<u32> = Vec.filled(slots, 0u32)
+    for i in 0..words.len() {
+        text = "$text${words[i]}"
+        starts.push(text.len().to_u32())
+        let at = piece_hash(FNV, std.bytes.of_str(words[i])) & (slots - 1)
+        while table[at] != 0u32 { at = (at + 1) & (slots - 1) }
+        table[at] = i.to_u32() + 1u32
+    }
+    while text.len() % 4 != 0 { text = "$text " }
+    b.push_bytes(std.bytes.of_str("BLOODEM1"))
+    for n in [words.len(), 16, slots, text.len()] { b.push_u32_le(n.to_u32()) }
+    for t in table { b.push_u32_le(t) }
+    for s in starts { b.push_u32_le(s) }
+    b.push_bytes(std.bytes.of_str(text))
+    for _w in words { b.push_u32_le(0x3F80_0000u32) }
+    for i in 0..words.len() { for k in 0..16 { b.push_byte(if i == k { 100 } else { 0 }) } }
+    Model.open(move b) ?? Model {}
+}
+
+test "words split into the longest pieces the model knows" {
+    let m = small_model()
+    assert m.pieces("Font-Editor") == [0u32, 5u32, 1u32, 2u32]
+    assert m.pieces("renderer 3D") == [3u32, 4u32, 7u32, 8u32]
+}
+
+test "accents and case don't matter, and a word it can't spell is left out" {
+    let m = small_model()
+    assert m.pieces("CAFÉ") == [6u32]
+    assert m.pieces("font zzz") == [0u32]
+    assert m.pieces("Δ Русский") == [10u32, 11u32]
+    assert m.pieces("a日b日") == [9u32, 9u32]
+}
+
+test "names written as one word are read as several" {
+    assert spaced("glTFExporter") == "gl TF Exporter"
+    assert spaced("MyFontEditor2") == "My Font Editor2"
+    assert spaced("already spaced") == "already spaced"
+}
+
+test "texts that share words are closer than ones that don't" {
+    let m = small_model()
+    let v = Vectors {}
+    v.add(m.encode("font editor"))
+    v.add(m.encode("renderer 3d"))
+    let ask = m.encode("font")
+    assert v.near(ask, 0) > 0.5
+    assert v.near(ask, 1) < 0.01
+    assert std.f64.abs(v.near(m.encode("font editor"), 0) - 1.0) < 0.02
+}
+
+test "a text without any known word is close to nothing" {
+    let m = small_model()
+    let v = Vectors {}
+    v.add(m.encode("zzz"))
+    assert v.near(m.encode("font"), 0) == 0.0
+}
+
+test "a damaged model is refused" {
+    assert Model.open(damaged()) is .None
+}
+
+priv fn damaged() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BLOODEM1 not really")
+    b
+}

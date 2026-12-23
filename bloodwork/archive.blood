@@ -1,0 +1,341 @@
+/// All transcripts of coding agents on this machine, read in parallel and kept up to date by reading
+/// only what was added.
+namespace bloodwork
+
+pub struct Transcript { pub file: str, pub teller: Teller, pub size: u64, pub changed: i64 }
+
+/// Where Claude and Codex keep theirs.
+pub fn agent_homes(home: str) -> (str, str) needs { std.sys.Env } {
+    (std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude", std.sys.Env.var("CODEX_HOME") ?? "$home/.codex")
+}
+
+/// Finds every transcript in the places of `homes`.
+pub fn find_transcripts(homes: (str, str)) -> Vec<Transcript> needs { std.sys.Fs } {
+    let (claude, codex) = (homes.0.clone(), homes.1.clone())
+    let out: Vec<Transcript> = []
+    transcripts_in("$claude/projects", .Claude, mut out)
+    transcripts_in("$codex/sessions", .Codex, mut out)
+    transcripts_in("$codex/archived_sessions", .Codex, mut out)
+    out
+}
+
+/// Transcripts in `top` and the folders below it.
+pub fn transcripts_in(top: str, teller: Teller, mut out: Vec<Transcript>) needs { std.sys.Fs } {
+    let todo: Vec<str> = [top.clone()]
+    while todo.len() > 0 {
+        let dir = todo[todo.len() - 1].clone()
+        let n = todo.len() - 1
+        todo.truncate(n)
+        let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+        for e in all {
+            let path = "$dir/${e.name}"
+            if e.kind == .Dir { todo.push(path); continue }
+            if e.kind != .File || !e.name.ends_with(".jsonl") || e.name == "journal.jsonl" { continue }
+            try { let s = std.sys.Fs.stat(path)?; out.push(Transcript { file: path, teller, size: s.len, changed: s.modified.ns }) } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+}
+
+/// Brings `known` up to date with `now`, and adds what was said to the file `words`. Gives the sessions, and how many bytes had to be read.
+pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u64, words: str) -> (Vec<Session>, u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let at = Map.new<str, u64>()
+    for i in 0..known.len() { at.insert(known[i].file.clone(), i) }
+    let kept: Vec<Session> = []
+    let work_: Vec<(Transcript, u64)> = []
+    let read: u64 = 0
+    for t in now {
+        let k = at.get(t.file) ?? NOWHERE
+        if k != NOWHERE { if known[k].changed == t.changed && t.size >= known[k].done { kept.push(std.mem.replace(mut known[k], Session {})); continue } }
+        let from = if k == NOWHERE || t.size < known[k].done { 0 } else { known[k].done }
+        read += t.size - from
+        work_.push((Transcript { file: t.file.clone(), teller: t.teller, size: t.size, changed: t.changed }, k))
+    }
+    // The longest first, so none of them is left for the end.
+    work_.sort_by_key({ w => -w.0.size.to_i64() })
+    let next = std.sync.Atomic.new(0u64)
+    let many = if work_.len() < lanes { work_.len() } else { lanes }
+    let writing = Mutex.new(true)
+    if many > 0 {
+        let done = std.tasks.run_workers<Vec<Session>>(many, { _lane =>
+            let out: Vec<Session> = []
+            loop {
+                let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if i >= work_.len() { break }
+                let s = if work_[i].1 == NOWHERE { Session {} } else { known[work_[i].1].clone() }
+                let before = if work_[i].0.size < s.done { Session {} } else { s.clone() }
+                read_one(mut s, work_[i].0)
+                let pages = s.said.pages(s.file, before.done, s.done)
+                s.said = Words {}
+                // Without them it would never be found, so it's read again next time.
+                if words != "" && !append_in_turn(writing, words, pages) { s = move before; s.file = work_[i].0.file.clone() }
+                out.push(move s)
+            }
+            out
+        })
+        for lane in done { for s in lane { kept.push(s.clone()) } }
+    }
+    let _ = Mutex.into_inner(move writing)
+    kept.sort_by_key({ s => -s.ended })
+    (kept, read)
+}
+
+priv fn append_in_turn(turn: Mutex<bool>, path: str, pages: std.bytes.Bytes) -> bool needs { std.sys.Fs } { turn.with { mut _on => append_words(path, pages.view_of()) } }
+
+priv fn read_one(mut s: Session, t: Transcript) needs { std.sys.Fs } {
+    s.file = t.file.clone()
+    s.changed = t.changed
+    s.unsettle()
+    try {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(t.file))?
+        try { map.advise(.Sequential)? } catch { _ => {} }
+        s.read_more(map.view_of(), t.teller)
+        try { map.close()? } catch { _ => {} }
+    } catch { std.sys.IoError { .. } => {} }
+    s.settle()
+    // Claude keeps the ones a session started in a folder named after it.
+    let raw = std.bytes.of_str(s.file)
+    let at = std.bytes.find(raw, 0, raw.len(), b"/subagents/")
+    if at < raw.len() {
+        let up = std.bytes.rfind_byte(raw[0..at], '/') ?? 0
+        s.parent = std.text.from_utf8_lossy(raw[(up + 1)..at])
+        s.id = std.text.from_utf8_lossy(raw[((std.bytes.rfind_byte(raw, '/') ?? 0) + 1)..(raw.len() - 6)])
+    }
+}
+
+/// What the window shows about a session.
+pub struct Brief {
+    pub title: str = ""
+    pub teller: Teller = .Codex
+    pub began: i64 = 0
+    pub ended: i64 = 0
+    pub edits: u64 = 0
+    pub reads: u64 = 0
+    pub commits: u64 = 0
+    pub asks: u64 = 0
+    /// Started by another one, which tells about it.
+    pub inner: bool = false
+    /// The sessions it started, by place in the list.
+    pub kids: Vec<u64> = []
+    /// Folders of projects it worked in, and how much, the most first.
+    pub at: Vec<(str, u64)> = []
+}
+
+/// The project folder that `path` is in: the deepest one of `roots`.
+priv fn root_of(roots: Map<str, u64>, path: str) -> Option<u64> {
+    let raw = std.bytes.of_str(path)
+    let end = raw.len()
+    loop {
+        let k = roots.get(std.text.from_utf8_lossy(raw[0..end])) ?? NOWHERE
+        if k != NOWHERE { return .Some(k) }
+        let .Some(cut) = std.bytes.rfind_byte(raw[0..end], '/') else { return .None }
+        if cut == 0 { return .None }
+        end = cut
+    }
+}
+
+pub fn brief(all: Vec<Session>, roots: Vec<str>) -> Vec<Brief> {
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..roots.len() { at.insert(roots[i].clone(), i) }
+    let by_id: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..all.len() { if all[i].id != "" { by_id.insert(all[i].id.clone(), i) } }
+    let out: Vec<Brief> = []
+    for s in all {
+        let b = Brief { title: s.title.clone(), teller: s.teller, began: s.began, ended: s.ended, asks: s.asks.len() }
+        let owner: Vec<u64> = []
+        for p in s.places { owner.push(if root_of(at, p) is .Some(k) { k } else { NOWHERE }) }
+        let much: Vec<(u64, u64)> = []
+        for t in s.steps {
+            if t.kind == EDIT { b.edits += 1 } else if t.kind == READ { b.reads += 1 } else if t.kind == COMMIT { b.commits += 1 }
+            let k = owner[t.place.to_u64()]
+            if k == NOWHERE { continue }
+            if much.find_index({ m => m.0 == k }) is .Some(i) { much[i].1 += 1 } else { much.push((k, 1)) }
+        }
+        much.sort_by_key({ m => -m.1.to_i64() })
+        for m in much { b.at.push((roots[m.0].clone(), m.1)) }
+        out.push(move b)
+    }
+    for i in 0..all.len() {
+        if all[i].parent == "" { continue }
+        let k = by_id.get(all[i].parent) ?? NOWHERE
+        if k != NOWHERE && k != i { out[i].inner = true; out[k].kids.push(i) }
+    }
+    out
+}
+
+/// Something the window wants to read.
+@derive(Eq)
+pub enum Ask {
+    /// The commits of a project of the full list, in this folder, and on this branch if one's named.
+    Commits { project: u64, root: str, branch: str }
+    Patch { root: str, id: str }
+    /// Everything that was said, for these words.
+    Said(str)
+    /// A line of a transcript.
+    Line { file: str, at: u64, codex: bool }
+}
+
+pub struct Answer { pub to: Ask, pub history: History = History {}, pub text: str = "", pub goals: Vec<Goal> = [] }
+
+priv const MOST_HISTORY: u64 = 268_435_456
+priv const MOST_LINE: u64 = 8_388_608
+
+pub fn answer_to(a: Ask, git: str) -> Answer needs { std.sys.Fs, std.sys.Process } {
+    let out = Answer { to: a.clone() }
+    match a {
+        .Commits { project: _, root, branch } => {
+            let args: Vec<str> = []
+            for a_ in HISTORY_ARGS { args.push(a_.clone()) }
+            if is_ref(branch) { args.push(branch.clone()) }
+            args.push("--")
+            if git_up_to(git, root, args, MOST_HISTORY) is .Some(raw) { out.history = History.read(raw) }
+            if git_in(git, root, BRANCH_ARGS) is .Some(raw) { out.history.branches = read_branches(raw) }
+        }
+        .Said(_) => {}
+        .Patch { root, id } => {
+            if git_in(git, root, ["show", "--no-ext-diff", "--no-textconv", "--first-parent", "--stat=100", "--patch", "--format=%B", id.clone()]) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) }
+            else { out.text = "Git can't show this commit, or it's too big to show here." }
+        }
+        .Line { file, at, codex } => {
+            try {
+                let f = std.sys.Fs.open(file, .ReadNonBlock)?
+                let into = std.bytes.Bytes.new()
+                try { let _ = std.sys.Fs.read_at(f, at, MOST_LINE, mut into)? } catch { std.sys.IoError { .. } => {} }
+                std.sys.Fs.close(move f)?
+                let raw = into.view_of()
+                out.text = line_text(raw[0..std.bytes.find_byte(raw, 0, raw.len(), 10)], if codex { .Codex } else { .Claude })
+            } catch { std.sys.IoError { .. } => out.text = "The transcript can't be read." }
+        }
+    }
+    out
+}
+
+/// Finds what belongs to another checkout of a project, so it shows up on the project itself. `known`
+/// remembers which folders are one: the folder they're a second checkout of, or nothing.
+pub fn main_checkout(path: str, mut known: Map<str, str>) -> str needs { std.sys.Fs } {
+    let raw = std.bytes.of_str(path)
+    // Claude's own are inside the project, and usually gone by now.
+    let n = raw.len()
+    for mark in [".claude/worktrees/", ".codex/worktrees/"] {
+        let i = std.bytes.find(raw, 0, n, std.bytes.of_str("/$mark"))
+        if i >= n || i == 0 { continue }
+        let after = std.bytes.find_byte(raw, i + 1 + mark.len(), n, '/')
+        if mark == ".claude/worktrees/" { return "${std.text.from_utf8_lossy(raw[0..i])}${std.text.from_utf8_lossy(raw[after..n])}" }
+    }
+    let end = n
+    while end > 1 {
+        let dir = std.text.from_utf8_lossy(raw[0..end])
+        let main = known.get(dir) ?? "?"
+        if main == "?" {
+            main = second_of(dir)
+            known.insert(dir.clone(), main.clone())
+        }
+        if main == "." { return path.clone() }
+        if main != "" { return "$main${std.text.from_utf8_lossy(raw[end..n])}" }
+        end = std.bytes.rfind_byte(raw[0..end], '/') ?? 0
+    }
+    path.clone()
+}
+
+/// The main checkout of the one in `dir`, "." when it is that itself, or nothing when it's just a folder.
+priv fn second_of(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat("$dir/.git")?
+        if s.kind == .Dir { return "." }
+        let said = std.text.trim(std.sys.Fs.read_text("$dir/.git")?)
+        let raw = std.bytes.of_str(said)
+        let at = std.bytes.find(raw, 0, raw.len(), b"/.git/worktrees/")
+        if said.starts_with("gitdir: /") && at < raw.len() { std.text.from_utf8_lossy(raw[8..at]) } else { "." }
+    } catch { _ => "" }
+}
+
+priv const LOOK_EVERY_NS: u64 = 12_000_000_000
+/// So that there isn't too much to read once someone looks.
+priv const LOOK_AWAY_NS: u64 = 1_200_000_000_000
+
+/// Keeps the sessions up to date until told to stop. `keep` holds them between launches.
+pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: str) needs { DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let kept = map_file(keep)
+    let list = unpack_sessions(kept.view_of())
+    unmap(move kept)
+    let words = "$keep.words"
+    if list.len() > 0 {
+        let there: Map<u64, bool> = Map.new<u64, bool>()
+        for s in list { there.insert(mark_of(std.bytes.of_str(s.file)), true) }
+        tidy_words(words, there)
+    }
+    // One is no good without the other.
+    if list.len() == 0 || !(try { std.sys.Fs.exists(words)? } catch { _ => false }) { list = []; try { std.sys.Fs.remove(words)? } catch { _ => {} } }
+    let (looked, saved, round): (u64, u64, u64) = (0, std.perf.now_ns(), 0)
+    let unsaved = false
+    let checkouts: Map<str, str> = Map.new<str, str>()
+    if list.len() > 0 { study.with { mut s => s.sessions = move list } }
+    loop {
+        let (stop, now_round, roots) = study.with { mut s => (s.stop, s.round, if s.round != round { s.roots.clone() } else { [] }) }
+        if stop || (unsaved && std.perf.now_ns() - saved > SAVE_NS) {
+            if unsaved { save_sessions(study, keep); unsaved = false }
+            saved = std.perf.now_ns()
+            if stop { return }
+        }
+        // Which project a path belongs to needs the projects.
+        if now_round != round {
+            round = now_round
+            study.with { mut s => if s.round == round { s.briefs = brief(s.sessions, roots); s.told_of += 1; s.version += 1 } }
+            DesktopSys.send('c')
+        }
+        let pause = study.with { mut s => match s.gaze { .Here => LOOK_EVERY_NS, .Beside => 5 * LOOK_EVERY_NS, .Away => LOOK_AWAY_NS } }
+        if round != 0 && (looked == 0 || std.perf.now_ns() - looked > pause) {
+            let now = find_transcripts(homes)
+            let fresh = study.with { mut s => news_in(s.sessions, now) }
+            if fresh > 0 {
+                if fresh > 2_000_000_000 { note(study, "Reading sessions") }
+                let old = study.with { mut s => s.sessions.clone() }
+                let news = changed_files(old, now)
+                let (all, _read) = read_transcripts(move old, now, 6, words)
+                // Everyone else's places have been through this.
+                for s in mut all { if news.contains(s.file) { for p in mut s.places { p = main_checkout(p, mut checkouts) } } }
+                // Tens of thousands of folders, and next time there are only a few.
+                checkouts = Map.new<str, str>()
+                for s in mut all { while s.about.scales.len() < s.asks.len() { s.about.add(model.encode(s.asks[s.about.scales.len()])) } }
+                study.with { mut s => s.briefs = brief(all, s.roots); s.sessions = move all; s.told_of += 1; s.version += 1 }
+                if fresh > 2_000_000_000 { note(study, "") }
+                DesktopSys.trim()
+                DesktopSys.send('c')
+                unsaved = true
+                // Nobody wants to read all of it twice, so a big reading is saved at once.
+                if fresh > 2_000_000_000 { save_sessions(study, keep); unsaved = false; saved = std.perf.now_ns() }
+            }
+            looked = std.perf.now_ns()
+        }
+        std.time.sleep(std.time.millis(PAUSE_MS))
+    }
+}
+
+priv fn save_sessions(study: Mutex<Study>, keep: str) needs { std.sys.Fs } {
+    let .Some(f) = Saver.open(keep) else { return }
+    // Nobody else changes the list.
+    let n = study.with { mut s => s.sessions.len() }
+    put_sessions_head(mut f.b, n)
+    for i in 0..n { let one = study.with { mut s => s.sessions[i].clone() }; put_session(mut f.b, one); f.pass() }
+    let _ = f.finish()
+}
+
+/// The transcripts that say something new.
+pub fn changed_files(known: Vec<Session>, now: Vec<Transcript>) -> Map<str, bool> {
+    let at: Map<str, i64> = Map.new<str, i64>()
+    for s in known { at.insert(s.file.clone(), s.changed) }
+    let out: Map<str, bool> = Map.new<str, bool>()
+    for t in now { if (at.get(t.file) ?? i64.MIN) != t.changed { out.insert(t.file.clone(), true) } }
+    out
+}
+
+/// How many bytes of transcripts nobody has read yet.
+priv fn news_in(known: Vec<Session>, now: Vec<Transcript>) -> u64 {
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..known.len() { at.insert(known[i].file.clone(), i) }
+    let sum: u64 = 0
+    for t in now {
+        let k = at.get(t.file) ?? NOWHERE
+        if k == NOWHERE { sum += t.size + 1 } else if known[k].changed != t.changed { sum += if t.size > known[k].done { t.size - known[k].done } else { 1 } }
+    }
+    if now.len() < known.len() && sum == 0 { 1 } else { sum }
+}

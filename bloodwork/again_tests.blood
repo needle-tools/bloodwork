@@ -1,0 +1,36 @@
+namespace bloodwork
+
+test "macOS dropping events again and again asks for one reading of the folder, not one each" {
+    let ix = Index { tree: sample(), dev: 0u32 }
+    let raw = std.bytes.Bytes.new()
+    event(mut raw, 1, 1u32, "/r/a/deep")
+    event(mut raw, 2, 1u32, "/r/a")
+    event(mut raw, 3, 1u32, "/r/a")
+    event(mut raw, 4, 1u32, "/r/a/deep")
+    let _ = ix.hear(raw.view_of())
+    assert ix.again == [ix.tree.child(0u32, "a")]
+    // Drops are often reported for the whole disk, which is above the folder that's measured.
+    let more = std.bytes.Bytes.new()
+    event(mut more, 5, 5u32, "/")
+    event(mut more, 6, 5u32, "/")
+    let _ = ix.hear(more.view_of())
+    assert ix.again == [0u32]
+}
+
+test "reading everything again rests in between, longer when it took longer" {
+    let ix = Index { tree: sample(), dev: 0u32 }
+    ix.ask_again(0u32)
+    ix.start_again(1_000)
+    assert ix.deep == [0u32] && ix.again.len() == 0
+    ix.ask_again(0u32)
+    ix.start_again(1_500)
+    // Still at it, so the second one waits.
+    assert ix.deep == [0u32] && ix.again.len() == 1
+    ix.deep.clear()
+    ix.start_again(31_000)
+    assert ix.deep.len() == 0
+    ix.start_again(31_000 + 299_000)
+    assert ix.deep.len() == 0
+    ix.start_again(31_000 + 301_000)
+    assert ix.deep == [0u32]
+}

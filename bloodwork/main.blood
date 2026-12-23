@@ -1,0 +1,281 @@
+namespace bloodwork
+
+/// `bloodwork scan PATH` measures a folder once and prints totals and time.
+priv fn scan_command(root: str) -> u8 needs { DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let .Some(ix) = Index.open(std.bytes.of_str(root)) else {
+        std.sys.Stdio.eprintln("Can't read $root")
+        return 1u8
+    }
+    ix.drain()
+    std.sys.Stdio.eprintln("bytes=${ix.tree.dirs[0].total} folders=${ix.tree.live} files=${ix.tree.files} blocked=${ix.tree.blocked} us=${timer.elapsed_ns() / 1000}")
+    0u8
+}
+
+/// `bloodwork watch PATH SNAPSHOT SECONDS` runs the engine without a window and prints every change.
+priv fn watch_command(root: str, path: str, seconds: u64) -> u8
+    needs { DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let timer = std.time.Timer.start()
+    let saved: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    let .Some(opened) = Live.open(std.bytes.of_str(root), saved, std.time.wall_ns() / 1_000_000_000) else {
+        std.sys.Stdio.eprintln("Can't read $root")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: open, folders=${opened.index.tree.live} bytes=${opened.index.tree.dirs[0].total}")
+    let live = Mutex.new(move opened)
+    scope {
+        let engine = fork { run_engine(live, path, "", Model {}) }
+        let seen: u64 = 0
+        while timer.elapsed_ms() < seconds * 1000 {
+            std.time.sleep(std.time.millis(20))
+            let (version, line) = live.with { mut l =>
+                let phase = match l.phase { .Scanning => "scanning", .CatchingUp => "catching up", .Live => "live" }
+                let d = l.index.tree.dirs[0]
+                (l.version, "$phase, folders=${l.index.tree.live} bytes=${d.total} growth=${d.total - d.base} listed=${l.index.listed}")
+            }
+            if version != seen { std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: $line"); seen = version }
+        }
+        live.with { mut l => l.orders.stop = true }
+        EventSys.poke()
+        std.tasks.Task.join_ok(move engine)
+    }
+    let _ = Mutex.into_inner(move live)
+    std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: stopped")
+    0u8
+}
+
+/// `bloodwork projects PATH [MODEL]` scans a folder and prints the projects in it, which use which, and
+/// the packages they have in different versions.
+priv fn projects_command(root: str, model: str) -> u8 needs { DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    // A saved index saves reading the disk.
+    let saved: Vec<u8> = if root.ends_with(".bin") { try { std.sys.Fs.read(root)? } catch { std.sys.IoError { .. } => [] } } else { [] }
+    if Tree.load(saved) is .Some((tree, _place)) { list_projects(tree, model); return 0u8 }
+    let .Some(ix) = Index.open(std.bytes.of_str(root)) else {
+        std.sys.Stdio.eprintln("Can't read $root")
+        return 1u8
+    }
+    ix.drain()
+    list_projects(ix.tree, model)
+    0u8
+}
+
+priv fn list_projects(tree: Tree, model: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let root = std.text.from_utf8_lossy(tree.root)
+    let timer = std.time.Timer.start()
+    let all = Projects { list: find_projects(tree) }
+    add_modules(tree, mut all)
+    let found = timer.elapsed_ms()
+    link_projects(mut all)
+    let linked = timer.elapsed_ms()
+    describe_projects(mut all, read_model(model))
+    let described = timer.elapsed_ms()
+    place_projects(mut all, root, 0.5)
+    for p in all.packages { if p.split && p.users > 3 {
+        let line: str = ""
+        for v in p.versions { line = "$line ${v.value}(${v.users.len()})" }
+        std.sys.Stdio.eprintln("package ${p.name}:$line")
+    } }
+    for l in all.links { std.sys.Stdio.eprintln("${all.list[l.user.to_u64()].path} uses ${all.list[l.used.to_u64()].path}") }
+    for c in all.clusters { std.sys.Stdio.eprintln("cluster ${c.members.len()} ${c.name}") }
+    std.sys.Stdio.eprintln("clusters=${all.clusters.len()} projects=${all.list.len()} links=${all.links.len()} found_ms=$found packages=${all.packages.len()} linked_ms=$linked described_ms=$described placed_ms=${timer.elapsed_ms()}")
+}
+
+/// `bloodwork embed MODEL TEXTS` encodes each NUL-separated text of a file, for checking the encoder
+/// against the reference one. Prints one vector per line.
+priv fn embed_command(model: str, texts: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let timer = std.time.Timer.start()
+        let .Some(m) = Model.open(std.bytes.Bytes.from_vec(std.sys.Fs.read(model)?)) else { std.sys.Stdio.eprintln("Not a model: $model"); return 1u8 }
+        let opened = timer.elapsed_ns() / 1000
+        let all = std.text.from_utf8_lossy(std.sys.Fs.read(texts)?)
+        let v = Vectors {}
+        let began = timer.elapsed_ns()
+        for t in all.split("\0") { v.add(m.encode(t)) }
+        let encoded = timer.elapsed_ns() - began
+        let n = v.scales.len()
+        began = timer.elapsed_ns()
+        let sum: f64 = 0.0
+        for i in 0..n { for k in 0..n { sum += v.pair(i, k) } }
+        std.sys.Stdio.eprintln("open_us=$opened texts=$n encode_ns=${encoded / n} compare_ns=${(timer.elapsed_ns() - began) / (n * n)} mean=${sum / (n * n).to_f64()}")
+        let raw = v.cells.view_of()
+        for i in 0..n {
+            let line: str = "${v.scales[i]}"
+            for k in 0..m.dim { line = "$line ${raw[i * m.dim + k]}" }
+            std.sys.Stdio.eprintln(line)
+        }
+        0u8
+    } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Can't read $path"); 1u8 } }
+}
+
+/// `bloodwork study INDEX MODEL SECONDS [KEPT]` runs the background work on the projects of a saved index and
+/// says how long each part takes.
+priv fn study_command(saved: str, model: str, seconds: u64, keep: str) -> u8 needs { DesktopSys, LexSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(saved)? } catch { std.sys.IoError { .. } => [] }
+    let .Some((tree, _place)) = Tree.load(raw) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
+    let all = Projects { list: find_projects(tree) }
+    let m = read_model(model)
+    let study = Mutex.new(Study {})
+    study.with { mut t => t.set_roots(all) }
+    let timer = std.time.Timer.start()
+    scope {
+        let student = fork { run_study(study, m, keep) }
+        let was: str = "-"
+        while timer.elapsed_ms() < seconds * 1000 {
+            std.time.sleep(std.time.millis(20))
+            let (doing, line) = study.with { mut t =>
+                let (known, files) = (0u64, 0u64)
+                for g in t.git { if g.known { known += 1 } }
+                for f in t.files { files += f.len() }
+                let read: u64 = 0
+                for a in t.about { read += a.len() }
+                (t.doing.clone(), "git=$known files=$files read=$read")
+            }
+            if doing != was { std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: $line now=$doing"); if doing == "" && was != "-" { break }; was = doing }
+        }
+        let line = study.with { mut t => let k: u64 = 0; for g in t.git { if g.known { k += 1 } }; "git=$k doing=${t.doing}" }
+        std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: $line")
+        study.with { mut t => t.stop = true }
+        std.tasks.Task.join_ok(move student)
+    }
+    let t = Mutex.into_inner(move study)
+    for i in 0..all.list.len() { if !t.git[i].known { std.sys.Stdio.eprintln("no git: ${all.list[i].path}") } }
+    for ask in ["gaussian splat viewer", "parse usd files", "terminal session restore", "dependency graph layout"] {
+        let began = timer.elapsed_ns()
+        let near = t.mean(m.encode(ask), .None, 4)
+        let mid = timer.elapsed_ns()
+        let named = find_files(t.files, ask, .None, 4)
+        let done = timer.elapsed_ns()
+        std.sys.Stdio.eprintln("$ask: meaning ${(mid - began) / 1000} us, names ${(done - mid) / 1000} us")
+        for h in near { std.sys.Stdio.eprintln("   ${(h.score * 100.0).to_u64()} ${all.list[h.project.to_u64()].path}/${t.files[h.project.to_u64()].path(h.file.to_u64())}") }
+        for h in named { std.sys.Stdio.eprintln("   name ${all.list[h.project.to_u64()].path}/${t.files[h.project.to_u64()].path(h.file.to_u64())}") }
+    }
+    0u8
+}
+
+/// `bloodwork menu OUT USED DAILY DAYS [INDEX PLACES]` draws the menu-bar icon and diagram into a picture, for a disk of
+/// 2 TB with USED GB on it that gets DAILY GB more each day. With a saved index and what
+/// was found around it, it also lists what grew in there, and on the whole disk.
+priv fn menu_command(out: str, used: i64, daily: i64, days: i64, saved: str, looked: str) -> u8 needs { DesktopSys, DiskSys, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let g = Growth { size: 1_995_000_000_000 }
+    let start = std.time.wall_ns() / 1_000_000_000 - days * 86_400
+    for i in 0..(days * 288 + 1) {
+        // Some days more than others, and now and then something is thrown away.
+        let wave = ((i * 7919) % 1000) * 400_000 + (if (i / 90) % 5 == 4 { -6_000_000_000 } else { 0 })
+        g.add(start + i * 300, used * 1_000_000_000 + daily * 1_000_000_000 * i / 288 + wave)
+    }
+    DesktopSys.set_growth(g.points().view_of(), g.size, g.alarm(), if g.easing() { 1 } else { 0 }, std.bytes.of_str(g.text()))
+    if saved != "" {
+        let (raw, seen): (Vec<u8>, Vec<u8>) = try { (std.sys.Fs.read(saved)?, std.sys.Fs.read(looked)?) } catch { std.sys.IoError { .. } => return 1u8 }
+        let .Some((t, place)) = Tree.load(raw) else { return 1u8 }
+        let own = Moved { since: place.based }
+        for m in t.grown(5, LEAST_MOVE) { own.rows.push((path_str(t, m.0), m.1)) }
+        let all = [own, Places.unpack(seen).moved(SPANS[0], 5)].to_vec()
+        for m in mut all { m.explain(t, std.sys.Env.var("HOME") ?? "/") }
+        DesktopSys.set_movers(std.bytes.of_str(moved_text(all)))
+    }
+    if DesktopSys.preview(std.bytes.of_str(out)) == 1 { 0u8 } else { 1u8 }
+}
+
+/// `bloodwork places INDEX [all]` looks at the places outside of a saved index that tend to grow, and says how
+/// long that takes and how big they are.
+priv fn places_command(saved: str, slow: bool) -> u8 needs { DiskSys, EventSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(saved)? } catch { std.sys.IoError { .. } => [] }
+    let .Some((tree, place)) = Tree.load(raw) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
+    let live = Mutex.new(Live { index: Index { tree, dev: 0u32 }, place, phase: .Live })
+    let study = Mutex.new(Study {})
+    let timer = std.time.Timer.start()
+    let looked = look_around(live, std.sys.Env.var("HOME") ?? "/", std.sys.Env.var("TMPDIR") ?? "", slow, study)
+    let _ = Mutex.into_inner(move study)
+    let _ = Mutex.into_inner(move live)
+    let .Some(found) = looked else { return 1u8 }
+    let took = timer.elapsed_ms()
+    let list = found.sizes.clone()
+    list.sort_by_key({ f => -f.1 })
+    for i in 0..std.num.min(list.len(), 25) { std.sys.Stdio.eprintln("${size_text(list[i].1)}  ${list[i].0}") }
+    std.sys.Stdio.eprintln("${list.len()} places in $took ms")
+    0u8
+}
+
+/// `bloodwork said KEPT WORDS` looks for words in everything that was said, and says how long that takes.
+priv fn said_command(keep: str, query: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let list: Vec<Session> = try { unpack_sessions(std.sys.Fs.read(keep)?) } catch { std.sys.IoError { .. } => [] }
+    let recent: Map<u64, f64> = Map.new<u64, f64>()
+    for s in list { recent.insert(mark_of(std.bytes.of_str(s.file)), 0.5) }
+    for _i in 0..3 {
+        let timer = std.time.Timer.start()
+        let m = map_file("$keep.words")
+        let found = find_said(m.view_of(), query, recent, 6)
+        let times: u64 = 0
+        for f in found { times += f.times }
+        std.sys.Stdio.eprintln("${timer.elapsed_ns() / 1000} us, packed ${m.len() / 1_000_000} MB, ${found.len()} sessions, $times places")
+        unmap(move m)
+    }
+    0u8
+}
+
+/// `bloodwork lex FOLDER OUT` colours every file in a folder and writes one byte for each of theirs to OUT.
+priv fn lex_command(folder: str, out: str) -> u8 needs { LexSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    try {
+        let timer = std.time.Timer.start()
+        LexSys.open_lexer()
+        std.sys.Stdio.eprintln("ready=${LexSys.lexer_ready()} after ${timer.elapsed_ms()} ms")
+        for e in std.sys.Fs.list(folder)? {
+            let name = e.name.clone()
+            let raw = std.sys.Fs.read("$folder/$name")?
+            let (cut, all, kinds) = (u64.MAX, u64.MAX, kinds_of(raw))
+            for _i in 0..8 {
+                let a = timer.elapsed_ns()
+                let t = Tokens.of(raw)
+                let b = timer.elapsed_ns()
+                kinds = kinds_of(raw)
+                let c = timer.elapsed_ns()
+                if b - a < cut && t.ends.len() > 0 { cut = b - a }
+                if c - b < all { all = c - b }
+            }
+            std.sys.Stdio.eprintln("$name: ${raw.len()} bytes, cut ${cut / 1000} us, all ${all / 1000} us")
+            std.sys.Fs.write("$out/$name.kinds", kinds)?
+        }
+        0u8
+    } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Can't read or write $path"); 1u8 } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "scan" { return scan_command(args[1]) }
+        if args.len() == 4 && args[0] == "watch" {
+            return watch_command(args[1], args[2], args[3].parse_u64() ?? 10)
+        }
+        if (args.len() == 2 || args.len() == 3) && args[0] == "projects" { return projects_command(args[1], if args.len() == 3 { args[2] } else { "" }) }
+        if (args.len() == 1 || args.len() == 2) && args[0] == "sessions" { return sessions_command(if args.len() == 2 { args[1] } else { "" }) }
+        if args.len() == 3 && args[0] == "said" { return said_command(args[1], args[2]) }
+        if (args.len() == 2 || args.len() == 3) && args[0] == "places" { return places_command(args[1], args.len() == 3) }
+        if args.len() == 3 && args[0] == "lex" { return lex_command(args[1], args[2]) }
+        if (args.len() == 5 || args.len() == 7) && args[0] == "menu" { return menu_command(args[1], (args[2].parse_u64() ?? 0).to_i64(), (args[3].parse_u64() ?? 0).to_i64(), (args[4].parse_u64() ?? 1).to_i64(), if args.len() == 7 { args[5] } else { "" }, if args.len() == 7 { args[6] } else { "" }) }
+        if args.len() == 3 && args[0] == "embed" { return embed_command(args[1], args[2]) }
+        if (args.len() == 4 || args.len() == 5) && args[0] == "study" { return study_command(args[1], args[2], args[3].parse_u64() ?? 60, if args.len() == 5 { args[4] } else { "" }) }
+        // A mistyped command shouldn't open a window.
+        if args.len() > 0 && !args[0].starts_with("-") { std.sys.Stdio.eprintln("Unknown command, or not the right number of words after it: ${args[0]}"); return 1u8 }
+        run_app(args)
+    }
+}
+
+/// `bloodwork sessions [KEPT]` reads every transcript of coding agents and says how long it takes.
+priv fn sessions_command(keep: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let timer = std.time.Timer.start()
+    let old: Vec<Session> = if keep == "" { [] } else { try { unpack_sessions(std.sys.Fs.read(keep)?) } catch { std.sys.IoError { .. } => [] } }
+    let opened = timer.elapsed_ns()
+    let all = find_transcripts(agent_homes(home))
+    let found = timer.elapsed_ns()
+    let (list, read) = read_transcripts(move old, all, 10, if keep == "" { "" } else { "$keep.words" })
+    let done = timer.elapsed_ns()
+    let (steps, places) = (0u64, 0u64)
+    let kinds: Vec<u64> = Vec.filled(6, 0)
+    let ends: Vec<u64> = Vec.filled(4, 0)
+    for s in list { steps += s.steps.len(); places += s.places.len(); for t in s.steps { kinds[t.kind.to_u64()] += 1; if t.kind == COMMIT || t.kind == PUSH { ends[t.outcome.to_u64()] += 1 } } }
+    std.sys.Stdio.eprintln("open_us=${opened / 1000} find_us=${(found - opened) / 1000} read_ms=${(done - found) / 1_000_000} read_mb=${read / 1_000_000} sessions=${list.len()} steps=$steps places=$places")
+    std.sys.Stdio.eprintln("prompts=${kinds[0]} reads=${kinds[1]} edits=${kinds[2]} commits=${kinds[3]} pushes=${kinds[4]} handoffs=${kinds[5]} git: unknown=${ends[0]} done=${ends[1]} failed=${ends[2]} unchanged=${ends[3]}")
+    if keep != "" { let raw = pack_sessions(list); std.sys.Stdio.eprintln("kept_bytes=${raw.len()}"); try { std.sys.Fs.write_atomic(keep, raw.view_of())? } catch { std.sys.IoError { .. } => return 1u8 } }
+    0u8
+}

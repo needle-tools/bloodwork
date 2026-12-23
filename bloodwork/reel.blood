@@ -1,0 +1,346 @@
+/// Something that happened over time, ready to be played on the map: a session of a coding agent, all
+/// of them, or the history of a repository. It's a row of beats, and each beat touches places.
+namespace bloodwork
+
+/// What a commit did to a file, beside the kinds of `Step`.
+pub const ADDED: u8 = 6
+pub const REMOVED: u8 = 7
+
+@derive(Copy, Eq)
+pub enum Told {
+    Nothing
+    /// A session, by its place in the study's list, with those it started.
+    One(u64)
+    All
+    /// The commits of a project of the full list.
+    Past(u64)
+}
+
+@derive(Copy)
+pub struct Touch { pub place: u32, pub kind: u8 }
+
+@derive(Copy)
+pub struct Beat {
+    /// Milliseconds since 1970.
+    pub at: i64
+    /// Which of several stories it belongs to. Lines only join beats of the same one.
+    pub lane: u32
+    pub first: u32
+    pub end: u32
+    /// Where to read more: the line in the transcript, or the commit's number.
+    pub source: u64
+}
+
+pub struct Reel {
+    pub what: Told = .Nothing
+    pub title: str = ""
+    pub beats: Vec<Beat> = []
+    pub touches: Vec<Touch> = []
+    /// Absolute paths, and which folder and file of the index each of them is.
+    pub places: Vec<str> = []
+    pub spots: Vec<(u32, str)> = []
+    place_at: Map<str, u32> = Map.new<str, u32>()
+    /// The transcript of each lane.
+    pub files: Vec<str> = []
+    pub names: Vec<str> = []
+    /// The beat before each one in its lane, or `NONE`.
+    back: Vec<u32> = []
+    /// Where it is, in beats, and where it's going.
+    pub cursor: f64 = 0.0
+    pub aim: f64 = 0.0
+    pub playing: bool = false
+    /// Beats in a second, and how many of them stay lit.
+    pub pace: f64 = 2.0
+    pub trail: f64 = 25.0
+    pub reads: bool = true
+    pub writes: bool = true
+    pub follow: bool = true
+    /// When the ruler starts and ends, and its bars.
+    pub bars: Vec<f64> = []
+    pub commits: Vec<Commit> = []
+    /// The part of the beats that's shown, both ends included.
+    pub low: u64 = 0
+    pub high: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    /// Plays on once it has arrived where it's going.
+    pub then: bool = false
+    /// For a history: the branch, or nothing for what's checked out, all there are, and the time shown.
+    pub branch: str = ""
+    pub branches: Vec<Branch> = []
+    pub time: When = .Always
+    /// Sessions that worked beside the commits, and per bar 1 for those and 2 if one made a commit.
+    pub along: Vec<Along> = []
+    pub beside: Vec<u8> = []
+    /// The beat at which a cell first was there.
+    born: Map<u64, u32> = Map.new<u64, u32>()
+}
+
+/// Beats looked at for one frame. A longer trail skips some.
+pub const MOST_TRAIL: u64 = 700
+
+pub fn is_write(kind: u8) -> bool { kind == EDIT || kind == COMMIT || kind == PUSH || kind == ADDED || kind == REMOVED }
+
+priv fn Reel.place_of(mut r: Reel, path: str) -> u32 {
+    let known = r.place_at.get(path) ?? NONE
+    if known != NONE { return known }
+    let k = r.places.len().to_u32()
+    r.places.push(path.clone())
+    r.place_at.insert(path.clone(), k)
+    k
+}
+
+/// Adds what happened below `root` in a session. Everything done in one go is one beat.
+pub fn Reel.add_session(mut r: Reel, s: Session, lane: u32, root: str) {
+    let inside: Vec<u32> = []
+    let below = if root.ends_with("/") { root.clone() } else { "$root/" }
+    // Only the places that are on the map take up room.
+    for p in s.places { inside.push(if p == root || p.starts_with(below) { r.place_of(p) } else { NONE }) }
+    let last: u64 = u64.MAX
+    for t in s.steps {
+        let place = inside[t.place.to_u64()]
+        if place == NONE { continue }
+        if t.line != last || r.beats.len() == 0 {
+            r.beats.push(Beat { at: t.at, lane, first: r.touches.len().to_u32(), end: r.touches.len().to_u32(), source: t.line })
+            last = t.line
+        }
+        let b = r.beats.len() - 1
+        // The same file read twice in one go is still one touch.
+        let twice = false
+        for k in r.beats[b].first..r.beats[b].end { if r.touches[k.to_u64()].place == place && r.touches[k.to_u64()].kind == t.kind { twice = true } }
+        if twice { continue }
+        r.touches.push(Touch { place, kind: t.kind })
+        r.beats[b].end += 1u32
+    }
+    r.files.push(s.file.clone())
+    r.names.push(s.title.clone())
+}
+
+/// Puts the beats of all lanes in the order they happened.
+pub fn Reel.order(mut r: Reel) {
+    r.beats.sort_by_key({ b => b.at })
+    let last: Vec<u32> = Vec.filled(r.files.len() + 1, NONE)
+    r.back.clear()
+    for i in 0..r.beats.len() { let l = r.beats[i].lane.to_u64(); r.back.push(last[l]); last[l] = i.to_u32() }
+    r.place_at = Map.new<str, u32>()
+}
+
+/// The last beat that's shown.
+pub fn Reel.last(r: Reel) -> u64 { if r.beats.len() == 0 { 0 } else { std.num.min(r.high, r.beats.len() - 1) } }
+/// How many beats are shown.
+pub fn Reel.many(r: Reel) -> u64 { if r.beats.len() == 0 { 0 } else { r.last() + 1 - r.low } }
+
+/// The beat before `i` in the same lane.
+pub fn Reel.before(r: Reel, i: u64) -> Option<u64> { if i >= r.back.len() || r.back[i] == NONE { .None } else { .Some(r.back[i].to_u64()) } }
+
+/// Whether a beat is shown with what's been left out.
+pub fn Reel.counts(r: Reel, i: u64) -> bool {
+    let b = r.beats[i]
+    for k in b.first..b.end {
+        let kind = r.touches[k.to_u64()].kind
+        if kind == PROMPT || kind == HANDOFF || (is_write(kind) && r.writes) || (kind == READ && r.reads) { return true }
+    }
+    false
+}
+
+/// How brightly beat `i` is lit, from 0 to 1.
+pub fn Reel.light(r: Reel, i: u64) -> f64 {
+    let age = r.cursor - i.to_f64()
+    if age < 0.0 { return smooth(1.0 + age / 0.4) }
+    let left = 1.0 - age / std.f64.max(1.0, r.trail)
+    if left <= 0.0 { return 0.0 }
+    // What a long trail skips fades out before it's skipped.
+    let step = r.stride()
+    let kept = if step == 1 || i % step == 0 { 1.0 } else { smooth(1.0 - age / 38.0) }
+    left * left * (3.0 - 2.0 * left) * kept
+}
+
+/// One in how many beats of the trail is looked at, except for the last few.
+priv fn Reel.stride(r: Reel) -> u64 {
+    let room = (MOST_TRAIL - 60).to_f64()
+    if r.trail <= room { 1 } else { (r.trail / room).to_u64() + 1 }
+}
+
+/// The beats that are lit, oldest first.
+pub fn Reel.in_trail(r: Reel) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if r.beats.len() == 0 { return out }
+    let last = std.num.min(r.last(), std.f64.ceil(r.cursor).to_u64())
+    let first = std.f64.max(r.low.to_f64(), std.f64.floor(r.cursor - r.trail)).to_u64()
+    // The same ones every time, or they'd flicker.
+    let step = r.stride()
+    let i = (first + step - 1) / step * step
+    while i <= last { if step == 1 || i + 40 < last { out.push(i) }; i += step }
+    if step > 1 { for k in (if last > r.low + 40 { last - 40 } else { r.low })..(last + 1) { out.push(k) } }
+    out
+}
+
+/// Moves on by `ms`. True while something moves.
+pub fn Reel.run(mut r: Reel, ms: f64) -> bool {
+    if r.beats.len() == 0 { return false }
+    let end = r.last().to_f64()
+    if r.playing {
+        r.cursor += r.pace * ms / 1000.0
+        if r.cursor >= end { r.cursor = end; r.playing = false }
+        r.aim = r.cursor
+        return true
+    }
+    if r.cursor == r.aim { if r.then { r.then = false; r.playing = true; return true }; return false }
+    // A jump glides there, quickly.
+    r.cursor = r.aim + (r.cursor - r.aim) * std.f64.exp(-ms / 70.0)
+    if std.f64.abs(r.cursor - r.aim) < 0.01 { r.cursor = r.aim }
+    true
+}
+
+pub fn Reel.now(r: Reel) -> u64 { if r.beats.len() == 0 { 0 } else { std.num.min(r.beats.len() - 1, (r.cursor + 0.02).to_u64()) } }
+
+/// Which of `n` equal parts a beat is in.
+priv fn Reel.bar_of(r: Reel, i: u64, n: u64) -> u64 { std.num.min(n - 1, (i - r.low) * n / r.many()) }
+
+/// Works out the bars for the part that's shown.
+pub fn Reel.rule(mut r: Reel) {
+    r.bars = r.ruler(BARS)
+    r.beside = Vec.filled(BARS, 0u8)
+    if r.beats.len() == 0 { return }
+    for a in r.along { for h in a.hits {
+        let i = h.0.to_u64()
+        if i < r.low || i > r.last() { continue }
+        let k = r.bar_of(i, BARS)
+        r.beside[k] = std.num.max(r.beside[k], if h.1 { 2u8 } else { 1u8 })
+    } }
+}
+priv const BARS: u64 = 160
+
+/// How much happened in each of `n` equal parts of the reel, up to 1.
+pub fn Reel.ruler(r: Reel, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(n, 0.0f64)
+    if r.beats.len() == 0 { return out }
+    for i in r.low..(r.last() + 1) {
+        let much: f64 = 0.0
+        for k in r.beats[i].first..r.beats[i].end { much += if is_write(r.touches[k.to_u64()].kind) { 1.0 } else { 0.35 } }
+        out[r.bar_of(i, n)] += much
+    }
+    let most: f64 = 0.0
+    for x in out { most = std.f64.max(most, x) }
+    if most > 0.0 { for x in mut out { x = std.f64.sqrt(x / most) } }
+    out
+}
+
+/// All commits of a branch, oldest first, with the files each one touched.
+pub struct History {
+    pub commits: Vec<Commit> = []
+    /// Where each commit's files start in `touched`, and where the last one's end.
+    pub starts: Vec<u32> = [0u32]
+    pub touched: Vec<(u32, u8)> = []
+    pub paths: Vec<str> = []
+    pub branches: Vec<Branch> = []
+}
+
+/// The questions to git that give what `History.read` takes.
+pub const HISTORY_ARGS: [str; 10] = ["log", "--first-parent", "--diff-merges=first-parent", "--root", "--raw", "--no-renames", "--abbrev=12", "-z", "-n40000", "--format=%x01%ct%x02%h%x02%an%x02%s"]
+
+pub fn History.read(raw: [u8]) -> History {
+    let h = History {}
+    let at: Map<str, u32> = Map.new<str, u32>()
+    // Git tells the newest first.
+    let spans: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let from = std.bytes.find_byte(raw, i, raw.len(), 1)
+        if from >= raw.len() { break }
+        let end = std.bytes.find_byte(raw, from + 1, raw.len(), 1)
+        spans.push((from + 1, end))
+        i = end
+    }
+    for n in 0..spans.len() {
+        let (a, b) = spans[spans.len() - 1 - n]
+        let head = std.bytes.find_byte(raw, a, b, 0)
+        let parts: Vec<str> = []
+        for p in std.text.from_utf8_lossy(raw[a..head]).split("\u{2}") { parts.push(p.clone()) }
+        if parts.len() < 4 { continue }
+        h.commits.push(Commit { at: (parts[0].parse_u64() ?? 0).to_i64(), id: parts[1].clone(), who: parts[2].clone(), title: parts[3].clone() })
+        let k = if head < b { head + 1 } else { b }
+        while k < b {
+            // :100644 100644 1234 5678 M, then the path
+            let end = std.bytes.find_byte(raw, k, b, 0)
+            if end >= b { break }
+            let to = std.bytes.find_byte(raw, end + 1, b, 0)
+            let mark = raw[end - 1]
+            let path = std.text.from_utf8_lossy(raw[(end + 1)..to])
+            let known = at.get(path) ?? NONE
+            if known == NONE { known = h.paths.len().to_u32(); at.insert(path.clone(), known); h.paths.push(path) }
+            h.touched.push((known, if mark == 'A' { ADDED } else if mark == 'D' { REMOVED } else { EDIT }))
+            k = to + 1
+        }
+        h.starts.push(h.touched.len().to_u32())
+    }
+    h
+}
+
+pub fn Reel.add_history(mut r: Reel, h: History, root: str) {
+    for p in h.paths { r.places.push("$root/$p") }
+    for i in 0..h.commits.len() {
+        let c = h.commits[i]
+        r.beats.push(Beat { at: c.at * 1000, lane: 0u32, first: h.starts[i], end: h.starts[i + 1], source: i })
+        r.commits.push(Commit { at: c.at, id: c.id.clone(), who: c.who.clone(), title: c.title.clone() })
+        r.back.push(if i == 0 { NONE } else { i.to_u32() - 1u32 })
+    }
+    for t in h.touched { r.touches.push(Touch { place: t.0, kind: t.1 }) }
+}
+
+/// A file of a folder, whatever its place in a list.
+pub fn born_key(folder: u32, file: str) -> u64 { (folder.to_u64() << 32) | (if file == "" { NONE.to_u64() } else { (seed_of(std.bytes.of_str(file)) * 4_000_000_000.0).to_u64() }) }
+
+/// The folder at `path`, or the closest one above it that's there. Every folder is looked for once.
+priv fn folder_of(t: Tree, mut known: Map<str, (u32, bool)>, path: str) -> (u32, bool) {
+    let had = known.get(path) ?? (NONE, true)
+    if had.0 != NONE || !had.1 { return had }
+    let raw = std.bytes.of_str(path)
+    let got: (u32, bool) = (NONE, false)
+    if std.bytes.eq(raw, t.root) || raw.len() + 1 == t.root.len() { got = (0u32, true) }
+    else if raw.len() > t.root.len() {
+        let cut = std.bytes.rfind_byte(raw, '/') ?? 0
+        got = folder_of(t, mut known, std.text.from_utf8_lossy(raw[0..cut]))
+        if got.1 { let kid = t.child(got.0, raw[(cut + 1)..raw.len()]); got = if kid == NONE { (got.0, false) } else { (kid, true) } }
+    }
+    known.insert(path.clone(), got)
+    got
+}
+
+/// Finds every place in the index, and for a history when each of them was first there.
+pub fn Reel.settle(mut r: Reel, t: Tree) {
+    r.spots.clear()
+    let known: Map<str, (u32, bool)> = Map.new<str, (u32, bool)>()
+    for p in r.places {
+        let raw = std.bytes.of_str(p)
+        let cut = std.bytes.rfind_byte(raw, '/') ?? 0
+        let (up, whole) = folder_of(t, mut known, std.text.from_utf8_lossy(raw[0..cut]))
+        // Only when its folder is still there. Otherwise the closest one that is stands for it.
+        if !whole { r.spots.push((if p == std.text.from_utf8_lossy(t.root) { 0u32 } else { up }, "")); continue }
+        let kid = t.child(up, raw[(cut + 1)..raw.len()])
+        r.spots.push(if kid != NONE { (kid, "") } else { (up, std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()])) })
+    }
+    r.born = Map.new<u64, u32>()
+    if r.what is .Past(_) {
+        for i in 0..r.beats.len() { for k in r.beats[i].first..r.beats[i].end {
+            let place = r.touches[k.to_u64()].place.to_u64()
+            let id = r.spots[place].0
+            let file = r.spots[place].1.clone()
+            if id == NONE { continue }
+            if file != "" { let key = born_key(id, file); if (r.born.get(key) ?? NONE) == NONE { r.born.insert(key, i.to_u32()) } }
+            let at = id
+            while at != NONE {
+                let key = born_key(at, "")
+                // Whoever is here already has all folders above it here too.
+                if (r.born.get(key) ?? NONE) != NONE { break }
+                r.born.insert(key, i.to_u32())
+                at = t.dirs[at.to_u64()].up
+            }
+        } }
+    }
+    r.rule()
+}
+
+/// How much of a cell is there yet, from 0 to 1. Cells git knows nothing about always are.
+pub fn Reel.there(r: Reel, key: u64) -> f64 {
+    let at = r.born.get(key) ?? NONE
+    if at == NONE { 1.0 } else { smooth(r.cursor - at.to_f64() + 1.0) }
+}

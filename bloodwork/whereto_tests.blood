@@ -1,0 +1,165 @@
+namespace bloodwork
+
+priv fn two_looks() -> Places {
+    let p = Places {}
+    p.add(1000, 100 * GB, ["/tmp", "/git"], [("/tmp/a", 1 * GB), ("/git/x", 10 * GB), ("/git/y", 3 * GB)])
+    p.add(4600, 110 * GB, ["/tmp", "/git", "/apps"], [("/tmp/a", 6 * GB), ("/tmp/new", 2 * GB), ("/git/x", 11 * GB), ("/git/y", 3 * GB), ("/apps/z", 90 * GB)])
+    p
+}
+
+test "what grew is told by how much, and what nobody found is told too" {
+    let m = two_looks().moved(86_400, 5)
+    assert m.since == 1000 && m.rows.len() == 3
+    assert m.rows[0].0 == "/tmp/a" && m.rows[0].1 == 5 * GB
+    assert m.rows[1].0 == "/tmp/new" && m.rows[1].1 == 2 * GB && m.rows[2].0 == "/git/x"
+    // 10 GB came, and 8 of them are explained.
+    assert m.rest == 2 * GB
+}
+
+test "a place nobody looked at before didn't grow" {
+    for r in two_looks().moved(86_400, 9).rows { assert r.0 != "/apps/z" }
+}
+
+test "what shrank or went away is told too, and growth keeps its lines" {
+    let p = Places {}
+    p.add(1000, 100 * GB, ["/tmp"], [("/tmp/a", 20 * GB), ("/tmp/b", 9 * GB), ("/tmp/c", 8 * GB), ("/tmp/d", GB), ("/apps/z", 5 * GB)])
+    // Nobody looked at /apps this time, so what's in there isn't gone.
+    p.add(4600, 66 * GB, ["/tmp"], [("/tmp/a", 5 * GB), ("/tmp/d", 2 * GB)])
+    let m = p.moved(86_400, 5)
+    assert m.rows == [("/tmp/a", -15 * GB), ("/tmp/b", -9 * GB), ("/tmp/c", -8 * GB), ("/tmp/d", GB)]
+    assert m.rest == -3 * GB
+    // The one that grew stays, however small it is next to the others.
+    assert p.moved(86_400, 2).rows == [("/tmp/a", -15 * GB), ("/tmp/d", GB)]
+    m.explain(same_names(), "/me")
+    assert m.notes[0] == "Temporary files in /tmp" || m.notes[0] == "In /tmp"
+    assert moved_text([m]).contains("a\t-15.0 GB\t/tmp/a\t")
+}
+
+test "with fewer rows the rest is bigger" {
+    let m = two_looks().moved(86_400, 1)
+    assert m.rows.len() == 1 && m.rest == 5 * GB
+}
+
+test "one look says nothing about growth" {
+    let p = Places {}
+    p.add(1000, GB, ["/tmp"], [("/tmp/a", GB)])
+    assert p.moved(86_400, 5).rows.len() == 0 && p.moved(86_400, 5).since == 0
+}
+
+test "a span starts at the last look before it" {
+    let p = Places {}
+    for i in 0i64..5i64 { p.add(i * 3600, (10 + i) * GB, ["/tmp"], [("/tmp/a", i * GB + GB)]) }
+    let m = p.moved(7200, 5)
+    assert m.since == 7200 && m.rows[0].1 == 2 * GB
+}
+
+test "old looks thin out to one a day and then go" {
+    let p = Places {}
+    for i in 0i64..1200i64 { p.add(i * 3600, GB, ["/tmp"], [("/tmp/a", GB)]) }
+    assert p.looks.len() < 90 && p.looks.len() > 60
+    let last = p.looks[p.looks.len() - 1]
+    assert last.at - p.looks[0].at <= 33 * 86_400
+}
+
+test "looks come back from their file, and a damaged one is empty" {
+    let p = two_looks()
+    let raw = p.pack().view_of().to_vec()
+    let q = Places.unpack(raw)
+    assert q.looks.len() == 2 && q.moved(86_400, 5).rows.len() == 3 && q.moved(86_400, 5).rest == 2 * GB
+    for n in [0u64, 7, 20, raw.len() / 2, raw.len() - 1] { assert Places.unpack(raw[0..n]).looks.len() == 0 }
+}
+
+test "it looks every few hours, and sooner when a lot came at once" {
+    let p = Places {}
+    assert p.due(5, GB)
+    p.add(10_000, 100 * GB, ["/tmp"], [])
+    // Two are needed to say anything, so the second comes soon.
+    assert p.due(10_600, 100 * GB)
+    p.add(10_001, 100 * GB, ["/tmp"], [])
+    assert !p.due(10_300, 101 * GB) && p.due(20_900, 100 * GB)
+    assert p.due(10_700, 104 * GB) && !p.due(10_100, 104 * GB)
+}
+
+test "slow places are looked at once a day, and keep their size until then" {
+    let p = Places {}
+    assert p.slow_due(1000)
+    p.add(1000, GB, ["/Applications", "/tmp"], [("/Applications/Xcode.app", 9 * GB), ("/me/.npm", 4 * GB), ("/tmp/a", GB)])
+    p.slow_at = 1000
+    assert !p.slow_due(50_000) && p.slow_due(90_000)
+    let (parents, sizes): (Vec<str>, Vec<(str, i64)>) = (["/tmp"], [("/tmp/a", 2 * GB)])
+    p.carry(["/Applications", "/me/.npm"], mut parents, mut sizes)
+    assert sizes.len() == 3
+    p.add(20_000, 2 * GB, parents, sizes)
+    let m = p.moved(86_400, 5)
+    assert m.rows.len() == 1 && m.rows[0].0 == "/tmp/a" && m.rest == 0
+    assert Places.unpack(p.pack().view_of()).slow_at == 1000
+}
+
+test "the menu's words name the folder when it's only about that one" {
+    let m = Moved { since: 5, inside: "git", rows: [("/git/x", 2 * GB), (SWAP, 1 * GB)], rest: 300_000_000, notes: ["Mostly packages in node_modules", ""] }
+    assert moved_text([m]) == "5\tgit\nx\t+2.0 GB\t/git/x\tMostly packages in node_modules\t${cell_level(2 * GB)}\t\nMemory moved to disk\t+1.0 GB\t/System/Volumes/VM\t\t${cell_level(GB)}\t\nEverything else\t+300 MB\t\tSmaller changes, and places it can't look at\t${cell_level(300_000_000)}\t\n\u{1}"
+}
+
+/// Two projects whose build folders have the same name, and a folder that's in no project.
+priv fn same_names() -> Tree {
+    let t = Tree.new(b"/me/git")
+    let more: Vec<u32> = []
+    t.merge(listing(0u32, true, 10, 1u32, ["one", "two", "loose"]), mut more)
+    for name in ["one", "two"] {
+        let up = t.child(0u32, std.bytes.of_str(name))
+        t.merge(listing(up, true, 10, 1u32, [".git", ".blood", "src"]), mut more)
+        t.merge(listing(t.child(up, b".blood"), true, 10, 1u32, ["store", "objects"]), mut more)
+    }
+    t.rebase()
+    grow(mut t, "/me/git/one/.blood/objects", 300_000_000)
+    grow(mut t, "/me/git/one/.blood/store", 100_000_000)
+    grow(mut t, "/me/git/two/.blood/objects", 500_000_000)
+    grow(mut t, "/me/git/loose", 200_000_000)
+    t
+}
+priv fn grow(mut t: Tree, path: str, by: i64) {
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(t.locate(std.bytes.of_str(path)).0, false, by, 1u32, []), mut more)
+}
+
+test "folders of the same name are told as their projects, biggest first" {
+    let t = same_names()
+    let rows: Vec<str> = []
+    provide { DiskSys } { for g in t.grown(5, LEAST_MOVE) { rows.push(path_str(t, g.0)) } }
+    assert rows == ["/me/git/two", "/me/git/one", "/me/git/loose"]
+}
+
+test "a row says what fills it, or else where it is" {
+    let t = same_names()
+    let m = Moved { rows: [("/me/git/two", 500_000_000), ("/me/git/loose", 200_000_000), ("/me/.cache/tool", GB), ("/me/git/one", 9 * GB)] }
+    m.explain(t, "/me")
+    // The menu says where a click leads.
+    assert m.mapped.len() == m.rows.len() && m.mapped.any({ x => x })
+    assert m.notes == ["Mostly build files in .blood/objects", "In ~/git", "Cache in ~/.cache", "In ~/git"]
+    assert mostly_text("web/node_modules/tool/build") == "Mostly packages in web/…/build" && mostly_text("") == ""
+    assert place_text("/me/.tool", "/me") == "In your home folder" && place_text("/private/var/folders/9/x/T/y", "/me") == "Temporary files"
+}
+
+test "a worktree is a project too, though its .git is a file" {
+    provide { DiskSys, std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-tree", |dir: str| {
+            std.sys.Fs.create_dir("$dir/copy")?
+            std.sys.Fs.write("$dir/copy/.git", std.bytes.of_str("gitdir: elsewhere"))?
+            let t = Tree.new(std.bytes.of_str(dir))
+            let more: Vec<u32> = []
+            let _ = t.merge(listing(0u32, true, 10, 1u32, ["copy"]), mut more)
+            let _ = t.merge(listing(t.child(0u32, b"copy"), true, 10, 1u32, ["build"]), mut more)
+            t.rebase()
+            grow(mut t, "$dir/copy/build", 100_000_000)
+            let g = t.grown(5, LEAST_MOVE)
+            assert g.len() == 1 && path_str(t, g[0].0) == "$dir/copy"
+        })?
+    }
+}
+
+test "a cell's dot grows with what came, and stays empty when it isn't worth a row" {
+    assert cell_level(0) == 0 && cell_level(-5 * GB) == 0 && cell_level(LEAST_MOVE - 1) == 0
+    assert cell_level(LEAST_MOVE) == 20 && cell_level(10 * GB) == 100 && cell_level(900 * GB) == 100
+    // A gigabyte is where it turns red.
+    assert cell_level(500_000_000) < 60 && cell_level(GB) >= 60 && cell_level(GB) < 75
+}

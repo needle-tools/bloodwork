@@ -1,0 +1,440 @@
+/// Sorts projects into clusters: who depends on whom, what they're about, and who made them.
+namespace bloodwork
+
+/// What clustering knows about a project.
+pub struct Facts {
+    pub name: str
+    /// `host/owner`, or empty for projects without a remote.
+    pub owner: str = ""
+    pub repository: str = ""
+    /// Where it is, below the root.
+    pub place: str = ""
+    /// Subjects first, then its most used words.
+    pub terms: Vec<str> = []
+}
+
+priv const RESOLUTION: f64 = 1.14
+/// Subjects, and the words that give them away. Order matters: the first match is the main subject.
+priv const SUBJECTS: [str; 11] = ["healthcare", "fonts", "3d-formats", "rendering", "game-engine", "terminals", "developer-tools", "audio", "video", "machine-learning", "websites"]
+priv const TITLES: [str; 11] = ["Healthcare", "Type", "3D formats", "3D rendering", "Game engines", "Terminals", "Developer tools", "Audio", "Video", "Machine learning", "Websites"]
+priv const CUES: [str; 11] = [
+    "fhir|hl7|medplum|synthea|oncology|healthcare|health care|digital health|health service|patient care|clinical records|clinical workflow|clinical resources|hospital|hospitals|clinic|clinics|klinik|klinikum|krankenhaus"
+    "font|fonts|opentype|glyph|glyphs|typography|typeface|variable font"
+    "gltf|glb|gltfpack|usdz|openusd|fbx|dxf|ktx2|assimp|usd file|usd files|usd asset|usd assets|usd viewer|usd export|usd import|usd scene|usd scenes|usd stage"
+    "renderer|rendering|webgpu|splatting|shader|shaders|raytracing"
+    "game engine|godot|unity|unreal engine"
+    "terminal|terminals|pty|shell emulator|terminal emulator"
+    "git client|code editor|developer tools|build tools|compiler|package manager"
+    "audio|synthesizer|midi|sound"
+    "video|ffmpeg|timeline editor|video editing"
+    "machine learning|neural|llm|embeddings|pytorch|mlx"
+    "website|landing page|site generator"
+]
+priv const STOP_WORDS: str = " about alpha and an api app application based beta build can code contains description development device example file files for from has have here how image install interface large library local make models more new node npm one open package project readme release repo repository script server service simple source src start support test testing that the their there these they this those through tool tools use uses using version want way web were what whether which will with work works would you your https http com www org github not are but all also our any its etc see "
+
+/// Letters and digits in lower case with single spaces between words, and one at each end.
+pub fn plain_words(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    out.push(' ')
+    let gap = true
+    let small = false
+    for b in raw {
+        let upper = b >= 'A' && b <= 'Z'
+        if (b >= 'a' && b <= 'z') || upper || (b >= '0' && b <= '9') || b >= 0x80u8 {
+            // "UnityWebGL" is two words.
+            if upper && small && !gap { out.push(' ') }
+            out.push(if upper { b + 32u8 } else { b })
+            small = b >= 'a' && b <= 'z'
+            gap = false
+        } else {
+            if !gap { out.push(' ') }
+            gap = true
+            small = false
+        }
+    }
+    if !gap { out.push(' ') }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Leaves out what isn't prose: code blocks, tags, link targets and addresses.
+pub fn prose(raw: [u8], most: u64) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let end = if raw.len() < 8000 { raw.len() } else { 8000u64 }
+    let code = false
+    while i < end && out.len() < most {
+        let b = raw[i]
+        if b == '`' && i + 2 < end && raw[i + 1] == '`' && raw[i + 2] == '`' { code = !code; i += 3; continue }
+        if code { i += 1; continue }
+        if b == '<' { while i < end && raw[i] != '>' { i += 1 }; i += 1; out.push(' '); continue }
+        if b == '(' && i > 0 && raw[i - 1] == ']' { while i < end && raw[i] != ')' && raw[i] != '\n' { i += 1 }; i += 1; out.push(' '); continue }
+        if b == ':' && i + 2 < end && raw[i + 1] == '/' && raw[i + 2] == '/' {
+            while i < end && raw[i] != ' ' && raw[i] != '\n' && raw[i] != ')' { i += 1 }
+            out.push(' ')
+            continue
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What a project is about: subjects its text mentions, then its twelve most used words.
+pub fn terms_of(name: str, text: str) -> Vec<str> {
+    let all = plain_words("$name $text").replace(" gl tf ", " gltf ").replace(" web gl ", " webgl ").replace(" web gpu ", " webgpu ")
+    let out: Vec<str> = []
+    for i in 0..SUBJECTS.len() {
+        for cue in CUES[i].split("|") { if all.contains(" $cue ") { out.push(SUBJECTS[i].clone()); break } }
+    }
+    let counts: Vec<(str, i64)> = []
+    for w in all.split(" ") {
+        if w.len() < 3 || w.len() > 22 || STOP_WORDS.contains(" $w ") || subject_of(w) is .Some(_) { continue }
+        let first = std.bytes.of_str(w)[0]
+        if first >= '0' && first <= '9' { continue }
+        let known = false
+        for c in mut counts { if c.0 == w { c.1 += 1; known = true; break } }
+        if !known { counts.push((w.clone(), 1)) }
+    }
+    counts.sort_by_key({ c => -c.1 })
+    for c in counts { if out.len() >= 23 || c.1 == 0 { break }; out.push(c.0.clone()) }
+    if out.len() > 16 { out.truncate(16) }
+    out
+}
+
+priv fn subject_of(term: str) -> Option<u64> { SUBJECTS.find_index({ s => s == term }) }
+
+priv fn main_subject(terms: Vec<str>) -> Option<u64> {
+    for t in terms { if subject_of(t) is .Some(s) { return .Some(s) } }
+    .None
+}
+
+priv fn weight_to(list: Vec<(u64, f64)>, to: u64) -> f64 {
+    for e in list { if e.0 == to { return e.1 } }
+    0.0
+}
+
+priv fn add_to(mut list: Vec<(u64, f64)>, to: u64, w: f64) {
+    for i in 0..list.len() { if list[i].0 == to { list[i] = (to, list[i].1 + w); return } }
+    list.push((to, w))
+}
+
+priv fn degree_of(edges: Vec<Vec<(u64, f64)>>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for list in edges { let sum: f64 = 0.0; for e in list { sum += e.1 }; out.push(sum) }
+    out
+}
+
+priv fn empty_edges(n: u64) -> Vec<Vec<(u64, f64)>> {
+    let out: Vec<Vec<(u64, f64)>> = []
+    for _i in 0..n { out.push([]) }
+    out
+}
+
+/// Projects that share uncommon words or a subject, at most six per project.
+priv fn alike(facts: Vec<Facts>, terms: Vec<Vec<str>>) -> Vec<Vec<(u64, f64)>> {
+    let n = facts.len()
+    let id_of: Map<str, u64> = Map.new<str, u64>()
+    // Which projects have each term, and what it's worth.
+    let has: Vec<Vec<u64>> = []
+    let subject: Vec<bool> = []
+    let mine: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let ids: Vec<u64> = []
+        for t in terms[i] {
+            let id = try { id_of.get(t)? } catch { std.NotFound { .. } => {
+                id_of.insert(t.clone(), has.len())
+                has.push([])
+                subject.push(subject_of(t) is .Some(_))
+                has.len() - 1
+            } }
+            has[id].push(i)
+            ids.push(id)
+        }
+        mine.push(ids)
+    }
+    let worth: Vec<f64> = []
+    for t in 0..has.len() { worth.push(std.f64.ln(1.0 + n.to_f64() / has[t].len().to_f64()) * (if subject[t] { 2.3 } else { 0.67 })) }
+    let norm: Vec<f64> = []
+    for i in 0..n { let sum: f64 = 0.0; for t in mine[i] { sum += worth[t] }; norm.push(sum) }
+    let out = empty_edges(n)
+    let shared: Vec<f64> = []
+    let details: Vec<u64> = []
+    let topical: Vec<bool> = []
+    for _i in 0..n { shared.push(0.0); details.push(0); topical.push(false) }
+    let many = if n / 4 > 12 { n / 4 } else { 12u64 }
+    let few = std.f64.max(8.0, n.to_f64() * 0.035)
+    for a in 0..n {
+        let near: Vec<u64> = []
+        for t in mine[a] {
+            if has[t].len() > many { continue }
+            for b in has[t] {
+                if b == a { continue }
+                if shared[b] == 0.0 { near.push(b) }
+                shared[b] += worth[t]
+                if subject[t] { topical[b] = true } else if has[t].len().to_f64() <= few { details[b] += 1 }
+            }
+        }
+        let top: Vec<(u64, f64)> = []
+        for b in near {
+            let kin = facts[a].owner != "" && facts[a].owner == facts[b].owner
+            let like = shared[b] / std.f64.sqrt(norm[a] * norm[b])
+            if (details[b] >= 2 || (details[b] > 0 && (topical[b] || kin))) && like >= 0.22 { top.push((b, like * 1.8 + (if kin { 0.16 } else { 0.0 }))) }
+            shared[b] = 0.0; details[b] = 0; topical[b] = false
+        }
+        top.sort_by_key({ e => (-e.1 * 1.0e6).to_i64() })
+        for i in 0..top.len() {
+            if i >= 6 { break }
+            put_max(mut out[a], top[i].0, top[i].1)
+            put_max(mut out[top[i].0], a, top[i].1)
+        }
+    }
+    out
+}
+
+/// Three or more checkouts in one folder that carry its name belong together whatever they link to.
+priv fn families(facts: Vec<Facts>) -> (Vec<u64>, Vec<(u64, str)>) {
+    let n = facts.len()
+    let part: Vec<u64> = []
+    for _i in 0..n { part.push(n) }
+    let names: Vec<(u64, str)> = []
+    let groups: Vec<(str, str, Vec<u64>)> = []
+    for i in 0..n {
+        let bits: Vec<str> = []
+        for b in facts[i].place.split("/") { bits.push(b.clone()) }
+        if bits.len() != 2 || facts[i].owner == "" { continue }
+        let folder = std.text.ascii_lower_str(bits[0])
+        if folder.len() < 3 || STOP_WORDS.contains(" $folder ") || !std.text.ascii_lower_str(facts[i].repository).contains(folder) { continue }
+        let key = "${bits[0]}|${facts[i].owner}"
+        let known = groups.find_index({ g => g.0 == key })
+        if known is .Some(g) { groups[g].2.push(i) } else { groups.push((key, bits[0].clone(), [i])) }
+    }
+    for g in groups {
+        if g.2.len() < 3 { continue }
+        for i in g.2 { part[i] = g.2[0] }
+        names.push((g.2[0], g.1.clone()))
+    }
+    (part, names)
+}
+
+/// Puts linked groups together when that beats the links they'd be expected to have by chance.
+priv fn merge_linked(mut group: Vec<u64>, degree: Vec<f64>, edges: Vec<Vec<(u64, f64)>>, hard: Vec<Vec<(u64, f64)>>) {
+    let n = group.len()
+    let total: f64 = 0.0
+    for d in degree { total += d }
+    for _pass in 0..3 {
+        let volume: Vec<f64> = []
+        for _i in 0..n { volume.push(0.0) }
+        let across: Vec<(u64, u64, f64, f64)> = []
+        for i in 0..n {
+            volume[group[i]] += degree[i]
+            for e in edges[i] {
+                if e.0 <= i || group[e.0] == group[i] { continue }
+                let (a, b) = if group[i] < group[e.0] { (group[i], group[e.0]) } else { (group[e.0], group[i]) }
+                let linked = weight_to(hard[i], e.0)
+                let known = across.find_index({ c => c.0 == a && c.1 == b })
+                if known is .Some(k) { across[k] = (a, b, across[k].2 + e.1, across[k].3 + linked) } else { across.push((a, b, e.1, linked)) }
+            }
+        }
+        let good: Vec<(u64, u64, f64)> = []
+        for c in across {
+            let gain = c.2 - RESOLUTION * volume[c.0] * volume[c.1] / total
+            if gain > 0.0 && c.3 >= 0.24 * std.f64.min(volume[c.0], volume[c.1]) { good.push((c.0, c.1, gain)) }
+        }
+        if good.len() == 0 { break }
+        good.sort_by_key({ c => (-c.2 * 1.0e6).to_i64() })
+        let used: Vec<bool> = []
+        for _i in 0..n { used.push(false) }
+        for c in good {
+            if used[c.0] || used[c.1] { continue }
+            used[c.0] = true; used[c.1] = true
+            for i in 0..n { if group[i] == c.1 { group[i] = c.0 } }
+        }
+    }
+}
+
+/// Groups of up to four join the neighbour they're tied to most, or else one with the same subject.
+priv fn attach_small(mut group: Vec<u64>, hard: Vec<Vec<(u64, f64)>>, terms: Vec<Vec<str>>, kept: Vec<(u64, str)>) {
+    let n = group.len()
+    let subject: Vec<u64> = []
+    for t in terms { subject.push(if main_subject(t) is .Some(s) { s } else { SUBJECTS.len() }) }
+    let size: Vec<u64> = []
+    for _i in 0..n { size.push(0) }
+    for g in group { size[g] += 1 }
+    let small: Vec<(u64, u64)> = []
+    for g in 0..n { if size[g] > 0 && size[g] <= 4 { small.push((g, size[g])) } }
+    small.sort_by_key({ g => g.1.to_i64() })
+    for (g, _was) in small {
+        if size[g] == 0 || size[g] > 4 || kept.find_index({ k => k.0 == g }) is .Some(_) { continue }
+        let ties: Vec<(u64, f64)> = []
+        let own: f64 = 0.0
+        for i in 0..n {
+            if group[i] != g { continue }
+            for e in hard[i] {
+                if e.1 < 5.0 { continue }
+                if group[e.0] == g { own += e.1 * 0.5 } else { add_to(mut ties, group[e.0], e.1) }
+            }
+        }
+        let to = n
+        let best: f64 = 0.0
+        for t in ties {
+            let fits = size[t.0] > size[g] || (size[t.0] == size[g] && t.0 > g)
+            if t.1 >= std.f64.max(5.0, own * 0.2) && fits && t.1 > best { best = t.1; to = t.0 }
+        }
+        if to == n {
+            for s in 0..SUBJECTS.len() {
+                let here: u64 = 0
+                let all: u64 = 0
+                let votes: Vec<(u64, f64)> = []
+                for i in 0..n {
+                    if subject[i] != s { continue }
+                    all += 1
+                    if group[i] == g { here += 1 } else if kept.find_index({ k => k.0 == group[i] }) is .None { add_to(mut votes, group[i], 1.0) }
+                }
+                if all > 18 || here * 2 <= size[g] { continue }
+                for v in votes {
+                    let fits = size[v.0] > size[g] || (size[v.0] == size[g] && v.0 > g)
+                    if v.1 * 2.0 > size[v.0].to_f64() && fits && v.1 > best { best = v.1; to = v.0 }
+                }
+            }
+        }
+        if to == n { continue }
+        for i in 0..n { if group[i] == g { group[i] = to } }
+        size[to] += size[g]
+        size[g] = 0
+    }
+}
+
+/// A project on its own joins its owner's others when they all sit in one cluster.
+priv fn attach_owned(mut group: Vec<u64>, facts: Vec<Facts>, terms: Vec<Vec<str>>, hard: Vec<Vec<(u64, f64)>>) {
+    let n = group.len()
+    let size: Vec<u64> = []
+    for _i in 0..n { size.push(0) }
+    for g in group { size[g] += 1 }
+    let was = group.clone()
+    for i in 0..n {
+        if facts[i].owner == "" || size[was[i]] != 1 || hard[i].len() > 0 { continue }
+        let topic = main_subject(terms[i])
+        let count: u64 = 0
+        let to = n
+        let clear = true
+        for k in 0..n {
+            if facts[k].owner != facts[i].owner { continue }
+            count += 1
+            if size[was[k]] < 2 { continue }
+            if topic is .Some(s) { if !terms[k].contains(SUBJECTS[s]) { continue } }
+            if to == n { to = was[k] } else if to != was[k] { clear = false }
+        }
+        if to == n || !clear || (topic is .None && count > 8) { continue }
+        group[i] = to
+    }
+}
+
+/// The clusters, largest first. Projects that fit nowhere come last, as "Misc".
+pub fn find_clusters(facts: Vec<Facts>, ties: Vec<Tie>, kin: Vec<(u64, u64, f64)>) -> Vec<Cluster> {
+    let n = facts.len()
+    if n == 0 { return [] }
+    let terms: Vec<Vec<str>> = []
+    for f in facts { terms.push(f.terms.clone()) }
+    let (family, names) = families(facts)
+    let hard = empty_edges(n)
+    for t in ties {
+        if t.a == t.b || family[t.a] != family[t.b] { continue }
+        // A tool someone builds with doesn't say what a project is about, unless the subject matches.
+        if t.weight < 5.0 {
+            let same = false
+            for x in terms[t.a] { if subject_of(x) is .Some(_) { if terms[t.b].contains(x) { same = true } } }
+            if !same { continue }
+        }
+        put_max(mut hard[t.a], t.b, t.weight)
+        put_max(mut hard[t.b], t.a, t.weight)
+    }
+    let soft = alike(facts, terms)
+    for k in kin { add_to(mut soft[k.0], k.1, k.2); add_to(mut soft[k.1], k.0, k.2) }
+    let hard_sum = degree_of(hard)
+    let soft_sum = degree_of(soft)
+    let edges = hard.clone()
+    // Likeness counts for at most a fifth of a project's real links, so a common subject can't outweigh them.
+    for a in 0..n {
+        for e in soft[a] {
+            if e.0 < a || family[a] != family[e.0] { continue }
+            let share: f64 = 1.0
+            for i in [a, e.0] { if hard_sum[i] > 0.0 { share = std.f64.min(share, hard_sum[i] * 0.22 / soft_sum[i]) } }
+            add_to(mut edges[a], e.0, e.1 * share)
+            add_to(mut edges[e.0], a, e.1 * share)
+        }
+    }
+    let degree = degree_of(edges)
+    let total: f64 = 0.0
+    for d in degree { total += d }
+    let group: Vec<u64> = []
+    let sums: Vec<f64> = []
+    let order: Vec<u64> = []
+    for i in 0..n { group.push(if family[i] < n { family[i] } else { i }); sums.push(0.0); order.push(i) }
+    for i in 0..n { sums[group[i]] += degree[i] }
+    order.sort_by_key({ i => (-degree[i] * 1.0e6).to_i64() })
+    for _pass in 0..12 {
+        let moved = false
+        for a in order {
+            if degree[a] == 0.0 || family[a] < n { continue }
+            let was = group[a]
+            sums[was] -= degree[a]
+            let votes: Vec<(u64, f64)> = []
+            for e in edges[a] { add_to(mut votes, group[e.0], e.1) }
+            votes.sort_by_key({ v => v.0.to_i64() })
+            let next = was
+            let best = weight_to(votes, was) - RESOLUTION * degree[a] * sums[was] / total
+            for v in votes {
+                let gain = v.1 - RESOLUTION * degree[a] * sums[v.0] / total
+                if gain > best + 1.0e-8 { best = gain; next = v.0 }
+            }
+            sums[next] += degree[a]
+            group[a] = next
+            if next != was { moved = true }
+        }
+        if !moved { break }
+    }
+    if total > 0.0 { merge_linked(mut group, degree, edges, hard) }
+    attach_small(mut group, hard, terms, names)
+    attach_owned(mut group, facts, terms, hard)
+    name_clusters(facts, terms, group, edges, names)
+}
+
+priv fn name_clusters(facts: Vec<Facts>, terms: Vec<Vec<str>>, group: Vec<u64>, edges: Vec<Vec<(u64, f64)>>, names: Vec<(u64, str)>) -> Vec<Cluster> {
+    let n = facts.len()
+    let sets: Vec<Vec<u64>> = []
+    for _i in 0..n { sets.push([]) }
+    for i in 0..n { sets[group[i]].push(i) }
+    let order: Vec<u64> = []
+    let alone: Vec<u64> = []
+    for g in 0..n { if sets[g].len() > 1 { order.push(g) } else if sets[g].len() == 1 { alone.push(sets[g][0]) } }
+    order.sort_by_key({ g => -sets[g].len().to_i64() })
+    let out: Vec<Cluster> = []
+    let used: Vec<str> = []
+    for g in order {
+        let members = sets[g].clone()
+        let ranked: Vec<(u64, f64)> = []
+        for i in members {
+            let sum: f64 = 0.0
+            for e in edges[i] { if group[e.0] == g { sum += e.1 } }
+            ranked.push((i, sum))
+        }
+        ranked.sort_by_key({ r => (-r.1 * 1.0e6).to_i64() })
+        let hub = facts[ranked[0].0].name.clone()
+        let best: u64 = 0
+        let topic = hub.clone()
+        for s in 0..SUBJECTS.len() {
+            let count: u64 = 0
+            for i in members { if terms[i].contains(SUBJECTS[s]) { count += 1 } }
+            if count > best && count >= 2 && count.to_f64() >= members.len().to_f64() * 0.28 { best = count; topic = TITLES[s].clone() }
+        }
+        for k in names { if k.0 == g { topic = k.1.clone() } }
+        let name = if used.contains(topic) { "$topic · $hub" } else { topic.clone() }
+        used.push(name.clone())
+        let anchors: Vec<u64> = []
+        for i in 0..((members.len() + 23) / 24) { anchors.push(ranked[i].0) }
+        out.push(Cluster { name, members, anchors })
+    }
+    if alone.len() > 0 { out.push(Cluster { name: "Misc", members: alone, misc: true }) }
+    out
+}

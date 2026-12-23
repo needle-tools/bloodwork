@@ -1,0 +1,144 @@
+/// Turns queued folders into index updates: four lanes read from disk, then one thread merges.
+namespace bloodwork
+
+/// Past four lanes, APFS spends the extra threads waiting on its own locks.
+pub const LANES: u64 = 4
+/// How much longer than a reading takes the rest after it is, and the least it is.
+priv const REST_TIMES: u64 = 10
+priv const REST_MS: u64 = 60_000
+/// Folders one job may read. Small while there's little to share out, so the work spreads quickly.
+priv const FIRST_BUDGET: u64 = 24
+priv const JOB_BUDGET: u64 = 256
+priv const DEEP_JOBS: u64 = 512
+priv const SHALLOW_JOBS: u64 = 4096
+
+pub struct Index {
+    pub tree: Tree
+    pub dev: u32
+    /// Folders to read with everything below them.
+    pub deep: Vec<u32> = []
+    /// Folders whose own listing changed.
+    pub shallow: Vec<u32> = []
+    pub listed: u64 = 0
+    /// Folders macOS lost track of. They need reading with all that's in them, which can be the whole
+    /// disk, so they wait here for their turn.
+    pub again: Vec<u32> = []
+    /// When the last such reading began, 0 when it's over, and when the next may.
+    again_began: u64 = 0
+    pub again_from: u64 = 0
+}
+
+pub fn Index.open(root: [u8]) -> Option<Index> needs { DiskSys } {
+    let z: Vec<u8> = std.slice.to_vec(root)
+    z.push(0u8)
+    let .Some(dev) = device(z) else { return .None }
+    .Some(Index { tree: Tree.new(root), dev, deep: [0u32] })
+}
+
+/// Marks a folder for listing. Queuing it again before it has been listed does nothing.
+pub fn Index.queue(mut ix: Index, id: u32, deep: bool) {
+    let at = id.to_u64()
+    if deep { ix.ask_again(id); return }
+    if (ix.tree.dirs[at].flags & QUEUED) != 0u8 { return }
+    ix.tree.dirs[at].flags = ix.tree.dirs[at].flags | QUEUED
+    ix.shallow.push(id)
+}
+
+/// Asks for a folder to be read with all that's in it. One that's inside another needs no asking.
+pub fn Index.ask_again(mut ix: Index, id: u32) {
+    if ix.again.any({ a => inside(ix.tree, id, a) }) { return }
+    let left: Vec<u32> = []
+    for a in ix.again { if !inside(ix.tree, a, id) { left.push(a) } }
+    left.push(id)
+    ix.again = move left
+}
+
+priv fn inside(t: Tree, id: u32, of: u32) -> bool {
+    let at = id
+    while at != NONE { if at == of { return true }; at = t.dirs[at.to_u64()].up }
+    false
+}
+
+/// Starts on what was asked for, once the last one is done and has rested. A busy disk makes macOS
+/// lose track, and reading everything makes the disk busy, so without a rest this would never end.
+/// `now` is in milliseconds.
+pub fn Index.start_again(mut ix: Index, now: u64) {
+    if ix.deep.len() > 0 { return }
+    if ix.again_began != 0 {
+        let took = now - ix.again_began
+        ix.again_from = now + (if took * REST_TIMES > REST_MS { took * REST_TIMES } else { REST_MS })
+        ix.again_began = 0
+    }
+    if ix.again.len() == 0 || now < ix.again_from { return }
+    for id in std.mem.take(mut ix.again) { if !ix.tree.is_free(id) { ix.deep.push(id) } }
+    ix.again_began = if now == 0 { 1 } else { now }
+}
+
+/// It's reading a folder again, which nobody is waiting for.
+pub fn Index.rereading(ix: Index) -> bool { ix.again_began != 0 }
+
+pub fn Index.busy(ix: Index) -> bool { ix.deep.len() > 0 || ix.shallow.len() > 0 }
+
+priv fn take_job(ix: Index, id: u32, deep: bool) -> Job {
+    let path = std.bytes.Bytes.with_capacity(256)
+    ix.tree.path(id, mut path)
+    Job { id, path: std.bytes.Bytes.into_vec(move path), deep }
+}
+
+/// Takes the next round of work off the queues.
+pub fn Index.deal(mut ix: Index) -> Vec<Job> {
+    let jobs: Vec<Job> = []
+    // Changed folders go first: they're quick, and they're what someone is looking at.
+    while ix.shallow.len() > 0 && jobs.len() < SHALLOW_JOBS {
+        let id = ix.shallow[ix.shallow.len() - 1]
+        ix.shallow.truncate(ix.shallow.len() - 1)
+        if ix.tree.is_free(id) { continue }
+        ix.tree.dirs[id.to_u64()].flags = ix.tree.dirs[id.to_u64()].flags & ~QUEUED
+        jobs.push(take_job(ix, id, false))
+    }
+    let deep: u64 = 0
+    while ix.deep.len() > 0 && deep < DEEP_JOBS {
+        let id = ix.deep[ix.deep.len() - 1]
+        ix.deep.truncate(ix.deep.len() - 1)
+        if !ix.tree.is_free(id) { jobs.push(take_job(ix, id, true)); deep += 1 }
+    }
+    jobs
+}
+
+/// Reads one round from disk. Doesn't touch the index, so it can run without holding its lock.
+/// Lanes take the next job when they finish one, so a big folder holds up only its own lane.
+pub fn read_round(jobs: Vec<Job>, dev: u32, lanes: u64) -> Vec<Vec<Piece>> needs { DiskSys, std.tasks.Tasks } {
+    let budget = if jobs.len() < LANES * 4 { FIRST_BUDGET } else { JOB_BUDGET }
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.run_workers<Vec<Piece>>(if jobs.len() < lanes { jobs.len() } else { lanes }, { _lane =>
+        let buf = std.bytes.Bytes.zeroed(131072)
+        let out: Vec<Piece> = []
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= jobs.len() { break }
+            out.push(read_lane(jobs[i..(i + 1)], dev, budget, mut buf))
+        }
+        out
+    })
+}
+
+/// Merges a round and returns how much the total changed.
+pub fn Index.settle(mut ix: Index, pieces: Vec<Vec<Piece>>) -> i64 {
+    let delta: i64 = 0
+    for lane in pieces {
+        for p in lane {
+            ix.listed += p.listed
+            delta += ix.tree.merge(p, mut ix.deep)
+        }
+    }
+    delta
+}
+
+/// Reads until nothing is queued.
+pub fn Index.drain(mut ix: Index) needs { DiskSys, std.tasks.Tasks } {
+    while ix.busy() {
+        let jobs = ix.deal()
+        let pieces = read_round(jobs, ix.dev, LANES)
+        let _ = ix.settle(pieces)
+    }
+}

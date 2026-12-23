@@ -1,0 +1,557 @@
+/// The disk map: every folder is a cell, and its subfolders are packed inside it. Cells open as they
+/// get big enough on screen, so zooming in is how you look deeper.
+namespace bloodwork
+
+/// Cells that stand for something other than one folder.
+pub const FILES: u32 = 0xFFFF_FFFEu32
+pub const REST: u32 = 0xFFFF_FFFDu32
+
+/// Subfolders drawn one by one. Smaller ones share a cell.
+priv const MAX_KIDS: u64 = 160
+/// A cell this many pixels wide starts to show what's inside it, and at the second size it's fully open.
+priv const OPEN_FROM: f64 = 46.0
+priv const OPEN_FULL: f64 = 92.0
+/// Projects open later. Until then they show what they're made with.
+priv const PROJECT_FROM: f64 = 150.0
+priv const PROJECT_FULL: f64 = 240.0
+priv const MIN_RADIUS: f64 = 1.6
+/// New arrangements worked out per frame. The rest follow in the next ones.
+priv const PACKS_PER_FRAME: u64 = 24
+pub const MAX_CELLS: u64 = 12000
+
+/// What makes one cell look different from the next.
+@derive(Copy)
+pub struct Look {
+    pub tint: u32 = 0x414f60
+    /// Which way its bulges point, and how far it's turned to meet its wires.
+    pub phase: f32 = 0.0
+    pub turn: f32 = 0.0
+    /// Its sockets and nuclei in the shader's list of shapes.
+    pub port: u32 = 0
+    pub ports: u32 = 0
+    pub blob: u32 = 0
+    pub blobs: u32 = 0
+    pub mine: bool = false
+}
+
+@derive(Copy)
+pub struct Kid {
+    pub id: u32
+    pub weight: i64
+    pub spot: Spot
+    pub look: Look = Look {}
+    /// How much of it a filter leaves.
+    pub there: f64 = 1.0
+    /// Where it was before its folder was arranged again.
+    pub was: Spot = Spot {}
+}
+
+/// How one folder's contents are arranged.
+pub struct Nest {
+    pub kids: Vec<Kid>
+    /// Folders inside the shared cell.
+    pub rest: u64
+    checked: u64
+    /// When it was first there, and when it last changed. 0 for long ago.
+    born: u64 = 0
+    turned: u64 = 0
+}
+
+priv const BORN_NS: f64 = 260_000_000.0
+priv const TURN_NS: f64 = 520_000_000.0
+
+/// How far something that started at `since` has come. All the way when nobody keeps time.
+pub fn DiskMap.along_(mut m: DiskMap, since: u64, takes: f64) -> f64 {
+    if m.now == 0 || since == 0 { return 1.0 }
+    let part = (m.now - since).to_f64() / takes
+    if part < 1.0 { m.moving = true }
+    smooth(part)
+}
+
+pub fn between(a: Spot, b: Spot, part: f64) -> Spot {
+    if part >= 1.0 { b } else { Spot { x: a.x + (b.x - a.x) * part, y: a.y + (b.y - a.y) * part, r: a.r + (b.r - a.r) * part } }
+}
+
+/// The view: which point of the root cell is in the middle, and the root's radius in points.
+@derive(Copy)
+pub struct Camera {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub zoom: f64 = 300.0
+}
+
+/// One cell to draw, as the shader reads it.
+@derive(Copy)
+@repr(C)
+pub struct Cell {
+    pub x: f32
+    pub y: f32
+    pub r: f32
+    pub open: f32
+    pub phase: f32
+    pub turn: f32
+    /// Size of the outline without its bulges.
+    pub base: f32
+    pub alpha: f32
+    pub fill: u32
+    /// Bit 2: one of the user's own. How far
+    /// it's lit up by the pointer is in bits 8 to 15, by being selected in 16 to 23, and how far
+    /// it has sunk out of focus in the top ones.
+    pub flags: u32
+    pub port: u32
+    pub ports: u32
+    pub blob: u32
+    pub blobs: u32
+    /// How much it grew, from 0 to 1, or shrank, below 0.
+    pub heat: f32
+    /// How strongly git has something to say: uncommitted, ahead and behind, a byte each. The top
+    /// one is how little it matters now, which makes it fainter down there.
+    pub git: u32
+}
+
+/// What a drawn cell stands for.
+@derive(Copy)
+pub struct Drawn {
+    pub id: u32
+    pub up: u32
+    pub weight: i64
+    pub depth: u32
+    pub x: f64
+    pub y: f64
+    pub r: f64
+    pub open: f64
+    /// Cells fade in as their parent opens.
+    pub alpha: f64
+    pub look: Look
+    /// The place in `DiskMap.tops` of the outermost cell it's in.
+    pub top: u64 = 0
+    /// Which of its folder's files it is.
+    pub leaf: u32 = 0
+}
+
+/// A cubic curve, bent sideways in the middle, as the shader reads it. With both ends in one place
+/// it's a dot.
+@derive(Copy)
+@repr(C)
+pub struct Wire {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+    pub x3: f32
+    pub y3: f32
+    pub bow_x: f32 = 0.0
+    pub bow_y: f32 = 0.0
+    pub width: f32
+    pub alpha: f32
+    /// Its colours. The top bytes say how far it has sunk, and how far its middle dips.
+    pub from: u32
+    pub to: u32
+    /// How far the colours go towards white.
+    pub glow: f32 = 0.0
+    /// When it starts to grow, as `grow_plan` says.
+    pub grow: f32 = -1.0
+}
+
+/// An icon on the map, or a `SMEAR` that's `wide`. `sunk` is how far it's out of focus.
+@derive(Copy)
+@repr(C)
+pub struct Mark { pub x: f32, pub y: f32, pub size: f32, pub alpha: f32, pub icon: u32, pub tint: u32, pub wide: f32 = 0.0, pub sunk: f32 = 0.0 }
+
+/// Stands for a name that's too far out of focus to read.
+pub const SMEAR: u32 = 255
+
+/// Part of the membrane around a cluster: where it is on screen, where its cluster is, and which
+/// circles reach it.
+@derive(Copy)
+@repr(C)
+pub struct Tile {
+    pub low_x: f32
+    pub low_y: f32
+    pub high_x: f32
+    pub high_y: f32
+    pub mid_x: f32
+    pub mid_y: f32
+    pub span_x: f32
+    pub span_y: f32
+    pub first: u32
+    pub count: u32
+    /// The colour of its cluster.
+    pub tint: u32 = 0xb5caff
+    pub pad: u32 = 0
+}
+
+pub struct DiskMap {
+    /// The outermost cells. When empty, that's the root folder on its own.
+    pub tops: Vec<Kid> = []
+    /// Half the width and height of everything.
+    pub half: Pt = Pt { x: 1.0, y: 1.0 }
+    /// What the panels cover on each side. The view is centred in what's left.
+    pub left: f64 = 0.0
+    pub right: f64 = 0.0
+    pub top: f64 = 0.0
+    pub bottom: f64 = 0.0
+    pub cam: Camera = Camera {}
+    pub w: f64 = 800.0
+    pub h: f64 = 600.0
+    pub cells: Vec<Drawn> = []
+    /// Some arrangement is still missing, so draw another frame.
+    pub pending: bool = false
+    /// The time of this frame, or 0 to show everything as it will end up.
+    pub now: u64 = 0
+    /// Something is still on its way.
+    pub moving: bool = false
+    nests: Vec<Nest> = []
+    /// Which of `nests` belongs to a folder.
+    at: Map<u32, u64> = Map.new<u32, u64>()
+    packs: u64 = 0
+    /// Files that have been read, which folder each belongs to, and folders to read next.
+    pub shelf: Vec<Leaves> = []
+    shelf_at: Map<u32, u64> = Map.new<u32, u64>()
+    pub wanted: Vec<u32> = []
+}
+
+priv fn weight_of(d: Dir) -> i64 { if d.total > 0 { d.total } else { 0 } }
+
+/// The biggest subfolders of `id`, largest first, then its files and what's left.
+pub fn contents(t: Tree, id: u32) -> (Vec<(u32, i64)>, u64) {
+    let top: Vec<(u32, i64)> = []
+    let count: u64 = 0
+    let sum: i64 = 0
+    let at = t.dirs[id.to_u64()].first
+    while at != NONE {
+        let d = t.dirs[at.to_u64()]
+        let w = weight_of(d)
+        if w > 0 {
+            count += 1
+            sum += w
+            if top.len() < MAX_KIDS || w > top[top.len() - 1].1 {
+                if top.len() == MAX_KIDS { top.truncate(MAX_KIDS - 1) }
+                let i = top.len()
+                top.push((at, w))
+                while i > 0 && top[i - 1].1 < w { top[i] = top[i - 1]; i -= 1 }
+                top[i] = (at, w)
+            }
+        }
+        at = d.next
+    }
+    let shown: i64 = 0
+    for k in top { shown += k.1 }
+    let rest = count - top.len()
+    if sum > shown { top.push((REST, sum - shown)) }
+    let own = t.own(id)
+    if own > 0 { top.push((FILES, own)) }
+    top.sort_by_key({ k => -k.1 })
+    (top, rest)
+}
+
+/// Whether an arrangement still looks right: same cells, and none has changed by a tenth of the whole.
+priv fn still_fits(nest: Nest, now: Vec<(u32, i64)>) -> bool {
+    if nest.kids.len() != now.len() { return false }
+    let sum: i64 = 0
+    for k in now { sum += k.1 }
+    for k in nest.kids {
+        let found = false
+        for n in now {
+            if n.0 != k.id { continue }
+            let change = if n.1 > k.weight { n.1 - k.weight } else { k.weight - n.1 }
+            // A cell that itself doubled or halved is out of place even when it's small.
+            if change * 10 > sum || change * 2 > k.weight { return false }
+            found = true
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn arrange(t: Tree, id: u32, now: Vec<(u32, i64)>, rest: u64, version: u64) -> Nest {
+    let bytes: Vec<i64> = []
+    for k in now { bytes.push(k.1) }
+    let spots = pack(folder_radii(bytes))
+    let kids: Vec<Kid> = []
+    for i in 0..now.len() { kids.push(Kid { id: now[i].0, weight: now[i].1, spot: spots[i], look: folder_look(t, id, now[i].0) }) }
+    Nest { kids, rest, checked: version }
+}
+
+priv fn to_linear(c: f64) -> f64 { if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) } }
+priv fn from_linear(c: f64) -> f64 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 } }
+
+/// Mixes two colours as light, then makes the result brighter or darker.
+pub fn blend(a: u32, b: u32, part: f64, times: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let x = to_linear(((a >> shift) & 255u32).to_f64() / 255.0)
+        let y = to_linear(((b >> shift) & 255u32).to_f64() / 255.0)
+        out = out | ((from_linear(std.f64.min(1.0, (x + (y - x) * part) * times)) * 255.0 + 0.5).to_u32() << shift)
+    }
+    out
+}
+
+priv fn lineage(name: [u8]) -> u32 {
+    let tints: [u32; 6] = [0x25785eu32, 0x206c77u32, 0x24679bu32, 0x4355a1u32, 0x744e96u32, 0x80527eu32]
+    tints[(seed_of(name) * 6.0).to_u64()]
+}
+
+/// Folders take some of their parent's colour. Loose files are lighter.
+priv fn folder_look(t: Tree, up: u32, id: u32) -> Look {
+    let family = lineage(t.name(up))
+    let own = blend(0x414f60u32, family, 0.66, 1.0)
+    if id == FILES || id == REST { return Look { tint: blend(own, family, 0.78, if id == FILES { 1.33 } else { 0.6 }), phase: (seed_of(t.name(up)) * TAU).to_f32() } }
+    Look { tint: blend(own, lineage(t.name(id)), 0.78, 0.79), phase: (seed_of(t.name(id)) * TAU).to_f32() }
+}
+
+priv fn DiskMap.nest_of(m: DiskMap, id: u32) -> Option<u64> {
+    try { .Some(m.at.get(id)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Makes sure `id` has an arrangement. False when this frame has no time left for it.
+priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, version: u64) -> bool {
+    let known = m.nest_of(id)
+    if known is .Some(k) { if m.nests[k].checked == version { return true } }
+    if m.packs >= PACKS_PER_FRAME { m.pending = true; return known is .Some(_) }
+    let (now, rest) = contents(t, id)
+    if known is .Some(k) {
+        m.nests[k].checked = version
+        if still_fits(m.nests[k], now) { return true }
+        m.packs += 1
+        let next = arrange(t, id, now, rest, version)
+        let part = m.along_(m.nests[k].turned, TURN_NS)
+        for n in mut next.kids {
+            // New ones grow where they'll be.
+            n.was = Spot { x: n.spot.x, y: n.spot.y, r: 0.0 }
+            for o in m.nests[k].kids { if o.id == n.id { n.was = between(o.was, o.spot, part); break } }
+        }
+        next.born = m.nests[k].born
+        next.turned = m.now
+        if m.now != 0 { m.moving = true }
+        m.nests[k] = move next
+        return true
+    }
+    m.packs += 1
+    m.at.insert(id, m.nests.len())
+    let fresh = arrange(t, id, now, rest, version)
+    fresh.born = m.now
+    m.nests.push(move fresh)
+    true
+}
+
+/// Folders packed into the shared cell of `id`.
+pub fn DiskMap.rest_of(m: DiskMap, id: u32) -> u64 {
+    if m.nest_of(id) is .Some(k) { m.nests[k].rest } else { 0 }
+}
+
+/// Cells too small to draw fade away before they're gone.
+priv fn in_sight(r: f64) -> f64 { smooth((r - MIN_RADIUS) / 2.2) }
+
+/// Works out every cell on screen, parents before what's inside them.
+pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
+    m.cells.clear()
+    m.packs = 0
+    m.pending = false
+    m.moving = false
+    let c = m.cam
+    for i in 0..m.tops.len() {
+        let k = m.tops[i]
+        if k.there < 0.02 { continue }
+        let x = m.cx() + (k.spot.x - c.x) * c.zoom
+        let y = m.cy() + (k.spot.y - c.y) * c.zoom
+        let r = k.spot.r * c.zoom
+        if r < MIN_RADIUS || x + r < 0.0 || y + r < 0.0 || x - r > m.w || y - r > m.h { continue }
+        m.cells.push(Drawn { id: k.id, up: NONE, weight: k.weight, depth: 0u32, x, y, r, open: 0.0, alpha: k.there, look: k.look, top: i })
+    }
+    if m.tops.len() == 0 { m.cells.push(Drawn {
+        id: 0u32, up: NONE, weight: t.dirs[0].total, depth: 0u32
+        x: m.cx() - c.x * c.zoom, y: m.cy() - c.y * c.zoom, r: c.zoom, open: 1.0, alpha: 1.0, look: Look { tint: 0x243447, phase: 1.0 }
+    }) }
+    // The list grows while it's walked, which puts cells in drawing order by depth.
+    let i: u64 = 0
+    while i < m.cells.len() && m.cells.len() < MAX_CELLS {
+        let d = m.cells[i]
+        i += 1
+        let project = m.tops.len() > 0 && d.up == NONE
+        let (from, full) = if project { (PROJECT_FROM, PROJECT_FULL) } else { (OPEN_FROM, OPEN_FULL) }
+        if d.id == REST || d.id == LEAF || d.r < from { continue }
+        if d.id == FILES { m.open_files(t, i - 1, d.up, (d.r - from) / (full - from)); continue }
+        if d.id != 0u32 && t.is_free(d.id) { continue }
+        if !m.ensure(t, d.id, version) { continue }
+        // With nothing but loose files inside, they need no cell around them.
+        if m.nest_of(d.id) is .Some(ix) { if m.nests[ix].kids.len() == 1 && m.nests[ix].kids[0].id == FILES { m.open_files(t, i - 1, d.id, (d.r - from) / (full - from)); continue } }
+        let open = std.f64.min(1.0, (d.r - from) / (full - from))
+        let turn: f64 = 1.0
+        if m.nest_of(d.id) is .Some(ix) {
+            open *= m.along_(m.nests[ix].born, BORN_NS)
+            turn = m.along_(m.nests[ix].turned, TURN_NS)
+        }
+        // A project's skin sits a little further in than a folder's.
+        let within = if project { d.r * 0.96 } else { d.r }
+        m.cells[i - 1].open = if d.id == 0u32 { 1.0 } else { open }
+        let fresh: Vec<Drawn> = []
+        if m.nest_of(d.id) is .Some(ix) {
+            for k in m.nests[ix].kids {
+                let at = between(k.was, k.spot, turn)
+                let x = d.x + at.x * within
+                let y = d.y + at.y * within
+                let r = at.r * within
+                if r < MIN_RADIUS || x + r < 0.0 || y + r < 0.0 || x - r > m.w || y - r > m.h { continue }
+                fresh.push(Drawn { id: k.id, up: d.id, weight: k.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: k.look, top: d.top })
+            }
+        }
+        for f in fresh { m.cells.push(f) }
+    }
+}
+
+/// Shows the files of `folder` inside cell `at`, once they've been read.
+priv fn DiskMap.open_files(mut m: DiskMap, t: Tree, at: u64, folder: u32, part: f64) {
+    let .Some(k) = m.want_leaves(t, folder) else { return }
+    let d = m.cells[at]
+    let open = std.f64.min(1.0, part) * m.along_(m.shelf[k].born, BORN_NS)
+    let turn = m.along_(m.shelf[k].turned, TURN_NS)
+    m.cells[at].open = open
+    let fresh: Vec<Drawn> = []
+    for n in m.shelf[k].kids {
+        let spot = between(n.was, n.spot, turn)
+        let x = d.x + spot.x * d.r
+        let y = d.y + spot.y * d.r
+        let r = spot.r * d.r
+        if r < MIN_RADIUS || x + r < 0.0 || y + r < 0.0 || x - r > m.w || y - r > m.h { continue }
+        fresh.push(Drawn { id: LEAF, up: folder, weight: n.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: n.look, top: d.top, leaf: n.id })
+    }
+    for f in fresh { m.cells.push(f) }
+}
+
+/// The index of the innermost cell at a point.
+pub fn DiskMap.hit(m: DiskMap, x: f64, y: f64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    for d in m.cells {
+        let dx = x - d.x
+        let dy = y - d.y
+        if dx * dx + dy * dy <= d.r * d.r {
+            // Children always come after their parents, so the last hit is the innermost.
+            if d.r >= 4.0 && d.alpha > 0.3 { found = .Some(i) }
+        }
+        i += 1
+    }
+    found
+}
+
+pub fn DiskMap.pan(mut m: DiskMap, dx: f64, dy: f64) {
+    m.cam.x -= dx / m.cam.zoom
+    m.cam.y -= dy / m.cam.zoom
+    m.hold()
+}
+
+/// Zooms by `factor`, keeping what's under the point x,y in place.
+pub fn DiskMap.zoom_at(mut m: DiskMap, x: f64, y: f64, factor: f64) {
+    let least = m.home().zoom * 0.4
+    let to = std.f64.max(least, std.f64.min(m.cam.zoom * factor, 1.0e14))
+    let ox = x - m.cx()
+    let oy = y - m.cy()
+    m.cam.x += ox / m.cam.zoom - ox / to
+    m.cam.y += oy / m.cam.zoom - oy / to
+    m.cam.zoom = to
+    m.hold()
+}
+
+/// Keeps the root cell from being dragged out of sight.
+priv fn DiskMap.hold(mut m: DiskMap) {
+    let away = std.f64.hypot(m.cam.x, m.cam.y)
+    if away > 1.0 { m.cam.x /= away; m.cam.y /= away }
+}
+
+pub fn DiskMap.free_w(m: DiskMap) -> f64 { std.f64.max(120.0, m.w - m.left - m.right) }
+pub fn DiskMap.free_h(m: DiskMap) -> f64 { std.f64.max(120.0, m.h - m.top - m.bottom) }
+pub fn DiskMap.cx(m: DiskMap) -> f64 { m.w / 2.0 }
+pub fn DiskMap.cy(m: DiskMap) -> f64 { m.h / 2.0 }
+
+/// The view with a point in the middle of what the panels leave free.
+priv fn DiskMap.centred(m: DiskMap, x: f64, y: f64, zoom: f64) -> Camera {
+    Camera { x: x + (m.right - m.left) / 2.0 / zoom, y: y + (m.bottom - m.top) / 2.0 / zoom, zoom }
+}
+
+/// Takes on a new size. What was in view stays in view, and showing everything still does. Returns
+/// how much the zoom changed.
+pub fn DiskMap.fit_into(mut m: DiskMap, w: f64, h: f64) -> f64 {
+    let home = m.at_home()
+    let before = std.f64.min(m.free_w(), m.free_h())
+    m.w = w; m.h = h
+    let k = std.f64.min(m.free_w(), m.free_h()) / before
+    m.cam.zoom *= k
+    if home { m.cam = m.home() }
+    k
+}
+
+/// Takes on what panels cover. The view doesn't move for them.
+pub fn DiskMap.make_room(mut m: DiskMap, left: f64, right: f64, top: f64, bottom: f64) { m.left = left; m.right = right; m.top = top; m.bottom = bottom }
+
+pub fn DiskMap.at_home(m: DiskMap) -> bool {
+    let h = m.home()
+    std.f64.abs(m.cam.zoom / h.zoom - 1.0) < 0.000001 && std.f64.abs(m.cam.x - h.x) * h.zoom < 0.01 && std.f64.abs(m.cam.y - h.y) * h.zoom < 0.01
+}
+
+/// The zoom at which everything just fits the window.
+pub fn DiskMap.whole(m: DiskMap) -> f64 { std.f64.min((m.w - 24.0) / m.half.x, (m.free_h() - 24.0) / m.half.y) / 2.0 }
+
+/// The view that shows everything.
+pub fn DiskMap.home(m: DiskMap) -> Camera {
+    let zoom = std.f64.min((m.free_w() - 24.0) / m.half.x, (m.free_h() - 24.0) / m.half.y) / 2.0
+    m.centred(0.0, 0.0, zoom)
+}
+
+/// The view that shows a part of the map around x,y whole.
+pub fn DiskMap.around(m: DiskMap, x: f64, y: f64, w: f64, h: f64) -> Camera {
+    m.centred(x, y, std.f64.min(m.free_w() / w, m.free_h() / h) * 0.92)
+}
+
+/// The view that shows folder `id` whole. Works for folders that aren't on screen, or arranged yet.
+pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
+    let chain: Vec<u32> = []
+    let at = id
+    while at != 0u32 && at != NONE { chain.push(at); at = t.dirs[at.to_u64()].up }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let r: f64 = 1.0
+    let up: u32 = 0
+    let skip: u64 = 0
+    let within: f64 = 1.0
+    // Start at the outermost cell the folder is in.
+    for k in 0..chain.len() {
+        for top in m.tops {
+            if top.id != chain[chain.len() - 1 - k] { continue }
+            x = top.spot.x; y = top.spot.y; r = top.spot.r; up = top.id; skip = k + 1; within = 0.96
+        }
+        if skip > 0 { break }
+    }
+    if m.tops.len() > 0 && skip == 0 { return m.home() }
+    for k in skip..chain.len() {
+        let kid = chain[chain.len() - 1 - k]
+        m.packs = 0
+        let _ = m.ensure(t, up, version)
+        let spot = Spot {}
+        if m.nest_of(up) is .Some(ix) {
+            for n in m.nests[ix].kids {
+                if n.id == kid || (n.id == REST && spot.r == 0.0) { spot = n.spot }
+                if n.id == kid { break }
+            }
+        }
+        if spot.r == 0.0 { break }
+        r *= within
+        within = 1.0
+        x += spot.x * r
+        y += spot.y * r
+        r *= spot.r
+        up = kid
+    }
+    m.centred(x, y, std.f64.min(m.free_w(), m.free_h()) * 0.46 / r)
+}
+
+/// The view part of the way from `a` to `b`. Zoom moves by ratio, and the middle keeps pace with it,
+/// so a long flight looks steady.
+pub fn Camera.towards(a: Camera, b: Camera, part: f64) -> Camera {
+    let s = part * part * (3.0 - 2.0 * part)
+    let zoom = a.zoom * std.f64.pow(b.zoom / a.zoom, s)
+    let k = if std.f64.abs(b.zoom / a.zoom - 1.0) < 0.0001 { s } else { (1.0 / a.zoom - 1.0 / zoom) / (1.0 / a.zoom - 1.0 / b.zoom) }
+    Camera { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, zoom }
+}

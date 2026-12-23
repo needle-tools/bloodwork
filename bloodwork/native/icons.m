@@ -1,0 +1,98 @@
+// The icons on the map, as one row of white pictures.
+#import <AppKit/AppKit.h>
+#include <string.h>
+
+static NSString *const ICONS[] = {
+    @"<g fill='white'><path d='M10.8 2 3 6.5v9l3-1.7V9.9l4.7 2.7V18l-3.4-2-3 1.8L12 22l7.7-4.2-3-1.8-3.4 2v-5.4L18 9.9v3.9l3 1.7v-9L13.2 2v3.4l3.4 2L12 10l-4.6-2.6 3.4-2z'/></g>", // project-unity
+    @"<g fill='white'><path d='M12 1 15 3.8 14.2 20.5 12 23 9.8 20.5 9 3.8Z'/><path d='M4 9l2.6 2.2L6.3 17 4.7 19 2.2 17 1.5 11Z'/><path d='M20 6l2.5 2-1 7.8-2.5 2.4-1.6-2.2V8Z'/></g>", // project-needle
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M3 3 21 8 8 21Z'/><path d='m12 5.5 2.5 9-9-2.5Z'/></g>", // project-three
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M3 12h18'/><path d='M12 3c5 4.5 5 13.5 0 18-5-4.5-5-13.5 0-18z'/><circle cx='12' cy='12' r='9'/></g>", // project-web
+    @"<g fill='white'><path d='M2 13c4.2 2.7 7.1 3.3 10.1 1.9C9.4 13 6 9.1 4.1 6c3.4 2.8 6.8 5 10 6.1C12 10.3 9.7 7.7 8.6 5.2c2.9 2.6 5.8 4.4 8.4 5.4.4-2.7-.4-5.1-1.5-7.3 4.5 2.9 6.3 7 4.8 11.6 1.1 1.6 1.8 3.4 1.4 5.1-1.6-2.6-3.5-1.8-5.2-.9C11 22.2 4.3 18.4 2 13z'/></g>", // project-swift
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M9 15.5v-7h4a2 2 0 0 1 0 4H9m4 0 2.3 3'/><path d='m12 2 2.2 1.8 2.9-.3 1 2.7 2.4 1.5-.3 2.9L22 12l-1.8 1.4.3 2.9-2.4 1.5-1 2.7-2.9-.3L12 22l-2.2-1.8-2.9.3-1-2.7-2.4-1.5.3-2.9L2 12l1.8-1.4-.3-2.9 2.4-1.5 1-2.7 2.9.3z'/></g>", // project-rust
+    @"<g fill='white'><path d='M12 2l9 5v10l-9 5-9-5V7zM8 16h2.3v-4.9l3.6 4.9H16V8h-2.3v4.9L10.1 8H8z'/></g>", // project-node
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3c2 2 9 4.5 9 11 0 4.5-4 6-9 6s-9-1.5-9-6c0-6.5 7-9 9-11z'/><circle cx='9' cy='13' r='0.6'/><circle cx='15' cy='13' r='0.6'/></g>", // project-bun
+    @"<g fill='white'><path d='M12 2c-4.7 0-5.8 1.5-5.8 4.3v1.1h6.5V9H5.3C3 9 2 11 2 13.6c0 2.4 1.3 4 3.4 4H7v-2.9c0-2.4 1.5-3.3 3.6-3.3h3.8c1.8 0 2.8-.9 2.8-2.8V6.4C17.2 3.6 15.9 2 12 2zm-2.5 5a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4z'/><path d='M12 22c4.7 0 5.8-1.5 5.8-4.3v-1.1h-6.5V15h7.4c2.3 0 3.3-2 3.3-4.6 0-2.4-1.3-4-3.4-4v2.2c0 2.9-1.6 4.3-4.2 4.3h-3.8c-1.2 0-2.1.4-2.1 1.9v3.5C8.5 21 9.7 22 12 22zm2.5-5a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4z'/></g>", // project-python
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M20 7a6 6 0 1 0 1 7v-2h-4'/><path d='M3 8h3.5M2 12h4M4 16h3'/></g>", // project-go
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M13 6a7 7 0 1 0 0 12'/><path d='M14.5 12h7m-3.5-3.5v7'/></g>", // project-native
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M3 5h4v14H3z'/><path d='M11 5h3.5v14H11z'/><path d='m18.5 5 2.5 13'/></g>", // project-library
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M9 19c-5 1.5-5-2.5-7-3 m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22'/></g>", // github
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M22 13.29l-3.33-10a.42.42 0 0 0-.14-.18.38.38 0 0 0-.22-.11.39.39 0 0 0-.23.07.42.42 0 0 0-.14.18l-2.26 6.67H8.32L6.1 3.26a.42.42 0 0 0-.14-.18.39.39 0 0 0-.23-.07.38.38 0 0 0-.22.11.42.42 0 0 0-.14.18L2 13.29a.74.74 0 0 0 .27.83L12 21l9.69-6.88a.71.71 0 0 0 .31-.83Z'/></g>", // gitlab
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4.5 10A7.5 7.5 0 0 1 19.5 10M8.8 12q3.2 3 6.4 0'/><path d='m10.5 20.5-2.8 1L3 19l-1-3.1 2-.8 2 1.8 1.8-.7 2.2 2.5m3.5 1.8 2.8 1L21 19l1-3.1-2-.8-2 1.8-1.8-.7-2.2 2.5'/><circle cx='9' cy='8.3' r='0.6'/><circle cx='15' cy='8.3' r='0.6'/></g>", // huggingface
+    @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M6 3v12'/><path d='M18 9a9 9 0 0 1-9 9'/><circle cx='6' cy='3' r='2'/><circle cx='18' cy='6' r='2'/><circle cx='6' cy='21' r='2'/></g>", // git
+    @"<g fill='none' stroke='white' stroke-width='2.45' stroke-linecap='round' stroke-linejoin='round'><path d='M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2'/><circle cx='12' cy='7' r='4'/></g>", // user
+};
+
+// The rest of the window's icons, by name.
+static const struct { NSString *__unsafe_unretained name; int box; NSString *__unsafe_unretained body; } GLYPHS[] = {
+    { @"overview", 20, @"<g fill='none' stroke='white' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'><path d='M2 7a5 5 0 1 0 10 0A5 5 0 1 0 2 7M11 14.5a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0M3 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0'/></g>" },
+    { @"disk", 20, @"<g fill='none' stroke='white' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'><path d='M3 5a7 3 0 1 1 14 0a7 3 0 0 1-14 0v10a7 3 0 0 0 14 0V5M3 10a7 3 0 0 0 14 0'/></g>" },
+    { @"theme", 20, @"<g fill='none' stroke='white' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'><path d='M10 2a8 8 0 1 1 0 16a8 8 0 1 1 0-16v16M7 4v12M4.5 6v8'/></g>" },
+    { @"sidebar", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 5h16v14H4z'/><path d='M9 5v14'/></g>" },
+    { @"search", 16, @"<g fill='none' stroke='white' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><circle cx='6.5' cy='6.5' r='5'/><path d='M10 10l5 5'/></g>" },
+    { @"maponly", 16, @"<g fill='none' stroke='white' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M1 6V1h5m4 0h5v5M1 10v5h5m4 0h5v-5'/></g>" },
+    { @"restore", 16, @"<g fill='none' stroke='white' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M1 5h4V1m6 0v4h4M1 11h4v4m6 0v-4h4'/></g>" },
+    { @"chevron", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M9 5l7 7-7 7'/></g>" },
+    { @"chevron-down", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M5 9l7 7 7-7'/></g>" },
+    { @"filter", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 6h16M7 12h10M10 18h4'/></g>" },
+    { @"package", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9'/></g>" },
+    { @"file", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6'/></g>" },
+    { @"isolate", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3.5'/><path d='M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4'/></g>" },
+    { @"sound", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 9.5v5h3.5L12 18.5v-13L7.500 9.500z'/><path d='M15.500 9a4.200 4.200 0 0 1 0 6M18 6.500a7.800 7.800 0 0 1 0 11'/></g>" },
+    { @"mute", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 9.5v5h3.5L12 18.5v-13L7.500 9.500z'/><path d='M16 9.500l5 5M21 9.500l-5 5'/></g>" },
+    { @"camera", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 8h3.500L9 5.500h6L16.500 8H20v11H4z'/><circle cx='12' cy='13.300' r='3.300'/></g>" },
+    { @"rescan", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M19.500 12a7.500 7.500 0 1 1-2.300-5.400M19.500 4v4.500H15'/></g>" },
+    { @"play", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M8 5.500l10 6.500-10 6.500z'/></g>" },
+    { @"pause", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M8.500 5.500v13M15.500 5.500v13'/></g>" },
+    { @"clock", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='8'/><path d='M12 7.500V12l3.200 2'/></g>" },
+    { @"close", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M6 6l12 12M18 6L6 18'/></g>" },
+    { @"check", 16, @"<g fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 8.5l3.2 3.2L13 4.8'/></g>" },
+    { @"mark-plate", 24, @"<rect x='1' y='1' width='22' height='22' rx='6' fill='white'/>" },
+    { @"mark-glass", 24, @"<g fill='none' stroke='white' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='m15.9 15.9 3.2 3.2'/><circle cx='10.9' cy='10.9' r='6.1'/></g>" },
+    { @"mark-cell", 24, @"<circle cx='9.4' cy='9' r='1.45' fill='white'/>" },
+    { @"mark-cell2", 24, @"<circle cx='12.8' cy='12.2' r='1.75' fill='white'/>" },
+};
+
+// The ui draws symbols by name. Names that start with "bloodwork." are these; a number is one of the map's.
+static NSImage *find_icon(NSString *name) {
+    NSString *ours = @"bloodwork.";
+    if (![name hasPrefix:ours]) return nil;
+    name = [name substringFromIndex:ours.length];
+    int box = 24;
+    NSString *body = nil;
+    if ([name integerValue] > 0 || [name isEqual:@"0"]) {
+        NSUInteger i = (NSUInteger)name.integerValue;
+        if (i < sizeof ICONS / sizeof *ICONS) body = ICONS[i];
+    }
+    for (size_t i = 0; !body && i < sizeof GLYPHS / sizeof *GLYPHS; i++) if ([GLYPHS[i].name isEqual:name]) { body = GLYPHS[i].body; box = GLYPHS[i].box; }
+    if (!body) return nil;
+    NSString *svg = [NSString stringWithFormat:@"<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' viewBox='0 0 %d %d'>%@</svg>", box, box, box, box, body];
+    return [[NSImage alloc] initWithData:[svg dataUsingEncoding:NSUTF8StringEncoding]];
+}
+extern NSImage *(*ui_named_icon)(NSString *name);
+__attribute__((constructor)) static void offer_icons(void) { ui_named_icon = find_icon; }
+
+// Fills `alpha` (`tile * count` wide, `tile` high) with how much each pixel is covered. Returns the count.
+uint32_t bloodwork_icons(uint8_t *alpha, uint32_t tile, uint32_t room) {
+    uint32_t count = sizeof ICONS / sizeof *ICONS;
+    if (count > room) return 0;
+    size_t w = (size_t)tile * count;
+    uint8_t *rgba = calloc(w * tile, 4);
+    if (!rgba) abort();
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef cg = CGBitmapContextCreate(rgba, w, tile, 8, w * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    @autoreleasepool {
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:NO];
+        for (uint32_t i = 0; i < count; i++) {
+            NSString *svg = [NSString stringWithFormat:@"<svg xmlns='http://www.w3.org/2000/svg' width='%u' height='%u' viewBox='0 0 24 24'>%@</svg>", tile, tile, ICONS[i]];
+            NSImage *image = [[NSImage alloc] initWithData:[svg dataUsingEncoding:NSUTF8StringEncoding]];
+            [image drawInRect:NSMakeRect(tile * i + 2, 2, tile - 4, tile - 4)];
+        }
+        [NSGraphicsContext restoreGraphicsState];
+    }
+    for (size_t i = 0; i < w * tile; i++) alpha[i] = rgba[i * 4 + 3];
+    CGContextRelease(cg);
+    CGColorSpaceRelease(space);
+    free(rgba);
+    return count;
+}

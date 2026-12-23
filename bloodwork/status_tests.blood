@@ -1,0 +1,63 @@
+namespace bloodwork
+
+priv fn nul(lines: Vec<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for l in lines { b.push_str(l); b.push_byte(0) }
+    b.view_of().to_vec()
+}
+
+test "git status counts what's staged, changed, new and in conflict" {
+    let g = Git {}
+    g.read_status(nul([
+        "# branch.oid 16b0713252a9f642458cb95e7c91d58865bb3aca", "# branch.head main", "# branch.upstream origin/main", "# branch.ab +35 -4"
+        "1 M. N... 100644 100644 100644 aaaa bbbb src/a b.ts", "1 .M N... 100644 100644 100644 aaaa bbbb c.ts", "1 MM N... 100644 100644 100644 aaaa bbbb d.ts"
+        "? new.txt", "u UU N... 100644 100644 100644 100644 a b c fight.ts"
+    ]))
+    assert g.branch == "main" && g.upstream == "origin/main" && g.head == "16b0713252a9f642458cb95e7c91d58865bb3aca"
+    assert g.ahead == 35 && g.behind == 4
+    assert g.staged == 2 && g.unstaged == 2 && g.untracked == 1 && g.conflicted == 1
+    assert g.local() == 6
+    assert g.changes[0].path == "src/a b.ts" && g.changes[0].mark == "M"
+    assert g.changes[3].path == "new.txt" && g.changes[3].mark == "?"
+    assert g.changes[4].path == "fight.ts" && g.changes[4].mark == "!"
+}
+
+test "a checkout without a branch or commits has neither" {
+    let g = Git {}
+    g.read_status(nul(["# branch.oid (initial)", "# branch.head (detached)"]))
+    assert g.branch == "" && g.head == "" && g.local() == 0 && !g.synced()
+}
+
+test "the default branch is what origin says, else main or master" {
+    let g = Git {}
+    g.read_refs(std.bytes.of_str("refs/heads/main\0\0100\00 0\nrefs/remotes/origin/HEAD\0refs/remotes/origin/develop\0200\07 2\nrefs/remotes/origin/main\0\0150\01 0\n"))
+    assert g.default == "develop" && g.default_behind == 7 && g.default_ahead == 2
+    let h = Git {}
+    h.read_refs(std.bytes.of_str("refs/heads/master\0\0100\03 0\n"))
+    assert h.default == "master" && h.default_behind == 3
+}
+
+test "commits keep their separate parts" {
+    let g = Git {}
+    g.read_log(std.bytes.of_str("1700000000\0abc123\0Ann\0Fix: a, b\n1600000000\0def456\0Bo\0First\n"))
+    assert g.commits.len() == 2
+    assert g.commits[0].at == 1_700_000_000 && g.commits[0].id == "abc123" && g.commits[0].who == "Ann" && g.commits[0].title == "Fix: a, b"
+    assert g.commits[1].title == "First"
+}
+
+test "a clean checkout level with its upstream is in sync" {
+    let g = Git {}
+    g.read_status(nul(["# branch.head main", "# branch.upstream origin/main", "# branch.ab +0 -0"]))
+    assert g.synced()
+    g.untracked = 1
+    assert !g.synced()
+}
+
+test "time is told the way people say it" {
+    assert ago(1000, 1030) == "now"
+    assert ago(0, 60 * 5) == "5 min"
+    assert ago(0, 3600 * 3) == "3 h"
+    assert ago(0, 86400 * 9) == "9 d"
+    assert ago(0, 86400 * 60) == "2 mo"
+    assert ago(0, 86400 * 800) == "2 y"
+}

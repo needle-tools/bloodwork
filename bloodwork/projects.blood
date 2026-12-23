@@ -1,0 +1,632 @@
+/// The projects view: every checkout in the index, which one uses which, and where each goes on the map.
+namespace bloodwork
+
+pub struct Project {
+    pub id: u32
+    pub path: str
+    pub name: str
+    pub kind: str = ""
+    pub bytes: i64 = 0
+    /// Bits of `KINDS`.
+    pub kinds: u32 = 0
+    /// Host, owner and repository of its remote, or empty.
+    pub host: str = ""
+    pub owner: str = ""
+    pub repository: str = ""
+    /// The owner is one of the user's own.
+    pub mine: bool = false
+    /// Linked worktrees, besides the main checkout.
+    pub linked: u64 = 0
+    pub terms: Vec<str> = []
+    /// Its place in the list of all projects, which a map of some of them has to know.
+    pub of: u64 = 0
+    /// What it says about itself.
+    pub about: str = ""
+    pub needs_: Vec<Need> = []
+    /// Turns its outline, so no two look alike.
+    phase: f64 = 0.0
+    url: str = ""
+    /// Folders to look for manifests in, the project's own first.
+    places: Vec<(u32, str)> = []
+}
+
+@derive(Copy)
+pub struct Link {
+    pub user: u32
+    pub used: u32
+    /// How strong the evidence is, and how far apart it lets the two sit.
+    pub weight: f64 = 5.0
+    pub cost: f64 = 2.0
+}
+
+/// Kinds of project, in the order their icons show.
+pub const KINDS: [str; 12] = ["Unity", "Needle Engine", "Three.js", "Web", "Swift", "Rust", "Node.js", "Bun", "Python", "Go", "C / C++", "Library"]
+pub const UNITY: u32 = 1
+pub const NEEDLE: u32 = 2
+pub const THREE: u32 = 4
+pub const WEB: u32 = 8
+pub const SWIFT: u32 = 16
+pub const RUST: u32 = 32
+pub const NODE: u32 = 64
+pub const BUN: u32 = 128
+pub const PYTHON: u32 = 256
+pub const GO: u32 = 512
+pub const NATIVE: u32 = 1024
+pub const LIBRARY: u32 = 2048
+
+pub struct Projects {
+    pub list: Vec<Project> = []
+    /// Indexes into `list`.
+    pub links: Vec<Link> = []
+    /// Where each project sits, for `DiskMap.tops`.
+    pub spots: Vec<Kid> = []
+    pub clusters: Vec<Cluster> = []
+    /// Clusters and their projects, in the layout's own units and y-up.
+    pub groups: Vec<Group> = []
+    pub wiring: Wiring = Wiring {}
+    /// Indexes into `links` of the ones with a curve: those inside a cluster.
+    pub wired: Vec<u64> = []
+    /// The project at every position of `wiring`.
+    pub order: Vec<u64> = []
+    /// For the shader: sockets and bumps as angle, half width, depth and direction, then nuclei.
+    pub shapes: Vec<Quad> = []
+    /// The membranes in layout units: each part with its group and the projects near it.
+    pub skin: Vec<Part> = []
+    pub skin_ids: Vec<u32> = []
+    /// The layout's middle, and what to multiply its units by to get map units.
+    pub mid: Pt = Pt {}
+    pub scale: f64 = 1.0
+    /// Half the width and height of the whole picture in map units.
+    pub half: Pt = Pt { x: 1.0, y: 1.0 }
+    /// What each project is about, for finding similar ones and for search.
+    pub vectors: Vectors = Vectors {}
+    pub packages: Vec<Package> = []
+}
+
+/// A square of membrane, `PART` wide.
+@derive(Copy)
+pub struct Part { pub x: f64, pub y: f64, pub group: u64, pub first: u64, pub count: u64 }
+pub const PART: f64 = 128.0
+/// How far past a project its membrane reaches.
+pub const SKIN: f64 = 13.0
+priv const REACH: f64 = 18.0
+
+/// Four numbers, as the shader reads them.
+@derive(Copy)
+@repr(C)
+pub struct Quad { pub a: f32 = 0.0, pub b: f32 = 0.0, pub c: f32 = 0.0, pub d: f32 = 0.0 }
+
+priv const MAX_DEPTH: u64 = 5
+priv const MAX_PLACES: u64 = 400
+
+/// Folders that hold other people's code or build output.
+priv fn skipped(name: [u8]) -> bool {
+    if name.len() == 0 || name[0] == '.' { return true }
+    for s in ["node_modules", "Library", "target", "build", "dist", "vendor", "venv", "__pycache__", "Temp", "obj", "Pods", "DerivedData"] {
+        if std.bytes.eq(name, s) { return true }
+    }
+    false
+}
+
+pub fn path_str(t: Tree, id: u32) -> str {
+    let raw = std.bytes.Bytes.new()
+    t.path(id, mut raw)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Checkouts are the folders with a `.git` folder in them. Linked worktrees have a `.git` file
+/// instead, so each repository shows up once.
+pub fn find_projects(t: Tree) -> Vec<Project> {
+    let out: Vec<Project> = []
+    let todo: Vec<u32> = [0u32]
+    let next: u64 = 0
+    while next < todo.len() {
+        let id = todo[next]
+        next += 1
+        if t.child(id, ".git") != NONE {
+            let path = path_str(t, id)
+            let name = if id == 0u32 { path.clone() } else { std.text.from_utf8_lossy(t.name(id)) }
+            out.push(Project { id, path, name, bytes: t.dirs[id.to_u64()].total })
+        }
+        let at = t.dirs[id.to_u64()].first
+        while at != NONE {
+            if !skipped(t.name(at)) { todo.push(at) }
+            at = t.dirs[at.to_u64()].next
+        }
+    }
+    out
+}
+
+/// Finds submodules, and reads whose each checkout is. A submodule that's a copy of a checkout seen
+/// before links to that one instead of showing up again.
+pub fn add_modules(t: Tree, mut all: Projects) needs { std.sys.Fs } {
+    let owners: Vec<str> = []
+    let from: u64 = 0
+    while from < all.list.len() {
+        let said = read_configs(mut all, from, mut owners)
+        let before = all.list.len()
+        attach_modules(t, mut all, from, said)
+        from = before
+    }
+    settle_places(t, mut all, owners)
+}
+
+/// Reads the git settings of the projects from `from` on, and which submodules they have.
+pub fn read_configs(mut all: Projects, from: u64, mut owners: Vec<str>) -> Vec<Vec<Module>> needs { std.sys.Fs } {
+    let out: Vec<Vec<Module>> = []
+    for i in from..all.list.len() {
+        let path = all.list[i].path.clone()
+        // Submodules, which come in later rounds, know theirs from the project they're in.
+        if from == 0 { if read_file("$path/.git/config") is .Some(raw) {
+            let (url, more) = read_config(raw)
+            all.list[i].url = url
+            for o in more { owners.push(o.clone()) }
+        } }
+        if from == 0 { if read_remote(all.list[i].url, "") is .Some(r) { all.list[i].host = r.0; all.list[i].owner = r.1; all.list[i].repository = r.2 } }
+        out.push(if read_file("$path/.gitmodules") is .Some(raw) { read_modules(raw) } else { [] })
+    }
+    out
+}
+
+/// Adds the submodules in `said`, which starts at project `from`. They can have submodules of their
+/// own, so they're the next round.
+pub fn attach_modules(t: Tree, mut all: Projects, from: u64, said: Vec<Vec<Module>>) {
+    let known: Map<str, u64> = Map.new<str, u64>()
+    for k in 0..all.list.len() {
+        let p = all.list[k]
+        let key = "${p.host}/${p.owner}/${p.repository}"
+        if p.host != "" && held(known, key) is .None { known.insert(key, k) }
+    }
+    let by_id: Map<u32, u64> = Map.new<u32, u64>()
+    for k in 0..all.list.len() { by_id.insert(all.list[k].id, k) }
+    for n in 0..said.len() {
+        let user = from + n
+        let path = all.list[user].path.clone()
+        for m in said[n] {
+            if m.path == "" { continue }
+            let id = all.list[user].id
+            for step in m.path.split("/") { if id != NONE { id = t.child(id, step) } }
+            // Not checked out.
+            if id == NONE || t.dirs[id.to_u64()].total == 0 { continue }
+            let there = by_id.get(id) ?? NOWHERE
+            let at: Option<u64> = if there == NOWHERE { .None } else { .Some(there) }
+            let remote = read_remote(m.url, all.list[user].url)
+            let key: str = ""
+            if remote is .Some(r) { key = "${r.0}/${r.1}/${r.2}" }
+            if at is .None && key != "" { at = held(known, key) }
+            let used = if at is .Some(k) { k } else {
+                let p = Project { id, path: "$path/${m.path}", name: std.text.from_utf8_lossy(t.name(id)), bytes: t.dirs[id.to_u64()].total }
+                if remote is .Some(r) { p.host = r.0.clone(); p.owner = r.1.clone(); p.repository = r.2.clone(); p.url = "https://$key" }
+                all.list.push(p)
+                if key != "" { known.insert(key, all.list.len() - 1) }
+                by_id.insert(id, all.list.len() - 1)
+                all.list.len() - 1
+            }
+            add_link(mut all.links, user.to_u32(), used.to_u32(), 5.5, 1.0)
+        }
+    }
+}
+
+/// Works out who owns what, how many worktrees each has, and where their manifests can be.
+pub fn settle_places(t: Tree, mut all: Projects, owners: Vec<str>) {
+    for p in mut all.list {
+        let git = t.child(p.id, ".git")
+        if git != NONE {
+            let trees = t.child(git, "worktrees")
+            let at = if trees == NONE { NONE } else { t.dirs[trees.to_u64()].first }
+            while at != NONE { p.linked += 1; at = t.dirs[at.to_u64()].next }
+        }
+        for o in owners { if p.owner == o || "${p.host}/${p.owner}" == o { p.mine = true } }
+    }
+    let taken: Map<u32, u64> = Map.new<u32, u64>()
+    for p in all.list { taken.insert(p.id, 1) }
+    for p in mut all.list { p.places = places_in(t, p.id, taken) }
+}
+
+priv fn places_in(t: Tree, id: u32, taken: Map<u32, u64>) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    let level: Vec<u32> = [id]
+    for _depth in 0..MAX_DEPTH {
+        let below: Vec<u32> = []
+        for at in level {
+            if out.len() >= MAX_PLACES { return out }
+            if t.dirs[at.to_u64()].files > 0u32 { out.push((at, path_str(t, at))) }
+            let kid = t.dirs[at.to_u64()].first
+            while kid != NONE {
+                // A checkout inside this one speaks for itself.
+                if !skipped(t.name(kid)) && (taken.get(kid) ?? 0) == 0 { below.push(kid) }
+                kid = t.dirs[kid.to_u64()].next
+            }
+        }
+        level = move below
+    }
+    out
+}
+
+/// Puts `../x` and `./x` onto a folder's path.
+pub fn joined(base: str, more: str) -> str {
+    let parts: Vec<str> = []
+    if !more.starts_with("/") { for p in base.split("/") { if p.len() > 0 { parts.push(p.clone()) } } }
+    for p in more.split("/") {
+        if p == ".." { if parts.len() > 0 { parts.truncate(parts.len() - 1) } } else if p != "." && p.len() > 0 { parts.push(p.clone()) }
+    }
+    let out: str = ""
+    for p in parts { out = "$out/$p" }
+    out
+}
+
+
+priv fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn eco_key(eco: Eco, name: str) -> str {
+    match eco { .Npm => "n:$name", .Cargo => "c:$name", .Go => "g:$name", .Python => "p:${std.text.ascii_lower_str(name).replace("_", "-")}" }
+}
+
+/// What one project's files say.
+priv struct Said {
+    who: u64
+    /// Each manifest, how far down the project it is, and its folder.
+    found: Vec<(u32, u64, Eco, Manifest, str)> = []
+    kinds: u32 = 0
+    about: str = ""
+    needs_: Vec<Need> = []
+    terms: Vec<str> = []
+}
+
+priv fn read_project(p: Project, who: u64) -> Said needs { std.sys.Fs } {
+    let out = Said { who }
+    let kinds: u32 = 0
+    let n: u64 = 0
+    let about: str = ""
+    for place in p.places {
+        let dir = place.1
+        if read_file("$dir/package.json") is .Some(raw) {
+            let m = read_npm(raw)
+            kinds = kinds | npm_kinds(raw, m)
+            if n == 0 { about = "$about ${npm_about(raw)}" }
+            out.found.push((who.to_u32(), n, .Npm, m, dir.clone()))
+        }
+        if dir.ends_with("/Packages") {
+            if read_file("$dir/manifest.json") is .Some(raw) { kinds = kinds | UNITY; out.found.push((who.to_u32(), n, .Npm, read_npm(raw), dir.clone())) }
+        }
+        if read_file("$dir/Cargo.toml") is .Some(raw) { kinds = kinds | RUST; out.found.push((who.to_u32(), n, .Cargo, read_cargo(raw), dir.clone())) }
+        if read_file("$dir/go.mod") is .Some(raw) { kinds = kinds | GO; out.found.push((who.to_u32(), n, .Go, read_go(raw), dir.clone())) }
+        if read_file("$dir/pyproject.toml") is .Some(raw) { kinds = kinds | PYTHON; out.found.push((who.to_u32(), n, .Python, read_python(raw), dir.clone())) }
+        // These only say what kind of project it is, which the top folders show.
+        if n < 12 {
+            for (file, bit) in [("CMakeLists.txt", NATIVE), ("Package.swift", SWIFT), ("requirements.txt", PYTHON), ("setup.py", PYTHON), ("bun.lock", BUN)] {
+                if kinds & bit == 0u32 { if read_file("$dir/$file") is .Some(_) { kinds = kinds | bit } }
+            }
+        }
+        n += 1
+    }
+    if read_file("${p.path}/README.md") is .Some(raw) { about = "$about ${prose(raw, 1600)}" }
+    out.kinds = kinds
+    out.about = std.text.trim(about).clone()
+    out.terms = terms_of(p.name, about)
+    let locks = LockShelf {}
+    for f in out.found {
+        for u in f.3.uses {
+            let have = locks.version(f.2, f.4, p.path, u.name, u.want)
+            out.needs_.push(Need { eco: f.2, name: u.name.clone(), want: u.want.clone(), have, dev: u.dev })
+        }
+    }
+    out
+}
+
+/// What each project asks for, by its place in the list.
+pub fn asked_for(list: Vec<Project>) -> Vec<(u64, Vec<Need>)> {
+    let out: Vec<(u64, Vec<Need>)> = []
+    for i in 0..list.len() { out.push((i, list[i].needs_.clone())) }
+    out
+}
+
+/// Reads every manifest and works out who uses whom.
+pub fn link_projects(mut all: Projects) needs { std.sys.Fs, std.tasks.Tasks } {
+    let list = all.list
+    let next = std.sync.Atomic.new(0u64)
+    let lanes = std.tasks.run_workers<Vec<Said>>(if list.len() < 8 { list.len() } else { 8 }, { _lane =>
+        let out: Vec<Said> = []
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= list.len() { break }
+            out.push(read_project(list[i], i))
+        }
+        out
+    })
+    // Lanes finish in any order, and everything after this has to come out the same every time.
+    let said: Vec<Said> = []
+    for lane in lanes { for x in lane { said.push(x.clone()) } }
+    said.sort_by_key({ x => x.who.to_i64() })
+    let found: Vec<(u32, u64, Eco, Manifest, str)> = []
+    for x in said {
+        for f in x.found { found.push(f.clone()) }
+        all.list[x.who].kinds = x.kinds
+        all.list[x.who].kind = kind_names(x.kinds)
+        all.list[x.who].about = x.about.clone()
+        all.list[x.who].terms = x.terms.clone()
+        all.list[x.who].needs_ = x.needs_.clone()
+    }
+    all.packages = group_packages(asked_for(all.list))
+    // When several checkouts publish the same name, the one that has it closest to its root wins,
+    // then the shorter path: that's the original more often than a copy or fork is.
+    let owner: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..found.len() {
+        if found[i].3.name == "" { continue }
+        let key = eco_key(found[i].2, found[i].3.name)
+        let before = held(owner, key)
+        if before is .Some(k) {
+            let a = found[i].1 * 1000 + all.list[found[i].0.to_u64()].path.len()
+            let b = found[k].1 * 1000 + all.list[found[k].0.to_u64()].path.len()
+            if a >= b { continue }
+        }
+        owner.insert(key, i)
+    }
+    // Submodules are in here already.
+    let links: Vec<Link> = std.mem.take(mut all.links)
+    for f in found {
+        for u in f.3.uses {
+            if held(owner, eco_key(u.eco, u.name)) is .Some(k) { if found[k].0 != f.0 { add_link(mut links, f.0, found[k].0, if u.dev { 2.5 } else { 5.0 }, 2.0) } }
+        }
+        for rel in f.3.paths {
+            let full = joined(f.4, rel)
+            if project_at(all.list, full) is .Some(k) { add_link(mut links, f.0, k, 9.0, 1.0) }
+        }
+    }
+    all.links = move links
+}
+
+/// The lock files read so far, by folder.
+priv struct LockShelf {
+    locks: Vec<Lock> = []
+    /// Per ecosystem and folder, which lock covers it, plus one. 0 when there's none.
+    covers: Map<str, u64> = Map.new<str, u64>()
+    places: Vec<str> = []
+}
+
+/// The version a manifest in `dir` got, from the lock file there or in a folder above, up to the project's own.
+priv fn LockShelf.version(mut s: LockShelf, eco: Eco, dir: str, root: str, name: str, want: str) -> str needs { std.sys.Fs } {
+    if eco == .Go { return exact(want) }
+    let at = s.find(eco, dir, root)
+    if at == 0 { return "" }
+    let top = s.places[at - 1]
+    let rel = if dir.len() > top.len() { std.text.from_utf8_lossy(std.bytes.of_str(dir)[(top.len() + 1)..dir.len()]) } else { "" }
+    s.locks[at - 1].version(rel, name, want)
+}
+
+priv fn LockShelf.find(mut s: LockShelf, eco: Eco, dir: str, root: str) -> u64 needs { std.sys.Fs } {
+    let key = eco_key(eco, dir)
+    if held(s.covers, key) is .Some(k) { return k }
+    let kinds: Vec<(str, LockKind)> = match eco {
+        .Npm => [("package-lock.json", .Npm), ("npm-shrinkwrap.json", .Npm), ("pnpm-lock.yaml", .Pnpm), ("bun.lock", .Bun), ("yarn.lock", .Yarn), ("packages-lock.json", .Npm)]
+        .Cargo => [("Cargo.lock", .Toml)]
+        .Python => [("uv.lock", .Toml), ("poetry.lock", .Toml)]
+        .Go => []
+    }
+    let at: u64 = 0
+    for k in kinds {
+        let .Some(raw) = read_file("$dir/${k.0}") else { continue }
+        s.locks.push(read_lock(k.1, raw))
+        s.places.push(dir.clone())
+        at = s.locks.len()
+        break
+    }
+    if at == 0 && dir.len() > root.len() { at = s.find(eco, parent_of(dir), root) }
+    s.covers.insert(key, at)
+    at
+}
+
+/// Works out what each project is about. A project that says next to nothing gets no vector to
+/// compare, but its name still counts in searches.
+pub fn describe_projects(mut all: Projects, model: Model) {
+    all.vectors = Vectors {}
+    if model.dim == 0 { return }
+    for p in all.list {
+        all.vectors.add(if p.about.len() >= 40 { model.encode("${spaced(p.name)}\n${p.about}") } else { Vector { cells: std.bytes.Bytes.zeroed(model.dim) } })
+    }
+}
+
+pub fn held(m: Map<str, u64>, key: str) -> Option<u64> {
+    try { .Some(m.get(key)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn add_link(mut links: Vec<Link>, user: u32, used: u32, weight: f64, cost: f64) {
+    if user == used { return }
+    for l in mut links {
+        if l.user != user || l.used != used { continue }
+        l.weight = std.f64.max(l.weight, weight)
+        l.cost = std.f64.min(l.cost, cost)
+        return
+    }
+    links.push(Link { user, used, weight, cost })
+}
+
+/// The innermost project that contains `path`.
+priv fn project_at(list: Vec<Project>, path: str) -> Option<u32> {
+    let best: Option<u32> = .None
+    let len: u64 = 0
+    let i: u32 = 0
+    for p in list {
+        if p.path.len() > len && (path == p.path || path.starts_with("${p.path}/")) { best = .Some(i); len = p.path.len() }
+        i += 1u32
+    }
+    best
+}
+
+priv fn npm_kinds(raw: [u8], m: Manifest) -> u32 {
+    let out = NODE
+    for u in m.uses {
+        match u.name {
+            "@needle-tools/engine" => out = out | NEEDLE
+            "three" => out = out | THREE
+            "svelte" | "react" | "vue" | "next" | "vite" | "astro" | "solid-js" | "lit" | "webpack" => out = out | WEB
+            _ => {}
+        }
+    }
+    try {
+        let top = std.json.Cursor.new(raw)
+        for field in ["main", "module", "exports"] { if top.opt_field(field)? is .Some(_) { out = out | LIBRARY } }
+    } catch { std.json.Bad { .. } => {} }
+    // Everything on the web runs on Node, so that only says something on its own.
+    if out & (WEB | THREE | NEEDLE | LIBRARY) != 0u32 { out & (WEB | THREE | NEEDLE | LIBRARY) } else { out }
+}
+
+priv fn npm_about(raw: [u8]) -> str {
+    try {
+        let top = std.json.Cursor.new(raw)
+        return top.opt_str("description")? ?? ""
+    } catch { std.json.Bad { .. } => {} }
+    ""
+}
+
+priv fn kind_names(kinds: u32) -> str {
+    let out: str = ""
+    for i in 0..KINDS.len() { if kinds >> i.to_u32() & 1u32 == 1u32 { out = if out == "" { KINDS[i].clone() } else { "$out, ${KINDS[i]}" } } }
+    out
+}
+
+/// Finds the clusters, lays them out and routes the wires.
+pub fn place_projects(mut all: Projects, root: str, size: f64) {
+    let n = all.list.len()
+    if n == 0 { return }
+    let facts: Vec<Facts> = []
+    let bytes: Vec<i64> = []
+    for i in 0..n {
+        all.list[i].of = i
+        let p = all.list[i]
+        let full = std.bytes.of_str(p.path)
+        let skip = if p.path.len() > root.len() { root.len() + (if root == "/" { 0 } else { 1 }) } else { 0u64 }
+        let place = std.text.from_utf8_lossy(full[skip..full.len()])
+        let phase = seed_of(std.bytes.of_str(place)) * TAU
+        facts.push(Facts { name: p.name.clone(), owner: if p.owner == "" { "" } else { "${p.host}/${p.owner}" }, repository: p.repository.clone(), place, terms: p.terms.clone() })
+        bytes.push(p.bytes)
+        all.list[i].phase = phase
+    }
+    let radii = sized_radii(bytes, size)
+    let ties: Vec<Tie> = []
+    for l in all.links { ties.push(Tie { a: l.user.to_u64(), b: l.used.to_u64(), weight: l.weight, cost: l.cost }) }
+    all.clusters = find_clusters(facts, ties, kindred(all.vectors))
+    all.groups = arrange_clusters(all.clusters, radii, ties)
+    all.lay_out()
+}
+
+/// Routes the wires between the cells of `groups`, and works out all the map needs to draw them.
+pub fn Projects.lay_out(mut all: Projects) {
+    let n = all.list.len()
+    let phases: Vec<f64> = []
+    for p in all.list { phases.push(p.phase) }
+    let ties: Vec<Tie> = []
+    for l in all.links { ties.push(Tie { a: l.user.to_u64(), b: l.used.to_u64(), weight: l.weight, cost: l.cost }) }
+    let nodes: Vec<Node> = []
+    let turns: Vec<f64> = []
+    let at: Vec<u64> = []
+    let home: Vec<u64> = []
+    for _i in 0..n { at.push(0); home.push(0) }
+    all.order.clear()
+    for g in 0..all.groups.len() {
+        for m in all.groups[g].nodes { at[m.ix] = nodes.len(); home[m.ix] = g; all.order.push(m.ix); nodes.push(m); turns.push(phases[m.ix]) }
+    }
+    let inner: Vec<Tie> = []
+    all.wired.clear()
+    for i in 0..ties.len() {
+        let t = ties[i]
+        if home[t.a] != home[t.b] { continue }
+        all.wired.push(i)
+        inner.push(Tie { a: at[t.a], b: at[t.b], weight: t.weight, cost: t.cost })
+    }
+    all.wiring = wire_up(nodes, turns, inner)
+
+    let (x0, x1, y0, y1) = (std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY)
+    for g in all.groups {
+        x0 = std.f64.min(x0, g.x - g.w / 2.0); x1 = std.f64.max(x1, g.x + g.w / 2.0)
+        y0 = std.f64.min(y0, g.y - g.h / 2.0); y1 = std.f64.max(y1, g.y + g.h / 2.0)
+    }
+    all.mid = Pt { x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0 }
+    all.scale = 2.0 / std.f64.hypot(x1 - x0, y1 - y0)
+    all.half = Pt { x: (x1 - x0) / 2.0 * all.scale, y: (y1 - y0) / 2.0 * all.scale }
+
+    let cut = cut_skin(all.groups)
+    all.skin = cut.0.clone()
+    all.skin_ids = cut.1.clone()
+    all.shapes.clear()
+    for p in all.wiring.ports {
+        let r = nodes[p.node].r
+        all.shapes.push(Quad { a: p.angle.to_f32(), b: p.gap.to_f32(), c: (port_depth(r, p.out, p.gap) / r).to_f32(), d: if p.out { 1.0 } else { 0.0 } })
+    }
+    all.spots.clear()
+    for i in 0..nodes.len() {
+        let m = nodes[i]
+        let p = all.list[m.ix]
+        let (first, count, turn) = all.wiring.at[i]
+        let blob = all.shapes.len()
+        for b in nuclei(phases[m.ix], p.linked) { all.shapes.push(b) }
+        all.spots.push(Kid {
+            id: p.id, weight: p.bytes
+            spot: Spot { x: (m.x - all.mid.x) * all.scale, y: (all.mid.y - m.y) * all.scale, r: m.r * all.scale }
+            look: Look {
+                // The owner's shade, in the colour of the cluster it's in.
+                tint: blend(owner_tint(p), cluster_color(all.groups[home[m.ix]].cluster), 0.24, 0.86), phase: phases[m.ix].to_f32(), turn: turn.to_f32(), mine: p.mine
+                port: first.to_u32(), ports: count.to_u32(), blob: blob.to_u32(), blobs: (all.shapes.len() - blob).to_u32()
+            }
+        })
+    }
+}
+
+/// Cuts the membranes into squares, so every pixel only looks at the projects near it.
+pub fn cut_skin(groups: Vec<Group>) -> (Vec<Part>, Vec<u32>) {
+    let parts: Vec<Part> = []
+    let ids: Vec<u32> = []
+    let base: u64 = 0
+    for g in 0..groups.len() {
+        let (left, low) = (groups[g].x - groups[g].w / 2.0, groups[g].y - groups[g].h / 2.0)
+        for i in 0..std.f64.ceil(groups[g].w / PART).to_u64() {
+            for k in 0..std.f64.ceil(groups[g].h / PART).to_u64() {
+                let (x, y) = (left + i.to_f64() * PART, low + k.to_f64() * PART)
+                let first = ids.len()
+                for m in 0..groups[g].nodes.len() {
+                    let n = groups[g].nodes[m]
+                    let dx = n.x - std.f64.max(x, std.f64.min(x + PART, n.x))
+                    let dy = n.y - std.f64.max(y, std.f64.min(y + PART, n.y))
+                    if std.f64.hypot(dx, dy) < n.r + SKIN + REACH { ids.push((base + m).to_u32()) }
+                }
+                if ids.len() > first { parts.push(Part { x, y, group: g, first, count: ids.len() - first }) }
+            }
+        }
+        base += groups[g].nodes.len()
+    }
+    (parts, ids)
+}
+
+/// One nucleus per checkout: a single one off centre, or several packed together.
+priv fn nuclei(phase: f64, linked: u64) -> Vec<Quad> {
+    let seed = phase / TAU
+    if linked == 0 {
+        let off = 0.13 + 0.16 * (seed * 71.0 - std.f64.floor(seed * 71.0))
+        return [Quad { a: (off * std.f64.cos(phase)).to_f32(), b: (off * std.f64.sin(phase)).to_f32(), c: (0.31 + 0.11 * (seed * 19.0 - std.f64.floor(seed * 19.0))).to_f32() }]
+    }
+    let start: Vec<Node> = []
+    for i in 0..(if linked > 23 { 24 } else { linked + 1 }) { start.push(Node { ix: i, r: 12.0 }) }
+    let count = start.len()
+    let nodes = pack_nodes(start, [], count)
+    let (x, y) = (0.0f64, 0.0f64)
+    for b in nodes { x += b.x / count.to_f64(); y += b.y / count.to_f64() }
+    let reach: f64 = 0.0
+    for b in nodes { reach = std.f64.max(reach, std.f64.hypot(b.x - x, b.y - y) + b.r) }
+    let k = 0.65 / reach
+    let (c, s) = (std.f64.cos(phase), std.f64.sin(phase))
+    let out: Vec<Quad> = []
+    for b in nodes {
+        let (dx, dy) = ((b.x - x) * k, (b.y - y) * k)
+        out.push(Quad { a: (dx * c - dy * s).to_f32(), b: (dx * s + dy * c).to_f32(), c: (b.r * k).to_f32() })
+    }
+    out
+}
+
+/// Projects by the same owner share a colour.
+priv fn owner_tint(p: Project) -> u32 {
+    if p.owner == "" { return 0x414f60u32 }
+    let tints: [u32; 6] = [0x385955u32, 0x395861u32, 0x3b556au32, 0x44546du32, 0x4b516eu32, 0x534f70u32]
+    tints[(seed_of(std.bytes.of_str("${p.host}/${p.owner}:pigment")) * 6.0).to_u64()]
+}

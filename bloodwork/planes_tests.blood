@@ -1,0 +1,71 @@
+namespace bloodwork
+
+priv fn row(n: u64) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for i in 0..n { out.push(Node { ix: i, x: (i % 6).to_f64() * 46.0, y: (i / 6).to_f64() * 46.0, r: 20.0 }) }
+    out
+}
+
+priv fn spread_of(at: Vec<Pt>, keep: Vec<bool>) -> f64 {
+    let far: f64 = 0.0
+    for i in 0..at.len() { for k in 0..i { if keep[i] && keep[k] { far = std.f64.max(far, std.f64.hypot(at[i].x - at[k].x, at[i].y - at[k].y)) } } }
+    far
+}
+
+test "without a filter nobody moves" {
+    let nodes = row(12)
+    let at = compact(nodes, [(0, 1)], Vec.filled(12, true))
+    for i in 0..12 { assert at[i].x == nodes[i].x && at[i].y == nodes[i].y }
+}
+
+test "what a filter leaves moves together without touching" {
+    let nodes = row(24)
+    let keep: Vec<bool> = []
+    for i in 0..24u64 { keep.push(i % 4 == 0) }
+    let was: Vec<Pt> = []
+    for n in nodes { was.push(Pt { x: n.x, y: n.y }) }
+    let at = compact(nodes, [], keep)
+    assert at.len() == 24
+    assert spread_of(at, keep) < spread_of(was, keep) * 0.8
+    for i in 0..24 { for k in 0..i { if keep[i] && keep[k] { assert std.f64.hypot(at[i].x - at[k].x, at[i].y - at[k].y) > 40.0 } } }
+}
+
+test "a filter that leaves nobody moves nobody" {
+    let nodes = row(6)
+    let at = compact(nodes, [], Vec.filled(6, false))
+    for i in 0..6 { assert at[i].x == nodes[i].x }
+}
+
+test "a cell is only sharp when it's there and in focus" {
+    assert sunk_of(1.0, 1.0) == 0.0
+    assert sunk_of(1.0, 0.0) == 1.0
+    assert sunk_of(0.5, 1.0) == 1.0
+    assert sunk_of(0.9, 1.0) > 0.0 && sunk_of(0.9, 1.0) < 1.0
+}
+
+test "a spring arrives without overshooting, however long the frames are" {
+    for ms in [4.0f64, 16.0, 42.0] {
+        let (at, speed) = (0.0f64, 0.0f64)
+        let t: f64 = 0.0
+        while t < 1200.0 {
+            let next = spring(at, speed, 1.0, ms, 90.0)
+            assert next.0 >= at && next.0 <= 1.0
+            at = next.0; speed = next.1; t += ms
+        }
+        assert at == 1.0 && speed == 0.0
+    }
+    // It starts gently.
+    assert spring(0.0, 0.0, 1.0, 8.0, 90.0).0 < 0.01
+    assert spring(0.0, 0.0, 1.0, 1.0e9, 90.0).0 == 1.0
+}
+
+test "the view stays with the project in the middle when all of them move" {
+    let was: Vec<Spot> = [Spot { x: 0.5, y: 0.1, r: 0.05 }, Spot { x: -0.5, y: 0.0, r: 0.05 }]
+    let now: Vec<Spot> = [Spot { x: -0.3, y: -0.2, r: 0.1 }, Spot { x: 0.4, y: 0.4, r: 0.02 }]
+    let cam = Camera { x: 0.49, y: 0.1, zoom: 4000.0 }
+    let to = stay_with(cam, was, now)
+    assert std.f64.abs(to.zoom - 2000.0) < 0.001
+    // As far from it on screen as before.
+    assert std.f64.abs((now[0].x - to.x) * to.zoom - 40.0) < 0.001
+    assert std.f64.abs((now[0].y - to.y) * to.zoom) < 0.001
+}

@@ -1,0 +1,134 @@
+/// Packs circles tightly around a centre: the arrangement of cells inside a cell.
+namespace bloodwork
+
+/// A circle inside its parent, whose own circle has centre 0,0 and radius 1.
+@derive(Copy)
+pub struct Spot {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub r: f64 = 0.0
+}
+
+/// Space between neighbours, as a share of their radius.
+priv const GAP: f64 = 0.025
+/// How much of the parent the circles fill. Its edge is wavy, so they stay clear of it.
+priv const FILL: f64 = 0.86
+
+/// Puts `c` against both `a` and `b`.
+priv fn against(a: Spot, b: Spot, mut c: Spot) {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let d = std.f64.hypot(x, y)
+    let left = a.r + c.r
+    let right = b.r + c.r
+    let along = (left * left - right * right + d * d) / (2.0 * d)
+    let side = std.f64.sqrt(std.f64.max(0.0, left * left - along * along))
+    c.x = a.x + (x * along - y * side) / d
+    c.y = a.y + (y * along + x * side) / d
+}
+
+priv fn hits(a: Spot, b: Spot) -> bool {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let r = a.r + b.r - 0.000001 * a.r
+    dx * dx + dy * dy < r * r
+}
+
+/// How far from the middle the point between two neighbours on the outside is.
+priv fn away(a: Spot, b: Spot) -> f64 {
+    let t = a.r / (a.r + b.r)
+    let x = a.x + (b.x - a.x) * t
+    let y = a.y + (b.y - a.y) * t
+    x * x + y * y
+}
+
+/// Places circles with these radii, biggest first, and scales them to fit the unit circle. Each goes
+/// against two neighbours on the outside of the pile, where it's nearest the middle.
+pub fn pack(radii: [f64]) -> Vec<Spot> {
+    let out: Vec<Spot> = Vec.with_capacity(radii.len())
+    for r in radii { out.push(Spot { r: r * (1.0 + GAP) }) }
+    let n = out.len()
+    if n > 1 { out[0].x = -out[1].r; out[1].x = out[0].r }
+    if n > 2 {
+        // The outside of the pile, as a ring of circles.
+        let next: Vec<u64> = []
+        let back: Vec<u64> = []
+        for _i in 0..n { next.push(0); back.push(0) }
+        let third = out[2]
+        against(out[0], out[1], mut third)
+        out[2] = third
+        next[0] = 2; next[2] = 1; next[1] = 0
+        back[1] = 2; back[2] = 0; back[0] = 1
+        let (a, b) = (0u64, 2u64)
+        for i in 3..n {
+            let c = out[i]
+            while true {
+                against(out[a], out[b], mut c)
+                // Walk both ways round. The nearest circle in the way becomes the new neighbour.
+                let (f, k) = (next[b], back[a])
+                let (fl, kl) = (out[b].r, out[a].r)
+                let hit = false
+                while true {
+                    if fl <= kl {
+                        if hits(out[f], c) { b = f; hit = true; break }
+                        fl += out[f].r
+                        f = next[f]
+                    } else {
+                        if hits(out[k], c) { a = k; hit = true; break }
+                        kl += out[k].r
+                        k = back[k]
+                    }
+                    if f == next[k] { break }
+                }
+                if !hit { break }
+                next[a] = b
+                back[b] = a
+            }
+            out[i] = c
+            back[i] = a; next[i] = b
+            next[a] = i; back[b] = i
+            let best = std.f64.INFINITY
+            let at = i
+            while true {
+                at = next[at]
+                let score = away(out[at], out[next[at]])
+                if score < best { best = score; a = at }
+                if at == i { break }
+            }
+            b = next[a]
+        }
+    }
+    fit(mut out)
+    out
+}
+
+/// Moves and scales the circles so the smallest circle around them fills the unit circle.
+priv fn fit(mut out: Vec<Spot>) {
+    if out.len() == 0 { return }
+    let (cx, cy) = (0.0f64, 0.0f64)
+    let reach = extent(out, cx, cy)
+    let step = reach / 4.0
+    let least = reach / 20000.0
+    while step > least {
+        let moved = false
+        for d in 0..8u64 {
+            let x = cx + std.f64.cos(d.to_f64() * TAU / 8.0) * step
+            let y = cy + std.f64.sin(d.to_f64() * TAU / 8.0) * step
+            let e = extent(out, x, y)
+            if e < reach { reach = e; cx = x; cy = y; moved = true }
+        }
+        if !moved { step /= 2.0 }
+    }
+    let k = FILL / reach
+    for p in mut out {
+        p.x = (p.x - cx) * k
+        p.y = (p.y - cy) * k
+        p.r = p.r * k / (1.0 + GAP)
+    }
+}
+
+priv fn extent(all: Vec<Spot>, x: f64, y: f64) -> f64 {
+    let most: f64 = 0.0
+    for p in all { most = std.f64.max(most, std.f64.hypot(p.x - x, p.y - y) + p.r) }
+    most
+}

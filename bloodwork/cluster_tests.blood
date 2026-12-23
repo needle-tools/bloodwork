@@ -1,0 +1,32 @@
+namespace bloodwork
+
+test "words come out plain, with links, code and tags left out" {
+    assert plain_words("UnityEditor-tools, v2") == " unity editor tools v2 "
+    let text = prose(std.bytes.of_str("A [viewer](https://x.y/z) <b>for</b> glTF ```rust code``` files"), 500)
+    assert text.contains("viewer") && !text.contains("x.y") && !text.contains("rust") && !text.contains("<b")
+}
+
+test "a project's subjects come from what it says about itself" {
+    let t = terms_of("needle-exporter", "Exports Unity scenes to glTF and USDZ files. Exporter exporter exporter.")
+    assert t[0] == "3d-formats" && t.contains("game-engine") && t.contains("exporter")
+    assert terms_of("x", "A WebGPU demo")[0] == "rendering"
+    assert !t.contains("the") && !terms_of("x", "sounds fine").contains("audio")
+}
+
+priv fn fact(name: str, owner: str, terms: Vec<str>) -> Facts { Facts { name: name.clone(), owner: owner.clone(), place: name.clone(), terms: terms.clone() } }
+
+test "real dependencies form clusters, likeness joins the rest, and loners go to Misc" {
+    let facts: Vec<Facts> = []
+    let ties: Vec<Tie> = []
+    for i in 0..5u64 { facts.push(fact("engine$i", "a", ["rendering"])); if i > 0 { ties.push(Tie { a: i, b: 0, weight: 5.0, cost: 2.0 }) } }
+    for i in 0..5u64 { facts.push(fact("tracker$i", "b", ["audio", "drummachine", "sequencer"])) }
+    facts.push(fact("loner", "", ["cooking"]))
+    let c = find_clusters(facts, ties, [])
+    assert c.len() == 3
+    let seen: u64 = 0
+    for k in c { seen += k.members.len() }
+    assert seen == 11
+    for k in c { if k.members.contains(0) { assert k.members.len() == 5 && k.anchors[0] == 0 && k.name == "3D rendering" } }
+    for k in c { if k.members.contains(5) { assert k.members.len() == 5 && k.name == "Audio" } }
+    assert c[2].misc && c[2].members[0] == 10
+}

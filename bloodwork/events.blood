@@ -1,0 +1,84 @@
+/// Changed folders, as reported by macOS.
+namespace bloodwork
+
+pub shareable extern service EventSys {
+    @target(os: "macos")
+    fn start(path: [u8], since: u64, latency_ms: u64) -> u64 = "bloodwork_events_start";
+    @target(os: "macos")
+    fn stop() = "bloodwork_events_stop";
+    @target(os: "macos")
+    fn wait(ms: u64) = "bloodwork_events_wait";
+    @target(os: "macos")
+    fn poke() = "bloodwork_events_poke";
+    @target(os: "macos")
+    fn take(mut out: [u8]) -> u64 = "bloodwork_events_take";
+    @target(os: "macos")
+    fn now() -> u64 = "bloodwork_events_now";
+    /// Sleeps until the next nudge.
+    @target(os: "macos")
+    fn nap() = "bloodwork_nap";
+    @target(os: "macos")
+    fn nudge() = "bloodwork_nudge";
+    @target(os: "macos")
+    fn log_id(path: [u8], mut out: [u8]) -> u64 = "bloodwork_events_log_id";
+}
+
+pub const EVENTS_LOST: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+// MustScanSubDirs | UserDropped | KernelDropped
+priv const DEEP_FLAGS: u32 = 0x7u32
+// EventIdsWrapped | RootChanged
+priv const RESET_FLAGS: u32 = 0x28u32
+priv const HISTORY_DONE: u32 = 0x10u32
+priv const DATA_VOLUME: str = "/System/Volumes/Data"
+
+/// What a batch of events adds to the index's queues.
+@derive(Copy)
+pub struct Heard {
+    /// The last event id in the batch, or 0 when it was empty.
+    pub last: u64 = 0
+    /// Everything that happened while we weren't running has arrived.
+    pub caught_up: bool = false
+    /// The log can't be trusted: read everything again.
+    pub reset: bool = false
+}
+
+/// The path as the index knows it. The data volume also shows up under its own mount point.
+priv fn plain_path(path: [u8]) -> (u64, u64) {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    let n = DATA_VOLUME.len()
+    if end >= n && std.bytes.eq(path[0..n], DATA_VOLUME) && (end == n || path[n] == '/') {
+        if end == n { return (n, n) }
+        return (n, end)
+    }
+    (0, end)
+}
+
+priv fn above(path: [u8], root: [u8]) -> bool {
+    path.len() == 0 || (path.len() == 1 && path[0] == '/') || (path.len() < root.len() && std.bytes.eq(root[0..path.len()], path) && root[path.len()] == '/')
+}
+
+/// Queues the folders that `raw` names, once each. A folder the index doesn't have yet is found by
+/// listing the nearest one above it that it does have.
+pub fn Index.hear(mut ix: Index, raw: [u8]) -> Heard {
+    let out = Heard {}
+    let at: u64 = 0
+    while at + 16 <= raw.len() {
+        out.last = std.bytes.load_u64_le(raw, at)
+        let flags = std.bytes.load_u32_le(raw, at + 8)
+        let n = std.bytes.load_u32_le(raw, at + 12).to_u64()
+        let path = raw[(at + 16)..(at + 16 + n)]
+        at += 16 + n
+        if (flags & HISTORY_DONE) != 0u32 { out.caught_up = true; continue }
+        if (flags & RESET_FLAGS) != 0u32 { out.reset = true; continue }
+        let (from, to) = plain_path(path)
+        let (id, _exact) = if from == to { (0u32, true) } else { ix.tree.locate(path[from..to]) }
+        if id == NONE {
+            // Something above the measured folder: then everything in it may have changed.
+            if (flags & DEEP_FLAGS) != 0u32 && above(path[from..to], ix.tree.root) { ix.queue(0u32, true) }
+            continue
+        }
+        ix.queue(id, (flags & DEEP_FLAGS) != 0u32)
+    }
+    out
+}

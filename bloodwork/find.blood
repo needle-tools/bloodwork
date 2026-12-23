@@ -1,0 +1,240 @@
+/// Search: files by name over every project, and anything by meaning.
+namespace bloodwork
+
+/// The files of one project, as paths below its folder. There are hundreds of thousands of them, and
+/// neighbours are mostly in the same folder, so each folder's path is there once for all of them.
+pub struct FileList {
+    /// The names, one after the other, where each starts, and where the last one ends.
+    names: std.bytes.Bytes = std.bytes.Bytes.new()
+    starts: Vec<u32> = [0u32]
+    /// Runs of files in the same folder: its path with the slash at its end, where that ends in
+    /// `dirs`, and the run's first file.
+    dirs: std.bytes.Bytes = std.bytes.Bytes.new()
+    dir_ends: Vec<u32> = []
+    firsts: Vec<u32> = []
+}
+
+@derive(Copy)
+pub struct Hit { pub project: u32, pub file: u32, pub score: f64 }
+
+priv const MOST_FILES: u64 = 60_000
+
+/// Takes paths that each end in a NUL, as git prints them.
+pub fn FileList.read(raw: [u8]) -> FileList {
+    let f = FileList {}
+    let from: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] != 0 { continue }
+        if i > from && f.len() < MOST_FILES { f.add(raw[from..i]) }
+        from = i + 1
+    }
+    f.fitted()
+}
+
+priv fn snug(b: std.bytes.Bytes) -> std.bytes.Bytes { let out = std.bytes.Bytes.with_capacity(b.len()); out.push_bytes(b.view_of()); out }
+priv fn snug_all(v: Vec<u32>) -> Vec<u32> { let out: Vec<u32> = Vec.with_capacity(v.len()); for x in v { out.push(x) }; out }
+
+/// The same list without the room it had to grow, which is up to half of it.
+pub fn FileList.fitted(f: FileList) -> FileList { FileList { names: snug(f.names), starts: snug_all(f.starts), dirs: snug(f.dirs), dir_ends: snug_all(f.dir_ends), firsts: snug_all(f.firsts) } }
+
+pub fn FileList.add(mut f: FileList, path: [u8]) {
+    let cut: u64 = if std.bytes.rfind_byte(path, '/') is .Some(k) { k + 1 } else { 0 }
+    let n = f.firsts.len()
+    if n == 0 || !std.bytes.eq(f.folder(n - 1), path[0..cut]) {
+        f.firsts.push(f.len().to_u32())
+        f.dirs.push_bytes(path[0..cut])
+        f.dir_ends.push(f.dirs.len().to_u32())
+    }
+    f.names.push_bytes(path[cut..path.len()])
+    f.starts.push(f.names.len().to_u32())
+}
+
+pub fn FileList.len(f: FileList) -> u64 { f.starts.len() - 1 }
+/// The folder of run `r`.
+priv fn FileList.folder(f: FileList, r: u64) -> [u8] { f.dirs.view_of()[(if r == 0 { 0 } else { f.dir_ends[r - 1].to_u64() })..f.dir_ends[r].to_u64()] }
+priv fn FileList.name(f: FileList, i: u64) -> [u8] { f.names.view_of()[f.starts[i].to_u64()..f.starts[i + 1].to_u64()] }
+priv fn FileList.run_end(f: FileList, r: u64) -> u64 { if r + 1 < f.firsts.len() { f.firsts[r + 1].to_u64() } else { f.len() } }
+/// The run that file `i` is in.
+priv fn FileList.run_of(f: FileList, i: u64) -> u64 {
+    let (a, b) = (0u64, f.firsts.len())
+    while b - a > 1 { let m = (a + b) / 2; if f.firsts[m].to_u64() <= i { a = m } else { b = m } }
+    a
+}
+/// Appends the path of file `i`.
+pub fn FileList.put(f: FileList, i: u64, mut out: std.bytes.Bytes) { out.push_bytes(f.folder(f.run_of(i))); out.push_bytes(f.name(i)) }
+pub fn FileList.path(f: FileList, i: u64) -> str { let b = std.bytes.Bytes.with_capacity(128); f.put(i, mut b); std.text.from_utf8_lossy(b.view_of()) }
+pub fn FileList.same(f: FileList, g: FileList) -> bool {
+    f.len() == g.len() && std.bytes.eq(f.names.view_of(), g.names.view_of()) && std.bytes.eq(f.dirs.view_of(), g.dirs.view_of()) && f.starts == g.starts && f.firsts == g.firsts && f.dir_ends == g.dir_ends
+}
+
+priv fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Where `want`, in lower case, is in `name` at or after `from`.
+priv fn at_of_word(name: [u8], want: [u8], from: u64) -> Option<u64> {
+    if want.len() == 0 || name.len() < want.len() { return .None }
+    let first = want[0]
+    let i = from
+    while i + want.len() <= name.len() {
+        if low(name[i]) == first {
+            let k: u64 = 1
+            while k < want.len() && low(name[i + k]) == want[k] { k += 1 }
+            if k == want.len() { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether a word of the name starts at `i`.
+priv fn starts_word(name: [u8], i: u64) -> bool {
+    if i == 0 { return true }
+    let (a, b) = (name[i - 1], name[i])
+    let letter = (a >= 'a' && a <= 'z') || (a >= 'A' && a <= 'Z') || (a >= '0' && a <= '9')
+    !letter || (b >= 'A' && b <= 'Z' && a >= 'a' && a <= 'z')
+}
+
+/// How well a path fits the words of a search, or 0 when one of them is missing.
+priv fn path_score(path: [u8], words_: Vec<str>) -> f64 {
+    let name_at: u64 = 0
+    for i in 0..path.len() { if path[i] == '/' { name_at = i + 1 } }
+    let sum: f64 = 0.0
+    for w in words_ {
+        let want = std.bytes.of_str(w)
+        let best: f64 = 0.0
+        let at = at_of_word(path, want, 0)
+        if at is .None { return 0.0 }
+        while at is .Some(i) {
+            let whole = i + want.len() == path.len() || path[i + want.len()] == '.'
+            let s = if i < name_at { if starts_word(path, i) { 300.0 } else { 160.0 } }
+                else if i == name_at { if whole { 1000.0 } else { 800.0 } }
+                else if starts_word(path, i) { 620.0 } else { 400.0 }
+            best = std.f64.max(best, s)
+            at = at_of_word(path, want, i + 1)
+        }
+        sum += best
+    }
+    // A shorter path is more likely to be the one that's meant.
+    sum / words_.len().to_f64() - std.f64.min(120.0, path.len().to_f64())
+}
+
+pub fn words_in(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in lower(std.text.trim(query)).split(" ") { if w != "" { out.push(w.clone()) } }
+    out
+}
+
+/// Which letter of a word to look for: the one paths have the fewest of.
+priv fn rarest(word: [u8]) -> u64 {
+    let common = std.bytes.of_str("e/stnaorilcdpmu.hg-_bfyvxkw")
+    let best: u64 = 0
+    let least: u64 = 0
+    for i in 0..word.len() {
+        let rank = common.len()
+        for k in 0..common.len() { if common[k] == word[i] { rank = k; break } }
+        if rank >= least { least = rank; best = i }
+    }
+    best
+}
+
+/// Where `word`, in lower case, comes next at or after `from`, in any case. The end when it doesn't.
+priv fn next_at(raw: [u8], word: [u8], rare: u64, from: u64) -> u64 {
+    let c = word[rare]
+    let up = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    let i = from + rare
+    while i < raw.len() {
+        i = std.bytes.find_byte2(raw, i, raw.len(), c, up)
+        let first = i - rare
+        if i >= raw.len() || first + word.len() > raw.len() { return raw.len() }
+        let k: u64 = 0
+        while k < word.len() && low(raw[first + k]) == word[k] { k += 1 }
+        if k == word.len() { return first }
+        i += 1
+    }
+    raw.len()
+}
+
+/// The best files for a search. `here` is the project that's selected.
+pub fn find_files(all: Vec<FileList>, query: str, here: Option<u64>, most: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
+    let words_ = words_in(query)
+    if words_.len() == 0 { return [] }
+    let longest: u64 = 0
+    for w in 1..words_.len() { if words_[w].len() > words_[longest].len() { longest = w } }
+    let key = std.bytes.of_str(words_[longest])
+    let rare = rarest(key)
+    let next = std.sync.Atomic.new(0u64)
+    let lanes = std.tasks.run_workers<Vec<(u64, Vec<Hit>)>>(4, { _lane =>
+        let out: Vec<(u64, Vec<Hit>)> = []
+        loop {
+            let p = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if p >= all.len() { break }
+            let best = best_in(all[p], p, words_, key, rare, if here == .Some(p) { 250.0 } else { 0.0 }, most)
+            if best.len() > 0 { out.push((p, best)) }
+        }
+        out
+    })
+    let found: Vec<(u64, Vec<Hit>)> = []
+    for lane in lanes { for f in lane { found.push((f.0, f.1.clone())) } }
+    // Equal scores come out in the same order every time.
+    found.sort_by_key({ f => f.0.to_i64() })
+    let hits: Vec<Hit> = []
+    for f in found { for i in 0..f.1.len() { let h = f.1[i]; h.score -= (if i > 1 { i - 1 } else { 0 }).to_f64() * 60.0; put_hit(mut hits, h, most) } }
+    hits
+}
+
+/// The few best files of one project, which leaves room for the others.
+priv fn best_in(list: FileList, p: u64, words_: Vec<str>, key: Vec<u8>, rare: u64, near: f64, most: u64) -> Vec<Hit> {
+    let best: Vec<Hit> = []
+    let path = std.bytes.Bytes.with_capacity(512)
+    let (names, dirs): ([u8], [u8]) = (list.names.view_of(), list.dirs.view_of())
+    // Letter by letter through everything is slow, so jump from one place that could match the longest
+    // word to the next: in the folders, where a match counts for all files of the run, and in the names.
+    let slash = std.bytes.rfind_byte(key, '/')
+    let (in_dir, in_name) = (next_at(dirs, key, rare, 0), if slash is .None { next_at(names, key, rare, 0) } else { names.len() })
+    for r in 0..list.firsts.len() {
+        let (a, b) = (list.firsts[r].to_u64(), list.run_end(r))
+        let end = list.dir_ends[r].to_u64()
+        let from: u64 = if r == 0 { 0 } else { list.dir_ends[r - 1].to_u64() }
+        while in_dir < from { in_dir = next_at(dirs, key, rare, in_dir + 1) }
+        let all = in_dir < end && in_dir + key.len() <= end
+        // A word with a slash in it can also start in the folder and go on in the name.
+        let split: u64 = if slash is .Some(k) { k + 1 } else { 0 }
+        let over = if !all && split > 0 && end - from >= split { at_of_word(dirs[(end - split)..end], key[0..split], 0) is .Some(_) } else { false }
+        if !all && !over && in_name >= list.starts[b].to_u64() { continue }
+        let i = a
+        while i < b {
+            let last = list.starts[i + 1].to_u64()
+            let hit = all
+            if over { let name = list.name(i); if name.len() + split >= key.len() { hit = at_of_word(name[0..(key.len() - split)], key[split..key.len()], 0) is .Some(_) || key.len() == split } }
+            if !hit && slash is .None {
+                while in_name < last && (in_name < list.starts[i].to_u64() || in_name + key.len() > last) { in_name = next_at(names, key, rare, in_name + 1) }
+                hit = in_name < last
+            }
+            if hit {
+                path.clear()
+                path.push_bytes(dirs[from..end])
+                path.push_bytes(list.name(i))
+                let s = path_score(path.view_of(), words_)
+                if s > 0.0 { put_hit(mut best, Hit { project: p.to_u32(), file: i.to_u32(), score: s + near }, most) }
+            }
+            i += 1
+        }
+        while in_name < list.starts[b].to_u64() { in_name = next_at(names, key, rare, in_name + 1) }
+    }
+    best
+}
+
+/// Keeps a list of the best, highest first.
+pub fn put_hit(mut top: Vec<Hit>, h: Hit, most: u64) {
+    if top.len() >= most { if top[top.len() - 1].score >= h.score { return }; top.truncate(most - 1) }
+    top.push(h)
+    let i = top.len() - 1
+    while i > 0 && top[i - 1].score < top[i].score { let t = top[i - 1]; top[i - 1] = top[i]; top[i] = t; i -= 1 }
+}
+
+/// Whether a file has text that says what it's about.
+pub fn worth_reading(path: str) -> bool {
+    let p = lower(path)
+    for bad in [".min.", "-lock.", ".lock", "dist/", "vendor/", "node_modules/", ".generated.", "third_party/", "thirdparty/"] { if p.contains(bad) { return false } }
+    for good in [".md", ".mdx", ".txt", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".svelte", ".vue", ".rs", ".py", ".go", ".swift", ".cs", ".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm", ".java", ".kt", ".blood", ".wgsl", ".glsl", ".hlsl", ".shader", ".metal", ".sh", ".css", ".html", ".sql", ".rb", ".zig", ".lua", ".ipynb", ".rst"] { if p.ends_with(good) { return true } }
+    false
+}

@@ -1,0 +1,67 @@
+namespace bloodwork
+
+test "sizes read the way Finder shows them" {
+    assert size_text(999) == "999 B"
+    assert size_text(1_000) == "1.0 KB"
+    assert size_text(1_550_000) == "1.6 MB"
+    assert size_text(999_960) == "1.0 MB"
+    assert size_text(123_400_000_000) == "123 GB"
+    assert size_text(-2_000_000) == "-2.0 MB"
+    assert count_text(1147312) == "1,147,312"
+    assert count_text(12) == "12"
+}
+
+test "growth shows once it's a visible share, and shrinking is told apart" {
+    assert growth_heat(10_000_000_000, 9_999_500_000) == 0.0
+    assert growth_heat(10_000_000_000, 9_000_000_000) > 0.3
+    assert growth_heat(20_000_000_000, 9_000_000_000) == 1.0
+    assert growth_heat(9_000_000_000, 10_000_000_000) < -0.3
+    assert growth_heat(500, 0) == 0.0 && growth_heat(5_000_000, 0) > 0.0
+}
+
+test "resizing the window keeps the same part of the map in view" {
+    let s = App {}
+    s.resize(1200.0, 800.0)
+    s.disk.cam = Camera { x: 0.25, y: -0.5, zoom: 4000.0 }
+    let free = std.f64.min(s.disk.free_w(), s.disk.free_h())
+    s.resize(1200.0, 400.0)
+    assert s.disk.cam.x == 0.25 && s.disk.cam.y == -0.5
+    let now = std.f64.min(s.disk.free_w(), s.disk.free_h())
+    assert now < free && std.f64.abs(s.disk.cam.zoom - 4000.0 * now / free) < 0.001
+}
+
+test "growth says over which time, and nothing without a start" {
+    assert since_text(629_000_000, 1_000_000, 1_000_000 + 2 * 86_400) == "+629 MB in 2 days"
+    assert since_text(-5_000_000, 1_000_000, 1_000_000 + 7 * 86_400) == "-5.0 MB in 7 days"
+    assert since_text(629_000_000, 0, 1_000_000) == "+629 MB"
+    assert since_text(0, 1_000_000, 1_000_000 + 2 * 86_400) == "No change in 2 days"
+    // Right after the first scan there's no time to speak of.
+    assert since_text(0, 1_000_000, 1_000_030) == ""
+    assert since_text(629_000_000, 1_000_000, 1_000_030) == "+629 MB"
+}
+
+test "the menu has a line about the app only when there's something to know" {
+    let s = App { status: "Up to date" }
+    assert s.menu_line() == ""
+    s.status = "Can't save, is the disk full?"
+    assert s.menu_line() == "Can't save, is the disk full?"
+    s.busy = true
+    s.status = "Scanning: 12 folders"
+    assert s.menu_line() == "Scanning: 12 folders"
+    s.progress = 0.434
+    assert s.menu_line() == "Scanning, 43%"
+}
+
+test "the folder that's looked at has a short name" {
+    assert folder_text("/", "/me") == "Whole disk"
+    assert folder_text("/me/git", "/me") == "~/git"
+    assert folder_text("/me", "/me") == "~"
+    assert folder_text("/media/x", "/me") == "/media/x"
+}
+
+test "Jump to names the update that's waiting" {
+    let s = App { version: "1.0.0" }
+    assert s.update_goal().name == "Look for updates" && s.update_goal().about == "This is 1.0.0"
+    s.newest = "1.1.0"
+    assert s.update_goal().name == "Update to 1.1.0"
+}

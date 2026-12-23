@@ -1,0 +1,220 @@
+/// The folder index: one fixed-size record per folder, linked by row number. Files aren't stored,
+/// only counted and summed, so two million folders fit in about 100 MB.
+namespace bloodwork
+
+pub const NONE: u32 = 0xFFFF_FFFFu32
+pub const BLOCKED: u8 = 1u8
+priv const SEEN: u8 = 2u8
+pub const FREE: u8 = 4u8
+/// Already waiting to be listed.
+pub const QUEUED: u8 = 8u8
+
+@derive(Copy)
+@repr(C)
+pub struct Dir {
+    pub total: i64 = 0
+    /// `total` when the growth baseline was taken.
+    pub base: i64 = 0
+    pub up: u32 = NONE
+    pub first: u32 = NONE
+    pub next: u32 = NONE
+    pub name_at: u32 = 0u32
+    pub files: u32 = 0u32
+    pub name_len: u8 = 0u8
+    pub flags: u8 = 0u8
+    pad: u16 = 0u16
+}
+
+pub struct Tree {
+    pub root: Vec<u8>
+    pub dirs: Vec<Dir> = []
+    pub names: Vec<u8> = []
+    pub live: u64 = 0
+    pub files: u64 = 0
+    pub blocked: u64 = 0
+    pub free: Vec<u32> = []
+}
+
+pub fn Tree.new(root: [u8]) -> Tree {
+    let t = Tree { root: std.slice.to_vec(root) }
+    t.dirs.push(Dir {})
+    t.live = 1
+    t
+}
+
+pub fn Tree.name(t: Tree, id: u32) -> [u8] {
+    let d = t.dirs[id.to_u64()]
+    t.names.view_of()[d.name_at.to_u64()..(d.name_at.to_u64() + d.name_len.to_u64())]
+}
+
+/// What the folder's own files take: whatever isn't in its subfolders.
+pub fn Tree.own(t: Tree, id: u32) -> i64 {
+    let sum = t.dirs[id.to_u64()].total
+    let kid = t.dirs[id.to_u64()].first
+    while kid != NONE { sum -= t.dirs[kid.to_u64()].total; kid = t.dirs[kid.to_u64()].next }
+    sum
+}
+
+/// Appends the folder's absolute path.
+pub fn Tree.path(t: Tree, id: u32, mut out: std.bytes.Bytes) {
+    let chain: Vec<u32> = []
+    let at = id
+    while at != 0u32 && at != NONE { chain.push(at); at = t.dirs[at.to_u64()].up }
+    out.push_bytes(t.root)
+    for k in 0..chain.len() {
+        if out.byte(out.len() - 1) != '/' { out.push_byte('/') }
+        out.push_bytes(t.name(chain[chain.len() - 1 - k]))
+    }
+}
+
+pub fn Tree.child(t: Tree, up: u32, name: [u8]) -> u32 {
+    let at = t.dirs[up.to_u64()].first
+    while at != NONE {
+        if std.bytes.eq(t.name(at), name) { return at }
+        at = t.dirs[at.to_u64()].next
+    }
+    NONE
+}
+
+/// The deepest indexed folder on `path`, and whether that is the whole path.
+/// `NONE` when the path is outside the indexed root.
+pub fn Tree.locate(t: Tree, path: [u8]) -> (u32, bool) {
+    let n = t.root.len()
+    if path.len() < n || !std.bytes.eq(path[0..n], t.root) { return (NONE, false) }
+    let i = n
+    if i < path.len() && t.root[n - 1] != '/' {
+        if path[i] != '/' { return (NONE, false) }
+    }
+    let at: u32 = 0
+    loop {
+        while i < path.len() && path[i] == '/' { i += 1 }
+        if i >= path.len() { return (at, true) }
+        let end = std.bytes.find_byte(path, i, path.len(), '/')
+        let kid = t.child(at, path[i..end])
+        if kid == NONE { return (at, false) }
+        at = kid
+        i = end
+    }
+}
+
+priv fn add_up(mut t: Tree, from: u32, delta: i64) {
+    if delta == 0 { return }
+    let at = from
+    while at != NONE {
+        t.dirs[at.to_u64()].total += delta
+        at = t.dirs[at.to_u64()].up
+    }
+}
+
+/// Forgets a folder's subtree. The caller has already unlinked it and settled the totals above it.
+priv fn drop_tree(mut t: Tree, id: u32) {
+    let stack: Vec<u32> = [id]
+    while stack.len() > 0 {
+        let at = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let d = t.dirs[at.to_u64()]
+        let kid = d.first
+        while kid != NONE { stack.push(kid); kid = t.dirs[kid.to_u64()].next }
+        t.files -= d.files.to_u64()
+        if (d.flags & BLOCKED) != 0u8 { t.blocked -= 1 }
+        t.live -= 1
+        t.dirs[at.to_u64()] = Dir { flags: FREE }
+        t.free.push(at)
+    }
+}
+
+pub fn Tree.is_free(t: Tree, id: u32) -> bool {
+    id.to_u64() >= t.dirs.len() || (t.dirs[id.to_u64()].flags & FREE) != 0u8
+}
+
+priv fn add_dir(mut t: Tree, up: u32, name: [u8]) -> u32 {
+    let d = Dir { up, name_at: t.names.len().to_u32(), name_len: name.len().to_u8() }
+    for b in name { t.names.push(b) }
+    t.live += 1
+    if t.free.len() > 0 {
+        let id = t.free[t.free.len() - 1]
+        t.free.truncate(t.free.len() - 1)
+        t.dirs[id.to_u64()] = d
+        return id
+    }
+    t.dirs.push(d)
+    (t.dirs.len() - 1).to_u32()
+}
+
+/// Merges what a lane read. Folders still to list go to `more`: the ones the lane ran out of budget
+/// for, and subfolders a shallow job found that the index didn't have.
+/// Returns how much the total changed.
+pub fn Tree.merge(mut t: Tree, p: Piece, mut more: Vec<u32>) -> i64 {
+    let was = t.dirs[0].total
+    let ids: Vec<u32> = Vec.with_capacity(p.rows.len())
+    for id in p.ids { ids.push(id) }
+    while ids.len() < p.rows.len() { ids.push(NONE) }
+    let names = p.names.view_of()
+    for r in 0..p.rows.len() {
+        let row = p.rows[r]
+        let id = ids[r]
+        if id == NONE || t.is_free(id) { continue }
+        if !row.listed { more.push(id); continue }
+        let at = id.to_u64()
+        let had = (t.dirs[at].flags & BLOCKED) != 0u8
+        if row.blocked != had {
+            t.dirs[at].flags = t.dirs[at].flags ^ BLOCKED
+            if row.blocked { t.blocked += 1 } else { t.blocked -= 1 }
+        }
+        // An unreadable folder isn't an empty one. Keep what was known.
+        if row.blocked { continue }
+        let shallow = r < p.deep.len() && !p.deep[r]
+        t.files = t.files + row.files.to_u64() - t.dirs[at].files.to_u64()
+        t.dirs[at].files = row.files
+        let delta = row.own - t.own(id)
+        // Relink the children in listing order. An unchanged folder lists in the same order as last
+        // time, so the next old child is almost always the match.
+        let hint = t.dirs[at].first
+        let old_first = hint
+        let last: u32 = NONE
+        let fresh_first: u32 = NONE
+        let kept: Vec<u32> = []
+        for k in row.kids_from.to_u64()..row.kids_to.to_u64() {
+            let kid = p.rows[k]
+            let name = names[kid.name_at.to_u64()..(kid.name_at + kid.name_len).to_u64()]
+            let found: u32 = NONE
+            if hint != NONE && std.bytes.eq(t.name(hint), name) { found = hint }
+            else if old_first != NONE { found = t.child(id, name) }
+            if found != NONE {
+                hint = t.dirs[found.to_u64()].next
+                t.dirs[found.to_u64()].flags = t.dirs[found.to_u64()].flags | SEEN
+                kept.push(found)
+                // A shallow job leaves known subfolders alone.
+                if !shallow { ids[k] = found }
+            } else {
+                let made = add_dir(mut t, id, name)
+                ids[k] = made
+                kept.push(made)
+                t.dirs[made.to_u64()].flags = SEEN
+            }
+        }
+        let gone = old_first
+        while gone != NONE {
+            let after = t.dirs[gone.to_u64()].next
+            if (t.dirs[gone.to_u64()].flags & SEEN) == 0u8 {
+                delta -= t.dirs[gone.to_u64()].total
+                drop_tree(mut t, gone)
+            }
+            gone = after
+        }
+        for kid in kept {
+            t.dirs[kid.to_u64()].flags = t.dirs[kid.to_u64()].flags & ~SEEN
+            t.dirs[kid.to_u64()].next = NONE
+            if last == NONE { fresh_first = kid } else { t.dirs[last.to_u64()].next = kid }
+            last = kid
+        }
+        t.dirs[at].first = fresh_first
+        add_up(mut t, id, delta)
+    }
+    t.dirs[0].total - was
+}
+
+/// Makes the current sizes the baseline that growth is measured from.
+pub fn Tree.rebase(mut t: Tree) {
+    for d in mut t.dirs { d.base = d.total }
+}

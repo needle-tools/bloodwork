@@ -1,0 +1,102 @@
+namespace bloodwork
+
+priv const DAY_S: i64 = 86_400
+
+priv fn past_of(times: Vec<i64>) -> Reel {
+    let h = History {}
+    for t in times { h.commits.push(Commit { at: t, id: "$t", who: "Ann", title: "at $t" }); h.touched.push((0u32, EDIT)); h.starts.push(h.touched.len().to_u32()) }
+    h.paths = ["a.ts"]
+    let r = Reel { what: .Past(0) }
+    r.add_history(h, "/w/app")
+    r
+}
+
+test "a day is found in the calendar and back, over leap years" {
+    assert day_number(1970, 1, 1) == 0 && day_number(2000, 3, 1) == 11_017 && day_number(2024, 2, 29) == 19_782
+    assert month_of(19_782 * DAY_S) == (2024i64, 2i64) && month_of(0) == (1970i64, 1i64)
+    assert month_of(day_number(2025, 12, 31) * DAY_S + 86_399) == (2025i64, 12i64)
+}
+
+test "a year and a month start and end where the calendar says" {
+    let now = day_number(2026, 6, 15) * DAY_S
+    assert When.span(.Year(2024), now) == (day_number(2024, 1, 1) * DAY_S, day_number(2025, 1, 1) * DAY_S)
+    assert When.span(.Month(2024, 12), now) == (day_number(2024, 12, 1) * DAY_S, day_number(2025, 1, 1) * DAY_S)
+    let week = When.span(.Days(7), now)
+    assert week.0 == now - 7 * DAY_S && week.1 > now
+}
+
+test "a part of the past keeps the reel inside it" {
+    let r = past_of([100, 200, 300, 400, 500])
+    assert r.narrow(200, 401) && r.low == 1 && r.last() == 3
+    r.cursor = 1.0; r.playing = true; r.pace = 2.0
+    r.run(60_000.0)
+    assert r.cursor == 3.0 && !r.playing
+    r.aim = 3.0; r.hop(1)
+    assert r.aim == 3.0
+    r.hop(-5); r.hop(-5)
+    assert r.aim >= 1.0
+    // What happened before isn't lit as if it had just happened.
+    r.cursor = 2.0
+    assert r.in_trail() == [1u64, 2]
+}
+
+test "a part with nothing in it leaves everything as it was" {
+    let r = past_of([100, 200, 300])
+    assert !r.narrow(210, 290) && r.low == 0 && r.last() == 2
+}
+
+test "months without commits aren't offered" {
+    let r = past_of([day_number(2024, 2, 3) * DAY_S, day_number(2024, 2, 9) * DAY_S, day_number(2025, 7, 1) * DAY_S])
+    assert r.years() == [2025i64, 2024] && r.months(2024) == [2i64]
+}
+
+test "branches are listed with the one that's checked out first" {
+    let raw = std.bytes.of_str("refs/heads/old\u{2}aaa\u{2}100\u{2} \nrefs/heads/main\u{2}bbb\u{2}200\u{2}*\nrefs/remotes/origin/HEAD\u{2}bbb\u{2}200\u{2} \nrefs/remotes/origin/main\u{2}bbb\u{2}200\u{2} \nrefs/remotes/origin/only-there\u{2}ccc\u{2}300\u{2} \n")
+    let all = read_branches(raw)
+    assert all.len() == 3
+    assert all[0].name() == "main" && all[0].here
+    assert all[1].name() == "origin/only-there" && all[1].full == "refs/remotes/origin/only-there"
+    assert all[2].name() == "old"
+}
+
+test "a remote branch that went somewhere else is kept" {
+    let raw = std.bytes.of_str("refs/heads/main\u{2}bbb\u{2}200\u{2}*\nrefs/remotes/origin/main\u{2}ddd\u{2}300\u{2} \n")
+    assert read_branches(raw).len() == 2
+}
+
+test "only refs are taken as branches" {
+    assert is_ref("refs/heads/feature/x") && is_ref("refs/remotes/origin/x")
+    assert !is_ref("--output=/tmp/x") && !is_ref("main") && !is_ref("")
+}
+
+priv fn busy(title: str, steps: Vec<(i64, u8)>) -> Session {
+    let s = Session { file: "/$title", title: title.clone() }
+    s.places = ["/w/app", "/else"]
+    for t in steps { s.steps.push(Step { at: t.0 * 1000, line: t.0.to_u64(), place: 0u32, kind: t.1 }) }
+    s
+}
+
+test "a session is beside a commit when it worked there shortly before" {
+    let r = past_of([10_000, 20_000, 30_000])
+    let near = busy("near", [(9_000, EDIT), (19_990, COMMIT)])
+    let hits = alongside(r, near, "/w/app")
+    assert hits.len() == 2
+    assert hits[0] == (0u32, false)
+    // It committed right when that commit came to be.
+    assert hits[1] == (1u32, true)
+}
+
+test "what a session did elsewhere or long before doesn't count" {
+    let r = past_of([10_000])
+    assert alongside(r, busy("late", [(10_500, EDIT)]), "/w/app").len() == 0
+    assert alongside(r, busy("early", [(5_000, EDIT)]), "/w/app").len() == 0
+    let away = busy("away", [(9_990, EDIT)])
+    away.steps[0].place = 1u32
+    assert alongside(r, away, "/w/app").len() == 0
+    assert alongside(r, busy("app2", [(9_990, EDIT)]), "/w/ap").len() == 0
+}
+
+test "the moment closest to a time is found" {
+    let r = past_of([100, 200, 300])
+    assert r.nearest(210_000) == 1 && r.nearest(0) == 0 && r.nearest(9_000_000) == 2
+}

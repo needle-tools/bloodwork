@@ -1,0 +1,287 @@
+/// Keeps the index true to the disk. One background task hears which folders changed, lists them and
+/// saves a snapshot now and then. The window reads the index through the same lock.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Reading everything for the first time, or again.
+    Scanning
+    /// Working through what changed while the app wasn't running.
+    CatchingUp
+    /// Up to date. Changes arrive as they happen.
+    Live
+}
+
+/// What the window asks of the engine.
+@derive(Copy)
+pub struct Orders {
+    pub rescan: bool = false
+    pub rebase: bool = false
+    pub stop: bool = false
+    /// Find the projects and how they use each other.
+    pub projects: bool = false
+    /// How project sizes turn into area, for `projects`.
+    pub size: f64 = 0.5
+}
+
+/// Something was asked that hasn't been done.
+pub fn Orders.waiting(o: Orders) -> bool { o.rescan || o.rebase || o.stop || o.projects }
+
+pub struct Live {
+    pub index: Index
+    pub place: Place
+    pub phase: Phase = .Scanning
+    pub orders: Orders = Orders {}
+    /// Goes up with every change, so the window knows when to draw again.
+    pub version: u64 = 0
+    /// Folder count the current scan is likely to reach, for its progress bar. 0 when unknown.
+    pub expect: u64 = 0
+    /// The answer to `Orders.projects`, until the window takes it.
+    pub projects: Option<Projects> = .None
+    /// Folders something changed in since the window last looked, or everything once there are too many.
+    pub changed: Vec<u32> = []
+    pub all_changed: bool = false
+    /// The window has been told about changes and hasn't looked yet.
+    pub told: bool = false
+    /// How full the disk was over time.
+    pub growth: Growth = Growth {}
+    /// What grew in the last day, week and month, for the menu.
+    pub moved: Vec<Moved> = []
+    /// Nobody sees the window.
+    pub away: bool = false
+    dirty: bool = false
+    /// The last save failed, usually because the disk is full.
+    pub unsaved: bool = false
+    /// A scan just finished, and that's too much work to risk losing.
+    pub save_now: bool = false
+    /// Every event from before this run has arrived.
+    replayed: bool = false
+}
+
+/// How long macOS may hold events back to deliver them together.
+priv const LATENCY_MS: u64 = 500
+/// Quarters of a second.
+priv const LULL: u64 = 16
+priv const SAVE_EVERY_MS: u64 = 3_600_000
+priv const RETRY_MS: u64 = 300_000
+priv const EVENT_BYTES: u64 = 4_194_304
+
+priv fn log_id(root: [u8]) -> (u64, u64) needs { EventSys } {
+    let raw: [u8; 16] = [0u8; 16]
+    let _ = EventSys.log_id(root, mut raw)
+    (std.bytes.load_u64_le(raw, 0), std.bytes.load_u64_le(raw, 8))
+}
+
+/// Opens the index at `root`: from `saved` when that snapshot fits, else empty and about to be scanned.
+pub fn Live.open(root: [u8], saved: [u8], now_s: i64) -> Option<Live> needs { DiskSys, EventSys } {
+    let .Some(empty) = Index.open(root) else { return .None }
+    let (log_a, log_b) = log_id(root)
+    if Tree.load(saved) is .Some((tree, place)) {
+        if std.bytes.eq(tree.root, root) && place.log_a == log_a && place.log_b == log_b && place.event != 0 {
+            return .Some(Live { index: Index { tree, dev: empty.dev }, place, phase: .CatchingUp })
+        }
+    }
+    // Take the position before reading, so nothing that changes during the scan is missed.
+    .Some(Live { index: empty, place: Place { event: EventSys.now(), log_a, log_b, based: now_s }, dirty: true })
+}
+
+/// Starts over from an empty queue, keeping the growth baseline of folders that still exist.
+priv fn Live.start_scan(mut l: Live, event: u64) {
+    l.index.deep.clear()
+    l.index.again.clear()
+    l.index.deep.push(0u32)
+    l.expect = l.index.tree.live
+    l.index.listed = 0
+    l.place.event = event
+    l.phase = .Scanning
+    l.version += 1
+}
+
+/// Takes in a batch of events. Returns the id of the last one.
+pub fn Live.take_events(mut l: Live, raw: [u8], heard_to: u64, now_event: u64) -> u64 {
+    let heard = l.index.hear(raw)
+    if heard.reset { l.start_scan(now_event); return now_event }
+    if heard.caught_up { l.replayed = true }
+    if heard.last > heard_to { heard.last } else { heard_to }
+}
+
+/// Everything heard about has been measured, so the log up to `heard_to` is accounted for.
+pub fn Live.settled(mut l: Live, heard_to: u64, now_s: i64) {
+    if l.phase == .Scanning {
+        // The first complete scan is what growth is measured from.
+        if l.expect == 0 { l.index.tree.rebase(); l.place.based = now_s }
+        l.phase = .Live
+        l.save_now = true
+        l.dirty = true
+        l.expect = 0
+        l.version += 1
+    }
+    if l.phase == .CatchingUp && l.replayed { l.phase = .Live; l.version += 1 }
+    if heard_to > l.place.event { l.place.event = heard_to; l.dirty = true }
+}
+
+/// Wakes the window, once until it looks.
+priv fn tell(live: Mutex<Live>, seen: u64) -> u64 needs { DesktopSys } {
+    let (version, wake) = live.with { mut l =>
+        let wake = l.version != seen && !l.told
+        if wake { l.told = true }
+        (l.version, wake)
+    }
+    if wake { DesktopSys.send('c') }
+    if wake { version } else { seen }
+}
+
+/// Finds the projects and how they use each other. Finding them reads the index, so that part needs
+/// the lock. Reading their files doesn't, and the window can go on.
+priv fn look_for_projects(live: Mutex<Live>, model: Model) -> Projects needs { std.tasks.Tasks, std.sys.Fs } {
+    let all = live.with { mut l => Projects { list: find_projects(l.index.tree) } }
+    let owners: Vec<str> = []
+    let from: u64 = 0
+    while from < all.list.len() {
+        let said = read_configs(mut all, from, mut owners)
+        let before = all.list.len()
+        live.with { mut l => attach_modules(l.index.tree, mut all, from, said) }
+        from = before
+    }
+    live.with { mut l => settle_places(l.index.tree, mut all, owners) }
+    link_projects(mut all)
+    describe_projects(mut all, model)
+    all
+}
+
+/// Not having them next time only makes that start slower.
+priv fn write_kept(path: str, raw: Vec<u8>) needs { std.sys.Fs } {
+    if path != "" { try { std.sys.Fs.write_atomic(path, raw)? } catch { std.sys.IoError { .. } => {} } }
+}
+
+/// Hands projects to the window.
+priv fn show_projects(live: Mutex<Live>, move all: Projects, root: str, size: f64) {
+    place_projects(mut all, root, size)
+    let answer: Option<Projects> = .Some(move all)
+    live.with { mut l => std.mem.swap(mut l.projects, mut answer); l.version += 1 }
+}
+
+/// Looks at how full the disk is, and keeps that for the next start. `kept` is where, once it's known.
+priv fn look_at_disk(live: Mutex<Live>, root: [u8], dir: str, mut kept: str) needs { DesktopSys, std.sys.Fs, std.sys.Clock } {
+    let raw = std.bytes.Bytes.zeroed(16)
+    if DesktopSys.room(root, mut raw.slice_mut(0, 16)) == 0 { return }
+    let (size, free) = (std.bytes.load_u64_le(raw.view_of(), 0).to_i64(), std.bytes.load_u64_le(raw.view_of(), 8).to_i64())
+    // A disk of its own has a record of its own. Folders on the same one share theirs.
+    let path = "$dir/growth-$size.bin"
+    if path != kept {
+        kept = path.clone()
+        let old: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+        live.with { mut l => l.growth = Growth.unpack(old) }
+    }
+    let packed = live.with { mut l =>
+        l.growth.size = size
+        l.growth.add(std.time.wall_ns() / 1_000_000_000, size - free)
+        l.version += 1
+        l.growth.pack()
+    }
+    // Losing one costs five minutes of the diagram.
+    try { std.sys.Fs.write_atomic(path, packed.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Once a folder is clearly smaller than its baseline, growth counts from there.
+pub fn Live.renew(mut l: Live, now_s: i64) -> bool {
+    let top = l.index.tree.dirs[0]
+    if l.phase != .Live || top.base <= 0 || top.total > top.base - 1_000_000_000 { return false }
+    l.index.tree.rebase()
+    l.place.based = now_s
+    l.dirty = true
+    l.version += 1
+    true
+}
+
+/// Runs until told to stop. `path` is where the snapshot goes, and `keep` the projects.
+pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model) needs { DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (root, since, dev) = live.with { mut l => (l.index.tree.root.clone(), l.place.event, l.index.dev) }
+    let _ = EventSys.start(root, since, LATENCY_MS)
+    defer { EventSys.stop() }
+    let raw = std.bytes.Bytes.zeroed(EVENT_BYTES)
+    let heard_to: u64 = 0
+    let saved = std.time.Timer.start()
+    let told: u64 = 0
+    let root_ = std.text.from_utf8_lossy(root)
+    let size: f64 = 0.5
+    let kept: Vec<u8> = try { std.sys.Fs.read(keep)? } catch { std.sys.IoError { .. } => [] }
+    let (check, checked) = (false, false)
+    let dir = std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(std.bytes.rfind_byte(std.bytes.of_str(path), '/') ?? 0)])
+    let growth_at: str = ""
+    let sampled: i64 = 0
+    loop {
+        let clock = std.time.wall_ns() / 1_000_000_000
+        if clock - sampled >= SAMPLE_S || clock < sampled { sampled = clock; look_at_disk(live, root, dir, mut growth_at); let _ = live.with { mut l => l.renew(clock) }; DesktopSys.trim() }
+        told = tell(live, told)
+        let orders = live.with { mut l =>
+            let o = l.orders
+            l.orders = Orders {}
+            if o.rebase { l.index.tree.rebase(); l.place.based = std.time.wall_ns() / 1_000_000_000; l.dirty = true; l.version += 1 }
+            if o.rescan { l.start_scan(EventSys.now()) }
+            o
+        }
+        if orders.rescan && kept.len() > 0 { check = true }
+        if orders.projects {
+            size = orders.size
+            // Last time's are right almost always. They show at once, and a check follows.
+            let old: Option<Projects> = if kept.len() > 0 { live.with { mut l => Projects.unpack(kept, l.index.tree) } } else { .None }
+            check = old is .Some(_) && !checked
+            let all = if old is .Some(p) { p.clone() } else { look_for_projects(live, model) }
+            if old is .None { kept = all.pack().view_of().to_vec(); checked = true; write_kept(keep, kept) }
+            show_projects(live, move all, root_, size)
+        }
+        let n = EventSys.take(mut raw.slice_mut(0, EVENT_BYTES))
+        if n == EVENTS_LOST { live.with { mut l => l.start_scan(EventSys.now()) } }
+        else if n > 0 { heard_to = live.with { mut l => l.take_events(raw.view_of()[0..n], heard_to, EventSys.now()) } }
+
+        let (jobs, lanes) = live.with { mut l =>
+            l.index.start_again(std.perf.now_ns() / 1_000_000)
+            let lanes: u64 = if l.index.rereading() && l.phase == .Live { 1 } else { LANES }
+            let out: Vec<Job> = if l.index.busy() { l.index.deal() } else { [] }
+            if l.phase == .Scanning || l.changed.len() + out.len() > 5000 { l.changed.clear(); l.all_changed = true }
+            else { for j in out { l.changed.push(j.id) } }
+            (out, lanes)
+        }
+        if jobs.len() > 0 && !orders.stop {
+            let pieces = read_round(jobs, dev, lanes)
+            live.with { mut l =>
+                let _ = l.index.settle(pieces)
+                l.version += 1
+            }
+            continue
+        }
+        if check && !orders.stop && live.with({ mut l => l.phase == .Live }) {
+            check = false
+            checked = true
+            let all = look_for_projects(live, model)
+            let now = all.pack().view_of().to_vec()
+            if !std.bytes.eq(now, kept) { kept = move now; write_kept(keep, kept); show_projects(live, move all, root_, size); continue }
+        }
+        // The window waits while it's written, which takes a few hundredths of a second once an hour.
+        let save: Option<bool> = live.with { mut l =>
+            if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(heard_to, std.time.wall_ns() / 1_000_000_000) }
+            // A half-read index is never saved: it would pass for a complete one.
+            let due = l.dirty && l.phase != .Scanning && !l.index.busy() && (orders.stop || orders.rebase || l.save_now || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else { SAVE_EVERY_MS }))
+            if due { l.dirty = false; l.save_now = false; .Some(l.index.tree.save_to(l.place, path)) } else { .None }
+        }
+        if save is .Some(fine) {
+            // Losing a snapshot costs a rescan at the next start, nothing more, so carry on.
+            if !fine { std.sys.Stdio.eprintln("Couldn't save the index to $path") }
+            // It's tried again after a while, and the window says so until then.
+            live.with { mut l => if l.unsaved == fine { l.unsaved = !fine; l.version += 1 }; if !fine { l.dirty = true } }
+            saved = std.time.Timer.start()
+        }
+        if orders.stop { break }
+        told = tell(live, told)
+        // Until something changes, or a folder that waits for its reading gets its turn.
+        let nap = live.with { mut l =>
+            let now = std.perf.now_ns() / 1_000_000
+            // An order given since the last look had its wake-up emptied out with the events.
+            if l.orders.waiting() || (check && l.phase == .Live) { 0 } else if l.index.again.len() == 0 { SAVE_EVERY_MS } else if l.index.again_from > now { l.index.again_from - now + 1 } else { 1 }
+        }
+        if n == 0 { EventSys.wait(std.num.min(nap, (SAMPLE_S * 1000).to_u64())) }
+        // Something writes all the time. While nobody looks, it's read a few seconds' worth at once.
+        for _i in 0..LULL { if live.with({ mut l => !l.away || l.phase == .Scanning || l.orders.waiting() }) { break }; std.time.sleep(std.time.millis(250)) }
+    }
+}

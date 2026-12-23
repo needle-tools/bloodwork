@@ -1,0 +1,335 @@
+/// Maps made of some of the projects: one with everything it's connected to, or everyone who uses a
+/// package, sorted by version. And the filters, which hide projects without moving the others.
+namespace bloodwork
+
+priv const ROOM: f64 = 18.0
+
+/// Which projects a filter keeps.
+@derive(Copy, Eq)
+pub enum Shown { All, Mine, Changed, Unpushed, Unpublished, Behind, Outdated, Worktrees, Synced }
+
+pub const STATES: [(Shown, str); 9] = [(.All, "All"), (.Mine, "Mine"), (.Changed, "Uncommitted"), (.Unpushed, "Unpushed"), (.Unpublished, "Unpublished"), (.Behind, "Behind"), (.Outdated, "Behind main"), (.Worktrees, "Worktrees"), (.Synced, "In sync")]
+
+pub struct Filters {
+    pub state: Shown = .All
+    /// Days since the last commit.
+    pub days: f64 = std.f64.INFINITY
+    /// Files of the project's own.
+    pub files: f64 = 0.0
+    pub owner: str = ""
+}
+
+pub fn Filters.count(f: Filters) -> u64 {
+    (if f.state == .All { 0 } else { 1 }) + (if f.days == std.f64.INFINITY { 0 } else { 1 }) + (if f.files > 0.0 { 1 } else { 0 }) + (if f.owner == "" { 0 } else { 1 })
+}
+
+priv fn ease(from: f64, to: f64, x: f64) -> f64 {
+    let t = std.f64.max(0.0, std.f64.min(1.0, (x - from) / (to - from)))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Sliders run from 0 to 1000. Recent days get most of the room.
+pub fn age_at(x: f64) -> f64 { if x >= 1000.0 { std.f64.INFINITY } else { std.f64.exp(6.7 * x / 1000.0) / (1.0 - x / 1000.0) } }
+pub fn files_at(x: f64) -> f64 { std.f64.exp(std.f64.ln(50_001.0) * x / 1000.0) - 1.0 }
+
+pub fn Shown.fits(s: Shown, p: Project, g: Git) -> bool {
+    match s {
+        .All => true
+        .Mine => p.mine
+        .Changed => g.local() > 0
+        .Unpushed => g.ahead > 0 || g.unpublished
+        .Unpublished => g.unpublished
+        .Behind => g.behind > 0
+        .Outdated => g.default_behind > 0
+        .Worktrees => p.linked > 0
+        .Synced => g.synced()
+    }
+}
+
+/// How much of a project a filter leaves, from 0 to 1.
+pub fn presence(p: Project, g: Git, files: u64, f: Filters, now: i64) -> f64 {
+    if !f.state.fits(p, g) || (f.owner != "" && p.owner != f.owner) { return 0.0 }
+    let left: f64 = 1.0
+    if f.days != std.f64.INFINITY && g.known {
+        if g.last() == 0 { return 0.0 }
+        let days = std.f64.max(0.0, (now - g.last()).to_f64() / 86_400.0)
+        left = 1.0 - ease(std.f64.ln(1.0 + f.days), std.f64.ln(1.0 + f.days * 4.0), std.f64.ln(1.0 + days))
+    }
+    if f.files > 0.0 { left *= ease(f.files * 0.25, f.files, files.to_f64()) }
+    left
+}
+
+/// Pairs of projects whose texts mean about the same, and how strongly that ties them.
+/// Both have to be among the other's three closest, so a project about everything ties to little.
+pub fn kindred(v: Vectors) -> Vec<(u64, u64, f64)> {
+    let n = v.scales.len()
+    let top: Vec<Vec<(u64, f64)>> = []
+    for _i in 0..n { top.push([]) }
+    for a in 0..n {
+        if v.scales[a] == 0.0 { continue }
+        for b in (a + 1)..n {
+            let s = v.pair(a, b)
+            if s < ALIKE { continue }
+            keep_best(mut top[a], b, s)
+            keep_best(mut top[b], a, s)
+        }
+    }
+    let out: Vec<(u64, u64, f64)> = []
+    for a in 0..n { for t in top[a] {
+        if t.0 <= a { continue }
+        if top[t.0].any({ o => o.0 == a }) { out.push((a, t.0, 0.24 + (t.1 - ALIKE) * 1.2)) }
+    } }
+    out
+}
+
+/// Where likeness starts to mean something for this model: about 3 in 100 pairs of projects reach it.
+priv const ALIKE: f64 = 0.55
+
+priv fn keep_best(mut top: Vec<(u64, f64)>, who: u64, s: f64) {
+    let at = top.len()
+    while at > 0 && top[at - 1].1 < s { at -= 1 }
+    if at >= 3 { return }
+    top.push((who, s))
+    let i = top.len() - 1
+    while i > at { let t = top[i - 1]; top[i - 1] = top[i]; top[i] = t; i -= 1 }
+    if top.len() > 3 { top.truncate(3) }
+}
+
+/// The projects of `groups` as a map of their own. A project can be in several groups.
+priv fn gather(full: Projects, move clusters: Vec<Cluster>, move groups: Vec<Group>) -> Projects {
+    let out = Projects { clusters, groups }
+    let home: Vec<u64> = []
+    for g in 0..out.groups.len() {
+        out.clusters[g].members.clear()
+        for k in 0..out.groups[g].nodes.len() {
+            let ix = out.list.len()
+            out.list.push(full.list[out.groups[g].nodes[k].ix].clone())
+            home.push(g)
+            out.groups[g].nodes[k].ix = ix
+            out.clusters[g].members.push(ix)
+        }
+    }
+    // Where each project of the full map went.
+    let places: Vec<Vec<u64>> = []
+    for _p in full.list { places.push([]) }
+    for i in 0..out.list.len() { places[out.list[i].of].push(i) }
+    for l in full.links {
+        for a in places[l.user.to_u64()] { for b in places[l.used.to_u64()] {
+            if home[a] == home[b] { out.links.push(Link { user: a.to_u32(), used: b.to_u32(), weight: l.weight, cost: l.cost }) }
+        } }
+    }
+    out.lay_out()
+    out
+}
+
+/// Everyone who uses a package, with a cluster for each version.
+pub fn by_version(full: Projects, p: Package) -> Projects {
+    let radii: Vec<f64> = []
+    for _p in full.list { radii.push(30.0) }
+    for g in full.groups { for n in g.nodes { radii[n.ix] = n.r } }
+    let clusters: Vec<Cluster> = []
+    let groups: Vec<Group> = []
+    let row: Vec<(f64, f64)> = []
+    for v in p.versions {
+        let c = Cluster { name: v.value.clone(), members: v.users.clone() }
+        // Each version is arranged by itself, since a project can be in more than one.
+        let ties: Vec<Tie> = []
+        for l in full.links { if v.users.contains(l.user.to_u64()) && v.users.contains(l.used.to_u64()) { ties.push(Tie { a: l.user.to_u64(), b: l.used.to_u64(), weight: l.weight, cost: l.cost }) } }
+        let g = group_of(clusters.len(), c, radii, ties)
+        row.push((g.w, g.h))
+        groups.push(g)
+        clusters.push(c)
+    }
+    // Rows of about the shape of a window, newest version first.
+    let area: f64 = 0.0
+    for r in row { area += (r.0 + 60.0) * (r.1 + 90.0) }
+    let most = std.f64.sqrt(area * 1.6)
+    let (x, y, tall) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..groups.len() {
+        if x > 0.0 && x + groups[i].w > most { x = 0.0; y -= tall + 90.0; tall = 0.0 }
+        move_group(mut groups[i], x + groups[i].w / 2.0, y - groups[i].h / 2.0)
+        x += groups[i].w + 60.0
+        tall = std.f64.max(tall, groups[i].h)
+    }
+    gather(full, move clusters, move groups)
+}
+
+priv fn move_group(mut g: Group, x: f64, y: f64) {
+    let (dx, dy) = (x - g.x, y - g.y)
+    g.x = x
+    g.y = y
+    for n in mut g.nodes { n.x += dx; n.y += dy }
+}
+
+/// A project and everything it needs or that needs it, moved together with as few crossing lines as
+/// a few tries find.
+pub fn isolated(full: Projects, root: u64) -> Projects {
+    let ties: Vec<(u64, u64)> = []
+    for l in full.links { ties.push((l.user.to_u64(), l.used.to_u64())) }
+    let near = chain_of(full.list.len(), ties, root)
+    let nodes: Vec<Node> = []
+    for g in full.groups { for n in g.nodes { if n.ix == root { nodes.push(n) } } }
+    for g in full.groups { for n in g.nodes { if n.ix != root && near[n.ix] { nodes.push(n) } } }
+    let at: Vec<u64> = Vec.filled(full.list.len(), NOWHERE)
+    for i in 0..nodes.len() { at[nodes[i].ix] = i }
+    let wires: Vec<(u64, u64)> = []
+    for t in ties { if at[t.0] != NOWHERE && at[t.1] != NOWHERE && t.0 != t.1 && !wires.contains((at[t.1], at[t.0])) { wires.push((at[t.0], at[t.1])) } }
+    pull_together(mut nodes, wires)
+    let (x0, x1, y0, y1) = (std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY)
+    let members: Vec<u64> = []
+    for n in nodes {
+        x0 = std.f64.min(x0, n.x - n.r); x1 = std.f64.max(x1, n.x + n.r)
+        y0 = std.f64.min(y0, n.y - n.r); y1 = std.f64.max(y1, n.y + n.r)
+        members.push(n.ix)
+    }
+    let pad: f64 = 44.0
+    let g = Group { cluster: 0, x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0, w: x1 - x0 + pad, h: y1 - y0 + pad, nodes }
+    gather(full, [Cluster { name: full.list[root].name.clone(), members }], [g])
+}
+
+pub const NOWHERE: u64 = 0xFFFF_FFFF
+
+priv fn fits(all: Vec<Node>, i: u64, other: u64, x: f64, y: f64) -> bool {
+    for k in 0..all.len() {
+        if k == i || k == other { continue }
+        let need = all[i].r + all[k].r + ROOM
+        let (dx, dy) = (all[k].x - x, all[k].y - y)
+        if dx * dx + dy * dy < need * need - 0.00001 { return false }
+    }
+    true
+}
+
+/// Moves everything towards the first cell, then nudges cells to shorten their lines and to keep
+/// lines from running through other cells.
+priv fn pull_together(mut all: Vec<Node>, wires: Vec<(u64, u64)>) {
+    let n = all.len()
+    if n < 2 { return }
+    let area: f64 = 0.0
+    for a in all { area += (a.r + ROOM / 2.0) * (a.r + ROOM / 2.0) }
+    let print = std.f64.sqrt(area)
+    let (cx, cy) = (all[0].x, all[0].y)
+    for a in mut all { a.x -= cx; a.y -= cy }
+    let order: Vec<u64> = []
+    for i in 1..n { order.push(i) }
+    order.sort_by_key({ i => (std.f64.hypot(all[i].x, all[i].y) * 1000.0).to_i64() })
+    let homes: Vec<Pt> = Vec.filled(n, Pt {})
+    let done: Vec<u64> = [0u64]
+    for i in order {
+        let far = std.f64.hypot(all[i].x, all[i].y)
+        let (ux, uy) = if far > 0.0 { (all[i].x / far, all[i].y / far) } else { (1.0f64, 0.0f64) }
+        let least = all[i].r + all[0].r + ROOM
+        let free = std.f64.max(0.0, far - least)
+        let home = least + 0.82 * free / (1.0 + free / (2.0 * print))
+        let reach = home
+        for k in done {
+            let across = all[k].x * uy - all[k].y * ux
+            let need = all[i].r + all[k].r + ROOM
+            let span = need * need - across * across
+            if span > 0.0 { reach = std.f64.max(reach, all[k].x * ux + all[k].y * uy + std.f64.sqrt(span)) }
+        }
+        all[i].x = ux * reach
+        all[i].y = uy * reach
+        homes[i] = Pt { x: ux * home, y: uy * home }
+        done.push(i)
+    }
+    let peers: Vec<Vec<u64>> = []
+    for _i in 0..n { peers.push([]) }
+    for w in wires { peers[w.0].push(w.1); peers[w.1].push(w.0) }
+    for part in [0.26f64, 0.17, 0.09, 0.045, 0.022] {
+        let step = std.f64.max(6.0, print * part)
+        for back in 0..order.len() {
+            let i = order[order.len() - 1 - back]
+            let best = discomfort(all, i, peers[i], homes[i], all[i].x, all[i].y, std.f64.INFINITY)
+            let (x, y) = (all[i].x, all[i].y)
+            for d in 0..12 {
+                let turn = d.to_f64() * TAU / 12.0
+                let (tx, ty) = (all[i].x + std.f64.cos(turn) * step, all[i].y + std.f64.sin(turn) * step)
+                if !fits(all, i, i, tx, ty) { continue }
+                let s = discomfort(all, i, peers[i], homes[i], tx, ty, best)
+                if s < best { best = s; x = tx; y = ty }
+            }
+            all[i].x = x
+            all[i].y = y
+        }
+    }
+    uncross(mut all, wires)
+}
+
+/// How badly a cell sits at a place: far from where it was, with long lines, or lines through others.
+/// Stops counting once it's worse than `most`.
+priv fn discomfort(all: Vec<Node>, i: u64, peers: Vec<u64>, home: Pt, x: f64, y: f64, most: f64) -> f64 {
+    let share_ = 1.0 / (if peers.len() == 0 { 1.0 } else { peers.len().to_f64() })
+    let moved = (x - home.x) * (x - home.x) + (y - home.y) * (y - home.y)
+    let sum: f64 = 0.0
+    for p in peers {
+        if moved + sum * share_ >= most { return most }
+        let (dx, dy) = (all[p].x - x, all[p].y - y)
+        let len = std.f64.hypot(dx, dy)
+        let slack = std.f64.max(0.0, len - all[i].r - all[p].r - ROOM * 1.8)
+        sum += 0.12 * slack * slack
+        for o in 0..all.len() {
+            if o == i || o == p { continue }
+            let (ox, oy) = (all[o].x - x, all[o].y - y)
+            let along_ = ox * dx + oy * dy
+            if along_ <= 0.0 || along_ >= len * len { continue }
+            let clear = all[o].r + 6.0
+            let across = std.f64.abs(ox * dy - oy * dx)
+            if across < clear * len { let over = clear - across / len; sum += 8.0 * over * over }
+        }
+    }
+    moved + sum * share_
+}
+
+priv fn turn_of(a: Node, b: Node, c: Node) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+priv fn cross_at(all: Vec<Node>, v: (u64, u64), w: (u64, u64)) -> bool {
+    let (a, b, c, d) = (all[v.0], all[v.1], all[w.0], all[w.1])
+    turn_of(a, b, c) * turn_of(a, b, d) < 0.0 && turn_of(c, d, a) * turn_of(c, d, b) < 0.0
+}
+
+/// Crossings and length of the lines at two cells.
+priv fn tangle(all: Vec<Node>, wires: Vec<(u64, u64)>, a: u64, b: u64) -> (f64, f64) {
+    let (count, length) = (0.0f64, 0.0f64)
+    for w in wires {
+        if w.0 != a && w.1 != a && w.0 != b && w.1 != b { continue }
+        length += std.f64.hypot(all[w.0].x - all[w.1].x, all[w.0].y - all[w.1].y)
+        for o in wires { if cross_at(all, w, o) { count += if o.0 == a || o.1 == a || o.0 == b || o.1 == b { 0.5 } else { 1.0 } } }
+    }
+    (count, length)
+}
+
+/// Lines compared before `uncross` gives up. Where hundreds of lines meet, a few crossings less
+/// don't show, and finding them would hold up the picture.
+priv const MOST_COMPARED: u64 = 3_000_000
+
+/// Swaps neighbours when that gets rid of crossings.
+priv fn uncross(mut all: Vec<Node>, wires: Vec<(u64, u64)>) {
+    let ends: Vec<u64> = Vec.filled(all.len(), 0)
+    for w in wires { ends[w.0] += 1; ends[w.1] += 1 }
+    let compared: u64 = 0
+    let moved: Vec<bool> = Vec.filled(all.len(), false)
+    moved[0] = true
+    for i in 0..wires.len() { for k in (i + 1)..wires.len() {
+        if !cross_at(all, wires[i], wires[k]) { continue }
+        for (a, b) in [(wires[i].0, wires[k].0), (wires[i].0, wires[k].1), (wires[i].1, wires[k].0), (wires[i].1, wires[k].1)] {
+            if a == b || moved[a] || moved[b] { continue }
+            if std.f64.hypot(all[a].x - all[b].x, all[a].y - all[b].y) > (all[a].r + all[b].r + ROOM) * 1.4 { continue }
+            if !fits(all, a, b, all[b].x, all[b].y) || !fits(all, b, a, all[a].x, all[a].y) { continue }
+            compared += 2 * (ends[a] + ends[b]) * wires.len()
+            if compared > MOST_COMPARED { return }
+            let before = tangle(all, wires, a, b)
+            swap_places(mut all, a, b)
+            let after = tangle(all, wires, a, b)
+            if after.0 < before.0 && after.1 <= before.1 + ROOM { moved[a] = true; moved[b] = true; break }
+            swap_places(mut all, a, b)
+        }
+    } }
+}
+
+priv fn swap_places(mut all: Vec<Node>, a: u64, b: u64) {
+    let (x, y) = (all[a].x, all[a].y)
+    all[a].x = all[b].x
+    all[a].y = all[b].y
+    all[b].x = x
+    all[b].y = y
+}

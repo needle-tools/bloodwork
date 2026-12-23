@@ -1,0 +1,244 @@
+/// Reads what a project publishes and what it depends on out of its manifest files.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Eco { Npm, Cargo, Go, Python }
+
+pub struct Named {
+    pub eco: Eco
+    pub name: str
+    /// The versions it accepts, as the manifest puts it.
+    pub want: str = ""
+    /// Only needed to build or test.
+    pub dev: bool = false
+}
+
+pub struct Manifest {
+    /// The package's own name, or empty.
+    pub name: str = ""
+    pub uses: Vec<Named> = []
+    /// Folders it points at directly, relative to the manifest.
+    pub paths: Vec<str> = []
+}
+
+priv fn text_of(raw: [u8]) -> str { std.text.from_utf8_lossy(raw) }
+
+priv fn add_npm(mut m: Manifest, name: str, want: str, dev: bool) {
+    for prefix in ["file:", "link:", "portal:"] {
+        if want.starts_with(prefix) { m.paths.push(text_of(std.bytes.of_str(want)[prefix.len()..want.len()])); return }
+    }
+    // "npm:real-name@1.2" installs another package under this name.
+    if want.starts_with("npm:") {
+        let w = std.bytes.of_str(want)
+        let end = w.len()
+        for i in 5..w.len() { if w[i] == '@' { end = i; break } }
+        m.uses.push(Named { eco: .Npm, name: text_of(w[4..end]), want: if end < w.len() { text_of(w[(end + 1)..w.len()]) } else { "" }, dev })
+        return
+    }
+    m.uses.push(Named { eco: .Npm, name: name.clone(), want: want.clone(), dev })
+}
+
+/// `package.json`, and Unity's `Packages/manifest.json`, which has the same shape.
+pub fn read_npm(raw: [u8]) -> Manifest {
+    let m = Manifest {}
+    try {
+        let top = std.json.Cursor.new(raw)
+        if top.opt_str("name")? is .Some(name) { m.name = name }
+        for group in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+            let .Some(deps) = top.opt_field(group)? else { continue }
+            while deps.next_field()? is .Some(f) {
+                add_npm(mut m, f.key_str()?, f.value.as_str()?, group == "devDependencies")
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    m
+}
+
+priv fn trimmed(line: [u8]) -> (u64, u64) {
+    let a: u64 = 0
+    let b = line.len()
+    while a < b && (line[a] == ' ' || line[a] == '\t') { a += 1 }
+    while b > a && (line[b - 1] == ' ' || line[b - 1] == '\t' || line[b - 1] == '\r') { b -= 1 }
+    (a, b)
+}
+
+/// The lines of a text file, without the space around them.
+priv fn lines_of(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..(raw.len() + 1) {
+        if i < raw.len() && raw[i] != '\n' { continue }
+        let (a, b) = trimmed(raw[from..i])
+        if b > a { out.push(text_of(raw[(from + a)..(from + b)])) }
+        from = i + 1
+    }
+    out
+}
+
+/// The first quoted text after `from`, or empty.
+priv fn quoted(line: [u8], from: u64) -> str {
+    let i = from
+    while i < line.len() && line[i] != '"' && line[i] != '\'' { i += 1 }
+    if i >= line.len() { return "" }
+    let end = i + 1
+    while end < line.len() && line[end] != line[i] { end += 1 }
+    text_of(line[(i + 1)..end])
+}
+
+/// The bare word a line starts with: letters, digits, and `-_./@`.
+priv fn word(line: [u8]) -> str {
+    let end: u64 = 0
+    while end < line.len() {
+        let c = line[end]
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '/' || c == '@' || c == '~'
+        if !fine { break }
+        end += 1
+    }
+    text_of(line[0..end])
+}
+
+priv fn find(line: [u8], what: [u8]) -> Option<u64> {
+    if what.len() > line.len() { return .None }
+    for i in 0..(line.len() - what.len() + 1) {
+        if std.bytes.eq(line[i..(i + what.len())], what) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn read_cargo(raw: [u8]) -> Manifest {
+    let m = Manifest {}
+    let part: str = ""
+    for line in lines_of(raw) {
+        let l = std.bytes.of_str(line)
+        if l[0] == '#' { continue }
+        if l[0] == '[' {
+            part = line.clone()
+            // [dependencies.name] gives a dependency its own section.
+            if find(l, "dependencies.") is .Some(at) { m.uses.push(Named { eco: .Cargo, name: word(l[(at + 13)..l.len()]) }) }
+            continue
+        }
+        let name = word(l)
+        if part == "[package]" && name == "name" { m.name = quoted(l, 4); continue }
+        if part.ends_with("dependencies]") {
+            // `alias = { package = "real" }` uses the real name.
+            if find(l, "package") is .Some(at) { m.uses.push(Named { eco: .Cargo, name: quoted(l, at), want: if find(l, "version") is .Some(v) { quoted(l, v) } else { "" } }) }
+            else { m.uses.push(Named { eco: .Cargo, name: name.clone(), want: if find(l, "version") is .Some(v) { quoted(l, v) } else if find(l, "{") is .Some(_) { "" } else { quoted(l, 0) } }) }
+        }
+        if part.contains("dependencies") {
+            if find(l, "path") is .Some(at) { m.paths.push(quoted(l, at)) }
+        }
+    }
+    m
+}
+
+/// The second word of a line.
+priv fn second(line: str) -> str {
+    let n: u64 = 0
+    for w in line.split(" ") { if w == "" { continue }; n += 1; if n == 2 { return w.clone() } }
+    ""
+}
+
+pub fn read_go(raw: [u8]) -> Manifest {
+    let m = Manifest {}
+    let inside = false
+    for line in lines_of(raw) {
+        let l = std.bytes.of_str(line)
+        if line.starts_with("module ") { m.name = word(l[7..l.len()]); continue }
+        if line.starts_with("require (") { inside = true; continue }
+        if l[0] == ')' { inside = false; continue }
+        if inside && l[0] != '/' { m.uses.push(Named { eco: .Go, name: word(l), want: second(line) }) }
+        else if line.starts_with("require ") { m.uses.push(Named { eco: .Go, name: word(l[8..l.len()]), want: second(text_of(l[8..l.len()])) }) }
+    }
+    m
+}
+
+pub fn read_python(raw: [u8]) -> Manifest {
+    let m = Manifest {}
+    let part: str = ""
+    let inside = false
+    for line in lines_of(raw) {
+        let l = std.bytes.of_str(line)
+        if inside {
+            if l[0] == ']' { inside = false; continue }
+            let q = quoted(l, 0)
+            if q.len() > 0 { m.uses.push(Named { eco: .Python, name: word(std.bytes.of_str(q)), want: text_of(std.bytes.of_str(q)[word(std.bytes.of_str(q)).len()..q.len()]) }) }
+            continue
+        }
+        if l[0] == '[' { part = line.clone(); continue }
+        let name = word(l)
+        if part == "[project]" || part == "[tool.poetry]" {
+            if name == "name" { m.name = quoted(l, 4) }
+            if name == "dependencies" { inside = !line.ends_with("]") }
+        }
+        if part == "[tool.poetry.dependencies]" && name != "python" { m.uses.push(Named { eco: .Python, name: name.clone(), want: quoted(l, 0) }) }
+    }
+    m
+}
+
+/// A checkout inside another one, as `.gitmodules` lists it.
+pub struct Module { pub path: str, pub url: str }
+
+pub fn read_modules(raw: [u8]) -> Vec<Module> {
+    let out: Vec<Module> = []
+    for line in text_of(raw).split("\n") {
+        let l = std.text.trim(line)
+        if l.starts_with("[") { out.push(Module { path: "", url: "" }); continue }
+        if out.len() == 0 { continue }
+        let at = out.len() - 1
+        if value_of(l, "path") is .Some(v) { out[at].path = v }
+        if value_of(l, "url") is .Some(v) { out[at].url = v }
+    }
+    out
+}
+
+/// The value in a git config line like `url = x`.
+priv fn value_of(line: str, key: str) -> Option<str> {
+    if !line.starts_with(key) { return .None }
+    let b = std.bytes.of_str(line)
+    let rest = std.text.trim(text_of(b[key.len()..b.len()]))
+    if !rest.starts_with("=") { return .None }
+    let r = std.bytes.of_str(rest)
+    .Some(std.text.trim(text_of(r[1..r.len()])).clone())
+}
+
+/// The remote's address and the owners marked as "mine" in a git config file.
+pub fn read_config(raw: [u8]) -> (str, Vec<str>) {
+    let url: str = ""
+    let owners: Vec<str> = []
+    let section: str = ""
+    for line in text_of(raw).split("\n") {
+        let l = std.text.trim(line)
+        if l.starts_with("[") { section = std.text.ascii_lower_str(l); continue }
+        if section.starts_with("[remote ") && (url == "" || section.contains("\"origin\"")) { if value_of(l, "url") is .Some(v) { url = v } }
+        if section == "[bloodwork]" { if value_of(l, "owners") is .Some(v) {
+            for o in v.replace(",", " ").split(" ") { if o.len() > 0 { owners.push(std.text.ascii_lower_str(o)) } }
+        } }
+    }
+    (url, owners)
+}
+
+/// Host, owner and repository, in lower case, from any form of git address. `from` is the address of
+/// the repository that a relative one is relative to.
+pub fn read_remote(address: str, from: str) -> Option<(str, str, str)> {
+    let url: str = address.clone()
+    if url.starts_with("../") || url.starts_with("./") {
+        let base = std.text.trim(from).replace("://", "|").replace(":", "/")
+        let full = std.bytes.of_str(joined(base, url))
+        url = text_of(full[1..full.len()]).replace("|", "://")
+    }
+    let s = std.text.ascii_lower_str(url)
+    if s.starts_with("/") || s.starts_with("file:") || s == "" { return .None }
+    let parts: Vec<str> = []
+    let bare = s.replace("://", "|")
+    let tail: str = ""
+    for piece in bare.split("|") { tail = piece.clone() }
+    let host_and: str = ""
+    for piece in tail.split("@") { host_and = piece.clone() }
+    for piece in host_and.replace(":", "/").split("/") { if piece.len() > 0 { parts.push(piece.clone()) } }
+    if parts.len() < 3 { return .None }
+    let repo = parts[parts.len() - 1].replace(".git", "")
+    let owner: str = parts[1].clone()
+    for i in 2..(parts.len() - 1) { owner = "$owner/${parts[i]}" }
+    .Some((parts[0].clone(), owner, repo))
+}

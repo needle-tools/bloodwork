@@ -1,0 +1,312 @@
+/// What takes longer than looking at folders: asking git, listing files and reading them for what
+/// they're about. It has its own task, so the index and the window never wait for it.
+namespace bloodwork
+
+/// Whether someone looks at the window: they work in it, it's beside what they work in, or nobody sees
+/// it. What only the window shows can wait until then, and nothing that changed is forgotten.
+@derive(Copy, Eq)
+pub enum Gaze { Here, Beside, Away }
+
+pub struct Study {
+    pub gaze: Gaze = .Here
+    pub stop: bool = false
+    /// Goes up with every answer.
+    pub version: u64 = 0
+    /// Folders of all projects. Everything below is in the same order.
+    roots: Vec<str> = []
+    /// Goes up when `roots` changes, so late answers about the old ones are dropped.
+    round: u64 = 0
+    /// Projects to ask git about again.
+    again: Vec<u64> = []
+    /// When git was last asked about each.
+    asked: Vec<u64> = []
+    pub git: Vec<Git> = []
+    pub files: Vec<FileList> = []
+    /// Per project: the files that were read, and what each is about.
+    pub about: Vec<Vec<u32>> = []
+    pub vectors: Vec<Vectors> = []
+    /// Projects with something new since the window last looked.
+    pub news: Vec<u64> = []
+    /// Projects whose files may say something else now.
+    stale: Vec<u64> = []
+    /// Something here isn't in the file for the next start yet.
+    unsaved: bool = false
+    /// What's being worked on, for the status line.
+    pub doing: str = ""
+    /// Folders whose files the map wants to show, and the ones that were read.
+    pub folders: Vec<(u32, str)> = []
+    pub leaves: Vec<(u32, Vec<Leaf>)> = []
+    /// Sessions of coding agents, the latest first, and what the window needs to know about each.
+    pub sessions: Vec<Session> = []
+    pub briefs: Vec<Brief> = []
+    /// Goes up when they change.
+    pub told_of: u64 = 0
+    /// Something to read that the window asked for, and what was found.
+    pub ask: Vec<Ask> = []
+    pub answers: Vec<Answer> = []
+    /// What a snapshot knew about its projects, until they're here.
+    past: Vec<Known> = []
+}
+
+/// How many projects are asked about at the same time. Git reads the disk, so more doesn't help.
+priv const HELPERS: u64 = 6
+priv const READ_BYTES: u64 = 1600
+/// Files read per project: documents first, then what's closest to its root.
+priv const READ_FILES: u64 = 240
+priv const ASK_EVERY_NS: u64 = 3_000_000_000
+priv const PAUSE_MS: i64 = 400
+priv const FRESHEN_NS: u64 = 60_000_000_000
+priv const SAVE_NS: u64 = 120_000_000_000
+
+/// Sets which projects to study. What's known about the ones that stay is kept.
+pub fn Study.set_roots(mut s: Study, all: Projects) {
+    let same = s.roots.len() == all.list.len()
+    if same { for i in 0..all.list.len() { if s.roots[i] != all.list[i].path { same = false; break } } }
+    s.again.clear()
+    for i in 0..all.list.len() { s.again.push(i) }
+    if same { return }
+    let old = s.known()
+    s.round += 1
+    s.roots.clear(); s.asked.clear(); s.git.clear(); s.files.clear(); s.about.clear(); s.vectors.clear(); s.stale.clear()
+    for p in all.list { s.roots.push(p.path.clone()); s.asked.push(0); s.git.push(Git {}); s.files.push(FileList {}); s.about.push([]); s.vectors.push(Vectors {}) }
+    s.adopt(move old)
+    let before = std.mem.take(mut s.past)
+    s.adopt(move before)
+}
+
+/// Everything found out so far, by project.
+pub fn Study.known(s: Study) -> Vec<Known> {
+    let out: Vec<Known> = []
+    for i in 0..s.roots.len() { if s.known_of(i) is .Some(k) { out.push(k.clone()) } }
+    out
+}
+
+priv fn Study.known_of(s: Study, i: u64) -> Option<Known> {
+    if s.files[i].len() == 0 && !s.git[i].known { return .None }
+    .Some(Known { path: s.roots[i].clone(), git: s.git[i].clone(), files: s.files[i].clone(), about: s.about[i].clone(), vectors: s.vectors[i].clone() })
+}
+
+/// Takes over what was known before, where there's nothing newer.
+pub fn Study.adopt(mut s: Study, move old: Vec<Known>) {
+    if old.len() == 0 { return }
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..s.roots.len() { at.insert(s.roots[i].clone(), i) }
+    for k in mut old {
+        let .Some(i) = held(at, k.path) else { continue }
+        if !s.git[i].known { s.git[i] = std.mem.replace(mut k.git, Git {}) }
+        if s.files[i].len() == 0 { s.files[i] = std.mem.replace(mut k.files, FileList {}); s.about[i] = std.mem.replace(mut k.about, []); s.vectors[i] = std.mem.replace(mut k.vectors, Vectors {}) }
+        s.told(i)
+    }
+}
+
+/// Knows what a snapshot says, and nothing else.
+pub fn Study.recall(mut s: Study, move old: Vec<Known>) { s.past = move old }
+
+/// There's something new about project `i`.
+priv fn Study.told(mut s: Study, i: u64) {
+    if !s.news.contains(i) { s.news.push(i) }
+    s.version += 1
+}
+
+/// Something changed in a project's folder.
+pub fn Study.touch(mut s: Study, i: u64) {
+    if i >= s.roots.len() { return }
+    if !s.again.contains(i) { s.again.push(i) }
+    if !s.stale.contains(i) { s.stale.push(i) }
+}
+
+/// Takes the projects it's time to ask about. One that keeps changing, as in a build, waits its turn.
+pub fn Study.due(mut s: Study, now: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let rest: u64 = match s.gaze { .Here => ASK_EVERY_NS, .Beside => 5 * ASK_EVERY_NS, .Away => return out }
+    let later: Vec<u64> = []
+    for i in s.again { if s.asked[i] == 0 || now - s.asked[i] > rest { s.asked[i] = now; out.push(i) } else { later.push(i) } }
+    s.again = move later
+    out
+}
+
+priv fn note(study: Mutex<Study>, doing: str) needs { DesktopSys } {
+    study.with { mut s => s.doing = doing.clone(); s.version += 1 }
+    DesktopSys.send('c')
+}
+
+priv fn read_known(keep: str) -> Vec<Known> needs { std.sys.Fs } {
+    let raw = map_file(keep)
+    let all = unpack_known(raw.view_of())
+    unmap(move raw)
+    all
+}
+
+/// Writes what's known to its file, if there's anything new.
+priv fn save_known(study: Mutex<Study>, keep: str) needs { std.sys.Fs, DesktopSys } {
+    let (n, round) = study.with { mut s => if s.unsaved { s.unsaved = false; (s.roots.len(), s.round) } else { (0u64, 0u64) } }
+    if n == 0 { return }
+    // One at a time, so the window never waits for all of it. Without the file the next start looks at
+    // everything again, which takes longer and nothing else.
+    let which = study.with { mut s =>
+        let out: Vec<u64> = []
+        if s.round == round { for i in 0..n { if s.files[i].len() > 0 || s.git[i].known { out.push(i) } } }
+        out
+    }
+    let .Some(f) = Saver.open(keep) else { return }
+    put_known_head(mut f.b, which.len())
+    let gone = false
+    for i in which {
+        let k: Option<Known> = study.with { mut s => if s.round == round { s.known_of(i) } else { .None } }
+        if k is .Some(x) { put_known(mut f.b, x); f.pass() } else { gone = true }
+    }
+    if gone { f.ok = false }
+    let _ = f.finish()
+    DesktopSys.trim()
+}
+
+@derive(Copy, Eq)
+priv enum Task { AskGit, List, Read }
+
+/// `keep` is the file that holds what's known between launches.
+pub fn run_study(study: Mutex<Study>, model: Model, keep: str) needs { DesktopSys, LexSys, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let git = find_git()
+    let listed: u64 = 0
+    let old = read_known(keep)
+    let (saved, freshened) = (std.perf.now_ns(), std.perf.now_ns())
+    loop {
+        let (stop, round, roots, again) = study.with { mut s =>
+            let a = s.due(std.perf.now_ns())
+            (s.stop, s.round, if a.len() > 0 || s.round != listed { s.roots.clone() } else { [] }, a)
+        }
+        if stop { save_known(study, keep); return }
+        let first = round != listed
+        if first {
+            let before = std.mem.replace(mut old, [])
+            study.with { mut s => if s.round == round { s.adopt(move before) } }
+            DesktopSys.send('c')
+            // Only what nobody knew yet. The rest is right, or changes that are heard about say it isn't.
+            let new = study.with { mut s =>
+                let out: Vec<u64> = []
+                if s.round == round { for i in 0..s.files.len() { if s.files[i].len() == 0 { out.push(i) } } }
+                out
+            }
+            if new.len() > 0 {
+                note(study, "Listing files")
+                work(.List, new, roots, round, git, study, model)
+                note(study, "Reading files")
+                work(.Read, new, roots, round, git, study, model)
+                note(study, "")
+            }
+            DesktopSys.trim()
+            listed = round
+        }
+        if again.len() > 0 {
+            let news = study.with { mut s => !s.git.any({ g => g.known }) }
+            if again.len() > 20 && news { note(study, "Asking git") }
+            work(.AskGit, again, roots, round, git, study, model)
+            note(study, "")
+        }
+        let now = std.perf.now_ns()
+        // A build changes files all the time. What they're about can wait until it's quieter.
+        if now - freshened > FRESHEN_NS && study.with({ mut s => s.gaze != .Away }) {
+            freshened = now
+            let (which, all) = study.with { mut s => let w = std.mem.take(mut s.stale); (w, s.roots.clone()) }
+            if which.len() > 0 { work(.List, which, all, round, git, study, model); work(.Read, which, all, round, git, study, model); DesktopSys.send('c') }
+        }
+        if now - saved > SAVE_NS { saved = now; save_known(study, keep) }
+        std.time.sleep(std.time.millis(PAUSE_MS))
+    }
+}
+
+/// Does one task for each of `which`, several at a time, until told to stop.
+priv fn work(task: Task, which: Vec<u64>, roots: Vec<str>, round: u64, git: str, study: Mutex<Study>, model: Model)
+    needs { DesktopSys, std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
+    let next = std.sync.Atomic.new(0u64)
+    let _ = std.tasks.run_workers<u64>(if which.len() < HELPERS { which.len() } else { HELPERS }, { _lane =>
+        while one_task(task, which, next.fetch_add(1u64, std.sync.Ordering.Relaxed), roots, round, git, study, model) {}
+        0u64
+    })
+}
+
+/// Does task number `k`. False when there's nothing left to do.
+priv fn one_task(task: Task, which: Vec<u64>, k: u64, roots: Vec<str>, round: u64, git: str, study: Mutex<Study>, model: Model) -> bool
+    needs { DesktopSys, std.sys.Process, std.sys.Fs } {
+    let over = study.with { mut s => s.stop || s.round != round }
+    if over || k >= which.len() { return false }
+    let i = which[k]
+    match task {
+        .AskGit => {
+            let g = read_git(git, roots[i])
+            study.with { mut s => if s.round == round { if g.known || !s.git[i].known { s.git[i] = g.clone(); s.unsaved = true; s.told(i) } } }
+            if k % 40 == 39 { DesktopSys.send('c') }
+        }
+        .List => {
+            if git_in(git, roots[i], ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]) is .Some(raw) {
+                let f = FileList.read(raw)
+                study.with { mut s => if s.round == round { if !s.files[i].same(f) { s.files[i] = f.clone(); s.about[i] = []; s.vectors[i] = Vectors {}; s.unsaved = true; s.told(i) } } }
+            }
+        }
+        .Read => read_about(study, round, roots[i], i, model)
+    }
+    true
+}
+
+/// Which files of a project to read, best first.
+pub fn reading_list(f: FileList) -> Vec<u64> {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..f.len() {
+        let p = f.path(i)
+        if !worth_reading(p) { continue }
+        let depth: u64 = 0
+        for b in std.bytes.of_str(p) { if b == '/' { depth += 1 } }
+        order.push((i, depth + (if p.ends_with(".md") || p.ends_with(".mdx") { 0 } else { 2 })))
+    }
+    order.sort_by_key({ o => (o.1 * 1_000_000 + o.0).to_i64() })
+    let out: Vec<u64> = []
+    for o in order { if out.len() < READ_FILES { out.push(o.0) } }
+    out
+}
+
+priv fn read_about(study: Mutex<Study>, round: u64, root: str, i: u64, model: Model) needs { std.sys.Fs } {
+    let files = study.with { mut s => if i < s.files.len() { s.files[i].clone() } else { FileList {} } }
+    if model.dim == 0 { return }
+    let found = Vectors {}
+    let about: Vec<u32> = []
+    for k in reading_list(files) {
+        let path = files.path(k)
+        let .Some(raw) = read_start("$root/$path", READ_BYTES, false) else { continue }
+        let v = model.encode("${spaced(path)}\n${spaced(std.text.from_utf8_lossy(raw))}")
+        if v.scale == 0.0 { continue }
+        found.add(v)
+        about.push(k.to_u32())
+    }
+    study.with { mut s =>
+        // Its files may have been listed again since.
+        if s.round != round || s.files[i].len() != files.len() { return }
+        s.vectors[i] = found.clone()
+        s.about[i] = about.clone()
+        s.unsaved = true
+    }
+}
+
+/// The first `most` bytes of a file. Links are only followed for someone who asked for that file:
+/// on its own the app stays inside the project.
+pub fn read_start(path: str, most: u64, links: bool) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let f = if links { std.sys.Fs.open(path, .ReadNonBlock)? } else { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? }
+        let into = std.bytes.Bytes.new()
+        try { let _ = std.sys.Fs.read_at(f, 0, most, mut into)? } catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.close(move f)?
+        .Some(into.view_of().to_vec())
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The files whose text is closest in meaning to a search.
+pub fn Study.mean(s: Study, ask: Vector, here: Option<u64>, most: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if ask.scale == 0.0 { return out }
+    for p in 0..s.about.len() {
+        let more = if here == .Some(p) { 0.08 } else { 0.0 }
+        for i in 0..s.about[p].len() {
+            let near = s.vectors[p].near(ask, i)
+            if near >= 0.3 { put_hit(mut out, Hit { project: p.to_u32(), file: s.about[p][i], score: near + more }, most) }
+        }
+    }
+    out
+}

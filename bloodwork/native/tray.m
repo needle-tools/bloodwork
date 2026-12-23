@@ -1,0 +1,426 @@
+// The menu-bar item, and the few things only AppKit can do. Menu choices reach Blood as single bytes
+// on a pipe, so the app sleeps until one arrives.
+#include <stdatomic.h>
+#import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <signal.h>
+#import <ServiceManagement/ServiceManagement.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int g_pipe[2] = { -1, -1 };
+static NSStatusItem *g_item;
+static NSMenuItem *g_line, *g_head, *g_mover[6];
+static NSArray<NSString *> *g_moved;
+static void fill_movers(void);
+
+// Safe on any thread. A full pipe already has a wake in it, so a failed write loses nothing.
+static void wake(uint8_t what) { (void)!write(g_pipe[1], &what, 1); }
+
+// Every wake draws the window again, seen or not. While nobody sees it, changes are told together.
+#define HUSH_S 30
+static atomic_bool g_hush, g_later;
+
+void bloodwork_ui_send(uint8_t what) {
+    if (what != 'c' || !atomic_load(&g_hush)) { wake(what); return; }
+    if (atomic_exchange(&g_later, true)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, HUSH_S * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (atomic_exchange(&g_later, false)) wake('c');
+    });
+}
+
+void bloodwork_ui_hush(uint64_t on) {
+    atomic_store(&g_hush, on != 0);
+    if (!on && atomic_exchange(&g_later, false)) wake('c');
+}
+
+int32_t bloodwork_ui_fd(void) {
+    if (g_pipe[0] < 0) {
+        if (pipe(g_pipe) != 0) return -1;
+        for (int i = 0; i < 2; i++) { fcntl(g_pipe[i], F_SETFL, O_NONBLOCK); fcntl(g_pipe[i], F_SETFD, FD_CLOEXEC); }
+    }
+    return g_pipe[0];
+}
+
+uint64_t bloodwork_ui_read(uint8_t *out, uint64_t len) {
+    ssize_t n = read(g_pipe[0], out, len);
+    return n > 0 ? (uint64_t)n : 0;
+}
+
+#include "growth.inc"
+
+@interface BloodworkMenu : NSObject
+@end
+@implementation BloodworkMenu
+- (void)pick:(NSMenuItem *)item { bloodwork_ui_send((uint8_t)item.tag); }
+@end
+static BloodworkMenu *g_menu;
+
+uint64_t bloodwork_login(void) { return SMAppService.mainAppService.status == SMAppServiceStatusEnabled; }
+
+void bloodwork_login_toggle(void) {
+    @autoreleasepool {
+        NSError *error = nil;
+        SMAppService *app = SMAppService.mainAppService;
+        BOOL ok = bloodwork_login() ? [app unregisterAndReturnError:&error] : [app registerAndReturnError:&error];
+        if (!ok && error) [[NSAlert alertWithError:error] runModal];
+    }
+}
+
+#include "update.inc"
+
+static NSMenuItem *add(NSMenu *menu, NSString *title, NSString *key, char what) {
+    NSMenuItem *item = [menu addItemWithTitle:title action:@selector(pick:) keyEquivalent:key];
+    item.target = g_menu;
+    item.tag = what;
+    return item;
+}
+
+// Asked to end from outside, by `kill` or at logout: quit as the menu does, which saves the index.
+// Ignoring them turns off what they do by default; a dispatch source hears them all the same.
+static void quit_on_signals(void) {
+    static dispatch_source_t sources[2];
+    static const int which[2] = { SIGTERM, SIGINT };
+    for (int i = 0; i < 2; i++) {
+        signal(which[i], SIG_IGN);
+        sources[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)which[i], 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+        dispatch_source_set_event_handler(sources[i], ^{ bloodwork_ui_send('q'); });
+        dispatch_resume(sources[i]);
+    }
+}
+
+void bloodwork_tray_open(void) {
+    quit_on_signals();
+    @autoreleasepool {
+        g_menu = [BloodworkMenu new];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        g_item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+        g_item.button.image = icon_of(0, @[]);
+        g_item.button.imagePosition = NSImageLeading;
+        NSMenu *menu = [NSMenu new];
+        menu.autoenablesItems = NO;
+        // Only when there's something to know, such as how far a scan is.
+        g_line = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+        g_line.enabled = NO;
+        g_line.hidden = YES;
+        g_chart = [[BloodworkChart alloc] initWithFrame:NSMakeRect(0, 0, CHART_W, CHART_H)];
+        NSMenuItem *chart = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+        chart.view = g_chart;
+        g_head = [NSMenuItem sectionHeaderWithTitle:@""];
+        g_head.hidden = YES;
+        [menu addItem:g_head];
+        for (int i = 0; i < 6; i++) { g_mover[i] = add(menu, @"", @"", 0); g_mover[i].hidden = YES; }
+        [menu addItem:NSMenuItem.separatorItem];
+        // Only when there's a newer version.
+        g_update = add(menu, @"", @"", 'w');
+        g_update.hidden = YES;
+        add(menu, @"Open Bloodwork", @"", 'o');
+        add(menu, @"Quit Bloodwork", @"q", 'q');
+        g_item.menu = menu;
+        start_updates();
+        // Tells the version, too.
+        if (g_updates) bloodwork_ui_send('u');
+        // WebGPU refuses to draw into a window nobody can see, so say when that changes.
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:nil
+            usingBlock:^(NSNotification *note) {
+                NSWindow *window = note.object;
+                if (window.styleMask & NSWindowStyleMaskTitled) bloodwork_ui_send(window.occlusionState & NSWindowOcclusionStateVisible ? 'v' : 'h');
+            }];
+        // Opening the app again brings its window back, also when the menu bar has no room for the item.
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
+            usingBlock:^(NSNotification *note) { (void)note; bloodwork_ui_send('a'); if (!g_updating) bloodwork_ui_send('o'); }];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil
+            usingBlock:^(NSNotification *note) { (void)note; bloodwork_ui_send('i'); }];
+        // Logging out or shutting down: save and leave.
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceWillPowerOffNotification object:nil queue:nil
+            usingBlock:^(NSNotification *note) { (void)note; bloodwork_ui_send('q'); }];
+        // The window may have appeared before anyone was listening.
+        // It takes a moment until macOS knows whether something is in front of it.
+        if (!NSApp.active) bloodwork_ui_send('i');
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+            for (NSWindow *window in NSApp.windows)
+                if (window.styleMask & NSWindowStyleMaskTitled) bloodwork_ui_send(window.occlusionState & NSWindowOcclusionStateVisible ? 'v' : 'h');
+        });
+        if (getenv("BLOODWORK_TRACE")) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                for (NSMenuItem *i in g_item.menu.itemArray) if (!i.hidden) fprintf(stderr, "menu: %s%s | %s\n", i.separatorItem ? "----" : i.view ? "(diagram)" : i.title.UTF8String, i.enabled ? "" : " (grey)", i.toolTip.UTF8String ?: "");
+                fprintf(stderr, "menu-bar item: visible=%d frame=%s\n", g_item.visible, NSStringFromRect(g_item.button.window.frame).UTF8String);
+            });
+        }
+    }
+}
+
+static NSString *text(const uint8_t *p, uint64_t n) {
+    return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+// While everything is read, a light runs around the icon. Made once, then only swapped.
+static NSTimer *g_scan;
+static NSString *g_shown;
+static void show_icon(void);
+static void set_scanning(bool on) {
+    if (!g_item || on == (g_scan != nil)) return;
+    g_shown = nil;
+    if (!on) { [g_scan invalidate]; g_scan = nil; show_icon(); return; }
+    enum { STEPS = 24 };
+    static NSMutableArray<NSImage *> *steps;
+    if (!steps) { steps = [NSMutableArray new]; for (int i = 0; i < STEPS; i++) [steps addObject:scan_icon((double)i / STEPS, NSColor.blackColor)]; }
+    g_item.button.image = steps[0];
+    const bool still = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    __block NSUInteger at = 0;
+    g_scan = [NSTimer timerWithTimeInterval:still ? 3600 : 1.0 / 15 repeats:YES block:^(NSTimer *t) { (void)t; g_item.button.image = steps[++at % STEPS]; }];
+    g_scan.tolerance = .02;
+    // Also while the menu is open.
+    [NSRunLoop.mainRunLoop addTimer:g_scan forMode:NSRunLoopCommonModes];
+}
+
+void bloodwork_tray_status(const uint8_t *line, uint64_t line_len, uint64_t busy) {
+    @autoreleasepool {
+        g_line.title = text(line, line_len);
+        g_line.hidden = line_len == 0;
+        set_scanning(busy != 0);
+    }
+}
+
+// The icon is about the last day, whatever the diagram shows.
+static void show_icon(void) {
+    NSArray<NSNumber *> *grown = dots_of(0);
+    // A redrawn icon that looks the same would only wake the menu bar.
+    NSString *now = [NSString stringWithFormat:@"%ld %d %@", lround(g_growth.alarm * 50), g_growth.easing, [grown componentsJoinedByString:@" "]];
+    if (g_item && !g_scan && ![now isEqualToString:g_shown]) { g_shown = now; g_item.button.image = icon_of(g_growth.alarm, grown); }
+    NSString *free = g_growth.words.firstObject ?: @"", *more = grown.count == 0 ? @"Nothing grew much lately" : grown.count == 1 ? @"One place grew lately" : [NSString stringWithFormat:@"%lu places grew lately", (unsigned long)grown.count];
+    g_item.button.toolTip = [NSString stringWithFormat:@"%@\n%@", free, more];
+    g_item.button.accessibilityLabel = [NSString stringWithFormat:@"Bloodwork, %@. %@.", free, more];
+}
+
+void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t size, double alarm, uint64_t easing, const uint8_t *said, uint64_t said_len) {
+    @autoreleasepool {
+        g_growth.points = [NSData dataWithBytes:points length:points_len];
+        g_growth.size = size;
+        g_growth.alarm = alarm;
+        g_growth.easing = easing != 0;
+        g_growth.words = [text(said, said_len) componentsSeparatedByString:@"\n"];
+        show_icon();
+        g_chart.needsDisplay = YES;
+    }
+}
+
+// A name with its growth on the right, and in small what's to say about it. It's one text on two lines
+// because macOS 14 leaves out the subtitle of an item whose title has a style.
+static NSAttributedString *mover_title(NSArray<NSString *> *f) {
+    NSMutableParagraphStyle *how = [NSMutableParagraphStyle new];
+    how.tabStops = @[ [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:CHART_W - 62 options:@{}] ];
+    NSString *name = f[0].length > 30 ? [[f[0] substringToIndex:29] stringByAppendingString:@"…"] : f[0];
+    NSString *note = f[3].length > 46 ? [NSString stringWithFormat:@"%@…%@", [f[3] substringToIndex:26], [f[3] substringFromIndex:f[3].length - 19]] : f[3];
+    NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@\t%@", name, f[1]] attributes:@{ NSFontAttributeName: [NSFont menuFontOfSize:0], NSParagraphStyleAttributeName: how }];
+    [title addAttribute:NSForegroundColorAttributeName value:NSColor.secondaryLabelColor range:NSMakeRange(name.length + 1, f[1].length)];
+    if (note.length) [title appendAttributedString:[[NSAttributedString alloc] initWithString:[@"\n" stringByAppendingString:note] attributes:@{ NSFontAttributeName: [NSFont menuFontOfSize:NSFont.smallSystemFontSize], NSForegroundColorAttributeName: NSColor.secondaryLabelColor }]];
+    return title;
+}
+
+// Shows the list that belongs to the span of the diagram.
+static void fill_movers(void) {
+    NSArray<NSString *> *lines = g_growth.range < (int)g_moved.count ? [g_moved[(NSUInteger)g_growth.range] componentsSeparatedByString:@"\n"] : @[];
+    for (NSUInteger i = 0; i < 6; i++) {
+        NSArray<NSString *> *f = i + 1 < lines.count ? [lines[i + 1] componentsSeparatedByString:@"\t"] : @[];
+        g_mover[i].hidden = f.count != 6;
+        if (f.count != 6) continue;
+        g_mover[i].image = dot_of(f[4].doubleValue / 100);
+        g_mover[i].attributedTitle = mover_title(f);
+        // The rest is in no place that could be shown.
+        g_mover[i].enabled = f[2].length > 0;
+        g_mover[i].toolTip = f[2].length ? [NSString stringWithFormat:@"%@\n%@", f[5].length ? @"Show on the map" : @"Show in the Finder", f[2]] : nil;
+        g_mover[i].tag = 160 + g_growth.range * 5 + (NSInteger)i;
+    }
+    NSArray<NSString *> *head = [lines.firstObject componentsSeparatedByString:@"\t"];
+    g_head.hidden = head.count < 2 || head[0].doubleValue <= 0;
+    if (g_head.hidden) return;
+    // An empty list would look like a broken one.
+    if (g_mover[0].hidden) {
+        g_mover[0].hidden = g_mover[0].enabled = NO;
+        g_mover[0].image = nil;
+        g_mover[0].toolTip = nil;
+        g_mover[0].attributedTitle = nil;
+        g_mover[0].title = @"Nothing by 50 MB or more";
+    }
+    NSString *inside = head.count > 1 && head[1].length ? [@" in " stringByAppendingString:head[1]] : @"";
+    NSDate *since = [NSDate dateWithTimeIntervalSince1970:head[0].doubleValue];
+    NSDateFormatter *when = [NSDateFormatter new];
+    [when setLocalizedDateFormatFromTemplate:[NSCalendar.currentCalendar isDateInToday:since] ? @"HHmm" : @"EEEdMMM"];
+    g_head.title = [NSString stringWithFormat:@"Changed most%@ since %@", inside, [when stringFromDate:since]];
+}
+
+void bloodwork_tray_movers(const uint8_t *lists, uint64_t len) {
+    @autoreleasepool {
+        g_moved = [text(lists, len) componentsSeparatedByString:@"\x01"];
+        fill_movers();
+        show_icon();
+    }
+}
+
+void bloodwork_show_in_finder(const uint8_t *path, uint64_t len) {
+    @autoreleasepool {
+        // What was deleted since is shown by where it was.
+        NSString *at = text(path, len);
+        while (at.length > 1 && ![NSFileManager.defaultManager fileExistsAtPath:at]) at = at.stringByDeletingLastPathComponent;
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:at] ]];
+    }
+}
+
+uint64_t bloodwork_resources(uint8_t *out, uint64_t len) {
+    @autoreleasepool {
+        const char *at = NSBundle.mainBundle.resourcePath.fileSystemRepresentation;
+        size_t n = at ? strlen(at) : 0;
+        if (n > len) return 0;
+        memcpy(out, at, n);
+        return n;
+    }
+}
+
+// Opens a file as text. What usually opens it might run it instead, as with scripts.
+void bloodwork_edit_file(const uint8_t *path, uint64_t len) {
+    @autoreleasepool {
+        NSURL *editor = [NSWorkspace.sharedWorkspace URLForApplicationToOpenContentType:UTTypeSourceCode] ?: [NSWorkspace.sharedWorkspace URLForApplicationToOpenContentType:UTTypePlainText];
+        if (!editor) return;
+        [NSWorkspace.sharedWorkspace openURLs:@[ [NSURL fileURLWithPath:text(path, len)] ] withApplicationAtURL:editor configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
+    }
+}
+
+// After the window closes, so whatever was in use before gets the keyboard back.
+void bloodwork_step_back(void) {
+    @autoreleasepool { [NSApp hide:nil]; }
+}
+
+void bloodwork_come_forward(void) {
+    @autoreleasepool { if (!NSApp.active) [NSApp activateIgnoringOtherApps:YES]; }
+}
+
+// Asks for a folder. Returns the path's length, or 0 when cancelled.
+uint64_t bloodwork_choose_folder(uint8_t *out, uint64_t room) {
+    @autoreleasepool {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseDirectories = YES;
+        panel.canChooseFiles = NO;
+        panel.prompt = @"Measure";
+        if ([panel runModal] != NSModalResponseOK) return 0;
+        const char *path = panel.URL.fileSystemRepresentation;
+        uint64_t n = strlen(path);
+        if (n > room) return 0;
+        memcpy(out, path, n);
+        return n;
+    }
+}
+
+static uint64_t put_path(NSURL *url, uint8_t *out, uint64_t room) {
+    const char *path = url.fileSystemRepresentation;
+    uint64_t n = strlen(path);
+    if (n > room) return 0;
+    memcpy(out, path, n);
+    return n;
+}
+
+uint64_t bloodwork_choose_save(uint8_t *out, uint64_t room) {
+    @autoreleasepool {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        NSDateFormatter *day = [NSDateFormatter new];
+        day.dateFormat = @"yyyy-MM-dd";
+        panel.nameFieldStringValue = [NSString stringWithFormat:@"Projects %@.bloodwork", [day stringFromDate:NSDate.date]];
+        return [panel runModal] == NSModalResponseOK ? put_path(panel.URL, out, room) : 0;
+    }
+}
+
+uint64_t bloodwork_choose_shot(uint8_t *out, uint64_t room) {
+    @autoreleasepool {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        UTType *type = [UTType typeWithFilenameExtension:@"bloodwork"];
+        if (type) panel.allowedContentTypes = @[type];
+        return [panel runModal] == NSModalResponseOK ? put_path(panel.URL, out, room) : 0;
+    }
+}
+
+extern uint8_t *bloodwork_map_pixels(uint32_t *width, uint32_t *height, float *scale);
+
+static NSAttributedString *words(NSString *text, double size, NSFontWeight weight, NSColor *color) {
+    NSMutableParagraphStyle *how = [NSMutableParagraphStyle new];
+    how.alignment = NSTextAlignmentCenter; how.lineBreakMode = NSLineBreakByTruncatingTail;
+    return [[NSAttributedString alloc] initWithString:text attributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:size weight:weight], NSForegroundColorAttributeName: color, NSParagraphStyleAttributeName: how }];
+}
+
+// Puts a picture of the map on the clipboard: the part between `left` and `right`, its names and a
+// line about what it shows. Each line of `labels` is x, y, width, size and colour, then the text.
+uint64_t bloodwork_copy_picture(const uint8_t *labels, uint64_t labels_len, const uint8_t *about, uint64_t about_len, float left, float right) {
+    @autoreleasepool {
+        uint32_t w = 0, h = 0;
+        float k = 1;
+        uint8_t *data = bloodwork_map_pixels(&w, &h, &k);
+        if (!data) return 0;
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef cg = CGBitmapContextCreate(data, w, h, 8, (size_t)w * 4, space, (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+        [NSGraphicsContext saveGraphicsState];
+        // Points with y down, as the map has them.
+        CGContextTranslateCTM(cg, 0, h);
+        CGContextScaleCTM(cg, k, -k);
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
+        NSString *all = [[NSString alloc] initWithBytes:labels length:labels_len encoding:NSUTF8StringEncoding];
+        for (NSString *line in [all componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
+            if (f.count != 6) continue;
+            unsigned rgb = (unsigned)f[4].integerValue;
+            NSColor *color = [NSColor colorWithSRGBRed:(rgb >> 16 & 255) / 255.0 green:(rgb >> 8 & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1];
+            [words(f[5], f[3].doubleValue, NSFontWeightSemibold, color) drawInRect:NSMakeRect(f[0].doubleValue, f[1].doubleValue, f[2].doubleValue, f[3].doubleValue * 1.5)];
+        }
+        const double high = h / k;
+        NSString *line = [[NSString alloc] initWithBytes:about length:about_len encoding:NSUTF8StringEncoding];
+        [words(@"Bloodwork", 17, NSFontWeightBold, NSColor.whiteColor) drawInRect:NSMakeRect(left, high - 52, right - left, 24)];
+        [words(line, 12, NSFontWeightMedium, [NSColor colorWithSRGBRed:.70 green:.80 blue:.76 alpha:1]) drawInRect:NSMakeRect(left, high - 29, right - left, 18)];
+        [NSGraphicsContext restoreGraphicsState];
+        CGImageRef whole = CGBitmapContextCreateImage(cg);
+        CGImageRef part = CGImageCreateWithImageInRect(whole, CGRectMake(left * k, 0, (right - left) * k, h));
+        NSData *png = [[[NSBitmapImageRep alloc] initWithCGImage:part] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        CGImageRelease(part); CGImageRelease(whole); CGContextRelease(cg); CGColorSpaceRelease(space);
+        free(data);
+        if (!png) return 0;
+        // For checking the picture without touching anyone's clipboard.
+        const char *file = getenv("BLOODWORK_PICTURE");
+        if (file) return [png writeToFile:@(file) atomically:YES];
+        [NSPasteboard.generalPasteboard clearContents];
+        return [NSPasteboard.generalPasteboard setData:png forType:NSPasteboardTypePNG];
+    }
+}
+
+// Loading and saving use a lot of memory for a moment. This hands it back.
+#include <malloc/malloc.h>
+// Only when what's written would be lost: in a terminal it stays there. One old file is kept.
+void bloodwork_keep_log(const uint8_t *path, uint64_t len) {
+    @autoreleasepool {
+        struct stat out, none;
+        if (fstat(2, &out) == 0 && !(stat("/dev/null", &none) == 0 && S_ISCHR(out.st_mode) && out.st_rdev == none.st_rdev)) return;
+        const char *at = text(path, len).fileSystemRepresentation;
+        struct stat had;
+        if (stat(at, &had) == 0 && had.st_size > 1 << 20) rename(at, [text(path, len) stringByAppendingString:@".old"].fileSystemRepresentation);
+        const int fd = open(at, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (fd < 0) return;
+        dup2(fd, 2);
+        close(fd);
+        NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+        fprintf(stderr, "%s Bloodwork %s (%s) started, macOS %s\n", [NSISO8601DateFormatter.new stringFromDate:NSDate.date].UTF8String,
+            [info[@"CFBundleShortVersionString"] UTF8String] ?: "?", [info[@"CFBundleVersion"] UTF8String] ?: "?", NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
+    }
+}
+
+// Held until the process ends, however it ends.
+uint64_t bloodwork_only_one(const uint8_t *path, uint64_t len) {
+    @autoreleasepool {
+        const int fd = open(text(path, len).fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        // Without the file there's nothing to protect either.
+        return fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK;
+    }
+}
+
+void bloodwork_trim(void) { malloc_zone_pressure_relief(NULL, 0); }

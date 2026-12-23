@@ -1,0 +1,57 @@
+namespace bloodwork
+
+test "a file is split into lines whose colours cover them completely" {
+    let r = Reader {}
+    r.fill("src/a.ts", std.bytes.of_str("const a = \"b\" // why\n\treturn 1\r\n"))
+    assert r.lines.len() == 2
+    assert r.lines[1] == "    return 1"
+    for i in 0..r.lines.len() {
+        let at: u32 = 0
+        for k in r.inks_of(i) { assert k.from == at; at = k.to }
+        assert at.to_u64() == r.lines[i].len()
+    }
+    let first = r.inks_of(0)
+    assert first.len() > 3 && first[0].tint != first[first.len() - 1].tint
+}
+
+test "binary files are said to be so" {
+    let r = Reader {}
+    r.fill("a.png", [137u8, 80u8, 0u8, 1u8])
+    assert r.lines.len() == 0 && r.note != ""
+}
+
+test "the list narrows to files with every word, and scrolling stops at the ends" {
+    let r = Reader { files: FileList.read(std.bytes.of_str("src/App.ts\0src/map.ts\0test/map.ts\0")) }
+    r.narrow_to("")
+    assert r.list.len() == 3
+    r.narrow_to("MAP src")
+    assert r.list.len() == 1 && r.list[0] == 1u32
+    assert scrolled(0.0, -5.0, 10, 10.0, 50.0) == 0.0
+    assert scrolled(40.0, 50.0, 10, 10.0, 50.0) == 50.0
+    assert scrolled(0.0, 50.0, 2, 10.0, 50.0) == 0.0
+}
+
+test "a project opens on its README, and an empty file says so" {
+    assert first_file(FileList.read(std.bytes.of_str("AGENTS.md\0README.md\0a.ts\0"))) == "README.md"
+    assert first_file(FileList.read(std.bytes.of_str("a.ts\0"))) == "a.ts"
+    let r = Reader {}
+    r.fill("a.ts", [])
+    assert r.lines.len() == 0 && r.note != ""
+}
+
+test "the model's colours land on the letters they were meant for" {
+    let r = Reader {}
+    r.fill("a.txt", std.bytes.of_str("\tif x\r\n// é\n"))
+    let text_ = r.whole()
+    assert std.text.from_utf8_lossy(text_) == "    if x\n// é\n"
+    let kinds: Vec<u8> = Vec.filled(text_.len(), PLAIN)
+    kinds[4] = KEYWORD; kinds[5] = KEYWORD
+    for i in 9..14 { kinds[i] = COMMENT }
+    r.colour_as(kinds)
+    let top = r.inks_of(0)
+    let last = top[top.len() - 1]
+    assert top.len() == 3 && top[1].from == 4 && top[1].to == 7 && last.to == 8
+    let note_ = r.inks_of(1)
+    assert note_.len() == 1 && note_[0].to == 5 && note_[0].tint == 0x74897d
+    assert r.learned
+}

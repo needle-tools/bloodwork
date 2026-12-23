@@ -1,0 +1,39 @@
+/// Reading and writing the app's own files without holding a second copy of them in memory: what's
+/// read is mapped, and what's written goes out in pieces.
+namespace bloodwork
+
+/// The file at `path`, or an empty one when there's none. The caller closes it.
+pub fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } {
+    try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { _ => std.ReadMap.empty() }
+}
+pub fn unmap(move m: std.ReadMap) { try { m.close()? } catch { _ => {} } }
+
+priv const PIECE: u64 = 1_048_576
+
+/// A file on its way to the disk. It takes the place of the old one once all of it is there.
+pub linear struct Saver { path: str, fd: std.os.Fd, pub b: std.bytes.Bytes, ok: bool }
+
+pub fn Saver.open(path: str) -> Option<Saver> needs { std.sys.Fs } {
+    try { .Some(Saver { path: path.clone(), fd: std.sys.Fs.open("$path.new", .Truncate)?, b: std.bytes.Bytes.with_capacity(PIECE + 65_536), ok: true }) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Writes what's there once it's worth it. Called between two things of any size.
+pub fn Saver.pass(mut s: Saver) needs { std.sys.Fs } { if s.b.len() >= PIECE { s.flush() } }
+
+priv fn Saver.flush(mut s: Saver) needs { std.sys.Fs } {
+    if s.b.len() == 0 { return }
+    try { std.sys.Fs.write_all(s.fd, s.b.view_of())? } catch { std.sys.IoError { .. } => s.ok = false }
+    s.b.clear()
+}
+
+/// True when the new file is in place.
+pub fn Saver.finish(move s: Saver) -> bool needs { std.sys.Fs } {
+    s.flush()
+    let Saver { path, fd, b: _, ok } = s
+    try {
+        std.sys.Fs.close(move fd)?
+        if !ok { std.sys.Fs.remove("$path.new")?; return false }
+        std.sys.Fs.rename("$path.new", path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

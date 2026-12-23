@@ -1,0 +1,252 @@
+/// Everything that was said in the sessions of coding agents, and every command they ran, kept apart
+/// from the gigabytes around it and packed small. It's searched whole: a few hundred megabytes take
+/// a moment on a few cores, and there's no index to go wrong.
+namespace bloodwork
+
+pub const BY_USER: u32 = 0
+pub const BY_AGENT: u32 = 1
+pub const BY_SHELL: u32 = 2
+
+/// What one stretch of a transcript says.
+pub struct Words {
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// For each thing that was said: where its line starts in the transcript, where it ends in
+    /// `text`, and who it was.
+    pub lines: Vec<u64> = []
+    pub ends: Vec<u32> = []
+    pub who: Vec<u32> = []
+}
+
+priv const PAGE_MAGIC: u32 = 0x4750_4E4Cu32
+priv const PAGE_HEAD: u64 = 40
+/// A page is what's packed together.
+priv const PAGE_TEXT: u64 = 1_048_576
+priv const LONGEST_SAID: u64 = 24_000
+priv const LONGEST_RUN: u64 = 1_000
+
+pub fn Words.say(mut w: Words, line: u64, who: u32, text: str) {
+    let raw = std.bytes.of_str(text)
+    let end = raw.len()
+    while end > 0 && raw[end - 1] <= 32 { end -= 1 }
+    if end == 0 || w.text.len() > 0xF000_0000 { return }
+    w.text.push_bytes(raw[0..end])
+    w.lines.push(line); w.ends.push(w.text.len().to_u32()); w.who.push(who)
+}
+
+/// Packs what `file` says between `from` and `to` into pages.
+pub fn Words.pages(w: Words, file: str, from: u64, to: u64) -> std.bytes.Bytes { w.pages_as(mark_of(std.bytes.of_str(file)), from, to) }
+
+priv fn Words.pages_as(w: Words, key: u64, from: u64, to: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let n = w.lines.len()
+    let (i, at) = (0u64, from)
+    while i < n {
+        let start: u64 = if i == 0 { 0 } else { w.ends[i - 1].to_u64() }
+        let k = i + 1
+        while k < n && (w.ends[k].to_u64() - start <= PAGE_TEXT || w.lines[k] == w.lines[k - 1]) { k += 1 }
+        let end = w.ends[k - 1].to_u64()
+        let raw = std.bytes.Bytes.with_capacity(4 + (k - i) * 16 + end - start)
+        raw.push_u32_le((k - i).to_u32())
+        for j in i..k { raw.push_u64_le(w.lines[j]); raw.push_u32_le((w.ends[j].to_u64() - start).to_u32()); raw.push_u32_le(w.who[j]) }
+        raw.push_bytes(w.text.view_of()[start..end])
+        let small = std.compress.zstd.compress(raw.view_of())
+        let next = if k < n { w.lines[k] } else { to }
+        out.push_u32_le(PAGE_MAGIC)
+        out.push_u32_le(small.len().to_u32())
+        out.push_u64_le(key)
+        out.push_u64_le(at)
+        out.push_u64_le(next)
+        out.push_u64_le(raw.len())
+        out.push_bytes(small)
+        at = next
+        i = k
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Page { pub key: u64, pub from: u64, pub to: u64, pub at: u64, pub len: u64, pub size: u64 }
+
+/// The pages that count. One that starts where an earlier one of the same transcript already was says
+/// it again, because the app ended before it could note how far it had read. Then the later one wins.
+pub fn pages_in(raw: [u8]) -> Vec<Page> {
+    let all: Vec<Page> = []
+    let gone: Vec<bool> = []
+    let last: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    let i: u64 = 0
+    while i + PAGE_HEAD <= raw.len() {
+        // Cut short, or damaged: nothing after this can be trusted.
+        if std.bytes.load_u32_le(raw, i) != PAGE_MAGIC { break }
+        let len = std.bytes.load_u32_le(raw, i + 4).to_u64()
+        if len > raw.len() - i - PAGE_HEAD { break }
+        let p = Page { key: std.bytes.load_u64_le(raw, i + 8), from: std.bytes.load_u64_le(raw, i + 16), to: std.bytes.load_u64_le(raw, i + 24), at: i + PAGE_HEAD, len, size: std.bytes.load_u64_le(raw, i + 32) }
+        let of: Vec<u64> = last.get(p.key) ?? []
+        while of.len() > 0 && all[of[of.len() - 1]].to > p.from { gone[of[of.len() - 1]] = true; let n = of.len() - 1; of.truncate(n) }
+        of.push(all.len())
+        last.insert(p.key, move of)
+        all.push(p); gone.push(false)
+        i += PAGE_HEAD + len
+    }
+    let out: Vec<Page> = []
+    for k in 0..all.len() { if !gone[k] { out.push(all[k]) } }
+    out
+}
+
+/// Unpacks a page. Empty when it's damaged.
+pub fn unpack_page(raw: [u8], p: Page) -> Vec<u8> {
+    if p.size > 268_435_456 { return [] }
+    let out: Vec<u8> = try { std.compress.zstd.decompress(raw[p.at..(p.at + p.len)], p.size)? } catch { _ => return [] }
+    if out.len() < 4 { return [] }
+    if std.bytes.load_u32_le(out, 0).to_u64() * 16 + 4 > out.len() { [] } else { out }
+}
+
+/// Where someone said something.
+pub struct Quote {
+    /// Which transcript, by the mark of its path, and which line of it.
+    pub key: u64
+    pub line: u64
+    pub who: u32
+    /// The words around it.
+    pub text: str
+    /// How many times it's in there.
+    pub times: u64
+    pub score: f64
+}
+
+/// Looks for all words of `query` in everything that was said. At most one place per transcript: where
+/// they're next to each other, or else the last one. `recent` says how new each is, from 0 to 1, and
+/// transcripts it doesn't have are left out.
+pub fn find_said(raw: [u8], query: str, recent: Map<u64, f64>, most: u64) -> Vec<Quote> needs { std.tasks.Tasks } {
+    let words_ = words_in(query)
+    if words_.len() == 0 { return [] }
+    let longest: u64 = 0
+    for w in 1..words_.len() { if words_[w].len() > words_[longest].len() { longest = w } }
+    let key = std.bytes.of_str(words_[longest])
+    // One or two letters are everywhere.
+    if key.len() < 3 { return [] }
+    let whole = std.bytes.of_str(std.text.trim(lower(query)))
+    let rare = rarest(key)
+    let pages: Vec<Page> = []
+    for p in pages_in(raw) { if recent.contains(p.key) { pages.push(p) } }
+    let next = std.sync.Atomic.new(0u64)
+    let lanes = std.tasks.run_workers<Vec<Quote>>(6, { _lane =>
+        let out: Vec<Quote> = []
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= pages.len() { break }
+            if said_in(unpack_page(raw, pages[i]), pages[i].key, words_, key, whole, rare) is .Some(s) { out.push(s.clone()) }
+        }
+        out
+    })
+    // The pages of one transcript together.
+    let all: Vec<Quote> = []
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for lane in lanes { for s in lane {
+        let k = at.get(s.key) ?? NOWHERE
+        if k == NOWHERE { at.insert(s.key, all.len()); all.push(s.clone()); continue }
+        let times = all[k].times + s.times
+        if s.score > all[k].score || (s.score == all[k].score && s.line > all[k].line) { all[k] = s.clone() }
+        all[k].times = times
+    } }
+    for s in mut all { s.score += (recent.get(s.key) ?? 0.0) * 1.5 + std.f64.min(s.times.to_f64(), 20.0) / 20.0 }
+    all.sort_by_key({ s => (-s.score * 1_000_000.0).to_i64() })
+    all.truncate(std.num.min(most, all.len()))
+    all
+}
+
+priv fn said_end(page: Vec<u8>, i: u64, most: u64) -> u64 { std.num.min(std.bytes.load_u32_le(page, 12 + i * 16).to_u64(), most) }
+
+priv fn said_in(page: Vec<u8>, key_: u64, words_: Vec<str>, key: Vec<u8>, whole: Vec<u8>, rare: u64) -> Option<Quote> {
+    if page.len() == 0 { return .None }
+    let n = std.bytes.load_u32_le(page, 0).to_u64()
+    let text: [u8] = page[(4 + n * 16)..page.len()]
+    let (best, times, from): (Option<Quote>, u64, u64) = (.None, 0, 0)
+    let (i, at): (u64, u64) = (0, 0)
+    loop {
+        at = next_at(text, key, rare, at)
+        if at >= text.len() { break }
+        while i < n && said_end(page, i, text.len()) <= at { from = said_end(page, i, text.len()); i += 1 }
+        if i >= n { break }
+        let end = said_end(page, i, text.len())
+        if at + key.len() > end { at += 1; continue }
+        let one: [u8] = text[from..end]
+        let next = end
+        if !words_.any({ w => at_of_word(one, std.bytes.of_str(w), 0) is .None }) {
+            times += 1
+            let who = std.bytes.load_u32_le(page, 4 + i * 16 + 12)
+            let together = at_of_word(one, whole, 0)
+            // What people write says more than what agents do, and that more than a command.
+            let score = (if together is .Some(_) { 2.0 } else { 0.0 }) + (if who == BY_USER { 1.0 } else if who == BY_AGENT { 0.6 } else { 0.0 })
+            let better = if best is .Some(b) { score >= b.score } else { true }
+            if better { best = .Some(Quote { key: key_, line: std.bytes.load_u64_le(page, 4 + i * 16), who, text: words_around(one, if together is .Some(t) { t } else { at - from }), times: 0, score }) }
+        }
+        at = next
+    }
+    if best is .Some(b) { let s = b.clone(); s.times = times; .Some(move s) } else { .None }
+}
+
+/// The words around `at`, on one line.
+pub fn words_around(raw: [u8], at: u64) -> str {
+    let from = at
+    // A few words before it, starting with a whole one.
+    let first = if at > 28 { at - 28 } else { 0 }
+    while from > first { from -= 1 }
+    if from > 0 { while from < at && raw[from] > 32 { from += 1 } }
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for i in from..raw.len() {
+        if raw[i] <= 32 { gap = out.len() > 0; continue }
+        if out.len() > 160 && (raw[i] & 0xC0u8) != 0x80u8 { break }
+        if gap { out.push_byte(32); gap = false }
+        out.push_byte(raw[i])
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    if from > 0 { "…$text" } else { text }
+}
+
+/// Writes the file anew when a good part of it is said twice or belongs to transcripts that are gone,
+/// or when it's in very many small pieces.
+pub fn tidy_words(path: str, there: Map<u64, bool>) needs { std.sys.Fs } {
+    let m = map_file(path)
+    let raw = m.view_of()
+    let pages: Vec<Page> = []
+    let live: u64 = 0
+    for p in pages_in(raw) { if there.contains(p.key) { live += p.len + PAGE_HEAD; pages.push(p) } }
+    if raw.len() == 0 || (live * 10 > raw.len() * 7 && pages.len() < there.len() * 4 + 2_000) { unmap(move m); return }
+    // In the file they're in the order they were read, so sorting by transcript is enough.
+    pages.sort_by_key({ p => (p.key >> 1u64).to_i64() })
+    if Saver.open(path) is .Some(f) {
+        let i: u64 = 0
+        while i < pages.len() {
+            // Small neighbours become one.
+            let w = Words {}
+            let k = i
+            while k < pages.len() && pages[k].key == pages[i].key && (k == i || w.text.len() < PAGE_TEXT / 2) {
+                let page = unpack_page(raw, pages[k])
+                if page.len() > 0 {
+                    let n = std.bytes.load_u32_le(page, 0).to_u64()
+                    let base = w.text.len()
+                    w.text.push_bytes(page[(4 + n * 16)..page.len()])
+                    for j in 0..n { w.lines.push(std.bytes.load_u64_le(page, 4 + j * 16)); w.ends.push((base + std.bytes.load_u32_le(page, 12 + j * 16).to_u64()).to_u32()); w.who.push(std.bytes.load_u32_le(page, 16 + j * 16)) }
+                }
+                k += 1
+            }
+            f.b.push_bytes(w.pages_as(pages[i].key, pages[i].from, pages[k - 1].to).view_of())
+            f.pass()
+            i = k
+        }
+        let _ = f.finish()
+    }
+    unmap(move m)
+}
+
+/// Adds pages at the end of the file. False when they couldn't be written.
+pub fn append_words(path: str, pages: [u8]) -> bool needs { std.sys.Fs } {
+    if pages.len() == 0 { return true }
+    try {
+        let f = std.sys.Fs.open(path, .Append)?
+        let fine = try { std.sys.Fs.write_all(f, pages)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move f)?
+        fine
+    } catch { std.sys.IoError { .. } => false }
+}

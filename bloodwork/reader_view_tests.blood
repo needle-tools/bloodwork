@@ -1,0 +1,37 @@
+namespace bloodwork
+
+/// Takes the viewer's messages the way the app does, without the rest of it.
+priv fn viewer_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .ScrollFiles(dy) => s.reader.list_top += dy.to_f64()
+        .ScrollText { dx: _, dy } => s.reader.top += dy.to_f64()
+        _ => {}
+    }
+    cmds
+}
+
+test "scrolling over the viewer moves what's under the pointer" {
+    let s = App {}
+    s.mode = .Projects
+    s.browse = true
+    s.resize(1200.0, 780.0)
+    let names = ""
+    let code = ""
+    for i in 0..200 { names = "${names}f$i.ts\0"; code = "${code}let a = $i\n" }
+    // A file list always belongs to a project. Patches and transcripts have neither.
+    s.reader.root = "/work/one"
+    s.reader.open = true
+    s.reader.files = FileList.read(std.bytes.of_str(names))
+    s.reader.narrow_to("")
+    s.reader.fill("f1.ts", std.bytes.of_str(code))
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(4096u64, 1200.0, 780.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    w.input_with(mut s, .Wheel { x: 340.0, y: 400.0, dy: 40.0 }, draw_app, viewer_on)
+    assert s.reader.list_top > 0.0 && s.reader.top == 0.0
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    w.input_with(mut s, .Wheel { x: 660.0, y: 400.0, dy: 40.0 }, draw_app, viewer_on)
+    assert s.reader.top > 0.0
+}

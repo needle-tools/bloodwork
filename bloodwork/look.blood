@@ -1,0 +1,144 @@
+/// How the map looks and what it brings forward: the Theme panel's settings, which lines grow when a
+/// project is selected, and the search behind Jump to.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub struct Settings {
+    /// Relief and grain in the cells, in percent.
+    pub optics: f64 = 75.0
+    /// A second line inside the outline of cells and clusters.
+    pub rims: bool = true
+    /// How long lines take to grow when a project is selected. 0 shows them at once.
+    pub growth_ms: f64 = 900.0
+    /// How sizes turn into area: 0 is equal, 0.5 logarithmic, 1 linear.
+    pub size: f64 = 0.5
+    /// How loud the instrument is, in percent.
+    pub sound: f64 = 60.0
+    /// What the list of projects goes by.
+    pub order: Order = .Recent
+}
+
+@derive(Copy, Eq)
+pub enum Order { Recent, Size, Name }
+
+priv const ORDERS: [(Order, str); 3] = [(Order.Recent, "recent"), (Order.Size, "size"), (Order.Name, "name")]
+
+pub fn Order.name(o: Order) -> str { for k in ORDERS { if k.0 == o { return k.1.clone() } }; "" }
+pub fn Order.after(o: Order) -> Order { match o { .Recent => .Size, .Size => .Name, .Name => .Recent } }
+
+pub const GROWTH_MOST: f64 = 2300.0
+
+pub fn Settings.text(s: Settings) -> str {
+    let rims = if s.rims { "on" } else { "off" }
+    "optics ${s.optics.to_u64()}\nrims $rims\ngrowth ${s.growth_ms.to_u64()}\nsize ${std.f64.round(s.size * 100.0).to_u64()}\nsound ${s.sound.to_u64()}\norder ${s.order.name()}\n"
+}
+
+/// Reads what `text` wrote. Anything missing or out of range keeps its usual value.
+pub fn Settings.parse(raw: str) -> Settings {
+    let s = Settings {}
+    for line in std.text.split(raw, "\n") {
+        let at = line.find(" ") ?? continue
+        let value = std.text.from_utf8_lossy(std.bytes.of_str(line)[(at + 1)..line.len()])
+        if line.starts_with("order ") { for k in ORDERS { if k.1 == value { s.order = k.0 } } }
+        if line.starts_with("rims ") { s.rims = value != "off" }
+        let whole = value.parse_u64() ?? 1_000_000
+        let n = whole.to_f64()
+        if line.starts_with("optics ") && n <= 100.0 { s.optics = n }
+        if line.starts_with("growth ") && n <= GROWTH_MOST { s.growth_ms = n }
+        if line.starts_with("sound ") && n <= 100.0 { s.sound = n }
+        if line.starts_with("size ") && n <= 100.0 { s.size = n / 100.0 }
+    }
+    s
+}
+
+/// Everything `from` needs and everything that needs it, at any distance. `ties` go from user to used.
+/// The two directions are followed apart, so a shared library doesn't pull in its other users.
+pub fn chain_of(n: u64, ties: Vec<(u64, u64)>, from: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..n { out.push(i == from) }
+    for down in [true, false] {
+        let seen: Vec<bool> = []
+        for i in 0..n { seen.push(i == from) }
+        let queue: Vec<u64> = [from]
+        let at: u64 = 0
+        while at < queue.len() {
+            let me = queue[at]
+            at += 1
+            for t in ties {
+                let (a, b) = if down { (t.0, t.1) } else { (t.1, t.0) }
+                if a != me || seen[b] { continue }
+                seen[b] = true
+                out[b] = true
+                queue.push(b)
+            }
+        }
+    }
+    out
+}
+
+/// When each line starts to grow, as a share of the whole time: -1 for lines that just stay. 2 is
+/// added when it grows from its far end. `was` says which were visible before, `lit` which of those
+/// already belonged to the selected project.
+pub fn grow_plan(n: u64, ties: Vec<(u64, u64)>, shown: Vec<bool>, was: Vec<bool>, lit: Vec<bool>, from: u64) -> Vec<f64> {
+    let far: Vec<u64> = []
+    for i in 0..n { far.push(if i == from { 0 } else { n }) }
+    let queue: Vec<u64> = [from]
+    let at: u64 = 0
+    while at < queue.len() {
+        let me = queue[at]
+        at += 1
+        for i in 0..ties.len() {
+            if !shown[i] { continue }
+            let t = ties[i]
+            let peer = if t.0 == me { t.1 } else if t.1 == me { t.0 } else { continue }
+            if far[peer] != n || peer == from { continue }
+            far[peer] = far[me] + 1
+            queue.push(peer)
+        }
+    }
+    let out: Vec<f64> = []
+    for i in 0..ties.len() {
+        let (a, b) = (far[ties[i].0], far[ties[i].1])
+        let own = (a == 0 || b == 0) && !lit[i]
+        if !shown[i] || a == n || b == n || (was[i] && !own) { out.push(-1.0); continue }
+        let delay = std.f64.min(0.44, (if a < b { a } else { b }).to_f64() * 0.14)
+        out.push(if b < a { delay + 2.0 } else { delay })
+    }
+    out
+}
+
+pub fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s) { out.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// How well a name fits a search, lower is better. None when it doesn't.
+priv fn fit_of(name: str, want: str) -> Option<u64> {
+    let low = lower(name)
+    if want == "" { return .Some(0) }
+    if low == want { return .Some(0) }
+    if low.starts_with(want) { return .Some(1000 + low.len()) }
+    let at = low.find(want) ?? low.len()
+    if at > 0 && at < low.len() {
+        let before = std.bytes.of_str(low)[at - 1]
+        let word = before == '-' || before == '_' || before == ' ' || before == '/' || before == '.'
+        return .Some((if word { 2000 } else { 3000 }) + low.len())
+    }
+    // All its letters, in order.
+    let (h, w) = (std.bytes.of_str(low), std.bytes.of_str(want))
+    let i: u64 = 0
+    for c in h { if i < w.len() && c == w[i] { i += 1 } }
+    if i == w.len() { .Some(4000 + low.len()) } else { .None }
+}
+
+/// The names that fit a search, best first, as indexes. `loose` lets letters be apart.
+pub fn best(names: Vec<str>, query: str, most: u64, loose: bool) -> Vec<u64> {
+    let want = lower(std.text.trim(query))
+    let found: Vec<(u64, u64)> = []
+    for i in 0..names.len() { if fit_of(names[i], want) is .Some(k) { if loose || k < 4000 { found.push((i, k)) } } }
+    found.sort_by_key({ f => (f.1 * 100_000 + f.0).to_i64() })
+    let out: Vec<u64> = []
+    for f in found { if out.len() < most { out.push(f.0) } }
+    out
+}

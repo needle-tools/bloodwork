@@ -1,0 +1,77 @@
+namespace bloodwork
+
+priv fn clear_of_each_other(nodes: Vec<Node>) -> bool {
+    for i in 0..nodes.len() {
+        for k in (i + 1)..nodes.len() {
+            if std.f64.hypot(nodes[i].x - nodes[k].x, nodes[i].y - nodes[k].y) < nodes[i].r + nodes[k].r { return false }
+        }
+    }
+    true
+}
+
+priv fn gap_between(nodes: Vec<Node>, p: u64, q: u64) -> f64 {
+    let (a, b) = (nodes[0], nodes[0])
+    for n in nodes { if n.ix == p { a = n }; if n.ix == q { b = n } }
+    std.f64.hypot(a.x - b.x, a.y - b.y) - a.r - b.r
+}
+
+test "a link pulls two projects together, and nothing overlaps" {
+    let start: Vec<Node> = []
+    for i in 0..60u64 { start.push(Node { ix: i, r: 12.0 + (i % 7).to_f64() * 6.0, anchor: i == 0 }) }
+    let alone = pack_nodes(start, [], 60)
+    let linked = pack_nodes(start, [Tie { a: 41, b: 58, weight: 5.0, cost: 1.0 }], 60)
+    assert linked.len() == 60 && clear_of_each_other(linked) && clear_of_each_other(alone)
+    assert gap_between(linked, 41, 58) < gap_between(alone, 41, 58) * 0.5
+}
+
+test "linked clusters sit side by side and every cluster keeps its distance" {
+    let clusters: Vec<Cluster> = []
+    let radii: Vec<f64> = []
+    for c in 0..12u64 {
+        let members: Vec<u64> = []
+        for k in 0..5u64 { members.push(c * 5 + k); radii.push(20.0) }
+        clusters.push(Cluster { name: "c$c", members, anchors: [c * 5] })
+    }
+    let groups = arrange_clusters(clusters, radii, [Tie { a: 10, b: 55, weight: 9.0, cost: 1.0 }])
+    let all: Vec<Node> = []
+    for g in groups { for n in g.nodes { all.push(n) } }
+    assert all.len() == 60 && clear_of_each_other(all)
+    let gx = std.f64.abs(groups[2].x - groups[11].x) - (groups[2].w + groups[11].w) / 2.0
+    let gy = std.f64.abs(groups[2].y - groups[11].y) - (groups[2].h + groups[11].h) / 2.0
+    assert std.f64.max(gx, gy) < 25.0
+}
+
+test "a big cluster splits into islands without losing anyone" {
+    let members: Vec<u64> = []
+    let radii: Vec<f64> = []
+    let ties: Vec<Tie> = []
+    for i in 0..80u64 { members.push(i); radii.push(15.0 + (i % 5).to_f64()); if i > 3 { ties.push(Tie { a: i, b: i % 4, weight: 5.0, cost: 2.0 }) } }
+    let groups = arrange_clusters([Cluster { name: "big", members, anchors: [0, 1, 2, 3] }], radii, ties)
+    assert groups[0].nodes.len() == 80 && clear_of_each_other(groups[0].nodes)
+}
+
+test "wires start in a socket, end on a bump, and ports never overlap" {
+    let nodes: Vec<Node> = [Node { ix: 0, r: 40.0 }]
+    let phases: Vec<f64> = [1.0]
+    let ties: Vec<Tie> = []
+    for i in 1..14u64 {
+        let a = i.to_f64() * 0.42
+        nodes.push(Node { ix: i, x: std.f64.cos(a) * 130.0, y: std.f64.sin(a) * 130.0, r: 14.0 })
+        phases.push(i.to_f64())
+        ties.push(if i % 2 == 0 { Tie { a: 0, b: i, weight: 5.0, cost: 2.0 } } else { Tie { a: i, b: 0, weight: 5.0, cost: 2.0 } })
+    }
+    let w = wire_up(nodes, phases, ties)
+    assert w.curves.len() == ties.len()
+    let (first, count, _turn) = w.at[0]
+    assert count >= 4
+    for i in 0..count {
+        let p = w.ports[first + i]
+        assert port_depth(40.0, p.out, p.gap) > 0.0 == p.out
+        for k in (i + 1)..count {
+            let q = w.ports[first + k]
+            let d = p.angle - q.angle
+            let away = std.f64.abs(d - TAU * std.f64.floor(d / TAU + 0.5))
+            assert away >= p.gap + q.gap
+        }
+    }
+}

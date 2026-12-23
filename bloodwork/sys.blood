@@ -1,0 +1,249 @@
+/// The macOS calls that list a folder: `getattrlistbulk(2)` returns names, kinds, allocated sizes,
+/// link counts and APFS clone data for a whole folder at once.
+namespace bloodwork
+
+@derive(Copy)
+@repr(C)
+priv struct AttrList {
+    count: u16 = 5u16
+    reserved: u16 = 0u16
+    common: u32
+    volume: u32 = 0u32
+    dir: u32 = 0u32
+    file: u32 = 0u32
+    extended: u32 = 0u32
+}
+
+pub shareable extern service DiskSys {
+    @target(os: "macos")
+    fn open_dir(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open";
+    @target(os: "macos")
+    fn close_dir(fd: i32) -> i32 = "close";
+    @target(os: "macos")
+    fn list_bulk(fd: i32, attrs: AttrList, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+    @target(os: "macos")
+    fn attrs_at(fd: i32, @ptr name: [u8], attrs: AttrList, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistat";
+    @target(os: "macos")
+    fn attrs_of(@ptr path: [u8], attrs: AttrList, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlist";
+}
+
+// O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+priv const OPEN_FLAGS: i32 = 0x0110_0100
+// RETURNED_ATTRS | ERROR | NAME | DEVID | OBJTYPE
+priv const COMMON: u32 = 0xA000_000Bu32
+priv const ERROR_BIT: u32 = 0x2000_0000u32
+priv const REQUIRED: u32 = 0x8000_000Bu32
+priv const DIR_MOUNT: u32 = 0x4u32
+// LINKCOUNT | ALLOCSIZE
+priv const FILE_ATTRS: u32 = 0x5u32
+// Asking for private sizes in bulk makes a listing four times slower, so the listing asks only how
+// many clones a file has, and `private_size` looks up the few that have any.
+priv const CLONE_COUNT: u32 = 0x1000u32
+priv const PRIVATE_SIZE: u32 = 0x8u32
+priv const BULK_BYTES: u64 = 131072
+
+/// One folder found by a lane. `up` is the row of its parent, and its own subfolders are
+/// `kids_from..kids_to` once it has been listed.
+@derive(Copy)
+pub struct Found {
+    pub up: u32
+    pub name_at: u32
+    pub name_len: u32
+    pub kids_from: u32 = 0u32
+    pub kids_to: u32 = 0u32
+    pub files: u32 = 0u32
+    pub own: i64 = 0
+    pub listed: bool = false
+    pub blocked: bool = false
+}
+
+/// A folder to list. `deep` also lists everything below it, even where the index has it already.
+pub struct Job {
+    pub id: u32
+    pub path: Vec<u8>
+    pub deep: bool
+}
+
+/// What one lane read. The first `jobs.len()` rows are the jobs themselves, in order.
+pub struct Piece {
+    pub ids: Vec<u32> = []
+    pub deep: Vec<bool> = []
+    pub rows: Vec<Found> = []
+    pub names: Vec<u8> = []
+    pub listed: u64 = 0
+    /// The files themselves, when someone wants to see them.
+    pub leaves: Option<Vec<Leaf>> = .None
+}
+
+/// The share of a file one name is charged for. Hard links split the file, and clones split only
+/// the blocks they still share, so each folder's size depends on nothing outside that folder and
+/// the names of one file add up to its real size.
+pub fn charge(allocated: i64, private_bytes: i64, links: u32, clones: u32) -> i64 {
+    let own: i64 = if private_bytes < allocated { private_bytes } else { allocated }
+    let shared = allocated - own
+    let bytes = if clones > 1u32 { own + shared / clones.to_i64() } else { allocated }
+    if links > 1u32 { bytes / links.to_i64() } else { bytes }
+}
+
+/// Places macOS mounts other volumes. A scan of `/` leaves them out.
+pub fn is_mount_root(path: [u8]) -> bool {
+    for root in ["/Volumes", "/System/Volumes", "/Network", "/net", "/dev", "/home"] {
+        if std.bytes.eq(path, root) { return true }
+    }
+    false
+}
+
+priv fn device_of(path: [u8]) -> u32 needs { DiskSys } fails { std.os.Errno } {
+    let raw: [u8; 16] = [0u8; 16]
+    let _ = DiskSys.attrs_of(path, AttrList { common: 0x2u32 }, mut raw, 1u64)?
+    std.bytes.load_u32_le(raw, 4)
+}
+
+priv fn private_size_of(fd: i32, name: [u8]) -> i64 needs { DiskSys } fails { std.os.Errno } {
+    let raw: [u8; 16] = [0u8; 16]
+    let _ = DiskSys.attrs_at(fd, name, AttrList { common: 0u32, extended: PRIVATE_SIZE }, mut raw, 0x21u64)?
+    std.bytes.load_u64_le(raw, 4).to_i64()
+}
+
+/// The bytes only this file holds. `name` ends in a zero byte. A file that just went away counts
+/// as sharing nothing; the event for its removal corrects the folder.
+priv fn private_size(fd: i32, name: [u8], allocated: i64) -> i64 needs { DiskSys } {
+    try { private_size_of(fd, name)? } catch { std.os.Errno { .. } => allocated }
+}
+
+/// The volume a path is on. `path` ends in a zero byte.
+pub fn device(path: [u8]) -> Option<u32> needs { DiskSys } {
+    try { .Some(device_of(path)?) } catch { std.os.Errno { .. } => .None }
+}
+
+/// Writes the full path of `at` into `out`, zero-terminated.
+priv fn row_path(p: Piece, jobs: [Job], at: u64, mut out: std.bytes.Bytes) {
+    let chain: Vec<u64> = []
+    let row = at
+    while row >= jobs.len() {
+        chain.push(row)
+        row = p.rows[row].up.to_u64()
+    }
+    out.clear()
+    out.push_bytes(jobs[row].path)
+    for k in 0..chain.len() {
+        let r = p.rows[chain[chain.len() - 1 - k]]
+        if out.len() == 0 || out.byte(out.len() - 1) != '/' { out.push_byte('/') }
+        out.push_bytes(p.names.view_of()[r.name_at.to_u64()..(r.name_at + r.name_len).to_u64()])
+    }
+    out.push_byte(0u8)
+}
+
+/// Lists one folder into row `at`. Returns false when macOS refused to read it.
+priv fn list_row(mut p: Piece, at: u64, path: [u8], dev: u32, mut buf: std.bytes.Bytes) -> bool needs { DiskSys } {
+    let fd = try { DiskSys.open_dir(path, OPEN_FLAGS)? } catch { std.os.Errno { .. } => return false }
+    defer { let _ = DiskSys.close_dir(fd) }
+    let own: i64 = 0
+    let files: u32 = 0
+    let from = p.rows.len()
+    let attrs = AttrList { common: COMMON, dir: DIR_MOUNT, file: FILE_ATTRS, extended: CLONE_COUNT }
+    loop {
+        // 0x20: read the extended attributes.
+        let count = try { DiskSys.list_bulk(fd, attrs, mut buf.slice_mut(0, BULK_BYTES), 0x20u64)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                p.rows.truncate(from)
+                return false
+            }
+        }
+        if count <= 0 { break }
+        let raw = buf.view_of()
+        let rec: u64 = 0
+        for _i in 0..count.to_u64() {
+            let start = rec
+            rec += std.bytes.load_u32_le(raw, start).to_u64()
+            let common = std.bytes.load_u32_le(raw, start + 4)
+            if (common & REQUIRED) != REQUIRED { continue }
+            let has_dir = std.bytes.load_u32_le(raw, start + 12)
+            let has_file = std.bytes.load_u32_le(raw, start + 16)
+            let has_ext = std.bytes.load_u32_le(raw, start + 20)
+            let q = start + 24
+            if (common & ERROR_BIT) != 0u32 {
+                if std.bytes.load_u32_le(raw, q) != 0u32 { continue }
+                q += 4
+            }
+            let name_at = q + std.bytes.load_u32_le(raw, q).to_u64()
+            let name_len = std.bytes.load_u32_le(raw, q + 4).to_u64() - 1
+            if std.bytes.load_u32_le(raw, q + 8) != dev { continue }
+            let kind = std.bytes.load_u32_le(raw, q + 12)
+            q += 16
+            if kind == 2u32 {
+                // Skip mount points and automount triggers.
+                if (has_dir & DIR_MOUNT) != 0u32 && (std.bytes.load_u32_le(raw, q) & 3u32) != 0u32 { continue }
+                let at_name = p.names.len().to_u32()
+                for b in raw[name_at..(name_at + name_len)] { p.names.push(b) }
+                p.rows.push(Found { up: at.to_u32(), name_at: at_name, name_len: name_len.to_u32() })
+            } else if kind == 1u32 && (has_file & FILE_ATTRS) == FILE_ATTRS {
+                let links = std.bytes.load_u32_le(raw, q)
+                let allocated = std.bytes.load_u64_le(raw, q + 4).to_i64()
+                q += 12
+                let private_bytes = allocated
+                let clones = 1u32
+                if (has_ext & CLONE_COUNT) != 0u32 { clones = std.bytes.load_u32_le(raw, q) }
+                if clones > 1u32 { private_bytes = private_size(fd, raw[name_at..(name_at + name_len + 1)], allocated) }
+                let size = charge(allocated, private_bytes, links, clones)
+                if p.leaves is .Some(_) { p.leaves = add_leaf(std.mem.take(mut p.leaves), raw[name_at..(name_at + name_len)], size) }
+                own += size
+                files += 1
+            }
+        }
+    }
+    p.rows[at].own = own
+    p.rows[at].files = files
+    p.rows[at].kids_from = from.to_u32()
+    p.rows[at].kids_to = p.rows.len().to_u32()
+    true
+}
+
+priv fn add_leaf(move to: Option<Vec<Leaf>>, name: [u8], bytes: i64) -> Option<Vec<Leaf>> {
+    let list = Option.unwrap_or(move to, [])
+    list.push(Leaf { name: std.text.from_utf8_lossy(name), bytes })
+    .Some(move list)
+}
+
+/// The files right inside a folder. Empty when it can't be read.
+pub fn list_files(path: [u8]) -> Vec<Leaf> needs { DiskSys } {
+    let z = std.slice.to_vec(path)
+    z.push(0u8)
+    let .Some(dev) = device(z) else { return [] }
+    let p = Piece { leaves: .Some([]) }
+    p.rows.push(Found { up: 0u32, name_at: 0u32, name_len: 0u32 })
+    let buf = std.bytes.Bytes.zeroed(BULK_BYTES)
+    if !list_row(mut p, 0, z, dev, mut buf) { return [] }
+    Option.unwrap_or(std.mem.take(mut p.leaves), [])
+}
+
+/// Lists `jobs` and, for deep jobs, what's below them until `budget` folders have been read.
+/// Folders it didn't get to stay unlisted, and the caller queues them.
+pub fn read_lane(jobs: [Job], dev: u32, budget: u64, mut buf: std.bytes.Bytes) -> Piece needs { DiskSys } {
+    let p = Piece {}
+    let stack: Vec<u64> = []
+    for i in 0..jobs.len() {
+        p.ids.push(jobs[i].id)
+        p.deep.push(jobs[i].deep)
+        p.rows.push(Found { up: 0u32, name_at: 0u32, name_len: 0u32 })
+        stack.push(jobs.len() - 1 - i)
+    }
+    let path = std.bytes.Bytes.with_capacity(1024)
+    while stack.len() > 0 && p.listed < budget {
+        let at = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        row_path(p, jobs, at, mut path)
+        if is_mount_root(path.view_of()[0..(path.len() - 1)]) { p.rows[at].listed = true; continue }
+        p.rows[at].listed = true
+        p.listed += 1
+        if !list_row(mut p, at, path.view_of(), dev, mut buf) {
+            p.rows[at].blocked = true
+            continue
+        }
+        // A shallow job reads only its own folder. The index decides which subfolders are new.
+        if at < jobs.len() && !jobs[at].deep { continue }
+        for k in p.rows[at].kids_from..p.rows[at].kids_to { stack.push(k.to_u64()) }
+    }
+    p
+}

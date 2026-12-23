@@ -1,0 +1,202 @@
+/// How full the disk was over time: what the menu bar draws, and how worried its icon looks.
+namespace bloodwork
+
+@derive(Copy)
+pub struct Sample { pub at: i64, pub used: i64 }
+
+pub struct Growth {
+    /// Oldest first, in seconds since 1970 and bytes.
+    pub samples: Vec<Sample> = []
+    /// How much fits on the disk.
+    pub size: i64 = 0
+}
+
+/// How often the disk is looked at.
+pub const SAMPLE_S: i64 = 300
+priv const HOUR: i64 = 3600
+priv const DAY: i64 = 86_400
+priv const GROWTH_MAGIC: u64 = 0x3130_5752_474E_454Cu64
+
+pub fn Growth.used(g: Growth) -> i64 { if g.samples.len() == 0 { 0 } else { g.samples[g.samples.len() - 1].used } }
+pub fn Growth.free(g: Growth) -> i64 { g.size - g.used() }
+
+/// Adds what's on the disk now. Every five minutes for two days, then every hour for two months, then
+/// every day: a year takes some 50 KB.
+pub fn Growth.add(mut g: Growth, at: i64, used: i64) {
+    // A clock that was set back.
+    while g.samples.len() > 0 && g.samples[g.samples.len() - 1].at >= at { let n = g.samples.len() - 1; g.samples.truncate(n) }
+    g.samples.push(Sample { at, used })
+    let kept: Vec<Sample> = Vec.with_capacity(g.samples.len())
+    let last: i64 = -1
+    for i in 0..g.samples.len() {
+        let s = g.samples[i]
+        let age = at - s.at
+        let step = if age < 2 * DAY { SAMPLE_S } else if age < 60 * DAY { HOUR } else { DAY }
+        // The first of each hour stays the first of its hour, so thinning twice changes nothing.
+        let slot = s.at / step
+        if last >= 0 && step != SAMPLE_S && slot == last / step { continue }
+        kept.push(s)
+        last = s.at
+    }
+    g.samples = move kept
+}
+
+/// How much came in the last `span` seconds, and how much time that really covers: less when nobody
+/// was looking yet.
+pub fn Growth.over(g: Growth, span: i64) -> (i64, i64) {
+    let n = g.samples.len()
+    if n < 2 { return (0, 0) }
+    let now = g.samples[n - 1]
+    let i = n - 1
+    while i > 0 && now.at - g.samples[i].at < span { i -= 1 }
+    let a = g.samples[i]
+    if now.at - a.at <= span || i + 1 >= n { return (now.used - a.used, now.at - a.at) }
+    // Between two samples: on the line from one to the other.
+    let b = g.samples[i + 1]
+    let part = (now.at - span - a.at).to_f64() / (b.at - a.at).to_f64()
+    (now.used - a.used - ((b.used - a.used).to_f64() * part).to_i64(), span)
+}
+
+/// Whether there's clearly more free than a day ago.
+pub fn Growth.easing(g: Growth) -> bool { g.over(DAY).0 < -1_000_000_000 }
+
+/// Days until the disk is full if it goes on like in the last day or week, whichever was faster.
+/// Nothing when it isn't growing, or when it's too early to tell.
+pub fn Growth.days_left(g: Growth) -> Option<f64> {
+    if g.easing() { return .None }
+    let pace: f64 = 0.0
+    for span in [DAY, 7 * DAY] {
+        let (more, took) = g.over(span)
+        if took >= 6 * HOUR && more > 1_000_000_000 { pace = std.f64.max(pace, more.to_f64() / (took.to_f64() / 86_400.0)) }
+    }
+    if pace <= 0.0 { .None } else { .Some(std.f64.max(0.0, g.free().to_f64() / pace)) }
+}
+
+priv fn ramp(x: f64, from: f64, to: f64) -> f64 { std.f64.max(0.0, std.f64.min(1.0, (x - from) / (to - from))) }
+
+/// How bad things are, from 0 to 1: little space left, soon full, or a lot at once. A big disk that
+/// just sits there is fine.
+pub fn Growth.alarm(g: Growth) -> f64 {
+    if g.size <= 0 || g.samples.len() == 0 { return 0.0 }
+    let size = g.size.to_f64()
+    let space = if g.free() > 250_000_000_000 { 0.0 } else { ramp(g.free().to_f64() / size, 0.12, 0.01) }
+    // Room that was just made counts, unless there's still next to nothing.
+    if g.free() > 10_000_000_000 { space *= 1.0 - ramp(-g.over(DAY).0.to_f64() / g.free().to_f64(), 0.0, 0.5) }
+    let soon = if g.days_left() is .Some(d) { ramp(1.0 / std.f64.max(d, 0.01), 1.0 / 45.0, 0.5) } else { 0.0 }
+    let burst = ramp(g.over(DAY).0.to_f64() / size, 0.01, 0.08)
+    std.f64.max(space, std.f64.max(soon, burst))
+}
+
+pub fn span_text(s: i64) -> str {
+    if s < 2 * HOUR { "${s / 60} min" } else if s < 2 * DAY { "${(s + HOUR / 2) / HOUR} h" } else { "${(s + DAY / 2) / DAY} days" }
+}
+
+/// The words of the diagram, a line each: what's free, what came in a day, a week and a month, and
+/// when it's full.
+pub fn Growth.text(g: Growth) -> str {
+    if g.size <= 0 || g.samples.len() == 0 { return "" }
+    let out = "${size_text(g.free())} free of ${size_text(g.size)}"
+    for span in [DAY, 7 * DAY, 30 * DAY] {
+        let (more, took) = g.over(span)
+        out = if took < SAMPLE_S { "$out\nRecording from now on" } else { "$out\n${if more == 0 { "No change" } else { growth_text(more) }} in ${span_text(took)}" }
+    }
+    let when = if g.days_left() is .Some(d) { if d < 1.0 { "Full within a day at this pace" } else if d < 1.5 { "Full in about a day at this pace" } else if d < 60.0 { "Full in about ${(d + 0.5).to_i64()} days at this pace" } else { "" } } else { "" }
+    "$out\n$when"
+}
+
+pub fn Growth.pack(g: Growth) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(24 + g.samples.len() * 16)
+    b.push_u64_le(GROWTH_MAGIC)
+    b.push_u64_le(g.size.to_u64())
+    b.push_u64_le(g.samples.len())
+    b.push_bytes(g.points().view_of())
+    b
+}
+/// The samples alone, two numbers each.
+pub fn Growth.points(g: Growth) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(g.samples.len() * 16 + 1)
+    for s in g.samples { b.push_u64_le(s.at.to_u64()); b.push_u64_le(s.used.to_u64()) }
+    b
+}
+/// Empty when the file is no good.
+pub fn Growth.unpack(raw: [u8]) -> Growth {
+    if raw.len() < 24 || std.bytes.load_u64_le(raw, 0) != GROWTH_MAGIC { return Growth {} }
+    let n = std.bytes.load_u64_le(raw, 16)
+    if n > (raw.len() - 24) / 16 { return Growth {} }
+    let g = Growth { size: std.bytes.load_u64_le(raw, 8).to_i64() }
+    for i in 0..n {
+        let s = Sample { at: std.bytes.load_u64_le(raw, 24 + i * 16).to_i64(), used: std.bytes.load_u64_le(raw, 32 + i * 16).to_i64() }
+        if i > 0 && s.at <= g.samples[g.samples.len() - 1].at { return Growth {} }
+        g.samples.push(s)
+    }
+    g
+}
+
+priv fn grew(t: Tree, id: u32) -> i64 { t.dirs[id.to_u64()].total - t.dirs[id.to_u64()].base }
+
+/// The project a folder belongs to, or the folder itself when it's in none.
+/// In a worktree `.git` is a file, which only the disk knows about.
+priv fn owner_of(t: Tree, id: u32) -> u32 needs { DiskSys } {
+    let at = id
+    while at != NONE && at != 0u32 {
+        if t.child(at, b".git") != NONE || list_files(std.bytes.of_str(path_str(t, at))).any({ f => f.name == ".git" }) { return at }
+        at = t.dirs[at.to_u64()].up
+    }
+    id
+}
+
+/// What grew most since the baseline, one entry per project and the biggest first. Folders of the same
+/// name in several projects would say nothing.
+pub fn Tree.grown(t: Tree, most: u64, least: i64) -> Vec<(u32, i64)> needs { DiskSys } {
+    let out: Vec<(u32, i64)> = []
+    for m in t.movers(60, least) {
+        let id = owner_of(t, m.0)
+        if !out.any({ o => o.0 == id }) { out.push((id, grew(t, id))) }
+    }
+    out.retain({ o => o.1 >= least })
+    out.sort_by_key({ o => -o.1 })
+    out.truncate(most)
+    out
+}
+
+/// Where in a folder most of its growth is, as a path below it. Empty when it's all over the place.
+pub fn Tree.mostly(t: Tree, id: u32) -> str {
+    let at = id
+    let out = ""
+    loop {
+        let (best, top): (u32, i64) = (NONE, 0)
+        let kid = t.dirs[at.to_u64()].first
+        while kid != NONE { let g = grew(t, kid); if g > top { best = kid; top = g }; kid = t.dirs[kid.to_u64()].next }
+        if best == NONE || top * 10 < grew(t, id) * 6 { return out }
+        let name = std.text.from_utf8_lossy(t.name(best))
+        out = if out == "" { name } else { "$out/$name" }
+        at = best
+    }
+}
+
+/// The folders that grew most since the baseline, each as deep as most of its growth goes.
+pub fn Tree.movers(t: Tree, most: u64, least: i64) -> Vec<(u32, i64)> {
+    let out: Vec<(u32, i64)> = []
+    if t.dirs[0].base <= 0 { return out }
+    let front: Vec<u32> = [0u32]
+    while front.len() > 0 && out.len() < most {
+        let k: u64 = 0
+        for i in 1..front.len() { if grew(t, front[i]) > grew(t, front[k]) { k = i } }
+        let id = front[k]
+        let g = grew(t, id)
+        front[k] = front[front.len() - 1]
+        let n = front.len() - 1
+        front.truncate(n)
+        if id != 0u32 && g < least { break }
+        let (big, top): (Vec<u32>, i64) = ([], 0)
+        let kid = t.dirs[id.to_u64()].first
+        while kid != NONE {
+            let m = grew(t, kid)
+            if m >= least && (id == 0u32 || m >= g / 4) { big.push(kid) }
+            top = std.num.max(top, m)
+            kid = t.dirs[kid.to_u64()].next
+        }
+        if big.len() > 0 && (id == 0u32 || top >= g / 2) { for b in big { front.push(b) } } else if id != 0u32 { out.push((id, g)) }
+    }
+    out
+}

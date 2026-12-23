@@ -1,0 +1,78 @@
+namespace bloodwork
+
+priv const GB: i64 = 1_000_000_000
+
+/// A disk of 2 TB that starts at `used` and gets `daily` more each day, looked at every hour.
+priv fn disk(used: i64, daily: i64, days: i64) -> Growth {
+    let g = Growth { size: 2000 * GB }
+    for h in 0..(days * 24 + 1) { g.add(1_700_000_000 + h * 3600, used + daily * h / 24) }
+    g
+}
+
+test "a full but quiet disk is calm until space runs out" {
+    assert disk(1000 * GB, 0, 10).alarm() == 0.0
+    assert disk(1700 * GB, 0, 10).alarm() == 0.0
+    let tight = disk(1900 * GB, 0, 10).alarm()
+    assert tight > 0.3 && tight < 0.9
+    assert disk(1990 * GB, 0, 10).alarm() == 1.0
+}
+
+test "growing gets it worried, more the sooner it's full" {
+    let slow = disk(500 * GB, 5 * GB, 10).alarm()
+    let quick = disk(1000 * GB, 60 * GB, 10).alarm()
+    let mad = disk(1000 * GB, 170 * GB, 3).alarm()
+    assert slow == 0.0 && quick > 0.1 && quick < mad && mad == 1.0
+    // Getting smaller is never bad.
+    assert disk(1000 * GB, -50 * GB, 5).alarm() == 0.0
+}
+
+test "making room calms it down, unless there's hardly any left" {
+    // 40 GB more than yesterday on a disk that's still nearly full.
+    let g = disk(1998 * GB, 0, 5)
+    assert g.alarm() == 1.0 && !g.easing()
+    g.add(g.samples[g.samples.len() - 1].at + 300, 1958 * GB)
+    assert g.alarm() == 0.0 && g.easing()
+    // What came in earlier that week doesn't say when it's full any more.
+    let week = disk(1700 * GB, 50 * GB, 5)
+    assert week.days_left() is .Some(_)
+    week.add(week.samples[week.samples.len() - 1].at + 300, 1780 * GB)
+    assert week.days_left() is .None && week.alarm() == 0.0
+    // 5 GB left is too little, wherever it came from.
+    let last = disk(1999 * GB, 0, 5)
+    last.add(last.samples[last.samples.len() - 1].at + 300, 1995 * GB)
+    assert last.alarm() > 0.9
+}
+
+test "it knows how much came in a day, and when that's all there is" {
+    let g = disk(1000 * GB, 24 * GB, 5)
+    assert g.over(86_400) == (24 * GB, 86_400)
+    assert g.over(30 * 86_400) == (120 * GB, 5 * 86_400)
+    let .Some(d) = g.days_left() else { assert false }
+    assert d > 36.0 && d < 37.0
+    assert g.text().starts_with("880 GB free of 2.0 TB\n+24.0 GB in 24 h\n+120 GB in 5 days\n+120 GB in 5 days\nFull in about 37 days")
+    let new = Growth { size: 2000 * GB }
+    assert new.text() == "" && new.alarm() == 0.0
+    new.add(1_700_000_000, GB)
+    assert new.text().contains("Recording from now on")
+}
+
+test "old samples thin out and the shape stays" {
+    let g = Growth { size: 2000 * GB }
+    for i in 0i64..28_800i64 { g.add(1_700_000_000 + i * 300, i * 1_000_000) }
+    assert g.samples.len() < 2200 && g.samples.len() > 1900
+    assert g.samples[0].at == 1_700_000_000 && g.used() == 28_799 * 1_000_000
+    for i in 1..g.samples.len() { assert g.samples[i].at > g.samples[i - 1].at }
+    assert g.over(86_400).0 == 288_000_000
+    // A clock that's set back drops what's now in the future.
+    g.add(1_700_000_000 + 300, 5)
+    assert g.samples.len() == 2 && g.used() == 5
+}
+
+test "samples come back from their file, and a damaged one is empty" {
+    let g = disk(3 * GB, GB, 2)
+    let raw = g.pack()
+    let back = Growth.unpack(raw.view_of())
+    assert back.size == g.size && back.samples.len() == g.samples.len() && back.used() == g.used()
+    assert Growth.unpack(raw.view_of()[0..100]).samples.len() == 0
+    assert Growth.unpack(b"nope").size == 0
+}

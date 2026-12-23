@@ -1,0 +1,32 @@
+namespace bloodwork
+
+test "a file written in pieces is the same as one written at once" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-filing", |dir: str| {
+            let t = sample()
+            assert t.save_to(Place { event: 7 }, "$dir/index.bin")
+            let m = map_file("$dir/index.bin")
+            assert std.bytes.eq(m.view_of(), t.save(Place { event: 7 }).view_of())
+            unmap(move m)
+            assert !(std.sys.Fs.exists("$dir/index.bin.new") ?? true)
+            // What can't be written leaves nothing behind, and nothing is there to read.
+            assert !t.save_to(Place {}, "$dir/gone/index.bin")
+            let none = map_file("$dir/none.bin")
+            assert none.len() == 0
+            unmap(move none)
+        })?
+    }
+}
+
+test "what's saved goes where apps keep their things, unless another folder is chosen" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-home", |dir: str| {
+            let there = saving_folder("", dir)
+            assert there == "$dir/Library/Application Support/Bloodwork"
+            assert std.sys.Fs.stat(there)?.kind == .Dir
+            // Again, now that everything is there.
+            assert saving_folder("", dir) == there
+            assert saving_folder("$dir/other", dir) == "$dir/other"
+        })?
+    }
+}

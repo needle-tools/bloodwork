@@ -1,0 +1,52 @@
+namespace bloodwork
+
+test "a project that keeps changing is asked about now and then, not every time" {
+    let all = Projects { list: [Project { id: 1u32, path: "/a", name: "a" }, Project { id: 2u32, path: "/b", name: "b" }] }
+    let s = Study {}
+    s.set_roots(all)
+    assert s.due(10_000_000_000).len() == 2
+    s.touch(1)
+    s.touch(1)
+    assert s.due(11_000_000_000).len() == 0
+    assert s.due(14_000_000_000) == [1u64]
+    assert s.due(20_000_000_000).len() == 0
+}
+
+test "files to read start with documents and leave out what nobody wrote" {
+    let f = FileList.read(std.bytes.of_str("src/deep/a.ts\0README.md\0dist/x.js\0pic.png\0index.ts\0"))
+    let order = reading_list(f)
+    assert order == [1u64, 4, 0]
+}
+
+test "what's known about a project stays when others come or go" {
+    let s = Study {}
+    s.set_roots(Projects { list: [Project { id: 1u32, path: "/a", name: "a" }, Project { id: 2u32, path: "/b", name: "b" }] })
+    s.adopt([Known { path: "/b", git: Git { known: true, branch: "x" }, files: FileList.read(std.bytes.of_str("b.md\0")) }])
+    assert s.news == [1u64]
+    s.set_roots(Projects { list: [Project { id: 3u32, path: "/c", name: "c" }, Project { id: 2u32, path: "/b", name: "b" }] })
+    assert !s.git[0].known && s.git[1].branch == "x" && s.files[1].len() == 1
+}
+
+test "git isn't asked while nobody looks, and about everything that changed once someone does" {
+    let all = Projects { list: [Project { id: 1u32, path: "/a", name: "a" }, Project { id: 2u32, path: "/b", name: "b" }] }
+    let s = Study {}
+    s.set_roots(all)
+    s.gaze = .Away
+    assert s.due(10_000_000_000).len() == 0
+    s.touch(1)
+    assert s.due(90_000_000_000).len() == 0
+    s.gaze = .Here
+    assert s.due(91_000_000_000).len() == 2
+    // In a window beside the one that's used, it's enough now and then.
+    s.gaze = .Beside
+    s.touch(0)
+    assert s.due(96_000_000_000).len() == 0
+    assert s.due(120_000_000_000) == [0u64]
+}
+
+test "a window that's closed or behind others counts as unseen, one beside the app in use doesn't" {
+    assert App {}.gaze() == .Here
+    assert App { beside: true }.gaze() == .Beside
+    assert App { covered: true }.gaze() == .Away
+    assert App { shown: false, beside: true }.gaze() == .Away
+}

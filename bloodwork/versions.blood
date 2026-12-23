@@ -1,0 +1,281 @@
+/// Which version of every package each project really has. A manifest says what a project accepts;
+/// the lock file next to it, or in a folder above, says what it got.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum LockKind { Npm, Bun, Pnpm, Yarn, Toml }
+
+pub struct Lock {
+    pub kind: LockKind = .Npm
+    /// Versions by package, in the terms of the lock file: a path, a workspace and a name, or what
+    /// was asked for. Several versions are separated by spaces.
+    found: Map<str, str> = Map.new<str, str>()
+}
+
+/// A package a project asks for, and the version it has. `have` is empty when nothing says.
+pub struct Need { pub eco: Eco, pub name: str, pub want: str = "", pub have: str = "", pub dev: bool = false }
+
+pub struct Version {
+    pub value: str
+    /// It's the version in use, not only the range asked for.
+    pub known: bool
+    /// Indexes of projects.
+    pub users: Vec<u64> = []
+}
+
+pub struct Package {
+    pub eco: Eco
+    pub name: str
+    /// Newest first, then ranges.
+    pub versions: Vec<Version> = []
+    /// Projects have different versions of it.
+    pub split: bool = false
+    pub users: u64 = 0
+}
+
+priv fn look(m: Map<str, str>, key: str) -> str { try { m.get(key)?.clone() } catch { std.NotFound { .. } => "" } }
+
+priv fn part_of(s: str, from: u64, to: u64) -> str { std.text.from_utf8_lossy(std.bytes.of_str(s)[from..to]) }
+
+/// The version without the "v", "=" and so on around it, or empty when it isn't a complete one.
+pub fn exact(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let from: u64 = 0
+    while from < raw.len() && (raw[from] == '=' || raw[from] == 'v' || raw[from] == ' ') { from += 1 }
+    let dots: u64 = 0
+    let digits: u64 = 0
+    for i in from..raw.len() {
+        let c = raw[i]
+        if c >= '0' && c <= '9' { digits += 1; continue }
+        if digits == 0 { return "" }
+        if c == '.' && dots < 2 { dots += 1; digits = 0; continue }
+        if dots == 2 && (c == '-' || c == '+') {
+            for k in i..raw.len() { if raw[k] <= ' ' || raw[k] == '|' || raw[k] == ',' || raw[k] == '(' { return "" } }
+            return part_of(s, from, raw.len())
+        }
+        return ""
+    }
+    if dots == 2 && digits > 0 { part_of(s, from, raw.len()) } else { "" }
+}
+
+priv fn read_npm_lock(raw: [u8]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    try {
+        let top = std.json.Cursor.new(raw)
+        for part in ["packages", "dependencies"] {
+            let .Some(all) = top.opt_field(part)? else { continue }
+            while all.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                if f.value.opt_str("version")? is .Some(v) { out.insert(if part == "packages" { key } else { "node_modules/$key" }, v) }
+            }
+            break
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+/// Text between the first pair of double quotes at or after `from`, and where it ends.
+priv fn in_quotes(line: [u8], from: u64) -> Option<(str, u64)> {
+    let a = from
+    while a < line.len() && line[a] != '"' { a += 1 }
+    let b = a + 1
+    while b < line.len() && line[b] != '"' { b += 1 }
+    if b >= line.len() { .None } else { .Some((std.text.from_utf8_lossy(line[(a + 1)..b]), b + 1)) }
+}
+
+/// `three@0.1.0` as name and version. The name can start with an @ of its own.
+priv fn at_split(s: str) -> (str, str) {
+    let raw = std.bytes.of_str(s)
+    let i = raw.len()
+    while i > 1 { i -= 1; if raw[i] == '@' { return (part_of(s, 0, i), part_of(s, i + 1, raw.len())) } }
+    (s.clone(), "")
+}
+
+priv fn indent_of(raw: [u8]) -> u64 { let n: u64 = 0; while n < raw.len() && raw[n] == ' ' { n += 1 }; n }
+
+priv fn unquoted(s: str) -> str { std.text.trim(s).replace("'", "").replace("\"", "") }
+
+pub fn read_lock(kind: LockKind, raw: [u8]) -> Lock {
+    if kind == .Npm { return Lock { kind, found: read_npm_lock(raw) } }
+    let out: Map<str, str> = Map.new<str, str>()
+    let inside = false
+    let place: str = ""
+    let group: str = ""
+    let name: str = ""
+    let asked: Vec<str> = []
+    for text in std.text.from_utf8_lossy(raw).split("\n") {
+        let line = std.bytes.of_str(text)
+        let trimmed = std.text.trim(text)
+        if trimmed == "" || trimmed.starts_with("#") { continue }
+        let deep = indent_of(line)
+        match kind {
+            .Npm => {}
+            .Bun => {
+                if !inside { inside = trimmed.starts_with("\"packages\":"); continue }
+                if deep != 4 { continue }
+                let .Some(key) = in_quotes(line, 0) else { continue }
+                let .Some(value) = in_quotes(line, key.1) else { continue }
+                out.insert(key.0.clone(), at_split(value.0).1.clone())
+            }
+            .Pnpm => {
+                if deep == 0 { inside = trimmed == "importers:"; group = if trimmed.ends_with("ependencies:") { "." } else { "" }; place = "."; continue }
+                if !inside {
+                    // Before version 6 a lone project has its dependencies at the top.
+                    if group == "." && deep == 2 {
+                        let two = after_colon(trimmed)
+                        name = unquoted(two.0)
+                        if two.1 != "" { out.insert("./$name", plain_version(two.1)) }
+                    } else if group == "." && deep == 4 && trimmed.starts_with("version:") { out.insert("./$name", plain_version(after_colon(trimmed).1)) }
+                    continue
+                }
+                if deep == 2 { place = unquoted(after_colon(trimmed).0) }
+                else if deep == 4 { group = trimmed.clone() }
+                else if deep == 6 && group.ends_with("ependencies:") {
+                    let two = after_colon(trimmed)
+                    name = unquoted(two.0)
+                    if two.1 != "" { out.insert("$place/$name", plain_version(two.1)) }
+                } else if deep == 8 && trimmed.starts_with("version:") { out.insert("$place/$name", plain_version(after_colon(trimmed).1)) }
+            }
+            .Yarn => {
+                if deep == 0 {
+                    asked.clear()
+                    for one in trimmed.split(",") { asked.push(unquoted(if one.ends_with(":") { part_of(one, 0, one.len() - 1) } else { one.clone() })) }
+                } else if deep == 2 && trimmed.starts_with("version") {
+                    let v = unquoted(part_of(trimmed, 7, trimmed.len()).replace(":", ""))
+                    for a in asked { out.insert(a.replace("@npm:", "@"), v.clone()) }
+                }
+            }
+            .Toml => {
+                if trimmed.starts_with("[") { inside = trimmed == "[[package]]"; continue }
+                if !inside { continue }
+                if trimmed.starts_with("name = ") { name = lower(unquoted(part_of(trimmed, 7, trimmed.len()))).replace("_", "-") }
+                if trimmed.starts_with("version = ") {
+                    let v = unquoted(part_of(trimmed, 10, trimmed.len()))
+                    let before = look(out, name)
+                    out.insert(name.clone(), if before == "" { v } else { "$before $v" })
+                }
+            }
+        }
+    }
+    Lock { kind, found: out }
+}
+
+/// `key: value` in two. The key can be quoted and have a colon in it.
+priv fn after_colon(s: str) -> (str, str) {
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        if raw[i] == ':' && (i + 1 == raw.len() || raw[i + 1] == ' ') { return (part_of(s, 0, i), std.text.trim(part_of(s, i + 1, raw.len())).clone()) }
+    }
+    (s.clone(), "")
+}
+
+/// pnpm puts the peers a package was installed with behind its version.
+priv fn plain_version(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let end: u64 = 0
+    while end < raw.len() && raw[end] != '(' && raw[end] != '_' { end += 1 }
+    unquoted(part_of(s, 0, end))
+}
+
+/// The version of a package that the project in folder `place` of the lock file has, or empty.
+pub fn Lock.version(l: Lock, place: str, name: str, want: str) -> str {
+    match l.kind {
+        .Npm => {
+            let at = place.clone()
+            loop {
+                let v = look(l.found, if at == "" { "node_modules/$name" } else { "$at/node_modules/$name" })
+                if v != "" || at == "" { return exact(v) }
+                at = parent_of(at)
+            }
+        }
+        .Bun => {
+            // Workspaces that have their own version are listed by package name, which ends in the folder's.
+            let v = look(l.found, name)
+            return exact(v)
+        }
+        .Pnpm => return exact(look(l.found, "${if place == "" { "." } else { place }}/$name"))
+        .Yarn => return exact(look(l.found, "$name@${want.replace("npm:", "")}"))
+        .Toml => {
+            let all = look(l.found, lower(name).replace("_", "-"))
+            let first: str = ""
+            let lead = leading(want)
+            for v in all.split(" ") {
+                if first == "" { first = v.clone() }
+                if lead != "" && (v == lead || v.starts_with("$lead.")) { return v.clone() }
+            }
+            return first
+        }
+    }
+}
+
+/// The part of a range that a matching version starts with: "2" of ^2.1.
+priv fn leading(want: str) -> str {
+    let raw = std.bytes.of_str(want)
+    let a: u64 = 0
+    while a < raw.len() && !(raw[a] >= '0' && raw[a] <= '9') { a += 1 }
+    let b = a
+    while b < raw.len() && raw[b] >= '0' && raw[b] <= '9' { b += 1 }
+    // Before 1.0 the second number is the one that breaks things.
+    if b - a == 1 && raw[a] == '0' && b < raw.len() && raw[b] == '.' { b += 1; while b < raw.len() && raw[b] >= '0' && raw[b] <= '9' { b += 1 } }
+    part_of(want, a, b)
+}
+
+pub fn parent_of(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let i = raw.len()
+    while i > 0 { i -= 1; if raw[i] == '/' { return part_of(path, 0, i) } }
+    ""
+}
+
+/// Whether a version is older than another.
+pub fn version_before(a: str, b: str) -> bool {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let (i, k): (u64, u64) = (0, 0)
+    while i < x.len() && k < y.len() {
+        let digits = x[i] >= '0' && x[i] <= '9' && y[k] >= '0' && y[k] <= '9'
+        if digits {
+            let (n, m): (u64, u64) = (0, 0)
+            while i < x.len() && x[i] >= '0' && x[i] <= '9' && n < 1_000_000_000_000 { n = n * 10 + (x[i] - '0').to_u64(); i += 1 }
+            while k < y.len() && y[k] >= '0' && y[k] <= '9' && m < 1_000_000_000_000 { m = m * 10 + (y[k] - '0').to_u64(); k += 1 }
+            if n != m { return n < m }
+            continue
+        }
+        if x[i] != y[k] { return x[i] == '-' || (y[k] != '-' && x[i] < y[k]) }
+        i += 1; k += 1
+    }
+    // 2.0.0-beta comes before 2.0.0.
+    if i < x.len() { x[i] == '-' } else { k < y.len() && y[k] != '-' }
+}
+
+/// Every package and who has which version of it: the ones with different versions first, then the
+/// most used.
+pub fn group_packages(all: Vec<(u64, Vec<Need>)>) -> Vec<Package> {
+    let out: Vec<Package> = []
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for (who, needs_) in all {
+        for n in needs_ {
+            if n.name == "" { continue }
+            let key = eco_key(n.eco, n.name)
+            let i = held(at, key) ?? out.len()
+            if i == out.len() { at.insert(key, i); out.push(Package { eco: n.eco, name: n.name.clone() }) }
+            let known = n.have != "" || exact(n.want) != ""
+            let value = if n.have != "" { n.have.clone() } else if known { exact(n.want) } else { n.want.clone() }
+            let v = out[i].versions.find_index({ v => v.known == known && v.value == value }) ?? out[i].versions.len()
+            if v == out[i].versions.len() { out[i].versions.push(Version { value, known }) }
+            if !out[i].versions[v].users.contains(who) { out[i].versions[v].users.push(who) }
+        }
+    }
+    for i in 0..out.len() {
+        out[i].versions.sort_by({ a, b => if a.known != b.known { if a.known { .Less } else { .Greater } } else if version_before(b.value, a.value) { .Less } else if version_before(a.value, b.value) { .Greater } else { .Equal } })
+        let people: Vec<u64> = []
+        let sure: u64 = 0
+        for k in 0..out[i].versions.len() {
+            if out[i].versions[k].known { sure += 1 }
+            for u in out[i].versions[k].users { if !people.contains(u) { people.push(u) } }
+        }
+        out[i].split = sure > 1
+        out[i].users = people.len()
+    }
+    out.sort_by({ a, b => if a.split != b.split { if a.split { .Less } else { .Greater } } else if a.users != b.users { b.users.cmp(a.users) } else { a.name.cmp(b.name) } })
+    out
+}

@@ -1,0 +1,639 @@
+/// What coding agents did, from the transcripts they leave behind. Those are gigabytes of JSON lines,
+/// so this skims them: it jumps from quote to quote, looks inside the few lines that say something,
+/// and remembers where in the file each of them is instead of what it says.
+namespace bloodwork
+
+pub const PROMPT: u8 = 0
+pub const READ: u8 = 1
+pub const EDIT: u8 = 2
+pub const COMMIT: u8 = 3
+pub const PUSH: u8 = 4
+pub const HANDOFF: u8 = 5
+
+/// How a step ended.
+pub const UNKNOWN: u8 = 0
+pub const DONE: u8 = 1
+pub const FAILED: u8 = 2
+pub const UNCHANGED: u8 = 3
+
+@derive(Copy, Eq)
+pub enum Teller { Codex, Claude }
+
+/// One thing that happened.
+@derive(Copy)
+pub struct Step {
+    /// In milliseconds since 1970.
+    pub at: i64
+    /// Where its line starts in the transcript.
+    pub line: u64
+    /// Which of the session's places it was at.
+    pub place: u32
+    pub kind: u8
+    pub outcome: u8 = 0
+}
+
+/// A tool that was started and hasn't answered yet.
+@derive(Copy)
+priv struct Awaited { id: u64, first: u64, end: u64 }
+
+pub struct Session {
+    pub file: str = ""
+    pub teller: Teller = .Codex
+    pub id: str = ""
+    pub parent: str = ""
+    pub title: str = ""
+    pub cwd: str = ""
+    pub steps: Vec<Step> = []
+    /// The start of everything that was asked, one for each `PROMPT` step, and what each is about.
+    pub asks: Vec<str> = []
+    pub about: Vectors = Vectors {}
+    /// Files and folders, each once.
+    pub places: Vec<str> = []
+    /// How much of the file has been read, and when it had last changed.
+    pub done: u64 = 0
+    pub changed: i64 = 0
+    pub began: i64 = 0
+    pub ended: i64 = 0
+    /// What was said in the part that was just read.
+    pub said: Words = Words {}
+    place_at: Map<str, u32> = Map.new<str, u32>()
+    waiting: Vec<Awaited> = []
+}
+
+priv const LONGEST_TITLE: u64 = 400
+priv const MOST_WAITING: u64 = 64
+
+/// The end of the JSON string whose quote is at `at`: just past its other quote, or the end of `raw`.
+pub fn string_end(raw: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let n = raw.len()
+    while i < n {
+        i = std.bytes.find_byte2(raw, i, n, '"', '\\')
+        if i >= n { return n }
+        if raw[i] == '"' { return i + 1 }
+        i += 2
+    }
+    n
+}
+
+priv fn blank(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+priv fn past_blanks(raw: [u8], at: u64) -> u64 { let i = at; while i < raw.len() && blank(raw[i]) { i += 1 }; i }
+
+/// The end of the JSON value at `at`.
+pub fn value_end(raw: [u8], at: u64) -> u64 {
+    let n = raw.len()
+    if at >= n { return n }
+    if raw[at] == '"' { return string_end(raw, at) }
+    let i = at
+    if raw[at] != '{' && raw[at] != '[' {
+        while i < n && raw[i] != ',' && raw[i] != '}' && raw[i] != ']' && !blank(raw[i]) { i += 1 }
+        return i
+    }
+    let deep: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if b == '"' { i = string_end(raw, i); continue }
+        if b == '{' || b == '[' { deep += 1 }
+        if b == '}' || b == ']' { deep -= 1; if deep == 0 { return i + 1 } }
+        i += 1
+    }
+    n
+}
+
+/// The next field of an object, from just past its brace or the value before. Leaves `at` on the
+/// value, and gives where the name is. The caller moves past the value.
+priv fn next_field(raw: [u8], mut at: u64) -> Option<(u64, u64)> {
+    let i = past_blanks(raw, at)
+    if i < raw.len() && raw[i] == ',' { i = past_blanks(raw, i + 1) }
+    if i >= raw.len() || raw[i] != '"' { return .None }
+    let end = string_end(raw, i)
+    let v = past_blanks(raw, end)
+    if v >= raw.len() || raw[v] != ':' || end < i + 2 { return .None }
+    at = past_blanks(raw, v + 1)
+    if at >= raw.len() { return .None }
+    .Some((i + 1, end - 1))
+}
+
+/// Where the value of field `name` is in the object at `at`.
+pub fn field(raw: [u8], at: u64, name: [u8]) -> Option<u64> {
+    if at >= raw.len() || raw[at] != '{' { return .None }
+    let i = at + 1
+    loop {
+        let .Some((a, b)) = next_field(raw, mut i) else { return .None }
+        if std.bytes.eq(raw[a..b], name) { return .Some(i) }
+        i = value_end(raw, i)
+    }
+}
+
+/// Where each value of the array at `at` is.
+priv fn values(raw: [u8], at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at >= raw.len() || raw[at] != '[' { return out }
+    let i = past_blanks(raw, at + 1)
+    while i < raw.len() && raw[i] != ']' {
+        out.push(i)
+        i = past_blanks(raw, value_end(raw, i))
+        if i < raw.len() && raw[i] == ',' { i = past_blanks(raw, i + 1) }
+    }
+    out
+}
+
+priv fn hex4(raw: [u8], at: u64) -> u32 {
+    let out: u32 = 0
+    for i in at..(at + 4) {
+        if i >= raw.len() { return 0xFFFDu32 }
+        let b = raw[i]
+        let d = if b >= '0' && b <= '9' { b - 48 } else if b >= 'a' && b <= 'f' { b - 87 } else if b >= 'A' && b <= 'F' { b - 55 } else { return 0xFFFDu32 }
+        out = out * 16 + d.to_u32()
+    }
+    out
+}
+
+priv fn put_letter(mut out: Vec<u8>, c: u32) {
+    if c < 0x80u32 { out.push(c.to_u8()); return }
+    if c < 0x800u32 { out.push((0xC0u32 | (c >> 6u32)).to_u8()) }
+    else {
+        if c < 0x10000u32 { out.push((0xE0u32 | (c >> 12u32)).to_u8()) }
+        else { out.push((0xF0u32 | (c >> 18u32)).to_u8()); out.push((0x80u32 | ((c >> 12u32) & 63u32)).to_u8()) }
+        out.push((0x80u32 | ((c >> 6u32) & 63u32)).to_u8())
+    }
+    out.push((0x80u32 | (c & 63u32)).to_u8())
+}
+
+/// What `raw[from..to]`, the inside of a JSON string, says. At most about `most` bytes of it.
+pub fn plain_text(raw: [u8], from: u64, to: u64, most: u64) -> str {
+    let out: Vec<u8> = []
+    let i = from
+    while i < to && out.len() < most {
+        let b = raw[i]
+        if b != '\\' || i + 1 >= to { out.push(b); i += 1; continue }
+        let c = raw[i + 1]
+        i += 2
+        if c == 'n' { out.push(10u8) } else if c == 't' { out.push(9u8) } else if c == 'r' { out.push(13u8) }
+        else if c == 'b' || c == 'f' { out.push(32u8) }
+        else if c == 'u' {
+            let k = hex4(raw, i)
+            i += 4
+            if k >= 0xD800u32 && k < 0xDC00u32 && i + 6 <= to && raw[i] == '\\' && raw[i + 1] == 'u' {
+                let low_ = hex4(raw, i + 2)
+                if low_ >= 0xDC00u32 && low_ < 0xE000u32 { k = 0x10000u32 + ((k - 0xD800u32) << 10u32) + (low_ - 0xDC00u32); i += 6 }
+            }
+            put_letter(mut out, if k >= 0xD800u32 && k < 0xE000u32 { 0xFFFDu32 } else { k })
+        }
+        else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The string at `at`, or nothing when it's something else.
+pub fn text_at(raw: [u8], at: u64, most: u64) -> str {
+    if at >= raw.len() || raw[at] != '"' { return "" }
+    let end = string_end(raw, at)
+    if end < at + 2 { "" } else { plain_text(raw, at + 1, end - 1, most) }
+}
+
+priv fn string_in(raw: [u8], at: u64, name: [u8], most: u64) -> str { if field(raw, at, name) is .Some(v) { text_at(raw, v, most) } else { "" } }
+
+/// Whether the string at `at` is `word`.
+priv fn says(raw: [u8], at: u64, word: [u8]) -> bool {
+    at + word.len() + 2 <= raw.len() && raw[at] == '"' && raw[at + word.len() + 1] == '"' && std.bytes.eq(raw[(at + 1)..(at + 1 + word.len())], word)
+}
+
+priv fn digits(raw: [u8], at: u64, n: u64) -> i64 {
+    let out: i64 = 0
+    for i in at..(at + n) { if i >= raw.len() || raw[i] < '0' || raw[i] > '9' { return -1 }; out = out * 10 + (raw[i] - 48).to_i64() }
+    out
+}
+
+/// A time like 2026-01-01T00:00:00.000Z in milliseconds since 1970, or 0.
+pub fn time_of(raw: [u8]) -> i64 {
+    if raw.len() < 19 { return 0 }
+    let (y, m, d) = (digits(raw, 0, 4), digits(raw, 5, 2), digits(raw, 8, 2))
+    let (h, min, s) = (digits(raw, 11, 2), digits(raw, 14, 2), digits(raw, 17, 2))
+    if y < 1970 || m < 1 || m > 12 || d < 1 || h < 0 || min < 0 || s < 0 { return 0 }
+    let ms = if raw.len() >= 23 && raw[19] == '.' { std.num.max(0i64, digits(raw, 20, 3)) } else { 0i64 }
+    // Days since 1970, counting years from March so a leap day comes last.
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+    ((days * 24 + h) * 60 + min) * 60000 + s * 1000 + ms
+}
+
+/// A path without `.` and `..`, from `cwd` when it doesn't start at the top.
+pub fn full_path(path: str, cwd: str) -> str {
+    let whole = if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
+    if !whole.contains("//") && !whole.contains("/.") && !whole.ends_with("/") { return whole }
+    let parts: Vec<str> = []
+    for p in whole.split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." { if parts.len() > 0 { let n = parts.len() - 1; parts.truncate(n) }; continue }
+        parts.push(p.clone())
+    }
+    let out: str = ""
+    for p in parts { out = "$out/$p" }
+    if out == "" { "/" } else { out }
+}
+
+priv const READERS: str = " cat sed head tail less nl wc bat ls grep rg find tree stat open "
+
+/// The files a shell command names, and whether it reads or writes them. A guess, but a good one:
+/// words that look like paths, after programs that read.
+pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
+    let out: Vec<(str, u8)> = []
+    let raw = std.bytes.of_str(command)
+    let here = cwd.clone()
+    let program: str = ""
+    let into = false
+    let i: u64 = 0
+    while i < raw.len() && out.len() < 12 {
+        let b = raw[i]
+        if b == 32 || b == 9 { i += 1; continue }
+        if b == ';' || b == '|' || b == '&' || b == 10 || b == '(' || b == ')' { program = ""; into = false; i += 1; continue }
+        // What follows is typed into a program, not a command.
+        if b == '<' && i + 1 < raw.len() && raw[i + 1] == '<' { break }
+        if b == '>' { into = true; i += 1; if i < raw.len() && raw[i] == '&' { i += 1; while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' { i += 1 }; into = false }; continue }
+        let word: Vec<u8> = []
+        let odd = false
+        while i < raw.len() {
+            let c = raw[i]
+            if c == 39 || c == 34 {
+                let end = std.bytes.find_byte(raw, i + 1, raw.len(), c)
+                for k in raw[(i + 1)..end] { word.push(k); if k == 32 || k == 10 || k == '*' || k == '$' || k == '\\' || k == '|' { odd = true } }
+                i = if end < raw.len() { end + 1 } else { end }
+                continue
+            }
+            if c == 32 || c == 9 || c == 10 || c == ';' || c == '|' || c == '&' || c == '>' || c == '<' || c == '(' || c == ')' { break }
+            if c == '*' || c == '$' || c == '{' || c == '`' || c == '\\' || c == '=' { odd = true }
+            word.push(c)
+            i += 1
+        }
+        if word.len() == 0 { i += 1; continue }
+        // The number of a stream, as in 2>.
+        if i < raw.len() && raw[i] == '>' && word.len() == 1 && word[0] >= '0' && word[0] <= '9' { continue }
+        let w = std.text.from_utf8_lossy(word)
+        if into { into = false; if !odd && w != "/dev/null" { out.push((full_path(w, here), EDIT)) }; continue }
+        if program == "" { if !odd { program = w }; continue }
+        if odd || word[0] == '-' { continue }
+        if program == "cd" { here = full_path(w, here); continue }
+        if !READERS.contains(" $program ") { continue }
+        let slash = word.contains('/')
+        let dot = std.bytes.rfind_byte(word, '.')
+        let named = if dot is .Some(d) { d > 0 && word.len() - d <= 8 && word.len() - d > 1 && raw_letter(word[d + 1]) } else { false }
+        if slash || named { out.push((full_path(w, here), READ)) }
+    }
+    out
+}
+
+priv fn raw_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Whether a command runs git with `verb`, as in `git -C x commit`.
+priv fn runs_git(raw: [u8], verb: [u8]) -> bool {
+    let i: u64 = 0
+    let n = raw.len()
+    loop {
+        i = std.bytes.find(raw, i, n, b"git ")
+        if i >= n { return false }
+        let k = i + 4
+        let fresh = i == 0 || !(raw_letter(raw[i - 1]) || raw[i - 1] == '-' || raw[i - 1] == '.')
+        i = k
+        if !fresh { continue }
+        // Past its options. -C and -c have a word of their own.
+        while k < n {
+            while k < n && raw[k] == 32 { k += 1 }
+            if k >= n || raw[k] != '-' { break }
+            let own = k + 2 < n && (raw[k + 1] == 'C' || raw[k + 1] == 'c') && raw[k + 2] == 32
+            while k < n && raw[k] != 32 { k += 1 }
+            if own { while k < n && raw[k] == 32 { k += 1 }; while k < n && raw[k] != 32 { k += 1 } }
+        }
+        let end = k + verb.len()
+        if end <= n { if std.bytes.eq(raw[k..end], verb) && (end == n || !(raw_letter(raw[end]) || raw[end] == '-')) { return true } }
+    }
+}
+
+/// How a commit or push went, from what git printed.
+priv fn git_outcome(raw: [u8], kind: u8, failed: bool) -> u8 {
+    let n = raw.len()
+    if std.bytes.find(raw, 0, n, b"nothing to commit") < n || std.bytes.find(raw, 0, n, b"verything up-to-date") < n { return UNCHANGED }
+    if failed { return FAILED }
+    if kind == PUSH { return if std.bytes.find(raw, 0, n, b" -> ") < n { DONE } else { UNKNOWN } }
+    // [main 1a2b3c4] title
+    let i: u64 = 0
+    while i < n {
+        i = std.bytes.find_byte(raw, i, n, '[')
+        let end = i
+        while end < n && raw[end] != ']' && end < i + 120 { end += 1 }
+        if end < n && raw[end] == ']' && end > i + 8 {
+            let k = end
+            while k > i && ((raw[k - 1] >= '0' && raw[k - 1] <= '9') || (raw[k - 1] >= 'a' && raw[k - 1] <= 'f')) { k -= 1 }
+            if end - k >= 7 && raw[k - 1] == 32 { return DONE }
+        }
+        i += 1
+    }
+    UNKNOWN
+}
+
+pub fn Session.place(s: Session, t: Step) -> str { s.places[t.place.to_u64()].clone() }
+
+priv fn Session.place_of(mut s: Session, path: str) -> u32 {
+    let known = s.place_at.get(path) ?? NONE
+    if known != NONE { return known }
+    let k = s.places.len().to_u32()
+    s.places.push(path.clone())
+    s.place_at.insert(path.clone(), k)
+    k
+}
+
+priv fn Session.add(mut s: Session, at: i64, line: u64, kind: u8, path: str, outcome: u8) {
+    let place = s.place_of(path)
+    s.steps.push(Step { at, line, place, kind, outcome })
+}
+
+/// Takes in whatever was written since last time. `raw` is the whole file.
+pub fn Session.read_more(mut s: Session, raw: [u8], teller: Teller) {
+    s.teller = teller
+    if raw.len() < s.done { s.start_over() }
+    let at = s.done
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 10)
+        // The last line may still be on its way.
+        if end >= raw.len() { break }
+        if teller == .Codex { s.codex_line(raw[at..end], at) } else { s.claude_line(raw[at..end], at) }
+        at = end + 1
+        s.done = at
+    }
+    if s.steps.len() > 0 { s.began = s.steps[0].at; s.ended = s.steps[s.steps.len() - 1].at }
+}
+
+priv fn Session.start_over(mut s: Session) {
+    let fresh = Session { file: s.file.clone(), teller: s.teller }
+    s = move fresh
+}
+
+/// Forgets what only matters while reading.
+pub fn Session.settle(mut s: Session) { s.place_at = Map.new<str, u32>() }
+
+/// Finds its places again before reading on.
+pub fn Session.unsettle(mut s: Session) {
+    if s.place_at.len() == s.places.len() { return }
+    s.place_at = Map.new<str, u32>()
+    for i in 0..s.places.len() { s.place_at.insert(s.places[i].clone(), i.to_u32()) }
+}
+
+/// The start of what someone asked, without what tools put around it.
+priv fn asked(text: str) -> str {
+    let t = std.text.trim(text)
+    if t.starts_with("<") || t.starts_with("# AGENTS") || t.starts_with("Caveat:") || t.starts_with("[Request interrupted") { "" } else { t.clone() }
+}
+
+priv fn first_line(text: str) -> str {
+    for l in text.split("\n") { let t = std.text.trim(l); if t != "" { return if t.len() > 160 { "${std.text.from_utf8_lossy(std.bytes.of_str(t)[0..157])}…".replace("\u{FFFD}", "") } else { t.clone() } } }
+    ""
+}
+
+priv fn Session.prompt(mut s: Session, at: i64, line: u64, text: str) {
+    let t = asked(text)
+    if t == "" { return }
+    if s.title == "" { s.title = first_line(t) }
+    s.asks.push(t)
+    let cwd = s.cwd.clone()
+    s.add(at, line, PROMPT, cwd, DONE)
+}
+
+/// `line` holds one JSON object, which starts at `from` in the file.
+priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
+    if line.len() < 2 || line[0] != '{' { return }
+    // Most lines are something else, and their first few bytes say so.
+    let head = if line.len() < 320 { line.len() } else { 320 }
+    let item = std.bytes.find(line, 0, head, b"item_completed") < head
+    let meta = std.bytes.find(line, 0, head, b"session_meta") < head
+    if !item && !meta && std.bytes.find(line, 0, head, b"turn_context") >= head { return }
+    let .Some(p) = field(line, 0, b"payload") else { return }
+    let at = if field(line, 0, b"timestamp") is .Some(t) { let e = string_end(line, t); if e > t + 1 { time_of(line[(t + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
+    if !item {
+        let cwd = string_in(line, p, b"cwd", 4000)
+        if cwd != "" { s.cwd = cwd }
+        // A session that carries on from another begins with a copy of what that one said about itself.
+        if meta && s.id == "" { s.id = string_in(line, p, b"id", 200); s.parent = string_in(line, p, b"parent_thread_id", 200) }
+        return
+    }
+    let .Some(i) = field(line, p, b"item") else { return }
+    let .Some(kind) = field(line, i, b"type") else { return }
+    let mine = says(line, kind, b"UserMessage")
+    if mine || says(line, kind, b"AgentMessage") {
+        if field(line, i, b"content") is .Some(c) { for v in values(line, c) { let t = string_in(line, v, b"text", LONGEST_SAID); if !mine || asked(t) != "" { s.said.say(from, if mine { BY_USER } else { BY_AGENT }, t) } } }
+        else if !mine { s.said.say(from, BY_AGENT, string_in(line, i, b"text", LONGEST_SAID)) }
+        if !mine { return }
+    }
+    if mine {
+        if field(line, i, b"content") is .Some(c) { for v in values(line, c) { let t = string_in(line, v, b"text", LONGEST_TITLE); if asked(t) != "" { s.prompt(at, from, t); break } } }
+        return
+    }
+    if says(line, kind, b"FileChange") {
+        let bad = if field(line, i, b"status") is .Some(v) { !says(line, v, b"completed") } else { false }
+        let .Some(c) = field(line, i, b"changes") else { return }
+        if line[c] != '{' { return }
+        let k = c + 1
+        loop {
+            let .Some((a, b)) = next_field(line, mut k) else { break }
+            let path = full_path(plain_text(line, a, b, 4000), s.cwd)
+            s.add(at, from, EDIT, path, if bad { FAILED } else { DONE })
+            k = value_end(line, k)
+        }
+        return
+    }
+    if says(line, kind, b"SubAgentActivity") {
+        let who = string_in(line, i, b"agent_thread_id", 200)
+        if who != "" { s.add(at, from, HANDOFF, who, DONE) }
+        return
+    }
+    if says(line, kind, b"ImageView") {
+        let path = string_in(line, i, b"path", 4000)
+        if path != "" { s.add(at, from, READ, full_path(path, s.cwd), DONE) }
+        return
+    }
+    if !says(line, kind, b"CommandExecution") { return }
+    let cwd = string_in(line, i, b"cwd", 4000)
+    if cwd.starts_with("file://") { cwd = plain_url(cwd) }
+    if cwd == "" { cwd = s.cwd.clone() }
+    let bad = if field(line, i, b"exit_code") is .Some(v) { line[v] != '0' && line[v] != 'n' } else { false }
+    let command: str = ""
+    if field(line, i, b"command") is .Some(c) { let all = values(line, c); if all.len() > 0 { command = text_at(line, all[all.len() - 1], 20000) } }
+    s.said.say(from, BY_SHELL, shorter(command, LONGEST_RUN))
+    if s.git_steps(at, from, command, cwd) {
+        let k = s.steps.len()
+        let out: [u8] = if field(line, i, b"aggregated_output") is .Some(v) { line[v..value_end(line, v)] } else { line[0..0] }
+        while k > 0 && s.steps[k - 1].line == from { k -= 1; s.steps[k].outcome = git_outcome(out, s.steps[k].kind, bad) }
+        return
+    }
+    if field(line, i, b"parsed_cmd") is .Some(c) { for v in values(line, c) {
+        let .Some(t) = field(line, v, b"type") else { continue }
+        if says(line, t, b"unknown") { continue }
+        let path = string_in(line, v, b"path", 4000)
+        if path != "" { s.add(at, from, READ, full_path(path, cwd), if bad { FAILED } else { DONE }) }
+    } }
+    for p in paths_in(command, cwd) { if p.1 == EDIT { s.add(at, from, EDIT, p.0, if bad { FAILED } else { DONE }) } }
+}
+
+/// Adds a step for each commit and push in a command.
+priv fn Session.git_steps(mut s: Session, at: i64, line: u64, command: str, cwd: str) -> bool {
+    if !command.contains("git ") { return false }
+    let raw = std.bytes.of_str(command)
+    let (commit, push) = (runs_git(raw, b"commit"), runs_git(raw, b"push"))
+    if !commit && !push { return false }
+    // Where the command goes before it calls git.
+    let here = cwd.clone()
+    for (word, skip) in [("cd ", 3u64), ("git -C ", 7u64)] {
+        let i = std.bytes.find(raw, 0, raw.len(), std.bytes.of_str(word))
+        if i >= raw.len() || (i > 0 && raw_letter(raw[i - 1])) { continue }
+        let end = i + skip
+        while end < raw.len() && raw[end] != 32 && raw[end] != ';' && raw[end] != '&' && raw[end] != 10 { end += 1 }
+        let to = std.text.from_utf8_lossy(raw[(i + skip)..end]).replace("\"", "").replace("'", "")
+        if to != "" && !to.contains("$") && !to.starts_with("~") && !to.starts_with("-") { here = full_path(to, here) }
+    }
+    if commit { s.add(at, line, COMMIT, here, UNKNOWN) }
+    if push { s.add(at, line, PUSH, here, UNKNOWN) }
+    true
+}
+
+/// The path in a file URL.
+priv fn plain_url(url: str) -> str {
+    let raw = std.bytes.of_str(url)
+    let out: Vec<u8> = []
+    let i: u64 = 7
+    while i < raw.len() {
+        if raw[i] == '%' && i + 2 < raw.len() {
+            let k = hex4([48u8, 48u8, raw[i + 1], raw[i + 2]], 0)
+            if k < 256u32 { out.push(k.to_u8()); i += 3; continue }
+        }
+        out.push(raw[i]); i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn mark_of(raw: [u8]) -> u64 { let h: u64 = 0xcbf29ce484222325; for b in raw { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }; h }
+
+priv fn Session.claude_line(mut s: Session, line: [u8], from: u64) {
+    if line.len() < 2 || line[0] != '{' { return }
+    let (message, time, cwd, id): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (mine, theirs, inner) = (false, false, false)
+    let i: u64 = 1
+    loop {
+        let .Some((a, b)) = next_field(line, mut i) else { break }
+        let name = line[a..b]
+        if std.bytes.eq(name, b"message") { message = i }
+        else if std.bytes.eq(name, b"timestamp") { time = i }
+        else if std.bytes.eq(name, b"cwd") { cwd = i }
+        else if std.bytes.eq(name, b"sessionId") { id = i }
+        else if std.bytes.eq(name, b"isMeta") { inner = line[i] == 't' }
+        else if std.bytes.eq(name, b"type") {
+            mine = says(line, i, b"user"); theirs = says(line, i, b"assistant")
+            if !mine && !theirs { return }
+        }
+        i = value_end(line, i)
+    }
+    if message == 0 || (!mine && !theirs) { return }
+    if cwd != 0 { let e = string_end(line, cwd); if !std.bytes.eq(line[(cwd + 1)..(e - 1)], std.bytes.of_str(s.cwd)) { s.cwd = text_at(line, cwd, 4000) } }
+    if s.id == "" && id != 0 { s.id = text_at(line, id, 200) }
+    let at = if time != 0 { let e = string_end(line, time); if e > time + 1 { time_of(line[(time + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
+    let .Some(c) = field(line, message, b"content") else { return }
+    if line[c] == '"' { if mine && !inner { let t = text_at(line, c, LONGEST_SAID); if asked(t) != "" { s.said.say(from, BY_USER, t) }; s.prompt(at, from, text_at(line, c, LONGEST_TITLE)) }; return }
+    for v in values(line, c) {
+        let .Some(t) = field(line, v, b"type") else { continue }
+        if mine {
+            if says(line, t, b"tool_result") { s.answered(line, v) }
+            else if !inner && says(line, t, b"text") { let all = string_in(line, v, b"text", LONGEST_SAID); if asked(all) != "" { s.said.say(from, BY_USER, all) }; s.prompt(at, from, string_in(line, v, b"text", LONGEST_TITLE)) }
+            continue
+        }
+        if says(line, t, b"text") { s.said.say(from, BY_AGENT, string_in(line, v, b"text", LONGEST_SAID)) }
+        if says(line, t, b"tool_use") {
+            if field(line, v, b"input") is .Some(i) { s.said.say(from, BY_SHELL, shorter(string_in(line, i, b"command", 4 * LONGEST_RUN), LONGEST_RUN)) }
+            s.used(line, v, at, from)
+        }
+    }
+}
+
+/// A tool Claude started.
+priv fn Session.used(mut s: Session, line: [u8], v: u64, at: i64, from: u64) {
+    let .Some(name) = field(line, v, b"name") else { return }
+    let .Some(input) = field(line, v, b"input") else { return }
+    let first = s.steps.len()
+    if says(line, name, b"Read") || says(line, name, b"Grep") || says(line, name, b"Glob") {
+        let path = string_in(line, input, b"file_path", 4000)
+        if path == "" { path = string_in(line, input, b"path", 4000) }
+        if path != "" { s.add(at, from, READ, full_path(path, s.cwd), DONE) }
+    } else if says(line, name, b"Edit") || says(line, name, b"Write") || says(line, name, b"MultiEdit") || says(line, name, b"NotebookEdit") {
+        let path = string_in(line, input, b"file_path", 4000)
+        if path == "" { path = string_in(line, input, b"notebook_path", 4000) }
+        if path != "" { s.add(at, from, EDIT, full_path(path, s.cwd), DONE) }
+    } else if says(line, name, b"Bash") {
+        let command = string_in(line, input, b"command", 20000)
+        let cwd = s.cwd.clone()
+        if !s.git_steps(at, from, command, cwd) { for p in paths_in(command, cwd) { s.add(at, from, p.1, p.0, DONE) } }
+    } else if says(line, name, b"Task") || says(line, name, b"Agent") {
+        s.add(at, from, HANDOFF, string_in(line, input, b"description", 200), DONE)
+    }
+    if s.steps.len() == first { return }
+    let .Some(id) = field(line, v, b"id") else { return }
+    if s.waiting.len() >= MOST_WAITING { let oldest = s.waiting[0].id; s.waiting = s.waiting.filter({ o => o.id != oldest }) }
+    s.waiting.push(Awaited { id: mark_of(line[id..string_end(line, id)]), first, end: s.steps.len() })
+}
+
+/// What a tool said when it was done.
+priv fn Session.answered(mut s: Session, line: [u8], v: u64) {
+    if s.waiting.len() == 0 { return }
+    let .Some(id) = field(line, v, b"tool_use_id") else { return }
+    let mark = mark_of(line[id..string_end(line, id)])
+    let .Some(k) = s.waiting.find_index({ w => w.id == mark }) else { return }
+    let w = s.waiting[k]
+    s.waiting = s.waiting.filter({ o => o.id != mark })
+    let bad = if field(line, v, b"is_error") is .Some(e) { line[e] == 't' } else { false }
+    for i in w.first..w.end {
+        let kind = s.steps[i].kind
+        if kind == COMMIT || kind == PUSH { if field(line, v, b"content") is .Some(c) { s.steps[i].outcome = git_outcome(line[c..value_end(line, c)], kind, bad) } }
+        else if bad { s.steps[i].outcome = FAILED }
+    }
+}
+
+/// What one line of a transcript says, for reading: the question, the command with what it printed, or
+/// the changes.
+pub fn line_text(line: [u8], teller: Teller) -> str {
+    let out: str = ""
+    if teller == .Codex {
+        let .Some(p) = field(line, 0, b"payload") else { return "" }
+        let .Some(i) = field(line, p, b"item") else { return "" }
+        if field(line, i, b"content") is .Some(c) { for v in values(line, c) { out = "$out${string_in(line, v, b"text", 60_000)}\n" } }
+        if field(line, i, b"command") is .Some(c) { let all = values(line, c); if all.len() > 0 { out = "$ ${text_at(line, all[all.len() - 1], 20_000)}\n\n" } }
+        out = "$out${string_in(line, i, b"aggregated_output", 60_000)}"
+        if field(line, i, b"changes") is .Some(c) { if line[c] == '{' {
+            let k = c + 1
+            loop {
+                let .Some((a, b)) = next_field(line, mut k) else { break }
+                let what = string_in(line, k, b"unified_diff", 60_000)
+                if what == "" { what = string_in(line, k, b"content", 60_000) }
+                out = "${out}diff ${plain_text(line, a, b, 4000)}\n$what\n"
+                k = value_end(line, k)
+            }
+        } }
+        return out
+    }
+    let .Some(m) = field(line, 0, b"message") else { return "" }
+    let .Some(c) = field(line, m, b"content") else { return "" }
+    if line[c] == '"' { return text_at(line, c, 60_000) }
+    for v in values(line, c) {
+        let t = string_in(line, v, b"text", 60_000)
+        if t != "" { out = "$out$t\n\n" }
+        let .Some(i) = field(line, v, b"input") else { continue }
+        let path = string_in(line, i, b"file_path", 4000)
+        if path != "" { out = "${out}diff $path\n" }
+        let command = string_in(line, i, b"command", 20_000)
+        if command != "" { out = "$out$ $command\n" }
+        for (name, sign) in [("old_string", "-"), ("new_string", "+"), ("content", "+")] {
+            let said = string_in(line, i, std.bytes.of_str(name), 60_000)
+            if said != "" { for l in said.split("\n") { out = "$out$sign$l\n" } }
+        }
+        out = "$out${string_in(line, i, b"prompt", 60_000)}\n"
+    }
+    out
+}

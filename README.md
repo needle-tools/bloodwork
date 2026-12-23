@@ -1,0 +1,124 @@
+<img src="docs/icon.png" alt="Bloodwork icon: seven glowing red cells under a microscope" width="112" height="112" />
+
+# Bloodwork
+
+**Get your disk's bloodwork done.** Bloodwork is a native Mac app that maps all your git repositories: how big they are, what depends on what, what's filling your disk, and what your coding agents changed. Written in [Blood](https://github.com/anomalyco/blood), drawn with WebGPU, MIT licensed.
+
+![65 projects as cells in seven groups, with lines between those that use each other](docs/map.webp)
+
+Each cell is a git repository, sized by disk space. Lines are dependencies. Related projects sit together. Zoom in for folders and files.
+
+## Features
+
+### What filled your disk
+
+The menu bar shows free space over a day, week or month, when the disk will be full, and which projects grew.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/menu-dark.webp">
+  <img src="docs/menu-light.webp" alt="The menu: free space over a day, and the four projects that grew most, each with what grew inside" width="440">
+</picture>
+
+Also: swap, caches, logs and temporary files.
+
+### Who depends on what
+
+Select a project to see what it uses and what uses it. Isolate it to hide everything unrelated.
+
+![sourdough-shop and the 16 projects connected to it, with details in a panel](docs/isolate.webp)
+
+Supports npm, pnpm, Yarn, Bun, Cargo, Go, Python, Unity and git submodules.
+
+### Who's still on the old version
+
+Pick a package to group projects by the version they use. Here: three.js.
+
+![Projects that use three.js, grouped by version](docs/packages.webp)
+
+### What your coding agents did
+
+Replay Claude Code and Codex sessions on the map, all at once or one at a time.
+
+![Seven agent sessions replayed together, with the projects they worked in lit up](docs/sessions.webp)
+
+Orange is a change, green is a commit. Open any step to read that part of the transcript.
+
+![One session step by step: changes in orange, commits in green, across several projects](docs/session.webp)
+
+### Git history
+
+Play a project's commits by branch, year or month. Marks above the timeline are agent sessions from the same time.
+
+![Commit 31 of 39 in sourdough-shop, with the folders that changed lit up](docs/history.webp)
+
+### Search
+
+⌘K searches projects, packages, files and agent transcripts. Projects and files also by meaning: "planets and galaxies" finds `moon-phases` and `star-atlas`.
+
+![Searching for "planets and galaxies" finds exoplanet-notes, moon-phases, light-pollution and star-atlas](docs/search.webp)
+
+### Filters
+
+Uncommitted, unpushed, unpublished, behind main, last commit, number of files, owner.
+
+### Code viewer
+
+Double-click a file to read it. Highlighting runs on the GPU with [gpu-lexer](https://www.npmjs.com/package/gpu-lexer).
+
+![A TypeScript file open over the map, next to the project's file list](docs/file.webp)
+
+## Install
+
+Requires Apple silicon and macOS 15 or later.
+
+Download the zip from the [releases](https://github.com/needle-tools/bloodwork/releases), unpack it and move Bloodwork to Applications. It updates itself from the menu.
+
+It maps your home folder by default. Pick another folder or the whole disk in the settings.
+
+Indexing and search run on your Mac. Your files and repositories are never changed. The index is in `~/Library/Application Support/Bloodwork`.
+
+## Performance
+
+Measuring 40,687 folders with 326,242 files on an M2 Max:
+
+| | Median time |
+| --- | --- |
+| **Bloodwork** | **1.1 s** |
+| `du -sk` | 3.6 s |
+
+Unlike `du`, Bloodwork counts data shared by APFS clones once.
+
+With 1.15 million folders and 9.9 million files:
+
+| | |
+| --- | --- |
+| First scan | 80 s |
+| Reopening | 35 ms |
+| Search, per key press | 0.8 to 4 ms |
+| Search in 17 GB of agent transcripts | 15 to 30 ms |
+| Memory, window open | about 400 MB |
+| Memory, menu bar only | about 270 MB |
+
+## How it works
+
+- **Index:** `getattrlistbulk` reads a whole folder per call. After the first scan, FSEvents reports changes, and only those folders are read again, including changes from while the app was closed.
+- **Map:** layout and interface are written in Blood and drawn through [wgpu-native](https://github.com/gfx-rs/wgpu-native), using our macOS backend for Blood's `ui` package in [`ui-webgpu`](ui-webgpu).
+- **Search by meaning:** [potion-code-16M](https://huggingface.co/minishlab/potion-code-16M), a static embedding model, on the CPU at about 0.14 ms per text. Works best in English.
+- **Transcripts:** memory-mapped, and only new lines are read after the first time.
+
+The "Mine" filter uses the owners you set with `git config bloodwork.owners NAME` in any repository.
+
+## Build it yourself
+
+Requires [Blood](https://github.com/anomalyco/blood) 0.0.19, Xcode's command line tools and Python 3.
+
+```sh
+./app.sh          # builds and installs to ~/Applications
+blood test bloodwork
+```
+
+## License
+
+[MIT](LICENSE). Made by [Needle](https://needle.tools).
+
+Built with Blood, wgpu-native, potion-code-16M, gpu-lexer and Sparkle ([licenses](THIRD-PARTY.txt)).

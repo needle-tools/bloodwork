@@ -1,0 +1,79 @@
+namespace bloodwork
+
+priv fn holding(names: Vec<(str, i64)>) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    for n in names { out.push(Leaf { name: n.0.clone(), bytes: n.1 }) }
+    out
+}
+
+test "files become cells inside their folder's files, biggest first, once they were read" {
+    let t = sample()
+    let m = DiskMap {}
+    m.cam.zoom = 4000.0
+    m.layout(t, 1)
+    // Nothing is known yet, so it asks for the folder and shows one cell for its files.
+    assert m.wanted.contains(0u32)
+    assert !m.cells.any({ c => c.id == LEAF && c.up == 0u32 })
+    m.put_leaves(t, 0u32, holding([("small.txt", 10), ("big.png", 900)]))
+    m.wanted.clear()
+    m.cam = Camera { zoom: 4000.0 }
+    m.layout(t, 1)
+    // Reading them again isn't needed until the folder changes.
+    assert !m.wanted.contains(0u32)
+    let .Some(k) = m.leaves_of(0u32) else { assert false }
+    assert m.shelf[k].files[0].name == "big.png"
+    assert m.shelf[k].kids[0].spot.r > m.shelf[k].kids[1].spot.r
+}
+
+test "a file cell is found under the pointer and knows its file" {
+    let t = sample()
+    let m = DiskMap {}
+    let a = t.child(0u32, "a")
+    let deep = t.child(a, "deep")
+    m.put_leaves(t, deep, holding([("one.ts", 500), ("two.ts", 400)]))
+    m.cam = m.frame(t, deep, 1)
+    m.layout(t, 1)
+    let found = false
+    for c in m.cells {
+        if c.id != LEAF || c.up != deep || c.leaf != 0u32 { continue }
+        let .Some(hit) = m.hit(c.x, c.y) else { assert false }
+        assert m.cells[hit].id == LEAF && m.cells[hit].leaf == 0u32
+        let .Some(f) = m.leaf(m.cells[hit]) else { assert false }
+        assert f.name == "one.ts"
+        found = true
+    }
+    assert found
+}
+
+test "very many files share a cell for the small ones, and nothing gets lost" {
+    let names: Vec<(str, i64)> = []
+    for i in 0..1000u64 { names.push(("f$i.bin", 1000 + i.to_i64())) }
+    let l = pack_leaves(holding(names), 0, 0u32)
+    assert l.rest == 1000 - l.files.len()
+    assert l.kids.len() == l.files.len() + 1
+    let sum = l.rest_bytes
+    for f in l.files { sum += f.bytes }
+    assert sum == 1000 * 1000 + 999 * 1000 / 2
+}
+
+test "a file's kind comes from the end of its name" {
+    assert type_of("photo.JPG").0 == "Picture"
+    assert type_of("a.b.ts").0 == "Script"
+    assert type_of(".gitignore").0 == "File"
+    assert type_of("Makefile").0 == "File"
+}
+
+test "a folder's files are listed with their names and sizes" {
+  provide { std.sys.Host, DiskSys } {
+    let dir = "/tmp/bloodwork-leaves-test"
+    try { std.sys.Fs.create_dir(dir)? } catch { std.sys.IoError { .. } => {} }
+    try {
+        std.sys.Fs.write("$dir/a.txt", std.bytes.of_str("hello"))?
+        std.sys.Fs.write("$dir/b.txt", std.bytes.of_str("hello there"))?
+    } catch { std.sys.IoError { .. } => assert false }
+    let files = list_files(std.bytes.of_str(dir))
+    assert files.len() == 2
+    assert files.any({ f => f.name == "a.txt" && f.bytes > 0 })
+    assert list_files(std.bytes.of_str("$dir/not-there")).len() == 0
+}
+}

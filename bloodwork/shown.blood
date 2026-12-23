@@ -1,0 +1,303 @@
+/// Which projects the map shows and how it gets from one arrangement to the next: all of them,
+/// one with everything it's connected to, or the users of a package. What a filter leaves moves
+/// closer together, and the rest shrinks and sinks out of focus.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Scope_ {
+    All
+    /// A project of the full list, with what it needs and what needs it.
+    Around(u64)
+    /// A package of the full list, by version.
+    Package(u64)
+}
+
+/// How long cells take to their new places, and filtered ones to fade.
+priv const MOVE_NS: f64 = 620_000_000.0
+priv const FADE_MS: f64 = 90.0
+priv const WELCOME_NS: f64 = 2_100_000_000.0
+
+/// How strongly a count shows, a byte. The first few make the difference.
+pub fn mark_strength(n: u64) -> u32 {
+    if n == 0 { return 0u32 }
+    (std.f64.min(1.0, 0.27 + 0.08 * std.f64.ln(1.0 + n.to_f64()) / 0.6931471805599453) * 255.0).to_u32()
+}
+
+/// Uncommitted, ahead and behind, as the shader reads them.
+pub fn git_marks(g: Git) -> u32 {
+    let ahead = if g.unpublished && g.ahead == 0 { 1 } else { g.ahead }
+    mark_strength(g.local()) | (mark_strength(ahead) << 8u32) | (mark_strength(g.behind) << 16u32)
+}
+
+/// Shows `all` instead of what's there. Projects on both maps move over, the others grow.
+pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool) needs { DesktopSys } {
+    let old: Vec<Spot> = Vec.filled(s.full.list.len(), Spot {})
+    let any = false
+    if s.mode == .Projects && !s.headless {
+        for i in 0..s.graph.tops.len() {
+            let k = s.graph.tops[i].spot
+            let of = s.projects.list[s.projects.order[i]].of
+            if of >= old.len() { continue }
+            any = true
+            old[of] = Spot { x: s.graph.cx() + (k.x - s.graph.cam.x) * s.graph.cam.zoom, y: s.graph.cy() + (k.y - s.graph.cam.y) * s.graph.cam.zoom, r: k.r * s.graph.cam.zoom }
+        }
+    }
+    if any { s.linger() }
+    let was: Vec<Spot> = Vec.filled(s.full.list.len(), Spot {})
+    let now: Vec<Spot> = Vec.filled(s.full.list.len(), Spot {})
+    for i in 0..s.projects.spots.len() { let of = s.projects.list[s.projects.order[i]].of; if of < was.len() { was[of] = s.projects.spots[i].spot } }
+    for i in 0..all.spots.len() { let of = all.list[all.order[i]].of; if of < now.len() { now[of] = all.spots[i].spot } }
+    s.projects = move all
+    s.scope_ = scope_
+    s.graph.half = s.projects.half
+    if home { s.graph.cam = s.graph.home(); s.flying = false }
+    else {
+        s.graph.cam = stay_with(s.graph.cam, was, now)
+        if s.flying && s.mode == .Projects { s.from = stay_with(s.from, was, now); s.to = stay_with(s.to, was, now) }
+    }
+    s.graph.tops.clear()
+    s.came_from.clear()
+    for k in s.projects.spots { s.graph.tops.push(k) }
+    let c = s.graph.cam
+    for i in 0..s.projects.order.len() {
+        let was = old[s.projects.list[s.projects.order[i]].of]
+        let k = s.projects.spots[i].spot
+        s.came_from.push(if was.r > 0.0 { Spot { x: c.x + (was.x - s.graph.cx()) / c.zoom, y: c.y + (was.y - s.graph.cy()) / c.zoom, r: was.r / c.zoom } } else { Spot { x: k.x, y: k.y, r: 0.0 } })
+    }
+    s.welcome = !s.welcomed && !s.headless && s.mode == .Projects && s.projects.list.len() > 0
+    if s.welcome { s.welcomed = true }
+    s.offs.clear(); s.pace.clear(); s.aims.clear(); s.keeps.clear(); s.groups_now.clear()
+    s.lit.clear(); s.clear_.clear(); s.crisp.clear(); s.seen.clear(); s.link_dip.clear(); s.signs.clear(); s.link_on.clear(); s.link_own.clear(); s.link_tint.clear()
+    // Only the very first time do git's signs start out dark.
+    if !s.welcome { for i in 0..s.projects.list.len() { let g = git_marks(s.git_of(i)); s.signs.push(((g & 255u32).to_f64(), ((g >> 8u32) & 255u32).to_f64(), ((g >> 16u32) & 255u32).to_f64())) } }
+    s.turn = if any || s.welcome { 0.0 } else { 1.0 }
+    s.turned_at = s.clock
+    s.there.clear()
+    s.seat.clear()
+    for _p in s.projects.list { s.seat.push(0) }
+    for i in 0..s.projects.order.len() { s.seat[s.projects.order[i]] = i }
+    s.links_in.clear()
+    for _l in s.projects.links { s.links_in.push(false) }
+    for i in s.projects.wired { s.links_in[i] = true }
+    s.links_on.clear()
+    s.cluster = .None
+    s.listed += 1
+    DesktopSys.set_shapes(s.projects.shapes)
+}
+
+/// Works out the map for a scope again, after the projects themselves changed or another was picked.
+pub fn App.rescope(mut s: App, scope_: Scope_, home: bool) needs { DesktopSys } {
+    match scope_ {
+        .Around(i) => { if i < s.full.list.len() { s.show(isolated(s.full, i), scope_, home); return } }
+        .Package(i) => { if i < s.full.packages.len() { s.show(by_version(s.full, s.full.packages[i]), scope_, home); return } }
+        .All => {}
+    }
+    s.show(s.full.clone_map(), .All, home)
+}
+
+/// Everything the map needs. The texts and vectors stay with the full list.
+priv fn Projects.clone_map(p: Projects) -> Projects {
+    Projects {
+        list: p.list.clone(), links: p.links.clone(), spots: p.spots.clone(), clusters: p.clusters.clone(), groups: p.groups.clone()
+        wiring: p.wiring.clone(), wired: p.wired.clone(), order: p.order.clone(), shapes: p.shapes.clone(), skin: p.skin.clone(), skin_ids: p.skin_ids.clone()
+        mid: p.mid, scale: p.scale, half: p.half
+    }
+}
+
+pub fn App.git_of(s: App, i: u64) -> view Git {
+    let of = s.projects.list[i].of
+    if of < s.git.len() { s.git[of] } else { s.no_git }
+}
+
+/// How much of a shown project the filters leave right now.
+pub fn App.presence_of(s: App, i: u64) -> f64 { if i < s.there.len() { s.there[i] } else { 1.0 } }
+
+/// How far names of clusters have appeared after the cells moved.
+pub fn App.settled_in(s: App) -> f64 {
+    let t = std.f64.max(0.0, std.f64.min(1.0, (s.turn - 0.72) / 0.28))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How deep in the specimen a place is, from 0 to 1. Slides are never quite flat: they tilt, have
+/// folds, and every cell lies a little differently.
+pub fn depth_on_slide(x: f64, y: f64, own: f64) -> f64 {
+    let fold = 0.5 + 0.5 * std.f64.sin(x * 4.3 + 1.1) * std.f64.cos(y * 3.7 - 0.6)
+    let tilt = 0.5 + 0.5 * std.f64.max(-1.0, std.f64.min(1.0, x * 0.6 + y * 0.8))
+    0.46 * fold + 0.24 * tilt + 0.30 * std.f64.max(0.0, std.f64.min(1.0, own))
+}
+
+/// While the first map comes into focus: how much of a cell's light is there, and how sharp it is.
+pub fn develop(turn: f64, depth: f64) -> (f64, f64) {
+    (smooth((turn - depth * 0.22) / 0.3), smooth((turn - 0.24 - depth * 0.42) / 0.34))
+}
+
+/// Moves cells on their way and fades the ones a filter hides or brings back.
+pub fn App.arrange_now(mut s: App, now_s: i64, ms: f64) {
+    if s.turn < 1.0 { s.turn = if s.headless { 1.0 } else { std.f64.min(1.0, (s.clock - s.turned_at).to_f64() / (if s.welcome { WELCOME_NS } else { MOVE_NS })) } }
+    if s.turn >= 1.0 { s.welcome = false }
+    let e = 1.0 - (1.0 - s.turn) * (1.0 - s.turn) * (1.0 - s.turn)
+    let first = s.there.len() != s.projects.list.len()
+    s.kept = 0
+    let filtering = s.filters.count() > 0
+    if first { s.there = Vec.filled(s.projects.list.len(), 1.0f64) }
+    let keeps: Vec<bool> = []
+    for i in 0..s.projects.list.len() {
+        let of = s.projects.list[i].of
+        let want = if filtering { presence(s.projects.list[i], s.git_of(i), if of < s.file_counts.len() { s.file_counts[of] } else { 0 }, s.filters, now_s) } else { 1.0 }
+        if want > 0.5 { s.kept += 1 }
+        keeps.push(want > 0.5)
+        let is = s.there[i]
+        s.there[i] = if first { want } else { glide(is, want, ms, FADE_MS) }
+        if s.there[i] != want { s.fading = true }
+    }
+    let stirred = s.close_gaps(move keeps, ms) || s.fading || s.turn < 1.0
+    let still_in = s.clear_.len() == s.projects.list.len()
+    if !still_in { for _p in s.projects.list { s.clear_.push(1.0); s.crisp.push(1.0); s.seen.push(1.0) } }
+    if s.stop_at >= 0.0 { s.welcome = true; s.turn = s.stop_at }
+    for i in 0..s.graph.tops.len() {
+        let me = s.projects.order[i]
+        let there = s.there[me]
+        let (a, b) = (s.came_from[i], s.projects.spots[i].spot)
+        // Whatever the view goes into comes into focus on the way.
+        s.clear_[me] = std.f64.max(if me < s.lit.len() { s.lit[me] } else { 1.0 }, smooth((s.graph.tops[i].spot.r * s.graph.cam.zoom - 150.0) / 90.0))
+        b.x += s.offs[i].x * s.projects.scale
+        b.y -= s.offs[i].y * s.projects.scale
+        b.r *= size_in(s.clear_[me])
+        if s.welcome {
+            let (seen, crisp) = develop(s.turn, depth_on_slide(b.x, b.y, s.projects.list[me].phase / 6.283185307179586))
+            s.seen[me] = seen
+            s.crisp[me] = crisp
+            let k = 0.95 + 0.05 * crisp
+            s.graph.tops[i].spot = Spot { x: b.x, y: b.y, r: b.r * k * (0.1 + 0.9 * there) }
+            s.graph.tops[i].there = there * seen
+            continue
+        }
+        // One that wasn't there before comes into focus in its place.
+        s.seen[me] = if a.r == 0.0 { smooth(s.turn * 2.0) } else { 1.0 }
+        s.crisp[me] = if a.r == 0.0 { smooth((s.turn - 0.25) / 0.7) } else { 1.0 }
+        if a.r == 0.0 { a = Spot { x: b.x, y: b.y, r: b.r * 0.92 } }
+        s.graph.tops[i].spot = Spot { x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e, r: (a.r + (b.r - a.r) * e) * (0.1 + 0.9 * there) }
+        s.graph.tops[i].there = there * s.seen[me]
+    }
+    if stirred || s.groups_now.len() != s.projects.groups.len() { s.recut() }
+}
+
+/// Moves what the filters leave closer together, or everything back. True while something moves.
+priv fn App.close_gaps(mut s: App, move keeps: Vec<bool>, ms: f64) -> bool {
+    let n = s.projects.order.len()
+    if s.offs.len() != n {
+        s.offs = Vec.filled(n, Pt {}); s.pace = Vec.filled(n, Pt {}); s.aims = Vec.filled(n, Pt {})
+        s.keeps = Vec.filled(keeps.len(), true)
+    }
+    let same = true
+    for i in 0..keeps.len() { if keeps[i] != s.keeps[i] { same = false; break } }
+    if !same {
+        s.keeps = move keeps
+        let base: u64 = 0
+        for g in s.projects.groups {
+            let many = g.nodes.len()
+            let mine: Vec<bool> = []
+            for k in g.nodes { mine.push(s.keeps[k.ix]) }
+            let ties: Vec<(u64, u64)> = []
+            for l in s.projects.links {
+                let (a, b) = (s.seat[l.user.to_u64()], s.seat[l.used.to_u64()])
+                if a >= base && b >= base && a < base + many && b < base + many { ties.push((a - base, b - base)) }
+            }
+            let to = compact(g.nodes, ties, mine)
+            for k in 0..many { s.aims[base + k] = Pt { x: to[k].x - g.nodes[k].x, y: to[k].y - g.nodes[k].y } }
+            base += many
+        }
+        s.show_kept()
+    }
+    let moving = false
+    for i in 0..n {
+        let (at, to, pace) = (s.offs[i], s.aims[i], s.pace[i])
+        if at.x == to.x && at.y == to.y { continue }
+        let (x, y) = (spring(at.x, pace.x, to.x, ms, 95.0), spring(at.y, pace.y, to.y, ms, 95.0))
+        s.offs[i] = Pt { x: x.0, y: y.0 }
+        s.pace[i] = Pt { x: x.1, y: y.1 }
+        moving = true
+    }
+    if moving { s.fading = true }
+    moving
+}
+
+/// While everything is in view, the view follows what the filters leave.
+priv fn App.show_kept(mut s: App) {
+    if s.mode != .Projects || s.projects.order.len() == 0 { return }
+    let at = if s.flying { s.to } else { s.graph.cam }
+    let ours = if s.kept_cam is .Some(c) { c.x == at.x && c.y == at.y && c.zoom == at.zoom } else { false }
+    if !ours && !s.graph.at_home() { return }
+    let (x0, x1, y0, y1) = (std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY)
+    let all = true
+    let k = s.projects.scale
+    for i in 0..s.projects.order.len() {
+        if !s.keeps[s.projects.order[i]] { all = false; continue }
+        let p = s.projects.spots[i].spot
+        let (x, y, r) = (p.x + s.aims[i].x * k, p.y - s.aims[i].y * k, p.r + 40.0 * k)
+        x0 = std.f64.min(x0, x - r); x1 = std.f64.max(x1, x + r)
+        y0 = std.f64.min(y0, y - r); y1 = std.f64.max(y1, y + r)
+    }
+    let home = s.graph.home()
+    let to = home
+    if !all && x1 > x0 {
+        to = s.graph.around((x0 + x1) / 2.0, (y0 + y1) / 2.0, x1 - x0, y1 - y0)
+        // A few that are left don't have to fill the window.
+        if to.zoom > home.zoom * 2.0 { to = s.graph.around((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) * to.zoom / home.zoom / 2.0, (y1 - y0) * to.zoom / home.zoom / 2.0) }
+    }
+    s.kept_cam = .Some(to)
+    s.fly_to(to)
+    if s.headless { s.arrive() }
+}
+
+/// Cuts the membranes again after their cells moved.
+priv fn App.recut(mut s: App) {
+    let at: Vec<Pt> = []
+    let there: Vec<f64> = []
+    for i in 0..s.graph.tops.len() {
+        let p = s.graph.tops[i].spot
+        at.push(Pt { x: p.x / s.projects.scale + s.projects.mid.x, y: s.projects.mid.y - p.y / s.projects.scale })
+        there.push(s.there[s.projects.order[i]])
+    }
+    s.groups_now = moved_groups(s.projects.groups, at, there)
+    let cut = cut_skin(s.groups_now)
+    s.skin_now = cut.0.clone()
+    s.skin_ids = cut.1.clone()
+}
+
+/// Takes over what the study found out since last time.
+pub fn App.learn(mut s: App, study: Mutex<Study>) {
+    let news = study.with { mut t =>
+        if t.version == s.learned { return false }
+        s.learned = t.version
+        let n = t.git.len()
+        // A different list of projects starts over.
+        if s.git.len() != n || s.git_round != t.round { s.git_round = t.round; s.git = t.git.clone(); s.file_counts.clear(); for f in t.files { s.file_counts.push(f.len()) } }
+        else { for i in t.news { s.git[i] = t.git[i].clone(); s.file_counts[i] = t.files[i].len() } }
+        t.news.clear()
+        s.doing = t.doing.clone()
+        true
+    }
+    if news { s.listed += 1 }
+}
+
+/// Asks git again about the projects something changed in.
+pub fn App.tell_study(mut s: App, mut l: Live, study: Mutex<Study>) {
+    if l.changed.len() == 0 && !l.all_changed { return }
+    let (all, ids) = (l.all_changed, std.mem.take(mut l.changed))
+    l.all_changed = false
+    if l.phase == .Scanning || s.full.list.len() == 0 { return }
+    let t = l.index.tree
+    let which: Vec<u64> = []
+    if all { for i in 0..s.full.list.len() { which.push(i) } }
+    for id in ids {
+        let at = id
+        while at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
+            let k = s.by_id.get(at) ?? NOWHERE
+            if k != NOWHERE { if !which.contains(k) { which.push(k) }; break }
+            if at == 0u32 { break }
+            at = t.dirs[at.to_u64()].up
+        }
+    }
+    study.with { mut st => for i in which { st.touch(i) } }
+}

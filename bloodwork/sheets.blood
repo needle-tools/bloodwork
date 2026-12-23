@@ -1,0 +1,187 @@
+/// The panels for filters and packages, and the file viewer.
+namespace bloodwork
+
+/// A text field as small as the lists around it.
+priv fn small_field(mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg) {
+    let look = v.style(ui.Style { bg: .Some(pane(0x1d262bu32, 0.72)), radius: 5.0, font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(ink(TEXT)), pad: ui.Insets.xy(8.0, 4.0) })
+    v.field(key, label, value, .{ h: .Fixed(26.0), style: look }, send)
+}
+
+/// What git says about a project in a few signs.
+priv fn git_short(g: Git) -> str {
+    let out: str = ""
+    if g.ahead > 0 { out = "↑${g.ahead}" }
+    if g.behind > 0 { out = "$out ↓${g.behind}" }
+    if g.local() > 0 { out = "$out •${g.local()}" }
+    std.text.trim(out).clone()
+}
+
+priv fn chip(mut v: ui.View<Msg>, ix: u64, label: str, on: bool, move msg: Msg) {
+    let look = v.style(ui.Style { bg: .Some(pane(0xffffffu32, if on { 0.2 } else { 0.05 })), hover_bg: .Some(pane(0xffffffu32, 0.12)), radius: 11.0, pad: ui.Insets.xy(9.0, 0.0) })
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Fixed(22.0), style: look, align: .Center }) { mut v =>
+        v.text("t", label, words(mut v, 11.0, ui.FACE_REGULAR, TEXT))
+        v.on_click(move msg)
+    }
+}
+
+/// Chips in rows, as many in each as fit.
+priv fn chips(mut v: ui.View<Msg>, key: str, all: Vec<(str, bool, Msg)>) {
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..all.len() {
+        let w = all[i].0.len().to_f32() * 6.2 + 26.0
+        if used + w > FILTERS_W - 22.0 && used > 0.0 { rows.push([]); used = 0.0 }
+        rows[rows.len() - 1].push(i)
+        used += w
+    }
+    v.col(key, ui.Box { gap: 5.0 }) { mut v => for r in 0..rows.len() {
+        v.row_ix(r, ui.Box { gap: 5.0 }) { mut v => for i in rows[r] { chip(mut v, i, all[i].0, all[i].1, all[i].2.clone()) } }
+    } }
+}
+
+priv fn draw_filters(s: App, mut v: ui.View<Msg>) {
+    let back = sheet(mut v, 13.0)
+    v.col("panel", ui.Box { w: .Fixed(FILTERS_W), style: back, gap: 11.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.text_box("t", "${count_text(s.kept)} of ${count_text(s.projects.list.len())} projects", .Fill, .Fixed(16.0), words(mut v, 12.0, ui.FACE_MEDIUM, TEXT))
+            if s.filters.count() > 0 { v.row("clear", ui.Box { w: .Hug }) { mut v => v.text("t", "Clear", words(mut v, 11.5, ui.FACE_REGULAR, TEXT)); v.on_click(.KeepAll) } }
+        }
+        let states: Vec<(str, bool, Msg)> = []
+        for k in STATES { states.push((k.1.clone(), s.filters.state == k.0, .Keep(k.0))) }
+        chips(mut v, "states", states)
+        let days = s.filters.days
+        slide(mut v, "days", "Last commit", if days == std.f64.INFINITY { "Any time" } else if days < 1.5 { "Today" } else if days < 60.0 { "${days.to_u64()} days" } else if days < 730.0 { "${(days / 30.4).to_u64()} months" } else { "${(days / 365.0).to_u64()} years" }, s.days_at, 1000.0, 10.0, FILTERS_W - 26.0, { x => .Days(x) })
+        slide(mut v, "files", "Files", if s.filters.files < 1.0 { "Any number" } else { "At least ${count_text(s.filters.files.to_u64())}" }, s.files_at, 1000.0, 10.0, FILTERS_W - 26.0, { x => .Files(x) })
+        let owners: Vec<(str, u64)> = []
+        for p in s.projects.list {
+            if p.owner == "" { continue }
+            let at = owners.find_index({ o => o.0 == p.owner })
+            if at is .Some(i) { owners[i].1 += 1 } else { owners.push((p.owner.clone(), 1)) }
+        }
+        owners.sort_by_key({ o => -o.1.to_i64() })
+        let names: Vec<(str, bool, Msg)> = []
+        for i in 0..owners.len() { if i < 10 || owners[i].0 == s.filters.owner { names.push((owners[i].0.clone(), owners[i].0 == s.filters.owner, .Owner(owners[i].0.clone()))) } }
+        v.text("whose", "Owner", words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+        chips(mut v, "owners", names)
+    }
+}
+
+/// Packages that several projects use, the ones with different versions first.
+priv fn draw_packages(s: App, mut v: ui.View<Msg>) {
+    let want = lower(std.text.trim(s.sift))
+    let list: Vec<u64> = []
+    for i in 0..s.full.packages.len() {
+        let k = s.full.packages[i]
+        if if want == "" { k.users > 1 && k.split } else { lower(k.name).contains(want) } { list.push(i) }
+    }
+    list.sort_by_key({ i => (if lower(s.full.packages[i].name) == want { -1_000_000i64 } else { 0i64 }) - s.full.packages[i].users.to_i64() })
+    v.row("head", ui.Box { pad: ui.Insets { right: 8.0, bottom: 6.0 } }) { mut v =>
+        v.text_box("t", if want == "" { "In several versions" } else { "Packages" }, .Fill, .Fixed(14.0), words(mut v, 10.0, ui.FACE_MONO, MUTED))
+        v.text("n", "${list.len()}", words(mut v, 10.0, ui.FACE_REGULAR, MUTED))
+    }
+    for i in 0..list.len() {
+        if i >= 300 { break }
+        let k = s.full.packages[list[i]]
+        let look = v.style(ui.Style { bg: if s.scope_ == .Package(list[i]) { .Some(pane(0xffffffu32, 0.08)) } else { .None }, hover_bg: .Some(pane(0xffffffu32, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0) })
+        v.col_ix(list[i], ui.Box { style: look, gap: 1.0 }) { mut v =>
+            v.text_box("name", k.name, .Fill, .Fixed(16.0), words(mut v, 12.5, ui.FACE_REGULAR, TEXT))
+            v.text_box("about", "${if k.versions.len() == 1 { k.versions[0].value.clone() } else { "${k.versions.len()} versions" }} in ${k.users} ${if k.users == 1 { "project" } else { "projects" }}", .Fill, .Fixed(14.0), words(mut v, 10.5, ui.FACE_REGULAR, if k.split { GREW } else { MUTED }))
+            v.on_click(.Package(list[i]))
+        }
+    }
+}
+
+/// Which rows of a long list are in view.
+priv fn in_view(top: f64, rows: u64, row_h: f64, h: f64) -> ui.ListAt {
+    let first = (top / row_h).to_u64()
+    let end = first + (h / row_h).to_u64() + 2
+    ui.ListAt { first, end: if end < rows { end } else { rows }, anchor: first, top: (first.to_f64() * row_h - top).to_f32(), sticky: .None, count: rows }
+}
+
+priv fn draw_reader(s: App, mut v: ui.View<Msg>) {
+    let r = s.reader
+    let left: f32 = if s.browse && !s.map_only { BROWSE_W } else { 0.0 }
+    let right: f32 = if s.has_panel() { PANEL_W } else { 0.0 }
+    let around = v.style(ui.Style { pad: ui.Insets { left: left + 12.0, top: TOP_H + 10.0, right: right + 12.0, bottom: 12.0 } })
+    v.col("reader", ui.Box { w: .Fill, h: .Fill, style: around }) { mut v =>
+        let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pane(PANEL, 0.88)), radius: 9.0, shadow_blur: 40.0, shadow_dy: 14.0, fade_enter: true, fade_exit: true, enter_dy: 6.0 })
+        v.col("sheet", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(45.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                icon(mut v, "icon", "file", 16.0, MUTED)
+                v.text("project", shorter(r.title, 60), words(mut v, 13.0, ui.FACE_SEMIBOLD, TEXT))
+                v.text_box("path", if r.root == "" { "" } else { r.path.clone() }, .Fill, .Fixed(16.0), words(mut v, 12.5, ui.FACE_REGULAR, MUTED))
+                if r.root == "" { v.text("size", "${count_text(r.lines.len())} lines", words(mut v, 11.0, ui.FACE_REGULAR, MUTED)) } else if r.path != "" {
+                    v.text("size", "${size_text(r.size.to_i64())}, ${count_text(r.lines.len())} lines", words(mut v, 11.0, ui.FACE_REGULAR, MUTED))
+                    tool(mut v, "edit", "", "Open in Editor", false, TEXT, .Edit)
+                    tool(mut v, "finder", "", "Finder", false, TEXT, .ShowFile)
+                }
+                tool(mut v, "close", "close", "", false, TEXT, .CloseReader)
+            }
+            v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(LINE)) }) })
+            v.row("both", ui.Box.fill()) { mut v =>
+                let wide = r.root != "" && s.w - left - right > 620.0
+                if wide {
+                    v.col("files", ui.Box { w: .Fixed(236.0), h: .Fill }) { mut v =>
+                        v.row("narrow", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => small_field(mut v, "words", "Find a file", r.narrow, { move q => .Narrow(q) }) }
+                        v.list("names", ui.Box { w: .Fill, h: .Fill }, in_view(r.list_top, r.list.len(), FILE_H, s.reader_h() - 40.0)) { mut v =>
+                            let at = in_view(r.list_top, r.list.len(), FILE_H, s.reader_h() - 40.0)
+                            for i in at.first..at.end { draw_file(mut v, i, r, r.list[i]) }
+                        }
+                        v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise: _ } => .Send(.ScrollFiles(dy)), _ => .Pass } }
+                    }
+                    v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(LINE)) }) })
+                }
+                v.stack("text", ui.Box.fill()) { mut v =>
+                    if r.note != "" { v.row("note", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => v.text("t", r.note, words(mut v, 13.0, ui.FACE_REGULAR, MUTED)) } }
+                    else {
+                        let at = in_view(r.top, r.lines.len(), LINE_H, s.reader_h())
+                        v.list("lines", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+                            let step = v.measure_text("0000000000", ui.Font.sized(12.0, ui.FACE_MONO)) / 10.0
+                            for i in at.first..at.end { draw_line(mut v, i, r, step) }
+                        }
+                    }
+                }
+                v.on_input { move e => match e.kind { .Wheel { dx, dy, precise: _ } => .Send(.ScrollText { dx, dy }), _ => .Pass } }
+            }
+        }
+    }
+}
+
+priv fn draw_file(mut v: ui.View<Msg>, i: u64, r: Reader, file: u32) {
+    let path = r.files.path(file.to_u64())
+    let raw = std.bytes.of_str(path)
+    let at = raw.len()
+    while at > 0 && raw[at - 1] != '/' { at -= 1 }
+    let on = path == r.path
+    let look = v.style(ui.Style { bg: if on { .Some(pane(0x2a363cu32, 0.8)) } else { .None }, hover_bg: .Some(pane(0x232d32u32, 0.8)), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row_ix(i, ui.Box { h: .Fixed(FILE_H.to_f32()), style: look, align: .Center, gap: 7.0 }) { mut v =>
+        v.text("name", std.text.from_utf8_lossy(raw[at..raw.len()]), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+        if at > 1 { v.text_box("dir", std.text.from_utf8_lossy(raw[0..(at - 1)]), .Fill, .Fixed(14.0), words(mut v, 10.5, ui.FACE_REGULAR, MUTED)) }
+        v.on_click(.Read(r.project, file))
+    }
+}
+
+/// `step` is how wide a letter is. Every run gets its full width, so a long line runs off the edge
+/// instead of squeezing its parts.
+priv fn draw_line(mut v: ui.View<Msg>, i: u64, r: Reader, step: f32) {
+    v.row_ix(i, ui.Box { h: .Fixed(LINE_H.to_f32()), align: .Center }) { mut v =>
+        v.text_box("number", "${i + 1}", .Fixed(46.0), .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right), color: .Some(ink(0x4d6b5cu32)) }))
+        v.spacer("gap", .Fixed(14.0), .Fixed(1.0))
+        let line = r.lines[i]
+        let raw = std.bytes.of_str(line)
+        // A cut in the middle of a letter would show as a box, so it moves to the next one.
+        let skip = r.left.to_u64()
+        while skip < raw.len() && raw[skip] & 0xC0u8 == 0x80u8 { skip += 1 }
+        let k: u64 = 0
+        for n in r.inks_of(i) {
+            let from = if n.from.to_u64() > skip { n.from.to_u64() } else { skip }
+            let to = if n.to.to_u64() < skip + 400 { n.to.to_u64() } else { skip + 400 }
+            if from >= to { continue }
+            let part = std.text.from_utf8_lossy(raw[from..to])
+            // Letters outside ASCII, like emoji, can be wider than the rest.
+            let w = if raw[from..to].any({ b => b >= 0x80u8 }) { v.measure_text(part, ui.Font.sized(12.0, ui.FACE_MONO)) } else { (to - from).to_f32() * step } + 0.5
+            v.row_ix(k, ui.Box { w: .Fixed(w - 0.5) }) { mut v => v.text_box("t", part, .Fixed(w), .Fixed(16.0), words(mut v, 12.0, ui.FACE_MONO, n.tint)) }
+            k += 1
+        }
+    }
+}

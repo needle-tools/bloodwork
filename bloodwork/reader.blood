@@ -1,0 +1,219 @@
+/// The file viewer: a project's files on the left, one of them with its syntax in colour on the right.
+/// Only the lines in view are drawn, so a long file is as quick as a short one.
+namespace bloodwork
+
+/// Part of a line in one colour.
+@derive(Copy)
+pub struct Ink { pub from: u32, pub to: u32, pub tint: u32 }
+
+pub struct Reader {
+    pub open: bool = false
+    /// The project, as its place in the full list, and what it has.
+    pub project: u64 = 0
+    pub title: str = ""
+    pub root: str = ""
+    pub files: FileList = FileList {}
+    /// What the list is narrowed to, and the files left.
+    pub narrow: str = ""
+    pub list: Vec<u32> = []
+    pub list_top: f64 = 0.0
+    /// The file being shown, below `root`.
+    pub path: str = ""
+    pub size: u64 = 0
+    pub lines: Vec<str> = []
+    inks: Vec<Ink> = []
+    /// Where the colours of each line start.
+    starts: Vec<u32> = [0u32]
+    /// Why there are no lines.
+    pub note: str = ""
+    pub top: f64 = 0.0
+    /// Columns scrolled away on the left.
+    pub left: f64 = 0.0
+    /// Its colours come from the model, not from the simpler lexer that fills in.
+    pub learned: bool = false
+}
+
+pub const LINE_H: f64 = 17.0
+pub const FILE_H: f64 = 24.0
+priv const MOST_BYTES: u64 = 1_500_000
+/// Longer files than this keep the simple colours, which are quicker for them.
+priv const MOST_LEARNED: u64 = 400_000
+priv const MOST_LISTED: u64 = 60_000
+
+priv fn tint_of(t: syntax.Tone) -> u32 {
+    match t {
+        .Keyword => 0xc9a7f0
+        .StringLit => 0xb9e28c
+        .Comment => 0x74897d
+        .Number | .Constant => 0xffb479
+        .Type => 0x7dd7ed
+        .Function => 0x93c7ff
+        .Property | .Parameter => 0xf0d77a
+        .Operator | .Punctuation => 0xa1b4a9
+        .Addition => 0xace777
+        .Deletion => 0xf4a8ba
+        .Info => 0x86cee5
+        _ => 0xe8eee8
+    }
+}
+
+priv fn tint_of_kind(kind: u8) -> u32 {
+    if kind == COMMENT { 0x74897d }
+    else if kind == STRING { 0xb9e28c }
+    else if kind == NUMBER || kind == CONSTANT { 0xffb479 }
+    else if kind == KEYWORD { 0xc9a7f0 }
+    else if kind == TYPE_NAME { 0x7dd7ed }
+    else if kind == FUNCTION_NAME { 0x93c7ff }
+    else if kind == OPERATOR { 0xa1b4a9 }
+    else { 0xe8eee8 }
+}
+
+/// The lexer to use for a file. Languages it doesn't know borrow the closest one it does.
+pub fn language_of(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let at = raw.len()
+    while at > 0 && raw[at - 1] != '.' && raw[at - 1] != '/' { at -= 1 }
+    let end = lower(std.text.from_utf8_lossy(raw[at..raw.len()]))
+    for (like, names) in [("ts", " svelte vue html htm xml svg css scss less gltf "), ("rust", " wgsl swift zig kt "), ("c", " cs java go glsl hlsl shader metal cginc usf ush m mm "), ("json", " webmanifest asmdef importmap map "), ("sh", " env toml yaml yml ini conf dockerfile makefile gitignore ")] {
+        if names.contains(" $end ") { return like.clone() }
+    }
+    end
+}
+
+/// Takes a file's bytes as what's shown, in simple colours.
+pub fn Reader.fill(mut r: Reader, path: str, raw: [u8]) { r.take(path, raw); r.colour() }
+
+/// Takes a file's lines, without colours yet.
+priv fn Reader.take(mut r: Reader, path: str, raw: [u8]) {
+    r.path = path.clone()
+    r.size = raw.len()
+    r.lines.clear(); r.inks.clear(); r.starts.clear(); r.starts.push(0u32)
+    r.note = ""; r.learned = false
+    r.top = 0.0; r.left = 0.0
+    if raw.len() == 0 { r.note = "This file is empty."; return }
+    let probe = if raw.len() < 8000 { raw.len() } else { 8000 }
+    for i in 0..probe { if raw[i] == 0 { r.note = "This file isn't text."; return } }
+    for line in std.text.from_utf8_lossy(raw).split("\n") { r.lines.push(tidy(line)) }
+    if r.lines.len() > 1 && r.lines[r.lines.len() - 1] == "" { let n = r.lines.len() - 1; r.lines.truncate(n) }
+}
+
+/// Colours the lines with what a model said about every byte of `whole`.
+pub fn Reader.colour_as(mut r: Reader, kinds: [u8]) {
+    r.inks.clear(); r.starts.clear(); r.starts.push(0u32)
+    let at: u64 = 0
+    for line in r.lines {
+        let raw = std.bytes.of_str(line)
+        let first = r.inks.len()
+        for i in 0..raw.len() {
+            let tint = tint_of_kind(kinds[at + i])
+            let k = r.inks.len()
+            // A gap between words takes the colour before it, so there's less to draw.
+            if k > first && (r.inks[k - 1].tint == tint || raw[i] == 32) { r.inks[k - 1].to = i.to_u32() + 1 }
+            else { r.inks.push(Ink { from: i.to_u32(), to: i.to_u32() + 1, tint }) }
+        }
+        at += raw.len() + 1
+        r.starts.push(r.inks.len().to_u32())
+    }
+    r.learned = true
+}
+
+/// The lines as one text, the way they're shown.
+pub fn Reader.whole(r: Reader) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for line in r.lines { for b in std.bytes.of_str(line) { out.push(b) }; out.push(10u8) }
+    out
+}
+
+/// Asks the model for the colours. Leaves them alone when it isn't ready or the file is too long.
+pub fn Reader.learn_colours(mut r: Reader) -> bool needs { LexSys } {
+    if r.learned || r.note != "" || r.size > MOST_LEARNED || r.lines.len() == 0 || LexSys.lexer_ready() == 0 { return false }
+    let kinds = kinds_of(r.whole())
+    if kinds.len() == 0 { return false }
+    r.colour_as(kinds)
+    true
+}
+
+/// Simple colours, from rules for the most common languages.
+priv fn Reader.colour(mut r: Reader) {
+    let lexer = syntax.start(language_of(r.path))
+    let spans: Vec<syntax.Span> = []
+    for i in 0..r.lines.len() {
+        let plain = r.lines[i].clone()
+        spans.clear()
+        // Generated files can have everything on one line, and nobody reads those in colour.
+        if plain.len() < 2000 { syntax.lex_line(mut lexer, plain, mut spans) }
+        let end: u32 = 0
+        for s in spans {
+            let tint = tint_of(s.tone)
+            let k = r.inks.len()
+            // Neighbours in the same colour are drawn as one.
+            if k > r.starts[r.starts.len() - 1].to_u64() && (r.inks[k - 1].tint == tint || s.tone == .Space) { r.inks[k - 1].to = s.end.to_u32() }
+            else { r.inks.push(Ink { from: s.start.to_u32(), to: s.end.to_u32(), tint }) }
+            end = s.end.to_u32()
+        }
+        if end.to_u64() < plain.len() { r.inks.push(Ink { from: end, to: plain.len().to_u32(), tint: 0xe8eee8 }) }
+        r.starts.push(r.inks.len().to_u32())
+    }
+}
+
+/// Tabs as spaces, and no carriage returns.
+priv fn tidy(line: str) -> str {
+    let raw = std.bytes.of_str(line)
+    if !raw.contains(9u8) && !raw.contains(13u8) { return line.clone() }
+    let out: Vec<u8> = []
+    for b in raw {
+        if b == 13 { continue }
+        if b == 9 { out.push(32u8); while out.len() % 4 != 0 { out.push(32u8) } } else { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The colours of line `i`.
+pub fn Reader.inks_of(r: Reader, i: u64) -> Vec<Ink> {
+    let out: Vec<Ink> = []
+    for k in r.starts[i].to_u64()..r.starts[i + 1].to_u64() { out.push(r.inks[k]) }
+    out
+}
+
+pub fn Reader.read(mut r: Reader, path: str) needs { LexSys, std.sys.Fs } {
+    let full = "${r.root}/$path"
+    let size: u64 = try { std.sys.Fs.stat(full)?.len } catch { std.sys.IoError { .. } => 0 }
+    if size > MOST_BYTES { r.fill(path, []); r.size = size; r.note = "This file is too big to show here."; return }
+    let .Some(raw) = read_start(full, MOST_BYTES, true) else { r.fill(path, []); r.note = "This file can't be read."; return }
+    r.take(path, raw)
+    if !r.learn_colours() { r.colour() }
+}
+
+/// The file that introduces a project: its README, or else the first document.
+pub fn first_file(f: FileList) -> str {
+    let list = reading_list(f)
+    for i in list { let p = lower(f.path(i)); if p.starts_with("readme") { return f.path(i) } }
+    if list.len() > 0 { f.path(list[0]) } else { "" }
+}
+
+/// Lists the files with every word of `want` in their path.
+pub fn Reader.narrow_to(mut r: Reader, want: str) {
+    r.narrow = want.clone()
+    r.list.clear()
+    r.list_top = 0.0
+    let words_ = words_in(want)
+    for i in 0..r.files.len() {
+        if r.list.len() >= MOST_LISTED { break }
+        if words_.len() > 0 { let low_ = lower(r.files.path(i)); if words_.any({ w => !low_.contains(w) }) { continue } }
+        r.list.push(i.to_u32())
+    }
+}
+
+/// Scrolls, and stops at the ends. `h` is how much of it is in view.
+pub fn scrolled(top: f64, by: f64, rows: u64, row_h: f64, h: f64) -> f64 {
+    std.f64.max(0.0, std.f64.min(top + by, std.f64.max(0.0, rows.to_f64() * row_h - h)))
+}
+
+/// Brings the file being shown into view in the list.
+pub fn Reader.reveal(mut r: Reader, h: f64) {
+    for i in 0..r.list.len() { if r.files.path(r.list[i].to_u64()) == r.path {
+        let y = i.to_f64() * FILE_H
+        if y < r.list_top || y + FILE_H > r.list_top + h { r.list_top = scrolled(0.0, y - h / 2.0, r.list.len(), FILE_H, h) }
+        return
+    } }
+}

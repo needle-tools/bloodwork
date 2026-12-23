@@ -1,0 +1,77 @@
+namespace bloodwork
+
+priv fn linked_up(n: u64, links: Vec<(u32, u32)>) -> Projects {
+    let all = Projects {}
+    for i in 0..n { all.list.push(Project { id: i.to_u32() + 10u32, path: "/r/p$i", name: "p$i", bytes: 1_000_000, of: i }) }
+    for l in links { all.links.push(Link { user: l.0, used: l.1 }) }
+    place_projects(mut all, "/r", 0.5)
+    all
+}
+
+test "isolating a project keeps what it's connected to, and nothing overlaps" {
+    let all = linked_up(9, [(0u32, 1u32), (1u32, 2u32), (3u32, 0u32), (5u32, 6u32), (1u32, 7u32)])
+    let one = isolated(all, 0)
+    let names: Vec<str> = []
+    for p in one.list { names.push(p.name.clone()) }
+    names.sort_by({ a, b => a.cmp(b) })
+    assert names == ["p0", "p1", "p2", "p3", "p7"]
+    assert one.links.len() == 4 && one.wired.len() == 4 && one.groups.len() == 1
+    let nodes = one.groups[0].nodes
+    for i in 0..nodes.len() { for k in 0..i {
+        assert std.f64.hypot(nodes[i].x - nodes[k].x, nodes[i].y - nodes[k].y) > nodes[i].r + nodes[k].r + 15.0
+    } }
+    for p in one.list { assert all.list[p.of].name == p.name }
+}
+
+test "a project without connections is alone" {
+    let one = isolated(linked_up(3, [(0u32, 1u32)]), 2)
+    assert one.list.len() == 1 && one.links.len() == 0 && one.spots.len() == 1
+}
+
+test "a package's versions are clusters of the projects that have them" {
+    let all = linked_up(4, [(0u32, 1u32)])
+    let p = Package { eco: .Npm, name: "three", versions: [Version { value: "0.170.0", known: true, users: [0u64, 1u64] }, Version { value: "0.160.0", known: true, users: [2u64, 0u64] }] }
+    let m = by_version(all, p)
+    assert m.clusters.len() == 2 && m.clusters[0].name == "0.170.0" && m.clusters[1].members.len() == 2
+    // One project has both versions, so it's there twice.
+    assert m.list.len() == 4
+    // Lines only connect projects with the same version.
+    assert m.links.len() == 1
+}
+
+test "a filter keeps what fits it, and time fades things out gradually" {
+    let now: i64 = 1_800_000_000
+    let p = Project { id: 1u32, path: "/a", name: "a", host: "github.com", owner: "acme" }
+    let g = Git { known: true, unstaged: 2, commits: [Commit { at: now - 86_400 * 10, id: "", who: "", title: "" }] }
+    assert presence(p, g, 50, Filters {}, now) == 1.0
+    assert presence(p, g, 50, Filters { state: .Changed }, now) == 1.0
+    assert presence(p, g, 50, Filters { state: .Unpushed }, now) == 0.0
+    assert presence(p, g, 50, Filters { owner: "acme" }, now) == 1.0
+    assert presence(p, g, 50, Filters { owner: "other" }, now) == 0.0
+    assert presence(p, g, 50, Filters { days: 30.0 }, now) == 1.0
+    let fading = presence(p, g, 50, Filters { days: 5.0 }, now)
+    assert fading > 0.0 && fading < 1.0
+    assert presence(p, g, 50, Filters { days: 1.0 }, now) == 0.0
+    assert presence(p, g, 50, Filters { files: 1000.0 }, now) == 0.0
+}
+
+test "the age slider goes from a day to any age" {
+    assert age_at(0.0) == 1.0
+    assert age_at(500.0) > 30.0 && age_at(500.0) < 90.0
+    assert age_at(1000.0) == std.f64.INFINITY
+    assert files_at(0.0) == 0.0 && files_at(1000.0) > 49_000.0
+}
+
+test "projects about the same thing pull together without any link" {
+    let v = Vectors {}
+    v.add(flat(1.0, 0.1)); v.add(flat(1.0, 0.15)); v.add(flat(0.0, 1.0)); v.add(pack_vector(Vec.filled(16, 0.0f32)))
+    let near = kindred(v)
+    assert near.len() == 1 && near[0].0 == 0 && near[0].1 == 1 && near[0].2 > 0.2
+}
+
+priv fn flat(x: f32, y: f32) -> Vector {
+    let s: Vec<f32> = Vec.filled(16, 0.0f32)
+    s[0] = x
+    s[1] = y
+    pack_vector(s)
+}

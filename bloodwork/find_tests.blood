@@ -1,0 +1,93 @@
+namespace bloodwork
+
+priv fn list_of(paths: Vec<str>) -> FileList {
+    let b = std.bytes.Bytes.new()
+    for p in paths { b.push_str(p); b.push_byte(0) }
+    FileList.read(b.view_of())
+}
+
+test "a file list gives its paths back" {
+    let f = list_of(["src/App.svelte", "README.md"])
+    assert f.len() == 2 && f.path(0) == "src/App.svelte" && f.path(1) == "README.md"
+}
+
+test "files are found by name first, then by folder, and every word has to be there" {
+    provide { std.tasks.PoolTasks } {
+    let all: Vec<FileList> = [list_of(["src/map/route.ts", "src/router.ts", "docs/map-router.md", "src/other.ts"])]
+    let hits = find_files(all, "router", .None, 10)
+    assert hits.len() == 2 && hits[0].file == 1u32 && hits[1].file == 2u32
+    let two = find_files(all, "map rout", .None, 10)
+    assert two.len() == 2 && two[0].file == 2u32
+    assert find_files(all, "nothere", .None, 10).len() == 0
+    }
+}
+
+test "capitals in the middle of a name start a word, and case doesn't matter" {
+    provide { std.tasks.PoolTasks } {
+    let all: Vec<FileList> = [list_of(["src/RollingPinMap.svelte", "src/roadmap.txt"])]
+    let hits = find_files(all, "map", .None, 10)
+    assert hits[0].file == 0u32
+    assert find_files(all, "ROLLINGpin", .None, 10).len() == 1
+    }
+}
+
+test "files of the project you're in come first" {
+    provide { std.tasks.PoolTasks } {
+    let all: Vec<FileList> = [list_of(["src/index.ts"]), list_of(["src/index.ts"])]
+    assert find_files(all, "index", .Some(1), 10)[0].project == 1u32
+    }
+}
+
+test "results mix projects, so one with many matches doesn't fill the list" {
+    provide { std.tasks.PoolTasks } {
+    let many: Vec<str> = []
+    for i in 0..30 { many.push("gen/icon-$i.ts") }
+    let hits = find_files([list_of(many), list_of(["src/icon-view.ts"])], "icon", .None, 6)
+    assert hits.any({ h => h.project == 1u32 })
+    }
+}
+
+test "meaning is what's read for text, and pictures aren't read" {
+    assert worth_reading("docs/guide.md") && worth_reading("src/a.rs") && worth_reading("shader.wgsl")
+    assert !worth_reading("logo.png") && !worth_reading("package-lock.json") && !worth_reading("dist/app.min.js")
+}
+
+test "a search finds the same files as looking at every one" {
+    provide { std.tasks.PoolTasks } {
+    let raw = std.bytes.Bytes.new()
+    for i in 0..400u64 { raw.push_str("src/part${i % 7}/View${i}Panel.ts"); raw.push_byte(0u8); raw.push_str("Docs/panel-${i}.MD"); raw.push_byte(0u8) }
+    let all: Vec<FileList> = [FileList.read(raw.view_of())]
+    for q in ["panel", "view3 part", "zz", "9.md", "l.t", "docs 12"] {
+        let want: u64 = 0
+        for i in 0..all[0].len() {
+            let p = lower(all[0].path(i))
+            let fits_ = true
+            for w in q.split(" ") { if !p.contains(w) { fits_ = false } }
+            if fits_ { want += 1 }
+        }
+        assert find_files(all, q, .None, 1000).len() == want
+    }
+    }
+}
+
+
+test "each folder is kept once, and every path comes back whole" {
+    let paths: Vec<str> = ["README.md", "src/a.ts", "src/b.ts", "src/deep/c.ts", "src/d.ts"]
+    let f = list_of(paths)
+    assert f.len() == 5
+    for i in 0..5 { assert f.path(i) == paths[i] }
+    assert f.same(list_of(paths)) && !f.same(list_of(["README.md"]))
+}
+
+test "a word is found in folders, in names, and across the slash between them" {
+    provide { std.tasks.PoolTasks } {
+        let all: Vec<FileList> = [list_of(["README.md", "src/map/route.ts", "src/map/other.ts", "src/route.ts", "lib/src.ts"])]
+        assert find_files(all, "src/ro", .None, 9).len() == 1
+        assert find_files(all, "src/map/", .None, 9).len() == 2
+        assert find_files(all, "map/ot", .None, 9)[0].file == 2u32
+        assert find_files(all, "map", .None, 9).len() == 2
+        assert find_files(all, "src", .None, 9).len() == 4
+        assert find_files(all, "route src", .None, 9).len() == 2
+        assert find_files(all, "map/route/x", .None, 9).len() == 0
+    }
+}

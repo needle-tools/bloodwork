@@ -1,0 +1,146 @@
+/// The ruler below the map that shows where a reel is, and the list of sessions.
+namespace bloodwork
+
+/// A word to click that says how something is set.
+priv fn setting(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: quiet(mut v, on) }) { mut v => caption(mut v, "t", label); v.on_click(move msg) }
+}
+
+priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
+    let r = s.reel
+    let (left, wide) = s.ruler_at()
+    let around = v.style(ui.Style { fade_enter: true, fade_exit: true, pad: ui.Insets { left, bottom: 10.0 } })
+    v.col("reel", ui.Box { w: .Fixed(left + wide), h: .Fill, justify: .End, style: around, gap: 4.0 }) { mut v =>
+        if s.past_open && r.what is .Past(_) { v.row("part", ui.Box { justify: .End, pad: ui.Insets { bottom: 6.0 } }) { mut v => draw_past(s, mut v) } }
+        v.row("words", ui.Box { h: .Fixed(28.0), align: .Center, gap: 2.0 }) { mut v =>
+            tool(mut v, "play", if r.playing { "pause" } else { "play" }, "", true, TEXT, .Play)
+            let i = r.now()
+            let b = r.beats[i]
+            let c = r.touches[if b.end > b.first { b.first.to_u64() } else { 0 }]
+            v.text_box("title", r.title, .Fixed(std.f32.min(v.measure_text(r.title, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 2.0, wide * 0.32)), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+            v.spacer("gap", .Fixed(10.0), .Fixed(1.0))
+            // What's happening right now, with a dot in the colour it has on the map.
+            let doing = if r.what is .Past(_) { r.commits[b.source].title.clone() } else {
+                let raw = std.bytes.of_str(r.places[c.place.to_u64()])
+                "${kind_verb(c.kind)} ${std.text.from_utf8_lossy(raw[((std.bytes.rfind_byte(raw, '/') ?? 0) + 1)..raw.len()])}"
+            }
+            if wide > 520.0 {
+                v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(ink(kind_tint(c.kind))), radius: 2.5 }) })
+                v.spacer("gap2", .Fixed(6.0), .Fixed(1.0))
+                v.text_box("doing", doing, .Fill, .Fixed(14.0), words(mut v, 10.0, ui.FACE_MONO, MUTED))
+            } else { v.spacer("push", .Fill, .Fixed(1.0)) }
+            caption(mut v, "when", past_time(b.at))
+            v.spacer("gap3", .Fixed(8.0), .Fixed(1.0))
+            if r.what is .Past(_) { setting(mut v, "part", r.part(), s.past_open, .PastOpen) }
+            setting(mut v, "pace", "${count_text(r.pace.to_u64())}/s", false, .Pace)
+            if wide > 640.0 {
+                setting(mut v, "trail", if r.trail > 1.0e8 { "all of it" } else { "last ${count_text(r.trail.to_u64())}" }, false, .Trail)
+                if r.what is .Past(_) {} else {
+                    setting(mut v, "reads", "reads", r.reads, .Reads)
+                    setting(mut v, "writes", "writes", r.writes, .Writes)
+                }
+                setting(mut v, "follow", "follow", r.follow, .Follow)
+            }
+            tool(mut v, "why", "file", "", false, TEXT, .Evidence)
+            tool(mut v, "close", "close", "", false, TEXT, .Untell)
+        }
+        v.stack("ruler", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H) }) { mut v =>
+            let n = r.bars.len()
+            let step = wide / std.f32.max(1.0, n.to_f32())
+            let at = if r.many() > 1 { ((r.cursor - r.low.to_f64()) / (r.many() - 1).to_f64()).to_f32() * wide } else { 0.0 }
+            v.row("bars", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H), align: .End }) { mut v => for i in 0..n {
+                let x = i.to_f32() * step
+                // What's been played is brighter.
+                let lit = smooth(((at - x) / step).to_f64()).to_f32()
+                v.col_ix(i, ui.Box { w: .Fixed(step), h: .Fixed(RULER_H), justify: .End }) { mut v =>
+                    // Agents that were at work then, brighter where one of them committed.
+                    if i < r.beside.len() { if r.beside[i] > 0u8 {
+                        v.rect("beside", ui.Box { w: .Fixed(step + 0.5), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(pane(SAID, if r.beside[i] == 2u8 { 0.95 } else { 0.4 })) }) })
+                        v.spacer("over", .Fixed(1.0), .Fill)
+                    } }
+                    v.rect("b", ui.Box { w: .Fixed(std.f32.max(1.0, step * 0.34)), h: .Fixed(2.0 + r.bars[i].to_f32() * (RULER_H - 12.0)), style: v.style(ui.Style { bg: .Some(pane(0xdfe6e7u32, 0.2 + 0.62 * lit)) }) })
+                }
+            } }
+            v.row("needle", ui.Box { w: .Fixed(wide + 2.0), h: .Fixed(RULER_H) }) { mut v =>
+                v.spacer("to", .Fixed(at), .Fixed(1.0))
+                v.rect("n", ui.Box { w: .Fixed(1.0), h: .Fixed(RULER_H), style: v.style(ui.Style { bg: .Some(ink(0xffffffu32)) }) })
+            }
+        }
+    }
+}
+
+/// What part of a history is shown, in a few words.
+priv fn Reel.part(r: Reel) -> str {
+    let name = r.branch_name()
+    "${if name == "" { "" } else { "${shorter(name, 26)}, " }}${r.time.words()}"
+}
+pub fn Reel.branch_name(r: Reel) -> str {
+    for b in r.branches { if if r.branch == "" { b.here } else { b.full == r.branch } { return b.name() } }
+    ""
+}
+
+/// The branch and the time to show of a history.
+priv fn draw_past(s: App, mut v: ui.View<Msg>) {
+    let r = s.reel
+    let back = sheet(mut v, 13.0)
+    v.col("panel", ui.Box { w: .Fixed(FILTERS_W), style: back, gap: 9.0 }) { mut v =>
+        let some: Vec<(str, bool, Msg)> = [("All time", r.time == .Always, .ShowWhen(.Always))]
+        for d in [7i64, 30, 365] { some.push((if d == 7 { "Last week" } else if d == 30 { "Last month" } else { "Last year" }, r.time == .Days(d), .ShowWhen(.Days(d)))) }
+        chips(mut v, "lately", some)
+        let year = r.time.year()
+        let years: Vec<(str, bool, Msg)> = []
+        for y in s.past_years { years.push(("$y", y == year, .ShowWhen(.Year(y)))) }
+        chips(mut v, "years", years)
+        if year != 0 {
+            let months: Vec<(str, bool, Msg)> = []
+            for m in s.past_months { months.push((MONTHS[(m - 1).to_u64()].clone(), r.time == .Month(year, m), .ShowWhen(.Month(year, m)))) }
+            chips(mut v, "months", months)
+        }
+        if r.branches.len() < 2 { return }
+        caption(mut v, "branches", "Branches")
+        if r.branches.len() > 8 { small_field(mut v, "words", "Find a branch", s.past_sift, { move q => .SiftPast(q) }) }
+        let want = words_in(s.past_sift)
+        let list: Vec<u64> = []
+        for i in 0..r.branches.len() { let low_ = lower(r.branches[i].name()); if !want.any({ w => !low_.contains(w) }) { list.push(i) } }
+        let tall = std.f32.min(std.num.min(list.len(), 200).to_f32() * ENTRY_H, std.f32.max(60.0, std.f32.min(s.h * 0.3, s.h - 440.0)))
+        v.scroll("list", ui.Box { h: .Fixed(tall) }) { mut v => v.col("all", ui.Box {}) { mut v => for k in 0..list.len() {
+            if k >= 200 { break }
+            let b = r.branches[list[k]]
+            let on = if r.branch == "" { b.here } else { b.full == r.branch }
+            draw_entry(mut v, list[k], "", if b.here { 0xc3dba6u32 } else { MUTED }, b.name(), ago(b.at, s.now_s), on, .ShowBranch(b.full.clone()))
+        } } }
+        if list.len() == 0 { caption(mut v, "none", "No such branch") }
+    }
+}
+
+/// Sessions of coding agents, the latest first: all of them, or those of the selected project.
+priv fn draw_tales(s: App, mut v: ui.View<Msg>) {
+    let want = words_in(s.sift)
+    let here: str = if s.whole_of(s.selected) is .Some(i) { s.full.list[i].path.clone() } else { "" }
+    let list: Vec<u64> = []
+    for i in 0..s.briefs.len() {
+        let b = s.briefs[i]
+        if b.inner || b.title == "" { continue }
+        if here != "" && !b.at.any({ a => a.0 == here }) { continue }
+        if want.len() > 0 { let low_ = lower(b.title); if want.any({ w => !low_.contains(w) }) { continue } }
+        list.push(i)
+    }
+    v.row("head", ui.Box { align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 5.0 } }) { mut v =>
+        caption(mut v, "t", if here == "" { "Sessions" } else { "Sessions here" })
+        v.spacer("push", .Fill, .Fixed(1.0))
+        caption(mut v, "n", count_text(list.len()))
+    }
+    if here == "" && s.sift == "" && list.len() > 0 { draw_entry(mut v, 1_000_000, "play", TEXT, "Everything agents did", "", s.reel.what == .All, .Tell(.All)) }
+    for k in 0..list.len() {
+        if k >= 250 { break }
+        let b = s.briefs[list[k]]
+        let on = s.reel.what == .One(list[k])
+        let look = v.style(ui.Style { bg: if on { .Some(pane(0xffffffu32, 0.08)) } else { .None }, hover_bg: .Some(pane(0xffffffu32, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0) })
+        v.col_ix(list[k], ui.Box { style: look, gap: 2.0 }) { mut v =>
+            v.text_box("title", b.title, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+            caption(mut v, "about", "${ago(b.ended / 1000, s.now_s)}, ${if b.teller == .Claude { "Claude" } else { "Codex" }}${if b.edits > 0 { ", ${count_text(b.edits)} changes" } else { "" }}")
+            v.on_click(.Tell(.One(list[k])))
+        }
+    }
+    if list.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => v.text("t", if s.briefs.len() == 0 { "Reading sessions" } else { "No sessions" }, words(mut v, 11.5, ui.FACE_REGULAR, MUTED)) } }
+}

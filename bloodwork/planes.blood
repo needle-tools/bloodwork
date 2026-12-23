@@ -1,0 +1,114 @@
+/// The two planes of the specimen. What matters now is in focus, and everything else sinks out of
+/// it; and what a filter leaves closes the gaps.
+namespace bloodwork
+
+/// Cells in the background are a little smaller.
+priv const BEHIND: f64 = 0.92
+/// Room between cells that moved together.
+priv const CLOSE_GAP: f64 = 3.0
+
+/// How far a cell has gone over to the plane that's out of focus, from how much of it a filter
+/// leaves and how much it's in focus.
+pub fn sunk_of(there: f64, focus: f64) -> f64 { 1.0 - smooth((there - 0.82) / 0.16) * focus }
+
+pub fn size_in(focus: f64) -> f64 { BEHIND + (1.0 - BEHIND) * focus }
+
+/// A share from 0 to 1 in the top byte, where the shader looks for it.
+pub fn top_byte(part: f64) -> u32 { (std.f64.max(0.0, std.f64.min(1.0, part)) * 255.0 + 0.5).to_u32() << 24u32 }
+
+/// Where the cells of a cluster go when only `keep` of them stay. `links` name cells by position.
+pub fn compact(nodes: Vec<Node>, links: Vec<(u64, u64)>, keep: Vec<bool>) -> Vec<Pt> {
+    let out: Vec<Pt> = []
+    for n in nodes { out.push(Pt { x: n.x, y: n.y }) }
+    let (total, area, left) = (0.0f64, 0.0f64, 0u64)
+    let (fx, fy, vx, vy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let a = n.r * n.r
+        total += a; fx += n.x * a; fy += n.y * a
+        if keep[i] { area += a; vx += n.x * a; vy += n.y * a; left += 1 }
+    }
+    if left == 0 || left == nodes.len() { return out }
+    fx /= total; fy /= total; vx /= area; vy /= area
+    let (cx, cy) = (fx * 0.8 + vx * 0.2, fy * 0.8 + vy * 0.2)
+    let closer_ = std.f64.sqrt(area / total)
+    for i in 0..nodes.len() { out[i] = Pt { x: cx + (nodes[i].x - vx) * closer_, y: cy + (nodes[i].y - vy) * closer_ } }
+    let goal = out.clone()
+    let kept: Vec<u64> = []
+    for i in 0..nodes.len() { if keep[i] { kept.push(i) } }
+    // The last rounds only push apart, so nothing touches in the end.
+    for round in 0..40u64 {
+        if round < 10 {
+            for i in kept { out[i].x += (goal[i].x - out[i].x) * 0.12; out[i].y += (goal[i].y - out[i].y) * 0.12 }
+            for l in links {
+                if !keep[l.0] || !keep[l.1] || l.0 == l.1 { continue }
+                let (dx, dy) = (out[l.0].x - out[l.1].x, out[l.0].y - out[l.1].y)
+                let far = std.f64.hypot(dx, dy)
+                if far == 0.0 { continue }
+                let pull = std.f64.max(0.0, far - nodes[l.0].r - nodes[l.1].r - 6.0) * 0.045 * (1.0 - closer_) / far
+                out[l.0].x -= dx * pull; out[l.0].y -= dy * pull
+                out[l.1].x += dx * pull; out[l.1].y += dy * pull
+            }
+        }
+        let touched = false
+        for a in 0..kept.len() { for b in (a + 1)..kept.len() {
+            let (i, k) = (kept[a], kept[b])
+            let (dx, dy) = (out[i].x - out[k].x, out[i].y - out[k].y)
+            let room = nodes[i].r + nodes[k].r + CLOSE_GAP
+            let far = std.f64.hypot(dx, dy)
+            if far >= room - 0.01 { continue }
+            touched = true
+            let step = (room - far) * 0.5
+            let (x, y) = if far > 0.0 { (dx / far * step, dy / far * step) } else { (step, 0.0f64) }
+            out[i].x += x; out[i].y += y; out[k].x -= x; out[k].y -= y
+        } }
+        if round >= 14 && !touched { break }
+    }
+    out
+}
+
+/// Where the clusters and their cells are right now. `at` has a place for every cell, in the order of
+/// the groups, and `there` how much of it is left.
+pub fn moved_groups(groups: Vec<Group>, at: Vec<Pt>, there: Vec<f64>) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let i: u64 = 0
+    for g in groups {
+        let nodes: Vec<Node> = []
+        let (sum, mx, my) = (0.0f64, 0.0f64, 0.0f64)
+        for k in 0..g.nodes.len() {
+            let n = g.nodes[k]
+            n.x = at[i + k].x; n.y = at[i + k].y
+            nodes.push(n)
+            let p = there[i + k]
+            sum += p; mx += n.x * p; my += n.y * p
+        }
+        if sum < 0.02 { out.push(Group { cluster: g.cluster, x: g.x, y: g.y, nodes }); i += g.nodes.len(); continue }
+        mx /= sum; my /= sum
+        let (x0, x1, y0, y1) = (mx, mx, my, my)
+        for k in 0..nodes.len() {
+            let n = nodes[k]
+            let p = there[i + k]
+            let r = n.r + 45.0
+            x0 = std.f64.min(x0, mx + (n.x - r - mx) * p); x1 = std.f64.max(x1, mx + (n.x + r - mx) * p)
+            y0 = std.f64.min(y0, my + (n.y - r - my) * p); y1 = std.f64.max(y1, my + (n.y + r - my) * p)
+        }
+        i += nodes.len()
+        out.push(Group { cluster: g.cluster, x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0, w: x1 - x0, h: y1 - y0, nodes })
+    }
+    out
+}
+
+/// The view after everything moved: the project closest to its middle stays where it is, as big as
+/// it is. A spot without a size isn't on that map.
+pub fn stay_with(cam: Camera, was: Vec<Spot>, now: Vec<Spot>) -> Camera {
+    let (best, least) = (NOWHERE, std.f64.INFINITY)
+    for i in 0..was.len() {
+        if was[i].r <= 0.0 || now[i].r <= 0.0 { continue }
+        let far = std.f64.hypot(was[i].x - cam.x, was[i].y - cam.y) / was[i].r
+        if far < least { least = far; best = i }
+    }
+    if best == NOWHERE { return cam }
+    let (a, b) = (was[best], now[best])
+    let zoom = cam.zoom * a.r / b.r
+    Camera { x: b.x - (a.x - cam.x) * cam.zoom / zoom, y: b.y - (a.y - cam.y) * cam.zoom / zoom, zoom }
+}

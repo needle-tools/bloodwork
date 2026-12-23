@@ -1,0 +1,76 @@
+namespace bloodwork
+
+priv fn told(all: Vec<(u64, u32, str)>) -> Words { let w = Words {}; for a in all { w.say(a.0, a.1, a.2) }; w }
+priv fn both(a: std.bytes.Bytes, b: std.bytes.Bytes) -> std.bytes.Bytes { let out = std.bytes.Bytes.new(); out.push_bytes(a.view_of()); out.push_bytes(b.view_of()); out }
+priv fn known(files: Vec<str>) -> Map<u64, f64> { let m: Map<u64, f64> = Map.new<u64, f64>(); for f in files { m.insert(mark_of(std.bytes.of_str(f)), 0.0) }; m }
+
+test "what was said is found in any case, with where it was and the words around it" {
+    provide { std.tasks.PoolTasks } {
+        let a = told([(0, BY_USER, "Please make the Depth of Field\n  softer near the edge"), (700, BY_AGENT, "The depth is fine."), (900, BY_SHELL, "git status")])
+        let b = told([(40, BY_AGENT, "field notes on something with depth of another kind")])
+        let raw = both(a.pages("/a", 0, 1000), b.pages("/b", 0, 90))
+        let hits = find_said(raw.view_of(), "depth of FIELD", known(["/a", "/b"]), 6)
+        assert hits.len() == 2 && hits[0].line == 0 && hits[0].who == BY_USER && hits[0].times == 1
+        assert hits[0].text == "Please make the Depth of Field softer near the edge"
+        assert hits[1].line == 40
+        // Every word has to be there, in one thing that was said.
+        assert find_said(raw.view_of(), "status softer", known(["/a", "/b"]), 6).len() == 0
+        assert find_said(raw.view_of(), "status", known(["/a", "/b"]), 6)[0].line == 900
+        // Only transcripts that are still there count, and two letters are too few.
+        assert find_said(raw.view_of(), "depth", known(["/b"]), 6).len() == 1
+        assert find_said(raw.view_of(), "of", known(["/a"]), 6).len() == 0
+    }
+}
+
+test "words don't match across two things that were said" {
+    provide { std.tasks.PoolTasks } {
+        let w = told([(0, BY_USER, "alpha"), (9, BY_USER, "beta"), (20, BY_AGENT, "alphabeta alpha")])
+        let hits = find_said(w.pages("/a", 0, 50).view_of(), "alphabeta", known(["/a"]), 6)
+        assert hits.len() == 1 && hits[0].line == 20
+    }
+}
+
+test "a part that's read twice counts once, and a file that began anew replaces the old one" {
+    let one = told([(0, BY_USER, "first")]).pages("/a", 0, 100)
+    let two = told([(100, BY_USER, "second")]).pages("/a", 100, 200)
+    let again = told([(100, BY_USER, "second and third")]).pages("/a", 100, 300)
+    let all = both(both(one, two), again)
+    let pages = pages_in(all.view_of())
+    assert pages.len() == 2 && pages[0].to == 100 && pages[1].to == 300
+    let anew = pages_in(both(all, told([(0, BY_USER, "other")]).pages("/a", 0, 60)).view_of())
+    assert anew.len() == 1 && anew[0].to == 60
+    // A page that's cut short is left out, and what came before stays.
+    assert pages_in(all.view_of()[0..(all.len() - 5)]).len() == 2
+}
+
+test "a long session is cut into pages that lose nothing" {
+    provide { std.tasks.PoolTasks } {
+        let w = Words {}
+        for i in 0..3000 { w.say(i * 10, BY_AGENT, "line $i ${"padding that fills the page ".repeat(20)}") }
+        let raw = w.pages("/a", 0, 30_000)
+        let pages = pages_in(raw.view_of())
+        assert pages.len() > 1 && pages[0].from == 0 && pages[pages.len() - 1].to == 30_000
+        for i in 1..pages.len() { assert pages[i].from == pages[i - 1].to }
+        assert find_said(raw.view_of(), "line 2999", known(["/a"]), 6)[0].line == 29_990
+    }
+}
+
+test "tidying drops what's gone and joins small pieces" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-words", |dir: str| {
+            let path = "$dir/w"
+            assert append_words(path, told([(0, BY_USER, "nobody needs this anymore, it's from a transcript that was deleted")]).pages("/gone", 0, 50).view_of())
+            assert append_words(path, told([(0, BY_USER, "hello there")]).pages("/a", 0, 50).view_of())
+            assert append_words(path, told([(50, BY_AGENT, "general")]).pages("/a", 50, 90).view_of())
+            let there: Map<u64, bool> = Map.new<u64, bool>()
+            there.insert(mark_of(std.bytes.of_str("/a")), true)
+            tidy_words(path, there)
+            let m = map_file(path)
+            let pages = pages_in(m.view_of())
+            assert pages.len() == 1 && pages[0].from == 0 && pages[0].to == 90
+            let hits = find_said(m.view_of(), "general", known(["/a"]), 6)
+            assert hits.len() == 1 && hits[0].line == 50
+            unmap(move m)
+        })?
+    }
+}

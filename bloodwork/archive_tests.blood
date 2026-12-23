@@ -1,0 +1,39 @@
+namespace bloodwork
+
+test "a session belongs to the deepest project of each path, and to the one that started it" {
+    let a = Session { id: "a", title: "Top" }
+    a.places = ["/w/app/x.ts", "/w/app/lib/y.ts", "/w"]
+    a.steps = [Step { at: 1i64, line: 0, place: 1u32, kind: EDIT }, Step { at: 2i64, line: 1, place: 1u32, kind: READ }, Step { at: 3i64, line: 2, place: 0u32, kind: READ }, Step { at: 4i64, line: 3, place: 2u32, kind: READ }]
+    let b = Session { id: "b", parent: "a" }
+    let all = brief([a, b], ["/w/app", "/w/app/lib"])
+    assert all[0].at.len() == 2 && all[0].at[0].0 == "/w/app/lib" && all[0].at[0].1 == 2
+    assert all[0].edits == 1 && all[0].reads == 3 && all[0].kids == [1u64] && all[1].inner && !all[0].inner
+}
+
+test "a line can be read again: a question, a command with its output, a change" {
+    assert line_text(b"{\"message\":{\"role\":\"user\",\"content\":\"Why\\nnot\"}}", .Claude) == "Why\nnot"
+    let c = line_text(b"{\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/a\",\"old_string\":\"x\",\"new_string\":\"y\"}}]}}", .Claude)
+    assert c.contains("diff /a\n-x\n+y\n")
+    let d = line_text(b"{\"payload\":{\"item\":{\"type\":\"CommandExecution\",\"command\":[\"sh\",\"-c\",\"ls\"],\"aggregated_output\":\"a\\nb\"}}}", .Codex)
+    assert d == "$ ls\n\na\nb"
+}
+
+test "a second checkout counts as the project it belongs to" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-checkouts", |dir: str| {
+        for d in ["main", "main/.git", "other", "other/src"] { std.sys.Fs.create_dir("$dir/$d")? }
+        std.sys.Fs.write("$dir/other/.git", std.bytes.of_str("gitdir: $dir/main/.git/worktrees/other\n"))?
+        let known: Map<str, str> = Map.new<str, str>()
+        assert main_checkout("$dir/other/src/a.ts", mut known) == "$dir/main/src/a.ts"
+        assert main_checkout("$dir/main/b.ts", mut known) == "$dir/main/b.ts"
+        assert main_checkout("$dir/main/.claude/worktrees/x/src/c.ts", mut known) == "$dir/main/src/c.ts"
+        })?
+    }
+}
+
+test "only transcripts that are new or changed are looked at again" {
+    let known: Vec<Session> = [Session { file: "/a", changed: 5 }, Session { file: "/b", changed: 6 }]
+    let now: Vec<Transcript> = [Transcript { file: "/a", teller: .Codex, size: 1, changed: 5 }, Transcript { file: "/b", teller: .Codex, size: 1, changed: 7 }, Transcript { file: "/c", teller: .Codex, size: 1, changed: 5 }]
+    let f = changed_files(known, now)
+    assert !f.contains("/a") && f.contains("/b") && f.contains("/c")
+}

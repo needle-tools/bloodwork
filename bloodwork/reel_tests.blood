@@ -1,0 +1,102 @@
+namespace bloodwork
+
+priv fn worked() -> Session {
+    let s = Session { file: "/t", id: "a" }
+    s.places = ["/w/app", "/w/app/src/a.ts", "/w/app/b.ts", "/else/x"]
+    s.steps = [
+        Step { at: 1000i64, line: 0, place: 0u32, kind: PROMPT },
+        Step { at: 2000i64, line: 50, place: 1u32, kind: READ },
+        Step { at: 3000i64, line: 90, place: 1u32, kind: EDIT },
+        Step { at: 3000i64, line: 90, place: 2u32, kind: EDIT },
+        Step { at: 4000i64, line: 120, place: 3u32, kind: READ },
+        Step { at: 5000i64, line: 150, place: 0u32, kind: COMMIT },
+    ]
+    s
+}
+
+test "steps from one line are one beat, and what's outside the map is left out" {
+    let r = Reel {}
+    r.add_session(worked(), 0u32, "/w")
+    r.order()
+    assert r.beats.len() == 4
+    let b = r.beats[2]
+    assert b.end - b.first == 2u32 && r.touches[b.first.to_u64()].kind == EDIT
+}
+
+test "two sessions are told in the order things happened" {
+    let r = Reel {}
+    let late = worked()
+    late.steps = [Step { at: 2500i64, line: 0, place: 2u32, kind: READ }]
+    r.add_session(worked(), 0u32, "/w")
+    r.add_session(late, 1u32, "/w")
+    r.order()
+    assert r.beats.len() == 5 && r.beats[2].lane == 1u32 && r.before(2) is .None && r.before(3) == .Some(1u64)
+}
+
+test "leaving out reads keeps writes and what was asked" {
+    let r = Reel {}
+    r.add_session(worked(), 0u32, "/w")
+    r.order()
+    r.reads = false
+    assert r.counts(0) && !r.counts(1) && r.counts(2)
+}
+
+test "the light on a step comes, stays with the trail and goes" {
+    let r = Reel { trail: 10.0, cursor: 5.0 }
+    assert r.light(6) == 0.0 && r.light(5) == 1.0
+    assert r.light(4) > r.light(2) && r.light(2) > 0.0
+    r.cursor = 40.0
+    assert r.light(4) == 0.0
+}
+
+test "a long trail is thinned out by the same beats at every moment" {
+    let r = Reel { trail: 6000.0, cursor: 9000.0 }
+    r.beats = Vec.filled(10_000, Beat { at: 0i64, lane: 0u32, first: 0u32, end: 0u32, source: 0u64 })
+    let a = r.in_trail()
+    r.cursor = 9000.4
+    let b = r.in_trail()
+    assert a.len() <= MOST_TRAIL && a.len() > 100
+    assert a.filter({ i => i < 8900 }) == b.filter({ i => i < 8900 })
+    // One that's about to be skipped can't be seen anymore.
+    assert r.light(8961) < 0.05 && r.light(8960) > 0.5
+}
+
+test "git's history is read with what every commit touched" {
+    let raw = std.bytes.of_str("\u{1}200\u{2}bbb\u{2}Ann\u{2}Second\0\n:100644 100644 1 2 M\0src/a.ts\0:100644 000000 1 0 D\0old.ts\0\u{1}100\u{2}aaa\u{2}Bo\u{2}First\0\n:000000 100644 0 1 A\0src/a.ts\0:000000 100644 0 1 A\0old.ts\0")
+    let h = History.read(raw)
+    assert h.commits.len() == 2 && h.commits[0].title == "First" && h.commits[1].who == "Ann" && h.commits[1].at == 200i64
+    let r = Reel {}
+    r.add_history(h, "/w/app")
+    assert r.beats.len() == 2 && r.touches.len() == 4
+    assert r.places[r.touches[r.beats[1].first.to_u64()].place.to_u64()] == "/w/app/src/a.ts"
+    assert r.touches[r.beats[1].first.to_u64() + 1].kind == REMOVED
+}
+
+test "time runs on while playing and stops at the end" {
+    let r = Reel { playing: true, pace: 2.0 }
+    r.beats = Vec.filled(4, Beat { at: 0i64, lane: 0u32, first: 0u32, end: 0u32, source: 0u64 })
+    r.run(500.0)
+    assert r.cursor == 1.0 && r.playing
+    r.run(5000.0)
+    assert r.cursor == 3.0 && !r.playing
+}
+
+test "the ruler shows when things happened, by how much" {
+    let r = Reel {}
+    r.add_session(worked(), 0u32, "/w")
+    r.order()
+    let bins = r.ruler(4)
+    assert bins.len() == 4 && bins[0] > 0.0 && bins[3] > 0.0
+    for b in bins { assert b >= 0.0 && b <= 1.0 }
+}
+
+test "a git command is told by its verb, not by a word in it" {
+    let s = Session { cwd: "/w" }
+    s.read_more(told_lines(["{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"git log --grep commit && git -C /x -c a=b commit -m 'do push it'\"}}]},\"type\":\"assistant\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"cwd\":\"/w\"}"]), .Claude)
+    assert s.steps.len() == 1 && s.steps[0].kind == COMMIT && s.place(s.steps[0]) == "/x"
+}
+
+test "a long name is cut between letters" {
+    assert shorter("short", 10) == "short"
+    assert shorter("äöüäöü", 4) == "äöü…"
+}

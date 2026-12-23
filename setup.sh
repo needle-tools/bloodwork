@@ -1,0 +1,80 @@
+#!/bin/sh
+# Fetches what the build needs: Blood's ui package at a fixed commit, patched to draw with WebGPU on
+# macOS, and the wgpu-native library. Downloads go to .deps, and the patched packages to pkg/, where
+# their manifests expect to be. Safe to run again; it does nothing when up to date.
+set -eu
+cd "$(dirname "$0")"
+
+BLOOD_TAG=v0.0.19
+BLOOD_COMMIT=2d107f137191b2c89b36998034017627a48fbf34
+WGPU_URL=https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-macos-aarch64-release.zip
+WGPU_SHA=a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e
+MODEL_URL=https://huggingface.co/minishlab/potion-code-16M/resolve/1b0ff71095656b23306542bbad34a09109673720
+WEIGHTS_SHA=ca6159081a6e96cebe4ad878e5e8437bfccc761e8db16223370149cd2faa6c0b
+PIECES_SHA=8e84217af15e70e8127c855435fc3d8a4cd91d7bbe686f72e75f188118ec78ae
+SPARKLE_URL=https://github.com/sparkle-project/Sparkle/releases/download/2.11.1/Sparkle-2.11.1.tar.xz
+SPARKLE_SHA=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
+LEXER_URL=https://registry.npmjs.org/gpu-lexer/-/gpu-lexer-0.0.7.tgz
+LEXER_SHA=818a9ff6fbf40c8ed4aea552cb0f0e327f396066139e484c5386191d50f855ce
+
+stamp=$(cat setup.sh ui-webgpu/* | shasum -a 256 | cut -d' ' -f1)
+[ "$(cat .deps/stamp 2>/dev/null || true)" = "$stamp" ] && exit 0
+
+if [ "$(git -C .deps/blood rev-parse HEAD 2>/dev/null || true)" != "$BLOOD_COMMIT" ]; then
+    rm -rf .deps/blood
+    mkdir -p .deps
+    git -c advice.detachedHead=false clone -q --depth 1 --branch "$BLOOD_TAG" --filter=blob:none --sparse https://github.com/anomalyco/blood .deps/blood
+    [ "$(git -C .deps/blood rev-parse HEAD)" = "$BLOOD_COMMIT" ] || { echo "Blood $BLOOD_TAG isn't the expected commit" >&2; exit 1; }
+fi
+git -C .deps/blood sparse-checkout set pkg/ui pkg/abi pkg/verify pkg/syntax
+ui=pkg/ui
+if [ ! -f .deps/wgpu/lib/libwgpu_native.a ]; then
+    mkdir -p .deps/wgpu
+    curl -fsSL "$WGPU_URL" -o .deps/wgpu.zip
+    echo "$WGPU_SHA  .deps/wgpu.zip" | shasum -a 256 -c - >/dev/null
+    unzip -qo .deps/wgpu.zip -d .deps/wgpu
+    rm .deps/wgpu.zip
+fi
+# The model that says what texts are about, packed to a quarter of its size.
+if [ ! -f .deps/model.bin ]; then
+    rm -rf .deps/model
+    mkdir -p .deps/model
+    curl -fsSL "$MODEL_URL/model.safetensors" -o .deps/model/model.safetensors
+    curl -fsSL "$MODEL_URL/tokenizer.json" -o .deps/model/tokenizer.json
+    (cd .deps/model && printf '%s  %s\n' "$WEIGHTS_SHA" model.safetensors "$PIECES_SHA" tokenizer.json | shasum -a 256 -c - >/dev/null)
+    python3 -I pack-model.py .deps/model .deps/model.new
+    mv .deps/model.new .deps/model.bin
+    rm -rf .deps/model
+fi
+# The model that colours code: gpu-lexer's shader and weights.
+if [ ! -f .deps/lexer/weights.bin ]; then
+    rm -rf .deps/lexer
+    mkdir -p .deps/lexer
+    curl -fsSL "$LEXER_URL" -o .deps/lexer/package.tgz
+    echo "$LEXER_SHA  .deps/lexer/package.tgz" | shasum -a 256 -c - >/dev/null
+    tar xzf .deps/lexer/package.tgz -C .deps/lexer --strip-components 1 package/LICENSE package/dist/index.js
+    python3 -I pack-lexer.py .deps/lexer/dist/index.js .deps/lexer/lexer.wgsl .deps/lexer/weights.new
+    mv .deps/lexer/weights.new .deps/lexer/weights.bin
+    rm -r .deps/lexer/package.tgz .deps/lexer/dist
+fi
+# What updates the app, and the tools that sign an update. The parts for sandboxed apps aren't needed.
+if [ ! -d .deps/sparkle/Sparkle.framework ]; then
+    rm -rf .deps/sparkle .deps/sparkle.new
+    mkdir -p .deps/sparkle.new
+    curl -fsSL "$SPARKLE_URL" -o .deps/sparkle.tar.xz
+    echo "$SPARKLE_SHA  .deps/sparkle.tar.xz" | shasum -a 256 -c - >/dev/null
+    tar xf .deps/sparkle.tar.xz -C .deps/sparkle.new ./Sparkle.framework ./bin ./LICENSE
+    rm .deps/sparkle.tar.xz
+    for part in XPCServices Headers PrivateHeaders Modules; do rm -rf ".deps/sparkle.new/Sparkle.framework/$part" ".deps/sparkle.new/Sparkle.framework/Versions/B/$part"; done
+    mv .deps/sparkle.new .deps/sparkle
+fi
+# pkg/ is generated from the pinned checkout, so it's made again from scratch.
+rm -rf pkg
+mkdir pkg
+cp -R .deps/blood/pkg/abi .deps/blood/pkg/ui .deps/blood/pkg/verify .deps/blood/pkg/syntax pkg/
+mkdir -p "$ui/wgpu"
+cp -R .deps/wgpu/include .deps/wgpu/lib "$ui/wgpu/"
+rm -f "$ui/wgpu/lib/"*.dylib
+cp ui-webgpu/*.m ui-webgpu/*.h "$ui/mac/"
+python3 ui-webgpu/patch.py "$ui"
+echo "$stamp" > .deps/stamp

@@ -1,0 +1,52 @@
+namespace bloodwork
+
+priv fn live_with(phase: Phase) -> Live {
+    Live { index: Index { tree: sample(), dev: 0u32 }, place: Place { event: 4 }, phase }
+}
+
+test "catching up ends only when the changed folders have been measured" {
+    let l = live_with(.CatchingUp)
+    let raw = std.bytes.Bytes.new()
+    event(mut raw, 5, 0u32, "/r/a/")
+    event(mut raw, 6, 0x10u32, "/r")
+    let to = l.take_events(raw.view_of(), 0, 100)
+    assert to == 6
+    assert l.phase == .CatchingUp
+    assert l.place.event == 4
+    l.settled(to, 0)
+    assert l.phase == .Live
+    assert l.place.event == 6
+}
+
+test "a log that can't be trusted starts a new scan and keeps the growth baseline" {
+    let l = live_with(.Live)
+    let base = l.index.tree.dirs[0].base
+    let raw = std.bytes.Bytes.new()
+    event(mut raw, 9, 8u32, "/r")
+    assert l.take_events(raw.view_of(), 0, 100) == 100
+    assert l.phase == .Scanning
+    assert l.index.busy()
+    assert !l.save_now
+    l.settled(100, 1)
+    assert l.phase == .Live
+    assert l.save_now
+    assert l.index.tree.dirs[0].base == base
+}
+
+test "growth counts from the emptiest the folder has been" {
+    let l = live_with(.Live)
+    let is = l.index.tree.dirs[0].total
+    l.place.based = 5
+    // A little less is only noise, and more is growth.
+    l.index.tree.dirs[0].base = is + 900_000_000
+    assert !l.renew(100) && l.place.based == 5
+    l.index.tree.dirs[0].base = is - 5_000_000_000
+    assert !l.renew(100)
+    l.index.tree.dirs[0].base = is + 40_000_000_000
+    // Half a scan always looks emptier.
+    l.phase = .Scanning
+    assert !l.renew(100)
+    l.phase = .Live
+    assert l.renew(100)
+    assert l.index.tree.dirs[0].base == is && l.place.based == 100 && l.dirty
+}

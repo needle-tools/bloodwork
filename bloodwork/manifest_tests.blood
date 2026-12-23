@@ -1,0 +1,56 @@
+namespace bloodwork
+
+priv fn has(m: Manifest, name: str) -> bool {
+    for u in m.uses { if u.name == name { return true } }
+    false
+}
+
+test "package.json gives names, aliases and linked folders" {
+    let m = read_npm("{\"name\":\"@needle/a\",\"dependencies\":{\"three\":\"npm:@needle/three@^0.1\",\"b\":\"file:../b\"},\"devDependencies\":{\"vite\":\"^5\"}}")
+    assert m.name == "@needle/a"
+    assert has(m, "@needle/three") && has(m, "vite")
+    assert !has(m, "three")
+    assert m.paths.len() == 1 && m.paths[0] == "../b"
+}
+
+test "a broken package.json gives nothing instead of failing" {
+    let m = read_npm("{\"name\": ")
+    assert m.name == "" && m.uses.len() == 0
+}
+
+test "Cargo.toml gives the package, its dependencies and their folders" {
+    let m = read_cargo("[package]\nname = \"core\"\nversion = \"1\"\n\n[dependencies]\nserde = \"1\"\nio = { package = \"real-io\", path = \"../io\" }\n[dev-dependencies.extra]\npath = \"x\"\n")
+    assert m.name == "core"
+    assert has(m, "serde") && has(m, "real-io") && has(m, "extra")
+    assert !has(m, "version") && !has(m, "io")
+    assert m.paths.len() == 2 && m.paths[0] == "../io"
+}
+
+test "go.mod gives the module and what it requires" {
+    let m = read_go("module github.com/a/b\n\ngo 1.22\n\nrequire (\n\tgithub.com/c/d v1.0.0 // indirect\n)\nrequire github.com/e/f v2.0.0\n")
+    assert m.name == "github.com/a/b"
+    assert has(m, "github.com/c/d") && has(m, "github.com/e/f") && m.uses.len() == 2
+}
+
+test "pyproject.toml gives the project and its requirements" {
+    let m = read_python("[project]\nname = \"tool\"\ndependencies = [\n  \"numpy>=1.2\",\n  \"rich\",\n]\n[other]\nname = \"no\"\n")
+    assert m.name == "tool"
+    assert has(m, "numpy") && has(m, "rich") && m.uses.len() == 2
+}
+
+test "git addresses give host, owner and repository, relative ones too" {
+    for a in ["git@github.com:Acme/Tool.git", "https://github.com/acme/tool", "ssh://git@github.com/acme/tool.git"] {
+        let .Some(r) = read_remote(a, "") else { assert false }
+        assert r.0 == "github.com" && r.1 == "acme" && r.2 == "tool"
+    }
+    let .Some(r) = read_remote("../atomic.git", "https://github.com/boostorg/boost.git") else { assert false }
+    assert r.0 == "github.com" && r.1 == "boostorg" && r.2 == "atomic"
+    assert read_remote("/srv/x", "") is .None
+}
+
+test "submodules and git config are read" {
+    let m = read_modules(std.bytes.of_str("[submodule \"a\"]\n\tpath = libs/a\n\turl = ../a.git\n[submodule \"b\"]\n\turl = https://h/o/b\n\tpath = b\n"))
+    assert m.len() == 2 && m[0].path == "libs/a" && m[1].url == "https://h/o/b"
+    let (url, owners) = read_config(std.bytes.of_str("[remote \"fork\"]\n\turl = x\n[remote \"origin\"]\n\turl = y\n[bloodwork]\n\towners = Me, github.com/acme\n"))
+    assert url == "y" && owners.len() == 2 && owners[0] == "me"
+}

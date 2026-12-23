@@ -1,0 +1,67 @@
+/// A snapshot: the map as it is now in one file, to look at later or somewhere else. It holds names,
+/// sizes, and what git said, but nothing from inside a file, and no sessions.
+namespace bloodwork
+
+priv const SHOT_MAGIC: u64 = 0x3130_544F_4853_454Cu64
+/// More than this once unpacked isn't a snapshot of ours.
+priv const MOST_SHOT: u64 = 2_147_483_648
+
+/// The index, the projects and what's known about them, packed.
+pub fn pack_shot(index: [u8], projects: [u8], known: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(index.len() / 2)
+    b.push_u64_le(SHOT_MAGIC)
+    for part in [index, projects, known] {
+        let small = std.compress.zstd.compress(part)
+        b.push_u64_le(part.len())
+        put_block(mut b, small)
+    }
+    b
+}
+
+/// The three parts, or nothing when the file isn't a snapshot or was damaged.
+pub fn unpack_shot(raw: [u8]) -> Option<Vec<Vec<u8>>> {
+    let e = Eye {}
+    if e.whole(raw) != SHOT_MAGIC { return .None }
+    let out: Vec<Vec<u8>> = []
+    for _i in 0..3 {
+        let size = e.whole(raw)
+        let n = e.count(raw)
+        let (a, b) = e.span(raw, n)
+        if !e.ok || size > MOST_SHOT { return .None }
+        let part: Vec<u8> = try { std.compress.zstd.decompress(raw[a..b], size)? } catch { _ => return .None }
+        if part.len() != size { return .None }
+        out.push(move part)
+    }
+    if e.at != raw.len() { return .None }
+    .Some(move out)
+}
+
+/// Writes one to `path`. File lists stay, what texts are about goes.
+pub fn export_shot(path: str, live: Mutex<Live>, s: App, study: Mutex<Study>) -> bool needs { std.sys.Fs } {
+    let index = live.with { mut l => l.index.tree.save(l.place) }
+    let known = study.with { mut u =>
+        let all = u.known()
+        for k in mut all { k.about = []; k.vectors = Vectors {} }
+        all.clone()
+    }
+    try { std.sys.Fs.write_atomic(path, pack_shot(index.view_of(), s.full.pack().view_of(), pack_known(known).view_of()).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Stands in for the engine while a snapshot is shown: nothing in it changes.
+pub fn run_shot(live: Mutex<Live>, projects: Vec<u8>) needs { DesktopSys, EventSys, std.sys.Clock } {
+    loop {
+        let orders = live.with { mut l => let o = l.orders; l.orders = Orders {}; o }
+        if orders.stop { return }
+        if orders.projects {
+            let all = live.with { mut l => Projects.unpack(projects, l.index.tree) }
+            if all is .Some(p) { let root = live.with { mut l => std.text.from_utf8_lossy(l.index.tree.root) }; show_projects(live, p.clone(), root, orders.size) }
+        }
+        std.time.sleep(std.time.millis(60))
+    }
+}
+
+/// A snapshot as an index that nobody updates.
+pub fn Live.of_shot(raw: [u8]) -> Option<Live> {
+    let .Some((tree, place)) = Tree.load(raw) else { return .None }
+    .Some(Live { index: Index { tree, dev: 0 }, place, phase: .Live })
+}

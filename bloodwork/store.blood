@@ -1,0 +1,149 @@
+/// The snapshot: the whole index in one file, so the app opens with last time's sizes at once.
+/// Layout: a 72-byte header, the root path, the folder records, then their names.
+namespace bloodwork
+
+priv const MAGIC: u64 = 0x3130_5358_534E_454Cu64
+priv const HEADER: u64 = 72
+priv const RECORD: u64 = 40
+
+/// Where in the event log a snapshot stands.
+@derive(Copy, Eq)
+pub struct Place {
+    pub event: u64 = 0
+    pub log_a: u64 = 0
+    pub log_b: u64 = 0
+    /// When the growth baseline was taken, in Unix seconds.
+    pub based: i64 = 0
+}
+
+pub fn Tree.save(t: Tree, place: Place) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(HEADER + t.root.len() + t.dirs.len() * RECORD + t.names.len())
+    t.put_head(place, mut b)
+    t.put_dirs(0, t.dirs.len(), mut b)
+    t.put_names(0, t.dirs.len(), mut b)
+    b
+}
+
+pub fn Tree.put_head(t: Tree, place: Place, mut b: std.bytes.Bytes) {
+    let names: u64 = 0
+    for d in t.dirs { names += d.name_len.to_u64() }
+    b.push_u64_le(MAGIC)
+    b.push_u64_le(place.event)
+    b.push_u64_le(place.log_a)
+    b.push_u64_le(place.log_b)
+    b.push_u64_le(place.based.to_u64())
+    b.push_u64_le(t.root.len())
+    b.push_u64_le(t.dirs.len())
+    b.push_u64_le(names)
+    b.push_u64_le(t.live)
+    b.push_bytes(t.root)
+}
+
+/// The records of folders `from..to`, and their names, which come after all records.
+pub fn Tree.put_dirs(t: Tree, from: u64, to: u64, mut b: std.bytes.Bytes) {
+    for i in from..to {
+        let d = t.dirs[i]
+        // Free records have no size, and no children to take off either.
+        b.push_u64_le(t.own(i.to_u32()).to_u64())
+        b.push_u64_le(d.base.to_u64())
+        b.push_u32_le(d.up)
+        b.push_u32_le(d.first)
+        b.push_u32_le(d.next)
+        b.push_u32_le(d.files)
+        b.push_u32_le(d.name_len.to_u32())
+        // What's queued isn't saved: events after `place` queue it again.
+        b.push_u32_le((d.flags & ~QUEUED).to_u32())
+    }
+}
+pub fn Tree.put_names(t: Tree, from: u64, to: u64, mut b: std.bytes.Bytes) {
+    let all = t.names.view_of()
+    for i in from..to { let d = t.dirs[i]; b.push_bytes(all[d.name_at.to_u64()..(d.name_at.to_u64() + d.name_len.to_u64())]) }
+}
+
+/// Saves it to `path` in pieces.
+pub fn Tree.save_to(t: Tree, place: Place, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(f) = Saver.open(path) else { return false }
+    t.put_head(place, mut f.b)
+    let n = t.dirs.len()
+    let step: u64 = 16_384
+    for part in 0..2 {
+        let i: u64 = 0
+        while i < n {
+            let to = if i + step < n { i + step } else { n }
+            if part == 0 { t.put_dirs(i, to, mut f.b) } else { t.put_names(i, to, mut f.b) }
+            f.pass()
+            i = to
+        }
+    }
+    f.finish()
+}
+
+/// Reads a snapshot back. `.None` when it isn't one, or was cut short or damaged.
+/// Totals aren't stored: they're summed again here, so they always agree with the folders.
+pub fn Tree.load(raw: [u8]) -> Option<(Tree, Place)> {
+    if raw.len() < HEADER || std.bytes.load_u64_le(raw, 0) != MAGIC { return .None }
+    let place = Place {
+        event: std.bytes.load_u64_le(raw, 8)
+        log_a: std.bytes.load_u64_le(raw, 16)
+        log_b: std.bytes.load_u64_le(raw, 24)
+        based: std.bytes.load_u64_le(raw, 32).to_i64()
+    }
+    let root_len = std.bytes.load_u64_le(raw, 40)
+    let count = std.bytes.load_u64_le(raw, 48)
+    let names = std.bytes.load_u64_le(raw, 56)
+    if root_len == 0 || root_len > 4096 || count == 0 || count > 0xFFFF_FFFE || names > 0xFFFF_FFFF { return .None }
+    let dirs_at = HEADER + root_len
+    let names_at = dirs_at + count * RECORD
+    if raw.len() != names_at + names { return .None }
+    let t = Tree { root: std.slice.to_vec(raw[HEADER..dirs_at]), dirs: Vec.with_capacity(count + count / 32 + 1024), names: std.slice.to_vec(raw[names_at..raw.len()]) }
+    let name_at: u64 = 0
+    for i in 0..count {
+        let at = dirs_at + i * RECORD
+        let d = Dir {
+            // Its own size, until `sum_up` adds what's below.
+            total: std.bytes.load_u64_le(raw, at).to_i64()
+            base: std.bytes.load_u64_le(raw, at + 8).to_i64()
+            up: std.bytes.load_u32_le(raw, at + 16)
+            first: std.bytes.load_u32_le(raw, at + 20)
+            next: std.bytes.load_u32_le(raw, at + 24)
+            files: std.bytes.load_u32_le(raw, at + 28)
+            name_len: (std.bytes.load_u32_le(raw, at + 32) & 0xFFu32).to_u8()
+            flags: (std.bytes.load_u32_le(raw, at + 36) & 0xFFu32).to_u8()
+            name_at: name_at.to_u32()
+        }
+        name_at += d.name_len.to_u64()
+        for link in [d.up, d.first, d.next] { if link != NONE && link.to_u64() >= count { return .None } }
+        t.dirs.push(d)
+        if (d.flags & FREE) != 0u8 { t.free.push(i.to_u32()); continue }
+        t.live += 1
+        t.files += d.files.to_u64()
+        if (d.flags & BLOCKED) != 0u8 { t.blocked += 1 }
+    }
+    if name_at != names || t.dirs[0].up != NONE { return .None }
+    if !t.sum_up() { return .None }
+    .Some((t, place))
+}
+
+/// Works out every total from the folders' own sizes. False when the links don't form a tree.
+priv fn Tree.sum_up(mut t: Tree) -> bool {
+    let order: Vec<u32> = Vec.with_capacity(t.live)
+    order.push(0u32)
+    let i: u64 = 0
+    while i < order.len() {
+        let id = order[i].to_u64()
+        let kid = t.dirs[id].first
+        while kid != NONE {
+            if order.len() >= t.live || t.dirs[kid.to_u64()].up.to_u64() != id { return false }
+            order.push(kid)
+            kid = t.dirs[kid.to_u64()].next
+        }
+        i += 1
+    }
+    if order.len() != t.live { return false }
+    while i > 1 {
+        i -= 1
+        let d = t.dirs[order[i].to_u64()]
+        t.dirs[d.up.to_u64()].total += d.total
+    }
+    true
+}

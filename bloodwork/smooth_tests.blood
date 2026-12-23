@@ -1,0 +1,75 @@
+namespace bloodwork
+
+test "a value glides all the way and then stays" {
+    let x: f64 = 0.0
+    let last: f64 = 0.0
+    for _i in 0..200 { x = glide(x, 1.0, 8.0, 60.0); assert x >= last && x <= 1.0; last = x }
+    assert x == 1.0
+    // The same time in one step or in several ends in the same place.
+    assert std.f64.abs(glide(0.0, 1.0, 40.0, 60.0) - glide(glide(0.0, 1.0, 20.0, 60.0), 1.0, 20.0, 60.0)) < 0.000001
+}
+
+test "what's no longer asked for fades out instead of vanishing" {
+    let f = Fader {}
+    f.begin(); f.ask(7); f.ask(9)
+    assert f.of(7) == 0.0 && f.step(8.0, 60.0)
+    let a = f.of(7)
+    assert a > 0.0 && a < 1.0
+    for _i in 0..100 { let _ = f.step(8.0, 60.0) }
+    assert f.of(7) == 1.0
+    f.begin(); f.ask(9)
+    assert f.step(8.0, 60.0)
+    assert f.of(7) < 1.0 && f.of(7) > 0.5 && f.of(9) == 1.0
+    for _i in 0..100 { let _ = f.step(8.0, 60.0) }
+    assert f.of(7) == 0.0 && f.keys.len() == 1 && !f.step(8.0, 60.0)
+}
+
+test "files that arrive late fade in, and cells whose folder changed travel to their new place" {
+    let t = sample()
+    let m = DiskMap { w: 900.0, h: 700.0, now: 1_000_000_000 }
+    m.cam = m.home()
+    m.layout(t, 1)
+    // The first arrangement only starts to show.
+    assert m.cells.len() == 1 || m.cells[1].alpha < 0.05
+    assert m.moving
+    m.now += 2_000_000_000
+    m.layout(t, 1)
+    assert m.cells.len() > 1 && m.cells[1].alpha > 0.95 && !m.moving
+    let (id, x, r) = (m.cells[1].id, m.cells[1].x, m.cells[1].r)
+    // Much bigger now, so everything is arranged again.
+    for d in mut t.dirs { if d.up != NONE { d.total = d.total * 3 + 50_000_000 } }
+    t.dirs[id.to_u64()].total = 1
+    m.now += 1
+    m.layout(t, 2)
+    let at = m.cells.find_index({ c => c.id == id })
+    if at is .Some(i) { assert std.f64.abs(m.cells[i].x - x) < 1.0 && std.f64.abs(m.cells[i].r - r) < 1.0 }
+    assert m.moving
+}
+
+test "panels leave the view alone, and showing everything makes room for them" {
+    let m = DiskMap { w: 1000.0, h: 800.0 }
+    m.cam = Camera { x: 0.1, y: 0.0, zoom: 700.0 }
+    let x = m.cx()
+    m.right = 300.0
+    assert m.cx() == x && m.cam.zoom == 700.0
+    let home = m.home()
+    // The middle of everything ends up in the middle of what's free.
+    assert std.f64.abs(m.cx() - home.x * home.zoom - 350.0) < 0.001
+}
+
+test "a slow frame zooms no further than a cell needs to open softly" {
+    assert zoom_step(2.0, 42.0) <= 0.14
+    assert zoom_step(-2.0, 42.0) >= -0.14
+}
+
+test "zooming arrives exactly and never goes past" {
+    let left: f64 = 1.5
+    let frames: u64 = 0
+    while left != 0.0 && frames < 500 {
+        let step = zoom_step(left, 8.0)
+        assert step > 0.0 && step <= left
+        left = if step == left { 0.0 } else { left - step }
+        frames += 1
+    }
+    assert left == 0.0
+}
