@@ -85,7 +85,7 @@ Highlighting runs on the GPU with [gpu-lexer](https://www.npmjs.com/package/gpu-
 
 Requires Apple silicon and macOS 15 or later.
 
-Download the zip from the [latest release](https://github.com/needle-tools/bloodwork/releases/latest), unpack it and move Bloodwork to Applications. It updates itself from the menu.
+Download the zip from the [latest release](https://github.com/needle-tools/bloodwork/releases/latest), unpack it and move Bloodwork to Applications. It updates itself.
 
 It maps your home folder by default. Pick another folder or the whole disk in the settings.
 

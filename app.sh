@@ -27,6 +27,7 @@ cat > "$dest/Contents/Info.plist" <<'PLIST'
 <key>SUFeedURL</key><string>https://github.com/needle-tools/bloodwork/releases/latest/download/appcast.xml</string>
 <key>SUPublicEDKey</key><string>0ePtWcZ6NnYprSdpIn92xhf37/A5D4qa9gVP3ls7XIE=</string>
 <key>SUEnableAutomaticChecks</key><true/>
+<key>SUAutomaticallyUpdate</key><true/>
 <key>SUVerifyUpdateBeforeExtraction</key><true/>
 </dict></plist>
 PLIST

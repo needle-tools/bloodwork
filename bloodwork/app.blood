@@ -28,9 +28,10 @@ pub enum Msg {
     ChooseFolder
     WholeDisk
     Login
-    /// Shows or looks for an update, and whether to look every day.
+    /// Shows or looks for an update, whether to look every day, and whether to install what's found.
     Update
     AutoUpdate
+    AutoInstall
     /// The project list on the left.
     Browse
     /// Only the map, without panels.
@@ -337,6 +338,9 @@ pub struct App {
     version: str = ""
     newest: str = ""
     updates: bool = false
+    /// Whether newer versions are installed without asking, and whether one only needs a restart.
+    installs: bool = false
+    ready: bool = false
     /// The folder to switch to.
     next_root: str = ""
     /// When to look at the index again, or 0.
@@ -500,7 +504,7 @@ pub const EDGE: f32 = 10.0
 pub const TOP_H: f32 = 62.0
 pub const THEME_W: f32 = 236.0
 /// With its margins, for what's under it on the map.
-pub const THEME_H: f32 = 420.0
+pub const THEME_H: f32 = 490.0
 pub const FILTERS_W: f32 = 290.0
 pub const GREW: u32 = 0xffb479
 pub const SHRANK: u32 = 0x93c7ff
@@ -1495,7 +1499,7 @@ pub fn App.take_picture(mut s: App) needs { DesktopSys } {
 
 /// What Jump to calls the way to an update.
 pub fn App.update_goal(s: App) -> Goal {
-    Goal { name: if s.newest != "" { "Update to ${s.newest}" } else { "Look for updates" }, about: "This is ${s.version}", icon: "camera", go: .Update }
+    Goal { name: if s.ready { "Restart into ${s.newest}" } else if s.newest != "" { "Update to ${s.newest}" } else { "Check for updates" }, about: "This is ${s.version}", icon: "camera", go: .Update }
 }
 
 pub fn App.say(mut s: App, note: str) { s.toast = note.clone(); s.toast_until = std.perf.now_ns() + 2_600_000_000 }
@@ -1928,12 +1932,13 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .WholeDisk => { s.jump = false; if s.folder != "Whole disk" { s.next_root = "/" } }
         .Login => { s.jump = false; DesktopSys.toggle_login(); s.login = DesktopSys.opens_at_login() == 1 }
         .Update => { s.jump = false; DesktopSys.update() }
-        .AutoUpdate => { DesktopSys.toggle_updates(); s.updates = DesktopSys.looks_for_updates() == 1 }
+        .AutoUpdate => { DesktopSys.toggle_updates(); s.updates = DesktopSys.looks_for_updates() == 1; s.installs = DesktopSys.installs_updates() == 1 }
+        .AutoInstall => { DesktopSys.toggle_installs(); s.installs = DesktopSys.installs_updates() == 1 }
         .Rescan => { s.jump = false; s.order(live, 'r') }
         .Browse => { s.browse = !s.browse; s.rearrange() }
         .MapOnly => { s.map_only = !s.map_only; s.peek = false; s.theme = false; s.jump = false; s.rearrange() }
         .Peek => { if s.tied is .Some(_) { s.tied = .None; s.peek = false; s.selected = 0u32 } else if s.selected != 0u32 { s.peek = false; s.selected = 0u32 } else { s.peek = !s.peek }; s.theme = false; s.rearrange() }
-        .Theme => { s.theme = !s.theme; s.login = DesktopSys.opens_at_login() == 1; s.updates = DesktopSys.looks_for_updates() == 1; s.filters_open = false; s.jump = false }
+        .Theme => { s.theme = !s.theme; s.login = DesktopSys.opens_at_login() == 1; s.updates = DesktopSys.looks_for_updates() == 1; s.installs = DesktopSys.installs_updates() == 1; s.filters_open = false; s.jump = false }
         .Optics(v) => { s.settings.optics = v.to_f64(); s.changed() }
         .EditHere(path) => { live.with { mut l =>
             // Without a path it's the selected file.
@@ -2138,6 +2143,9 @@ pub fn App.menu(mut s: App, what: u8, live: Mutex<Live>) needs { DesktopSys, Eve
             s.version = std.text.from_utf8_lossy(raw.view_of()[0..n])
             let m = DesktopSys.newest(mut raw.slice_mut(0, 64))
             s.newest = std.text.from_utf8_lossy(raw.view_of()[0..m])
+            s.ready = DesktopSys.update_ready() == 1
+            s.updates = DesktopSys.looks_for_updates() == 1
+            s.installs = DesktopSys.installs_updates() == 1
             s.redraw = true
         }
         'w' => DesktopSys.update()

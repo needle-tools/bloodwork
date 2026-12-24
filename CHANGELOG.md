@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Improved
+
+- Updates are downloaded in the background and installed when you quit Bloodwork. The menu says when one is ready, and restarts into it. Both can be turned off in the settings.
+- "Check for Updates…" is always in the menu.
+
+### Fixed
+
+- macOS no longer asks whether Bloodwork may access Apple Music.
+
 ## 1.1.0 – 2026-12-24 – Down to the text
 
 ### Added

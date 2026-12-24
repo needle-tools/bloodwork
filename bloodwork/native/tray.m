@@ -122,13 +122,12 @@ void bloodwork_tray_open(uint64_t window) {
         [menu addItem:g_head];
         for (int i = 0; i < 6; i++) { g_mover[i] = add(menu, @"", @"", 0); g_mover[i].hidden = YES; }
         [menu addItem:NSMenuItem.separatorItem];
-        // Only when there's a newer version.
-        g_update = add(menu, @"", @"", 'w');
-        g_update.hidden = YES;
+        g_update = add(menu, @"Check for Updates…", @"", 'w');
         add(menu, @"Open Bloodwork", @"", 'o');
         add(menu, @"Quit Bloodwork", @"q", 'q');
         g_item.menu = menu;
         start_updates();
+        g_update.hidden = !g_updates;
         // Tells the version, too.
         if (g_updates) bloodwork_ui_send('u');
         // WebGPU refuses to draw into a window nobody can see, so say when that changes.

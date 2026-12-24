@@ -1,9 +1,10 @@
-// Updates, through Sparkle. A new version is a row in the menu until someone picks it, so nothing opens by
-// itself. Sparkle is loaded when it's there: the program also runs without it, outside an app.
+// Updates, through Sparkle. A new version is fetched in the background and put in place when Bloodwork quits.
+// The row in the menu looks for one, or restarts into the one that's ready, so nothing opens by itself. Sparkle is loaded when it's there: the program also runs without it, outside an app.
 // Included by tray.m. Everything here is on the main thread.
 
 @protocol BloodworkUpdater
 @property BOOL automaticallyChecksForUpdates;
+@property BOOL automaticallyDownloadsUpdates;
 @end
 @protocol BloodworkUpdates
 - (id)initWithStartingUpdater:(BOOL)start updaterDelegate:(id)updater userDriverDelegate:(id)driver;
@@ -13,17 +14,23 @@
 @protocol BloodworkUpdate
 @property (readonly) NSString *displayVersionString;
 @end
+@protocol BloodworkUpdateState
+// 0: not downloaded, 1: downloaded, 2: being installed.
+@property (readonly) NSInteger stage;
+@end
 
 static id<BloodworkUpdates> g_updates;
 static NSMenuItem *g_update;
 static NSString *g_newest;
+// Downloaded, and put in place at the next quit.
+static bool g_ready;
 // Sparkle's window is being shown, so the app coming forward isn't about the map.
 static bool g_updating;
 
-static void newest_is(NSString *version) {
+static void newest_is(NSString *version, bool ready) {
     g_newest = version;
-    g_update.hidden = !version;
-    if (version) g_update.title = [NSString stringWithFormat:@"Update to %@…", version];
+    g_ready = ready;
+    g_update.title = ready ? @"Update ready, restart now?" : version ? [NSString stringWithFormat:@"Update to %@…", version] : @"Check for Updates…";
     bloodwork_ui_send('u');
 }
 
@@ -34,9 +41,24 @@ static void newest_is(NSString *version) {
 - (BOOL)standardUserDriverShouldHandleShowingScheduledUpdate:(id)update andInImmediateFocus:(BOOL)focus { (void)update; (void)focus; return NO; }
 - (void)standardUserDriverWillHandleShowingUpdate:(BOOL)shows forUpdate:(id<BloodworkUpdate>)update state:(id)state {
     (void)state;
-    if (!shows) newest_is(update.displayVersionString);
+    if (!shows) newest_is(update.displayVersionString, g_ready);
 }
-- (void)standardUserDriverWillFinishUpdateSession { g_updating = false; newest_is(nil); }
+- (void)standardUserDriverWillFinishUpdateSession { g_updating = false; if (!g_ready) newest_is(nil, false); }
+- (BOOL)updater:(id)updater willInstallUpdateOnQuit:(id<BloodworkUpdate>)update immediateInstallationBlock:(void (^)(void))now {
+    (void)updater; (void)now;
+    newest_is(update.displayVersionString, true);
+    // Sparkle keeps the update, and asks about it when the row is picked.
+    return NO;
+}
+// 2 is "later": what's downloaded stays ready.
+- (void)updater:(id)updater userDidMakeChoice:(NSInteger)choice forUpdate:(id<BloodworkUpdate>)update state:(id<BloodworkUpdateState>)state {
+    (void)updater;
+    bool ready = choice == 2 && state.stage > 0;
+    newest_is(ready ? update.displayVersionString : nil, ready);
+}
+- (void)updater:(id)updater failedToDownloadUpdate:(id)update error:(NSError *)error { (void)updater; (void)update; (void)error; newest_is(nil, false); }
+- (void)userDidCancelDownload:(id)updater { (void)updater; newest_is(nil, false); }
+- (void)updater:(id)updater didAbortWithError:(NSError *)error { (void)updater; (void)error; newest_is(nil, false); }
 // Quits as the menu does, which saves the index.
 - (void)updaterWillRelaunchApplication:(id)updater { (void)updater; bloodwork_ui_send('q'); }
 @end
@@ -62,6 +84,9 @@ void bloodwork_update(void) {
 
 uint64_t bloodwork_update_on(void) { return g_updates && g_updates.updater.automaticallyChecksForUpdates; }
 void bloodwork_update_toggle(void) { @autoreleasepool { g_updates.updater.automaticallyChecksForUpdates = !bloodwork_update_on(); } }
+uint64_t bloodwork_install_on(void) { return g_updates && g_updates.updater.automaticallyDownloadsUpdates; }
+void bloodwork_install_toggle(void) { @autoreleasepool { g_updates.updater.automaticallyDownloadsUpdates = !bloodwork_install_on(); } }
+uint64_t bloodwork_update_ready(void) { return g_ready; }
 
 static uint64_t put_text(NSString *s, uint8_t *out, uint64_t room) {
     const char *t = s.UTF8String;
