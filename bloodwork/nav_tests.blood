@@ -1,0 +1,112 @@
+namespace bloodwork
+
+/// The disk map with the files of one folder known.
+priv fn looking() -> (App, Tree) {
+    let t = sample()
+    let s = App { mode: .Disk }
+    s.disk.w = 1240.0; s.disk.h = 800.0
+    let deep = t.child(t.child(0u32, "a"), "deep")
+    s.disk.put_leaves(t, deep, [Leaf { name: "one.md", bytes: 500 }, Leaf { name: "two.ts", bytes: 400 }])
+    s.disk.cam = s.disk.home()
+    s.disk.layout(t, 1)
+    (s, t)
+}
+
+test "arrows go into folders, along what's in them, and back out to where one was" {
+    let (s, t) = looking()
+    let first = contents(t, 0u32).0.find_index({ k => k.0 != FILES && k.0 != REST }) ?? 99
+    s.walk(t, 1, .In)
+    assert s.selected == contents(t, 0u32).0[first].0 && s.file == ""
+    let a = s.selected
+    s.walk(t, 1, .Next)
+    let b = s.selected
+    assert b != a && t.dirs[b.to_u64()].up == 0u32
+    s.walk(t, 1, .Next); s.walk(t, 1, .Next); s.walk(t, 1, .Next); s.walk(t, 1, .Next)
+    let last = s.selected
+    s.walk(t, 1, .Next)
+    assert s.selected == last
+    // Out and in again comes back to the same one, not to the biggest.
+    s.walk(t, 1, .Out)
+    assert s.selected == 0u32
+    s.walk(t, 1, .In)
+    assert s.selected == last
+}
+
+test "arrows reach the files of a folder, and leave them again" {
+    let (s, t) = looking()
+    let deep = t.child(t.child(0u32, "a"), "deep")
+    s.selected = deep
+    s.walk(t, 1, .In)
+    while !s.has_file() { let was = s.selected; s.walk(t, 1, .Next); assert s.selected != was || s.has_file() }
+    assert s.file == "one.md" && s.selected == deep
+    s.walk(t, 1, .Next)
+    assert s.file == "two.ts"
+    s.walk(t, 1, .Back)
+    assert s.file == "one.md"
+    s.walk(t, 1, .Out)
+    assert s.selected == deep && !s.has_file()
+}
+
+test "focus shows what's selected as big as it fits, and everything without a selection" {
+    let (s, t) = looking()
+    let deep = t.child(t.child(0u32, "a"), "deep")
+    s.selected = deep
+    s.focus_on(t, 1); s.arrive()
+    let .Some(at) = s.disk.where_is(t, deep, "") else { assert false }
+    assert at.r * s.disk.cam.zoom > s.span() * 0.4
+    let near = s.disk.cam.zoom
+    s.file = "one.md"; s.file_of = deep
+    s.focus_on(t, 1); s.arrive()
+    assert s.disk.cam.zoom > near && s.has_file()
+    s.file = ""; s.selected = 0u32
+    s.focus_on(t, 1); s.arrive()
+    assert s.disk.at_home()
+}
+
+test "arrows leave the view alone while the next one is in it" {
+    let (s, t) = looking()
+    s.walk(t, 1, .In)
+    assert !s.flying
+}
+
+test "closing the details keeps the selection, and opening them again shows the same" {
+    let (s, _t) = looking()
+    s.selected = 3u32
+    assert s.has_panel()
+    s.turn_panel()
+    assert !s.has_panel() && s.selected == 3u32
+    s.turn_panel()
+    assert s.has_panel()
+    s.turn_panel()
+    s.selected = 4u32
+    assert s.has_panel()
+    s.selected = 0u32
+    assert !s.has_panel()
+    s.turn_panel()
+    assert s.has_panel()
+    s.turn_panel()
+    assert !s.has_panel()
+}
+
+test "undoing a history looks where one looked before, unless one has moved on" {
+    let (s, t) = looking()
+    let from = s.disk.cam
+    let to = s.disk.frame(t, t.child(0u32, "a"), 1)
+    s.untold = .Some((from, to)); s.disk.cam = to
+    s.look_back(); s.arrive()
+    assert s.disk.at_home()
+    s.untold = .Some((from, to)); s.disk.cam = to; s.disk.pan(200.0, 0.0)
+    s.look_back()
+    assert !s.flying
+}
+
+test "the zoom keys keep what's selected in place, and the middle when it's out of view" {
+    let (s, t) = looking()
+    let middle = s.zoom_spot(t, 1)
+    s.selected = t.child(0u32, "b")
+    let there = s.zoom_spot(t, 1)
+    assert there.x != middle.x || there.y != middle.y
+    s.disk.cam.x += 1.0; s.disk.cam.zoom *= 9.0
+    let gone = s.zoom_spot(t, 1)
+    assert gone.x == middle.x && gone.y == middle.y
+}

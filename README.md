@@ -71,6 +71,23 @@ Play a project's commits by branch, year or month. Marks above the timeline are 
 
 Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, your share of the commits, number of files, owner.
 
+### Keyboard
+
+| Key | |
+| --- | --- |
+| F, Enter | Fly to what's selected |
+| ↑ ↓ | Previous and next folder or file, biggest first |
+| → ← | Into a folder, and back out. Also ⌘↓ ⌘↑ |
+| Space | View the file or the project's files, or play and pause |
+| Home, 0 | Show everything |
+| + − | Zoom |
+| ⌘F, / | Search |
+| ⌘1 ⌘2 | Projects, Disk |
+| ⌘B ⌘I | List, details |
+| ⌘C | Copy the path |
+| ⌘E | Edit the file |
+| ⌘, | Settings |
+
 ### Code viewer and editor
 
 Zoom into a file to read it on the map, with syntax highlighting, line numbers and a minimap. Headings and regions are named; click one to go there. Pictures, SVGs, videos, PDFs and fonts show in their cells.

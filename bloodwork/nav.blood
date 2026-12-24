@@ -1,0 +1,200 @@
+/// Getting around with the keys, as in a list of folders: up and down among what's in one folder,
+/// right into it, and left back out.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Way { Next, Back, In, Out }
+
+/// A folder, or one of its files.
+@derive(Eq)
+pub struct Stop { pub id: u32 = 0, pub file: str = "" }
+
+/// Smaller than this on screen, a cell has to come closer before it counts as in view.
+priv const SEEN_R: f64 = 11.0
+
+pub fn App.stop(s: App) -> Stop { Stop { id: s.selected, file: if s.has_file() { s.file.clone() } else { "" } } }
+
+/// What the details are about. Closing them holds until it's something else.
+pub fn App.is_shut(s: App) -> bool {
+    let .Some(a) = s.shut else { return false }
+    a.0.id == s.selected && a.0.file == (if s.has_file() { s.file } else { "" }) && a.1 == s.tied
+}
+
+/// Opens or closes the details. What's selected stays selected.
+pub fn App.turn_panel(mut s: App) {
+    let about = s.selected != 0u32 || s.tied is .Some(_)
+    if s.has_panel() { s.peek = false; s.shut = if about { .Some((s.stop(), s.tied)) } else { .None } }
+    else { s.shut = .None; s.peek = !about }
+}
+
+/// The folder a stop is in. Projects are next to each other, wherever they are on the disk.
+priv fn App.above(s: App, t: Tree, a: Stop) -> u32 {
+    if a.file != "" { return a.id }
+    if a.id == 0u32 || (s.mode == .Projects && s.project_of(a.id) is .Some(_)) { return 0u32 }
+    let up = t.dirs[a.id.to_u64()].up
+    if up == NONE { 0u32 } else { up }
+}
+
+/// What's in a folder, the biggest first: its folders, then its files.
+priv fn App.stops_in(s: App, t: Tree, id: u32) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    if s.mode == .Projects && id == 0u32 {
+        let all: Vec<(i64, u32)> = []
+        for i in 0..s.projects.list.len() { if s.presence_of(i) >= 0.5 { all.push((s.projects.list[i].bytes, s.projects.list[i].id)) } }
+        all.sort_by_key({ a => -a.0 })
+        for a in all { out.push(Stop { id: a.1 }) }
+        return out
+    }
+    for k in contents(t, id).0 { if k.0 != FILES && k.0 != REST { out.push(Stop { id: k.0 }) } }
+    let m = s.map()
+    if m.leaves_of(id) is .Some(k) {
+        let all: Vec<(i64, str)> = []
+        for n in m.shelf[k].kids { if n.id != NONE { all.push((m.shelf[k].files[n.id.to_u64()].bytes, m.shelf[k].files[n.id.to_u64()].name.clone())) } }
+        all.sort_by_key({ a => -a.0 })
+        for a in all { out.push(Stop { id, file: a.1.clone() }) }
+    }
+    out
+}
+
+/// Moves the selection.
+pub fn App.walk(mut s: App, t: Tree, version: u64, way: Way) {
+    let here = s.stop()
+    let top = here == Stop {}
+    let up = s.above(t, here)
+    let quiet_ = s.is_shut()
+    let to = match way {
+        .Out => {
+            if top { return }
+            s.trail.push(here.clone())
+            Stop { id: up }
+        }
+        .In => {
+            if here.file != "" { s.focus_on(t, version); return }
+            let all = s.stops_in(t, here.id)
+            if all.len() == 0 { s.ask_for(t, version, here.id); return }
+            // Back to where one came from, or to the biggest.
+            let next = all[0].clone()
+            if s.trail.len() > 0 {
+                let last = s.trail[s.trail.len() - 1].clone()
+                if all.contains(last) { next = last; s.trail.truncate(s.trail.len() - 1) } else { s.trail.clear() }
+            }
+            next
+        }
+        .Next | .Back => {
+            s.trail.clear()
+            let all = s.stops_in(t, up)
+            if all.len() == 0 { return }
+            let at = all.find_index({ a => a == here })
+            match at {
+                .None => all[0].clone()
+                .Some(i) => {
+                    if way == .Back && i == 0 { return }
+                    if way == .Next && i + 1 >= all.len() { return }
+                    all[if way == .Next { i + 1 } else { i - 1 }].clone()
+                }
+            }
+        }
+    }
+    // Next to something that fills the view, the next one fills it too.
+    let filled = !top && (way == .Next || way == .Back) && s.on_screen(t, version, here) is .Some(p) && p.r > s.span() * 0.3
+    s.selected = to.id; s.file = to.file.clone(); s.file_of = to.id
+    s.tied = .None; s.cluster = .None; s.aim = Aim {}; s.listed += 1
+    s.shut = if quiet_ { .Some((to.clone(), .None)) } else { .None }
+    s.make_room()
+    s.ask_for(t, version, to.id)
+    if filled { s.focus_on(t, version) } else { s.bring_in(t, version, to) }
+}
+
+/// Has a folder and the one it's in arranged, and their files read, so the next key finds them.
+priv fn App.ask_for(mut s: App, t: Tree, version: u64, id: u32) {
+    let up = s.above(t, Stop { id })
+    for a in [id, up] {
+        if s.mode == .Disk { s.disk.prepare(t, a, version) } else if a != 0u32 { s.graph.prepare(t, a, version) }
+    }
+}
+
+/// Where a stop is on screen, or will be once a flight ends.
+priv fn App.on_screen(mut s: App, t: Tree, version: u64, a: Stop) -> Option<Spot> {
+    if a.id != 0u32 { s.ask_for(t, version, a.id) }
+    let there = if s.mode == .Disk { s.disk.where_is(t, a.id, a.file) } else { s.graph.where_is(t, a.id, a.file) }
+    let .Some(p) = there else { return .None }
+    let m = s.map()
+    let cam = if s.flying { s.to } else { m.cam }
+    .Some(Spot { x: m.cx() + (p.x - cam.x) * cam.zoom, y: m.cy() + (p.y - cam.y) * cam.zoom, r: p.r * cam.zoom })
+}
+
+/// What the zoom keys keep in place: what's selected when it's in view, or the middle.
+pub fn App.zoom_spot(mut s: App, t: Tree, version: u64) -> Spot {
+    let here = s.stop()
+    let view = view_of(s.map())
+    if here.id != 0u32 { if s.on_screen(t, version, here) is .Some(p) { if p.x > view.x && p.x < view.x + view.w && p.y > view.y && p.y < view.y + view.h { return p } } }
+    Spot { x: view.x + view.w / 2.0, y: view.y + view.h / 2.0, r: 0.0 }
+}
+
+/// Leaves the view alone when a stop is already in it. Otherwise shows what it's in, or when that
+/// leaves it too small, the stop itself.
+priv fn App.bring_in(mut s: App, t: Tree, version: u64, a: Stop) {
+    if a.id == 0u32 && a.file == "" { let home = s.map().home(); s.fly_to(home); return }
+    for step in 0..2 {
+        if s.on_screen(t, version, a) is .Some(p) {
+            let m = s.map()
+            if p.r >= SEEN_R && p.x - p.r >= m.left && p.x + p.r <= m.w - m.right && p.y - p.r >= m.top && p.y + p.r <= m.h - m.bottom { return }
+        }
+        if step == 1 { break }
+        let up = s.above(t, a)
+        let to = if up == 0u32 { s.map().home() } else if s.mode == .Disk { s.disk.frame(t, up, version) } else { s.graph.frame(t, up, version) }
+        s.fly_to(to)
+    }
+    s.focus_on(t, version)
+}
+
+/// Flies to what's selected: a file, a folder, both ends of a line, a cluster, or everything.
+pub fn App.focus_on(mut s: App, t: Tree, version: u64) {
+    s.make_room()
+    s.aim = Aim {}
+    if s.tied is .Some(ends) { if s.mode == .Projects && ends.0 < s.full.list.len() && ends.1 < s.full.list.len() {
+        let a = s.graph.where_is(t, s.full.list[ends.0].id, "")
+        let b = s.graph.where_is(t, s.full.list[ends.1].id, "")
+        if a is .Some(p) { if b is .Some(q) {
+            let (x0, x1) = (std.f64.min(p.x - p.r, q.x - q.r), std.f64.max(p.x + p.r, q.x + q.r))
+            let (y0, y1) = (std.f64.min(p.y - p.r, q.y - q.r), std.f64.max(p.y + p.r, q.y + q.r))
+            let to = s.graph.around((x0 + x1) / 2.0, (y0 + y1) / 2.0, x1 - x0, y1 - y0)
+            s.fly_to(to)
+            return
+        } }
+    } }
+    if s.has_file() {
+        // It goes there now, or as soon as the folder's files are known.
+        s.ask_for(t, version, s.selected)
+        s.aim = Aim { folder: s.selected, name: s.file.clone() }
+        if !s.take_aim(t) { return }
+    }
+    if s.selected != 0u32 {
+        let id = s.selected
+        let to = if s.mode == .Disk { s.disk.frame(t, id, version) } else { s.graph.frame(t, id, version) }
+        s.fly_to(to)
+        return
+    }
+    if s.cluster is .Some(c) { s.go_cluster(c); return }
+    let home = s.map().home()
+    s.fly_to(home)
+}
+
+/// Remembers where one looks on the whole map, before only a part of it is left.
+pub fn App.keep_wide(mut s: App) { if s.scope_ == .All { s.wide = .Some(if s.flying { s.to } else { s.graph.cam }) } }
+
+/// Flies back to where one looked before a history was shown, unless one has moved on since.
+pub fn App.look_back(mut s: App) {
+    let .Some(a) = s.untold else { return }
+    s.untold = .None
+    let now = if s.flying { s.to } else { s.map().cam }
+    if std.f64.abs(now.zoom / a.1.zoom - 1.0) < 0.001 && std.f64.hypot(now.x - a.1.x, now.y - a.1.y) * now.zoom < 2.0 { s.fly_to(a.0) }
+}
+
+/// The next or the previous file in the viewer's list.
+pub fn Reader.beside(r: Reader, by: i64) -> Option<str> {
+    let at = r.list.find_index({ f => r.files.path(f.to_u64()) == r.path })
+    let next = if at is .Some(i) { i.to_i64() + by } else { 0i64 }
+    if next < 0 || next >= r.list.len().to_i64() { return .None }
+    .Some(r.files.path(r.list[next.to_u64()].to_u64()))
+}

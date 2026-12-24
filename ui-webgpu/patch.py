@@ -22,6 +22,19 @@ edit("package.blood",
       '            libs: ["wgpu_native"]\n            lib_dirs: ["wgpu/lib"]'))
 # Sliders in Bloodwork's green instead of Blood's red.
 edit("kit/slider.blood", ("let fill_color = t.accent", "let fill_color = ui.Color.from_rgb(0xc9d6dau32, 1.0)"))
+# A shortcut for the whole window never takes a key from the text field one types in, or Enter and Space
+# from a button that was reached with Tab.
+edit("step.blood",
+     ("priv fn bound_scope_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u64, u32)> {\n",
+      "priv fn bound_scope_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u64, u32)> {\n"
+      "    if ui.engine.focused_single_field(w) is .Some {\n"
+      "        if !(ui.edit_key(key, mods) is .Pass) { return .None }\n"
+      "        if !mods.cmd && !mods.ctrl && !mods.opt && (key is ui.KeyIn.Char { .. } || key is ui.KeyIn.Space || key is ui.KeyIn.Enter || key is ui.KeyIn.Up || key is ui.KeyIn.Down) { return .None }\n"
+      "    }\n"),
+     ("            let (kn, act): (ui.engine.FrameKind, InputAction<Msg>) = if bound_key_slot(w, key, mods) is .Some((b, i)) {",
+      "            let tabbed = !reveal && !w.eph.focus.is_none() && (key is ui.KeyIn.Enter || key is ui.KeyIn.Space)\n"
+      "            let bound = if tabbed { bound_owned_key_slot(w, key, mods) } else { bound_key_slot(w, key, mods) }\n"
+      "            let (kn, act): (ui.engine.FrameKind, InputAction<Msg>) = if bound is .Some((b, i)) {"))
 # A pinch arrives as a scroll with Command held: 100 points for each doubling or so. The ui has no
 # event of its own for it.
 edit("mac/shell_mac.m",

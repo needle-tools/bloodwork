@@ -17,26 +17,63 @@ pub struct Filters {
     /// Files of the project's own.
     pub files: f64 = 0.0
     pub owner: str = ""
-    /// Which part of the projects to leave out, from the one with the fewest commits of one's own.
+    /// Where the slider for one's own commits is, from 0 to 1000.
     pub influence: f64 = 0.0
 }
 
 /// How long after its last word an agent still counts as at work, in seconds.
 pub const AT_WORK_S: i64 = 300
 
-/// Where each project stands among those with commits of one's own, from 0 to 1. -1 without any.
-/// One's own projects come after the others, and those nobody else worked on last.
-pub fn influence_of(all: Vec<(u64, u64, bool)>) -> Vec<f64> {
+/// Where a project stands among those one has a part in: the share of them that goes before it does,
+/// and how softly it goes. `at` is -1 without any part, and infinite when nobody else worked on it.
+@derive(Copy)
+pub struct Standing { pub at: f64 = -1.0, pub band: f64 = 1.0 }
+
+/// Everyone's standing, and how many projects one has a part in, and how many of those are only one's own.
+pub struct Sway { pub all: Vec<Standing> = [], pub part: u64 = 0, pub alone: u64 = 0 }
+
+pub fn Sway.of(s: Sway, i: u64) -> Standing { if i < s.all.len() { s.all[i] } else { Standing {} } }
+
+/// One's own projects come after the others, and those nobody else worked on stay to the end.
+pub fn influence_of(all: Vec<(u64, u64, bool)>) -> Sway {
+    let out = Sway {}
     let order: Vec<(i64, u64)> = []
-    let out: Vec<f64> = []
     for i in 0..all.len() {
         let (mine, total, own) = all[i]
-        out.push(-1.0)
-        if mine > 0 { order.push(((if mine == total { 2_000_000_000i64 } else { 0i64 }) + (if own { 1_000_000_000i64 } else { 0i64 }) + mine.to_i64(), i)) }
+        out.all.push(Standing {})
+        let alone = mine > 0 && mine == total
+        if mine > 0 || own { order.push(((if alone { 2_000_000_000i64 } else { 0i64 }) + (if own { 1_000_000_000i64 } else { 0i64 }) + mine.to_i64(), i)) }
+        if alone { out.alone += 1 }
     }
     order.sort_by_key({ o => o.0 })
-    for k in 0..order.len() { out[order[k].1] = (k + 1).to_f64() / order.len().to_f64() }
+    out.part = order.len()
+    let many = out.part - out.alone
+    for k in 0..order.len() {
+        out.all[order[k].1] = if k >= many { Standing { at: std.f64.INFINITY } } else { Standing { at: (k.to_f64() + 0.5) / many.to_f64(), band: std.f64.max(1.0 / many.to_f64(), 0.02) } }
+    }
     out
+}
+
+/// The first tenth of the slider asks for any part at all. The rest leaves out more and more.
+pub fn cut_at(x: f64) -> f64 { std.f64.max(0.0, x - 100.0) / 900.0 }
+
+/// How much of a project is left when the slider is at `x`.
+pub fn Standing.left(s: Standing, x: f64) -> f64 {
+    if x <= 0.0 { return 1.0 }
+    if s.at < 0.0 { return 0.0 }
+    let cut = cut_at(x)
+    if cut == 0.0 || s.at == std.f64.INFINITY { return 1.0 }
+    1.0 - ease(std.f64.max(0.0, s.at - s.band), std.f64.min(1.0, s.at + s.band), cut)
+}
+
+/// What the slider says at `x`.
+pub fn Sway.words(s: Sway, x: f64) -> str {
+    if x <= 0.0 { return "All projects" }
+    if x >= 1000.0 { return "Only my commits" }
+    let cut = cut_at(x)
+    if cut == 0.0 || s.part == 0 { return "Any of mine" }
+    let tenths = std.f64.round((1.0 - cut * (s.part - s.alone).to_f64() / s.part.to_f64()) * 1000.0).to_u64()
+    if tenths % 10 == 0 { "Top ${tenths / 10}%" } else { "Top ${tenths / 10}.${tenths % 10}%" }
 }
 
 pub fn Filters.count(f: Filters) -> u64 {
@@ -69,15 +106,15 @@ pub fn Shown.fits(s: Shown, p: Project, g: Git) -> bool {
 }
 
 /// How much of a project a filter leaves, from 0 to 1.
-pub fn presence(p: Project, g: Git, files: u64, f: Filters, now: i64, active: i64, influence: f64) -> f64 {
+pub fn presence(p: Project, g: Git, files: u64, f: Filters, now: i64, active: i64, standing: Standing) -> f64 {
     if !f.state.fits(p, g) || (f.owner != "" && p.owner != f.owner) { return 0.0 }
     if f.state == .Active && now - active > AT_WORK_S { return 0.0 }
-    if f.influence > 0.0 && influence < f.influence { return 0.0 }
-    let left: f64 = 1.0
+    let left = standing.left(f.influence)
+    if left == 0.0 { return 0.0 }
     if f.days != std.f64.INFINITY && g.known {
         if g.last() == 0 { return 0.0 }
         let days = std.f64.max(0.0, (now - g.last()).to_f64() / 86_400.0)
-        left = 1.0 - ease(std.f64.ln(1.0 + f.days), std.f64.ln(1.0 + f.days * 4.0), std.f64.ln(1.0 + days))
+        left *= 1.0 - ease(std.f64.ln(1.0 + f.days), std.f64.ln(1.0 + f.days * 4.0), std.f64.ln(1.0 + days))
     }
     if f.files > 0.0 { left *= ease(f.files * 0.25, f.files, files.to_f64()) }
     left

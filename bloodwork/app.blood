@@ -141,6 +141,12 @@ pub enum Msg {
     /// Goes to a beat, or some beats on.
     Seek(u64)
     Beats(i32)
+    /// The keys: move the selection, fly to it, zoom, look into a file, copy where it is.
+    Walk(Way)
+    Focus
+    Closer(f64)
+    Look
+    CopyPath
     Pace
     Trail
     Reads
@@ -264,7 +270,7 @@ pub struct App {
     files_at: f64 = 0.0
     /// When an agent last worked in each project of the full list, and where that stands by one's own commits.
     worked: Vec<i64> = []
-    sway: Vec<f64> = []
+    sway: Sway = Sway {}
     /// What the study found, by place in the full list.
     git: Vec<Git> = []
     no_git: Git = Git {}
@@ -467,10 +473,19 @@ pub struct App {
     save_at: u64 = 0
     pub save: bool = false
     /// The size setting the projects are laid out with, and the one asked for.
-    sized: f64 = 0.5
+    sized: f64 = 1.0
     browse: bool = false
     map_only: bool = false
     peek: bool = false
+    /// What the details were closed for.
+    shut: Option<(Stop, Option<(u64, u64)>)> = .None
+    /// What the left arrow came out of, for the way back.
+    trail: Vec<Stop> = []
+    /// Where one looked before a part of the map was isolated, and before a history flew to its project
+    /// and where to. Undoing either goes back there.
+    wide: Option<Camera> = .None
+    stay: Option<Camera> = .None
+    untold: Option<(Camera, Camera)> = .None
     theme: bool = false
     jump: bool = false
     query: str = ""
@@ -1187,7 +1202,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.fetch_files(l.index.tree, study)
     s.open_pages(l.index.tree, l.version, study)
     let far = s.aim.path.clone()
-    if s.take_aim(l.index.tree) { s.read_full(far, study) }
+    if s.take_aim(l.index.tree) && far != "" { s.read_full(far, study) }
     s.light(ms)
     let names = std.mem.replace(mut s.names, Fader {})
     let labels = s.labels_for(l.index.tree, s.map(), mut names)
@@ -1310,7 +1325,7 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
 }
 
 /// Details show for something that's selected, or when asked for.
-pub fn App.has_panel(s: App) -> bool { !s.map_only && (s.selected != 0u32 || s.peek || s.tied is .Some(_)) }
+pub fn App.has_panel(s: App) -> bool { !s.map_only && !s.is_shut() && (s.selected != 0u32 || s.peek || s.tied is .Some(_)) }
 
 /// Tells both maps what's covered. The view stays where it is.
 pub fn App.make_room(mut s: App) {
@@ -1705,6 +1720,7 @@ pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
 /// Selects a folder and flies to it.
 pub fn App.go(mut s: App, t: Tree, id: u32, version: u64) {
     s.selected = id
+    s.shut = .None; s.trail.clear()
     s.tied = .None
     s.file = ""
     s.cluster = .None
@@ -1895,7 +1911,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.moved <= 4.0 && !s.flying && s.follow_tag(x.to_f64(), y.to_f64()) { return }
             if s.moved <= 4.0 && !s.flying { if s.strand is .Some(n) { s.on(s.ties[s.strands[n].tie].go(), live, study, model); return } }
             if s.moved <= 4.0 && !s.flying && s.hover == NONE { if s.wire is .Some(k) { s.tied = .Some(s.ends_of(k)); s.selected = 0u32; s.listed += 1; s.make_room(); return } }
-            if s.moved <= 4.0 && !s.flying { s.tied = .None; s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
+            if s.moved <= 4.0 && !s.flying { s.tied = .None; s.shut = .None; s.trail.clear(); s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
         }
         .Leave => { s.hover = NONE; s.hover_up = NONE; s.wire = .None }
         .Wheel { x, y, dx, dy, zoom } => {
@@ -1909,7 +1925,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 if s.mode == .Disk { s.disk.pan(-dx.to_f64(), -dy.to_f64()) } else { s.graph.pan(-dx.to_f64(), -dy.to_f64()) }
             }
         }
-        .Show(mode) => { s.waiting = false; s.reader.open = false; s.jump = false; s.cluster = .None; s.turn_to(mode); s.selected = 0u32; s.hover = NONE; s.flying = false }
+        .Show(mode) => { s.waiting = false; if mode == .Disk { s.filters_open = false }; s.reader.open = false; s.jump = false; s.cluster = .None; s.turn_to(mode); s.selected = 0u32; s.hover = NONE; s.flying = false }
         .GoTo(id) => {
             s.jump = false; s.reader.open = false; s.listed += 1
             // A project that isn't on this map brings back the map of all of them.
@@ -1936,8 +1952,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .AutoInstall => { DesktopSys.toggle_installs(); s.installs = DesktopSys.installs_updates() == 1 }
         .Rescan => { s.jump = false; s.order(live, 'r') }
         .Browse => { s.browse = !s.browse; s.rearrange() }
-        .MapOnly => { s.map_only = !s.map_only; s.peek = false; s.theme = false; s.jump = false; s.rearrange() }
-        .Peek => { if s.tied is .Some(_) { s.tied = .None; s.peek = false; s.selected = 0u32 } else if s.selected != 0u32 { s.peek = false; s.selected = 0u32 } else { s.peek = !s.peek }; s.theme = false; s.rearrange() }
+        .MapOnly => { s.map_only = !s.map_only; s.filters_open = false; s.theme = false; s.jump = false; s.rearrange() }
+        .Peek => { s.turn_panel(); s.theme = false; s.filters_open = false; s.rearrange() }
         .Theme => { s.theme = !s.theme; s.login = DesktopSys.opens_at_login() == 1; s.updates = DesktopSys.looks_for_updates() == 1; s.installs = DesktopSys.installs_updates() == 1; s.filters_open = false; s.jump = false }
         .Optics(v) => { s.settings.optics = v.to_f64(); s.changed() }
         .EditHere(path) => { live.with { mut l =>
@@ -1977,14 +1993,14 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.jump = false; s.turn_to(.Projects); s.selected = 0u32; s.cluster = .Some(i); s.listed += 1
             s.go_cluster(i)
         }
-        .Isolate(i) => { s.jump = false; s.reader.open = false; s.turn_to(.Projects); if i < s.full.list.len() { s.selected = s.full.list[i].id }; s.rescope(.Around(i), true) }
-        .Package(i) => { s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.selected = 0u32; s.rescope(.Package(i), true) }
-        .ShowAll => { s.jump = false; s.turn_to(.Projects); s.rescope(.All, true) }
+        .Isolate(i) => { s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); if i < s.full.list.len() { s.selected = s.full.list[i].id }; s.rescope(.Around(i), true) }
+        .Package(i) => { s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); s.selected = 0u32; s.rescope(.Package(i), true) }
+        .ShowAll => { s.jump = false; s.turn_to(.Projects); s.stay = s.wide; s.wide = .None; s.rescope(.All, true) }
         .FiltersOpen => { s.filters_open = !s.filters_open; s.jump = false; s.theme = false; s.turn_to(.Projects) }
         .Keep(k) => { s.filters.state = k; s.listed += 1 }
         .Days(x) => { s.days_at = x.to_f64(); s.filters.days = age_at(s.days_at); s.listed += 1 }
         .Files(x) => { s.files_at = x.to_f64(); s.filters.files = if x <= 0.0 { 0.0 } else { files_at(s.files_at) }; s.listed += 1 }
-        .Influence(x) => { s.filters.influence = x.to_f64() / 100.0; s.listed += 1 }
+        .Influence(x) => { s.filters.influence = x.to_f64(); s.listed += 1 }
         .Owner(o) => { s.filters.owner = if s.filters.owner == o { "" } else { o.clone() }; s.listed += 1 }
         .KeepAll => { s.filters = Filters {}; s.days_at = 1000.0; s.files_at = 0.0; s.jump = false; s.listed += 1 }
         .Packages => { s.jump = false; s.tales = false; s.packs = if s.browse { !s.packs } else { true }; s.browse = true; s.map_only = false; s.sift = ""; s.listed += 1; s.rearrange() }
@@ -2044,10 +2060,31 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             study.with { mut t => t.ask.push(.Line { file: file.clone(), at: line, codex: file.contains("/rollout-") }) }
             EventSys.nudge()
         }
-        .Untell => { s.untell(); s.rearrange() }
+        .Untell => { s.untell(); s.rearrange(); s.look_back() }
         .Play => { if !s.reel.playing && s.reel.cursor >= s.reel.last().to_f64() { s.reel.cursor = s.reel.low.to_f64() }; s.reel.playing = !s.reel.playing; s.reel.then = false; s.reel.aim = s.reel.cursor }
         .Seek(i) => s.seek_beat(i)
         .Beats(by) => s.reel.hop(by.to_i64())
+        // While something plays, sideways goes along its time.
+        .Walk(way) if s.reel.what != .Nothing && (way == .In || way == .Out) => s.reel.hop(if way == .In { 1 } else { -1 })
+        .Walk(way) if s.reader.open => {
+            if way == .In || way == .Out { return }
+            if s.reader.beside(if way == .Next { 1 } else { -1 }) is .Some(path) { s.reader.read(path); s.reader.reveal(s.reader_h() - 40.0) }
+        }
+        .Walk(way) => { s.reel.follow = false; live.with { mut l => s.walk(l.index.tree, l.version, way) } }
+        .Focus => { if s.reader.open { return }; s.reel.follow = false; live.with { mut l => s.focus_on(l.index.tree, l.version) } }
+        .Closer(by) => {
+            if s.reader.open { return }
+            live.with { mut l => let at = s.zoom_spot(l.index.tree, l.version); s.zoom_x = at.x; s.zoom_y = at.y }
+            s.flying = false; s.reel.follow = false; s.aim = Aim {}
+            s.zoom_left = std.f64.max(-3.0, std.f64.min(3.0, s.zoom_left + by))
+        }
+        .Look => {
+            if s.reader.open { s.reader.open = false }
+            else if s.reel.what != .Nothing { s.on(.Play, live, study, model); return }
+            else if s.has_file() { let full = s.panel.path.clone(); s.read_full(full, study) }
+            else if s.whole_of(s.selected) is .Some(i) { s.read_in(i, "", study) }
+        }
+        .CopyPath => { if s.panel.path.starts_with("/") { DesktopSys.copy_text(std.bytes.of_str(s.panel.path)); s.say("Path copied.") } }
         .Pace => s.reel.faster()
         .Trail => s.reel.longer()
         .Reads => s.reel.reads = !s.reel.reads

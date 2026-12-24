@@ -78,6 +78,9 @@ priv fn sheet(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(pane(PANEL, 0.93)), radius: 8.0, pad: ui.Insets.all(pad), shadow_blur: 30.0, shadow_dy: 8.0, blocks_input: true, fade_enter: true, fade_exit: true, enter_dy: 5.0 })
 }
 
+/// How wide a button with only an icon is.
+priv const TOOL_W: f32 = 27.0
+
 priv fn caption(mut v: ui.View<Msg>, key: str, text: str) { v.text(key, text, words(mut v, 10.0, ui.FACE_MONO, MUTED)) }
 
 /// How much bigger than the whole everything looks.
@@ -111,15 +114,16 @@ priv fn draw_foot(s: App, mut v: ui.View<Msg>) {
 }
 
 /// Where you are on the left, what the map shows on the right.
+/// Every button stays where it is, whatever opens or closes, so the same place undoes a click.
 priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
-    let left: f32 = if s.browse && !s.map_only { BROWSE_W } else { 0.0 }
     let right: f32 = if s.has_panel() { PANEL_W } else { 0.0 }
-    let bar = v.style(ui.Style { pad: ui.Insets { left: left + 14.0, top: TOP_H - 28.0, right: right + 14.0 } })
+    let bar = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: TOP_H - 28.0, right: 14.0 } })
     v.col("tools", ui.Box { w: .Fixed(s.w), style: bar, gap: 6.0 }) { mut v =>
         v.row("line", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
             if s.map_only {
                 v.spacer("push", .Fill, .Fixed(1.0))
-                v.row("only", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { opacity: 0.25, hover_opacity: .Some(1.0), pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v => icon(mut v, "icon", "restore", 15.0, TEXT); v.on_click(.MapOnly) }
+                v.row("only", ui.Box { w: .Fixed(TOOL_W), h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { opacity: 0.25, hover_opacity: .Some(1.0), pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v => icon(mut v, "icon", "restore", 15.0, TEXT); v.on_click(.MapOnly) }
+                v.spacer("peek", .Fixed(TOOL_W), .Fixed(1.0))
                 return
             }
             tool(mut v, "browse", "sidebar", "", s.browse, TEXT, .Browse)
@@ -154,21 +158,21 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
             }
             v.spacer("push", .Fill, .Fixed(1.0))
             let disk = s.mode == .Disk
+            if !disk && s.filters.count() > 0 { caption(mut v, "kept", "${count_text(s.kept)} shown"); v.spacer("gap0", .Fixed(8.0), .Fixed(1.0)) }
             tool(mut v, "projects", "", "Projects", !disk, TEXT, .Show(.Projects))
             tool(mut v, "disk", "", "Disk", disk, TEXT, .Show(.Disk))
             v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
             tool(mut v, "find", "search", "", s.jump, TEXT, .OpenJump)
-            if !disk {
-                let n = s.filters.count()
-                tool(mut v, "filters", "filter", if n > 0 { "${s.kept}" } else { "" }, s.filters_open || n > 0, TEXT, .FiltersOpen)
-            }
+            // The disk has nothing to filter.
+            if disk { v.row("filters", ui.Box { w: .Fixed(TOOL_W), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: 0.2 }) }) { mut v => icon(mut v, "icon", "filter", 15.0, TEXT) } }
+            else { tool(mut v, "filters", "filter", "", s.filters_open || s.filters.count() > 0, TEXT, .FiltersOpen) }
             tool(mut v, "theme", "theme", "", s.theme, TEXT, .Theme)
             tool(mut v, "picture", "camera", "", false, TEXT, .Picture)
             tool(mut v, "only", "maponly", "", false, TEXT, .MapOnly)
-            if s.selected == 0u32 { tool(mut v, "peek", "sidebar", "", s.peek, TEXT, .Peek) }
+            tool(mut v, "peek", "sidebar", "", s.has_panel(), TEXT, .Peek)
         }
-        if s.filters_open { v.row("sieve", ui.Box { justify: .End }) { mut v => draw_filters(s, mut v) } }
-        if s.theme { v.row("under", ui.Box { justify: .End }) { mut v => draw_theme(s, mut v) } }
+        if s.filters_open { v.row("sieve", ui.Box { justify: .End, pad: ui.Insets { right } }) { mut v => draw_filters(s, mut v) } }
+        if s.theme { v.row("under", ui.Box { justify: .End, pad: ui.Insets { right } }) { mut v => draw_theme(s, mut v) } }
     }
 }
 
@@ -187,9 +191,9 @@ priv fn draw_theme(s: App, mut v: ui.View<Msg>) {
     v.col("panel", ui.Box { w: .Fixed(THEME_W), style: back, gap: 11.0 }) { mut v =>
         let c = s.settings
         slide(mut v, "optics", "Microscope optics", if c.optics == 0.0 { "Off" } else { "${c.optics.to_u64()}%" }, c.optics, 100.0, 5.0, THEME_W - 26.0, { x => .Optics(x) })
-        tick(mut v, "rims", "Cell double rims", c.rims, .Rims)
-        tick(mut v, "contents", "Files show what's in them", c.contents, .Contents)
-        if c.contents { tick(mut v, "wrap", "Wrap long lines", c.wrap, .Wrap) }
+        tick(mut v, "rims", "Cell double rims", c.rims, true, .Rims)
+        tick(mut v, "contents", "Files show what's in them", c.contents, true, .Contents)
+        tick(mut v, "wrap", "Wrap long lines", c.wrap, c.contents, .Wrap)
         let size = (c.size * 100.0 + 0.5).to_u64()
         slide(mut v, "size", "Size response", if size == 0 { "Equal" } else if size == 50 { "Logarithmic" } else if size == 100 { "Linear" } else { "$size%" }, c.size * 100.0, 100.0, 5.0, THEME_W - 26.0, { x => .Size(x) })
         let tenths = (c.growth_ms / 100.0 + 0.5).to_u64()
@@ -202,13 +206,13 @@ priv fn draw_theme(s: App, mut v: ui.View<Msg>) {
             }
             v.row("do", ui.Box { gap: 4.0 }) { mut v =>
                 tool(mut v, "folder", "", "Choose folder…", false, TEXT, .ChooseFolder)
-                if s.folder != "Whole disk" { tool(mut v, "disk", "", "Whole disk", false, TEXT, .WholeDisk) }
+                tool(mut v, "disk", "", "Whole disk", s.folder == "Whole disk", TEXT, .WholeDisk)
             }
         }
-        tick(mut v, "login", "Open at login", s.login, .Login)
+        tick(mut v, "login", "Open at login", s.login, true, .Login)
         if s.version != "" {
-            tick(mut v, "updates", "Check for updates automatically", s.updates, .AutoUpdate)
-            if s.updates { tick(mut v, "installs", "Install them when Bloodwork quits", s.installs, .AutoInstall) }
+            tick(mut v, "updates", "Check for updates automatically", s.updates, true, .AutoUpdate)
+            tick(mut v, "installs", "Install them when Bloodwork quits", s.installs, s.updates, .AutoInstall)
             v.row("version", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                 v.text_box("this", "Version ${s.version}", .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, MUTED))
                 tool(mut v, "update", "", if s.ready { "Restart into ${s.newest}" } else if s.newest != "" { "Update to ${s.newest}…" } else { "Check now" }, s.newest != "", TEXT, .Update)
@@ -217,12 +221,13 @@ priv fn draw_theme(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn tick(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
-    v.row(key, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+/// A setting that's on or off. One that means nothing right now keeps its place, dimmed.
+priv fn tick(mut v: ui.View<Msg>, key: str, label: str, on: bool, counts: bool, move msg: Msg) {
+    v.row(key, ui.Box { align: .Center, gap: 8.0, style: v.style(ui.Style { opacity: if counts { 1.0 } else { 0.35 } }) }) { mut v =>
         let box = v.style(ui.Style { bg: .Some(ink(if on { TEXT } else { DARK })), border_w: 1.0, border: .Some(ink(if on { TEXT } else { 0x4d5a60u32 })), radius: 4.0 })
         v.row("box", ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), style: box, align: .Center, justify: .Center }) { mut v => if on { icon(mut v, "tick", "check", 12.0, 0x10180fu32) } }
         v.text("label", label, words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
-        v.on_click(move msg)
+        if counts { v.on_click(move msg) }
     }
 }
 
@@ -231,7 +236,7 @@ priv fn draw_browse(s: App, mut v: ui.View<Msg>) {
     let back = v.style(ui.Style { blocks_input: true, fade_enter: true, fade_exit: true })
     v.row("browse", ui.Box { w: .Fixed(BROWSE_W), h: .Fill }) { mut v =>
         v.col("list", ui.Box { w: .Fixed(BROWSE_W), h: .Fill, style: back }) { mut v =>
-            v.row("tabs", ui.Box { pad: ui.Insets { left: 12.0, top: TOP_H - 28.0, right: 10.0 }, gap: 2.0 }) { mut v =>
+            v.row("tabs", ui.Box { pad: ui.Insets { left: 12.0, top: TOP_H + 2.0, right: 10.0 }, gap: 2.0 }) { mut v =>
                 tool(mut v, "projects", "", "Projects", !s.packs && !s.tales, TEXT, if s.packs { .Packages } else if s.tales { .Tales } else { .Everything })
                 tool(mut v, "packages", "", "Packages", s.packs, TEXT, if s.packs { .Sift("") } else { .Packages })
                 tool(mut v, "tales", "", "Sessions", s.tales, TEXT, if s.tales { .Sift("") } else { .Tales })
@@ -244,7 +249,7 @@ priv fn draw_browse(s: App, mut v: ui.View<Msg>) {
                 v.row("head", ui.Box { pad: ui.Insets { left: 8.0, bottom: 5.0 } }) { mut v => caption(mut v, "t", "Clusters") }
                 for i in 0..s.projects.clusters.len() {
                     let c = s.projects.clusters[i]
-                    draw_entry(mut v, i + 1, "", cluster_color(i), c.name, "${c.members.len()}", s.cluster == .Some(i), .Cluster(i))
+                    draw_entry(mut v, i + 1, "", cluster_color(i), c.name, "${c.members.len()}", s.cluster == .Some(i), if s.cluster == .Some(i) { .Everything } else { .Cluster(i) })
                 }
             } }
             v.scroll("projects", ui.Box.fill()) { mut v => v.col_rev("all", s.listed, ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
@@ -363,7 +368,7 @@ priv fn draw_rows(s: App, mut v: ui.View<Msg>) {
 priv fn draw_panel(s: App, mut v: ui.View<Msg>) {
     let small = words(mut v, 11.0, ui.FACE_REGULAR, MUTED)
     v.row("side", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
-        let back = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: TOP_H - 24.0, right: 14.0, bottom: 10.0 }, blocks_input: true, fade_enter: true, fade_exit: true })
+        let back = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: TOP_H + 6.0, right: 14.0, bottom: 10.0 }, blocks_input: true, fade_enter: true, fade_exit: true })
         v.col("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fill, style: back }) { mut v =>
             // What it says about one cell fades over to what it says about the next.
             v.col_ix((if s.reel.what != .Nothing && s.selected == 0u32 { 1_000_000_000_000u64 } else { 0u64 }) + s.selected.to_u64() + (if s.has_file() { seed_bits(s.file) } else { 0 }), ui.Box { w: .Fill, h: .Fill, gap: 3.0, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
@@ -377,15 +382,18 @@ priv fn draw_panel(s: App, mut v: ui.View<Msg>) {
                     v.text_box("facts", s.panel.facts, .Fill, .Fixed(15.0), small)
                 }
                 v.row("do", ui.Box { gap: 4.0, pad: ui.Insets { left: 2.0, top: 3.0 } }) { mut v =>
-                    if s.mode == .Projects { if s.whole_of(s.selected) is .Some(i) {
-                        if s.scope_ != .Around(i) { tool(mut v, "alone", "", "Isolate", false, TEXT, .Isolate(i)) }
-                        tool(mut v, "past", "", "History", false, TEXT, .Tell(.Past(i)))
-                        tool(mut v, "files", "", "Files", false, TEXT, .Browse_(i))
+                    // A history's own details have the same buttons in the same places.
+                    let about: Option<u64> = if s.selected == 0u32 { if s.reel.what is .Past(k) { .Some(k) } else { .None } } else { s.whole_of(s.selected) }
+                    if s.mode == .Projects { if about is .Some(i) {
+                        let alone = s.scope_ == .Around(i)
+                        let past = s.reel.what == .Past(i)
+                        let files = s.reader.open && s.reader.project == i
+                        tool(mut v, "alone", "", "Isolate", alone, TEXT, if alone { .ShowAll } else { .Isolate(i) })
+                        tool(mut v, "past", "", "History", past, TEXT, if past { .Untell } else { .Tell(.Past(i)) })
+                        tool(mut v, "files", "", "Files", files, TEXT, if files { .CloseReader } else { .Browse_(i) })
                     } }
                     if s.has_file() { tool(mut v, "view", "", "View", false, TEXT, .View) }
                     if s.panel.path.starts_with("/") { tool(mut v, "reveal", "", "Finder", false, TEXT, .Reveal) }
-                    v.spacer("push", .Fill, .Fixed(1.0))
-                    tool(mut v, "close", "close", "", false, TEXT, .Peek)
                 }
                 v.scroll("rows", ui.Box.fill()) { mut v => draw_rows(s, mut v) }
             }
@@ -459,6 +467,41 @@ pub fn draw_app(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenJump)
     v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .EditHere(""))
     v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Picture)
+    draw_keys(mut v)
+}
+
+/// Keys for the whole window. The ui keeps them away from a text field one types in.
+priv fn draw_keys(mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'f' }, none, .Focus)
+    v.key(.Enter, none, .Focus)
+    v.key(.Down, none, .Walk(.Next))
+    v.key(.Up, none, .Walk(.Back))
+    v.key(.Right, none, .Walk(.In))
+    v.key(.Left, none, .Walk(.Out))
+    v.key(.Down, cmd, .Walk(.In))
+    v.key(.Up, cmd, .Walk(.Out))
+    v.key(.Backspace, none, .Walk(.Out))
+    v.key(.Space, none, .Look)
+    v.key(.Home, none, .Everything)
+    v.key(.Char { ch: '0' }, none, .Everything)
+    v.key(.Char { ch: '0' }, cmd, .Everything)
+    // Plus is on a key of its own, or on = with Shift.
+    for m in [none, ui.Mods { shift: true }, cmd, ui.Mods { cmd: true, shift: true }] {
+        v.key(.Char { ch: '+' }, m, .Closer(0.5))
+        v.key(.Char { ch: '=' }, m, .Closer(0.5))
+        v.key(.Char { ch: '-' }, m, .Closer(-0.5))
+    }
+    v.key(.Char { ch: 'f' }, cmd, .OpenJump)
+    v.key(.Char { ch: '/' }, none, .OpenJump)
+    v.key(.Char { ch: '/' }, ui.Mods { shift: true }, .OpenJump)
+    v.key(.Char { ch: '1' }, cmd, .Show(.Projects))
+    v.key(.Char { ch: '2' }, cmd, .Show(.Disk))
+    v.key(.Char { ch: 'b' }, cmd, .Browse)
+    v.key(.Char { ch: 'i' }, cmd, .Peek)
+    v.key(.Char { ch: ',' }, cmd, .Theme)
+    v.key(.Char { ch: 'c' }, cmd, .CopyPath)
 }
 
 /// Something the user clicked or chose, not the window looking after itself.
@@ -752,10 +795,12 @@ pub fn run_app(args: Vec<str>) -> u8
             while !s.quit && s.next_root == "" && s.next_shot == "" {
                 let on = r.next(mut s, { st, mut sh => shell(st, mut sh) }, { _id, st, mut v => draw_app(st, mut v) }, { mut st, move msg, mut c =>
                     let asks = msg == .OpenJump
+                    let moves = msg is .Walk(_) || msg == .Focus
                     let (before, pressed) = (st.ear(), is_press(msg))
                     st.on(msg, live, study, model)
                     st.answer(before, pressed)
-                    if asks { c.focus(query_id()) }
+                    // The keys go to the map again, not to the button that was clicked last.
+                    if asks { c.focus(query_id()) } else if moves { c.focus(ui.Id.none()) }
                 })
                 if !on { s.quit = true }
                 if s.save {

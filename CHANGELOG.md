@@ -2,13 +2,24 @@
 
 ## Unreleased
 
+### Added
+
+- Press F to fly to what's selected.
+- Move through folders and files with the arrow keys. Space views a file, ⌘C copies its path, + and − zoom, ⌘1 and ⌘2 switch between Projects and Disk. All keys are in the README.
+
 ### Improved
 
+- Buttons stay in place when a panel opens, so a second click in the same spot undoes the first.
+- Closing the details keeps the selection.
+- Turning off Isolate or History goes back to where you were looking.
+- Cells are sized linearly by default.
 - Updates are downloaded in the background and installed when you quit Bloodwork. The menu says when one is ready, and restarts into it. Both can be turned off in the settings.
 - "Check for Updates…" is always in the menu.
 
 ### Fixed
 
+- The first part of the "Your commits" filter shows every project you have a part in. Projects only you worked on are never left out.
+- "Compare from here" can be cleared right where it was clicked.
 - macOS no longer asks whether Bloodwork may access Apple Music.
 
 ## 1.1.0 – 2026-12-24 – Down to the text
