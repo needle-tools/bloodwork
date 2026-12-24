@@ -16,6 +16,7 @@ static NSStatusItem *g_item;
 static NSMenuItem *g_line, *g_head, *g_mover[6];
 static NSArray<NSString *> *g_moved;
 static void fill_movers(void);
+static void hear_right_clicks(void);
 
 // Safe on any thread. A full pipe already has a wake in it, so a failed write loses nothing.
 static void wake(uint8_t what) { (void)!write(g_pipe[1], &what, 1); }
@@ -102,6 +103,7 @@ void bloodwork_tray_open(uint64_t window) {
     quit_on_signals();
     @autoreleasepool {
         g_menu = [BloodworkMenu new];
+        hear_right_clicks();
         show_in_dock(window != 0);
         g_item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
         g_item.button.image = icon_of(0, @[]);
@@ -293,6 +295,65 @@ void bloodwork_edit_file(const uint8_t *path, uint64_t len) {
         if (!editor) return;
         [NSWorkspace.sharedWorkspace openURLs:@[ [NSURL fileURLWithPath:text(path, len)] ] withApplicationAtURL:editor configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
     }
+}
+
+// The menu for what's under the pointer. A right click tells Blood where it was, Blood says what can be
+// done there, and then the choice comes back the same way.
+static NSPoint g_right;
+static NSView *g_right_in;
+static uint64_t g_choice;
+
+@interface BloodworkChoice : NSObject
+@end
+@implementation BloodworkChoice
+- (void)pick:(NSMenuItem *)item { g_choice = (uint64_t)item.tag; bloodwork_ui_send('p'); }
+@end
+
+static void hear_right_clicks(void) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown handler:^NSEvent *(NSEvent *e) {
+        NSView *view = e.window.contentView;
+        if (!view || e.window.level != NSNormalWindowLevel) return e;
+        g_right = e.locationInWindow; g_right_in = view;
+        bloodwork_ui_send('r');
+        return nil;
+    }];
+}
+
+void bloodwork_right_at(float *out, uint64_t n) {
+    NSPoint p = [g_right_in convertPoint:g_right fromView:nil];
+    if (n < 2) return;
+    out[0] = (float)p.x;
+    out[1] = (float)(g_right_in.flipped ? p.y : g_right_in.bounds.size.height - p.y);
+}
+
+uint64_t bloodwork_choice(void) { return g_choice; }
+
+// One line each: a symbol, a tab and the words. An empty line is a gap.
+void bloodwork_choose(const uint8_t *lines, uint64_t len) {
+    @autoreleasepool {
+        static BloodworkChoice *target;
+        if (!target) target = [BloodworkChoice new];
+        NSMenu *menu = [NSMenu new];
+        NSInteger n = 0;
+        for (NSString *line in [text(lines, len) componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *parts = [line componentsSeparatedByString:@"\t"];
+            if (parts.count < 2) { [menu addItem:NSMenuItem.separatorItem]; n++; continue; }
+            NSMenuItem *item = [menu addItemWithTitle:parts[1] action:@selector(pick:) keyEquivalent:@""];
+            item.target = target; item.tag = n++;
+            item.image = [NSImage imageWithSystemSymbolName:parts[0] accessibilityDescription:nil];
+        }
+        NSView *view = g_right_in;
+        NSPoint at = [view convertPoint:g_right fromView:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{ [menu popUpMenuPositioningItem:nil atLocation:at inView:view]; });
+    }
+}
+
+void bloodwork_copy_text(const uint8_t *p, uint64_t n) {
+    @autoreleasepool { [NSPasteboard.generalPasteboard clearContents]; [NSPasteboard.generalPasteboard setString:text(p, n) forType:NSPasteboardTypeString]; }
+}
+
+void bloodwork_open_file(const uint8_t *path, uint64_t len) {
+    @autoreleasepool { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:text(path, len)]]; }
 }
 
 // After the window closes, so whatever was in use before gets the keyboard back.

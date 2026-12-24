@@ -3,7 +3,7 @@
 namespace bloodwork
 
 /// Something a source mentions that's written in another file.
-pub struct Mention { pub word: str, pub line: u64, pub sort: MentionSort = .File }
+pub struct Mention { pub word: str, pub line: u64, pub sort: MentionSort = .File, pub names: Vec<str> = [] }
 
 @derive(Copy, Eq)
 pub enum MentionSort {
@@ -62,12 +62,77 @@ pub fn can_tie(path: str) -> bool {
 priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' }
 priv fn piece(raw: [u8], a: u64, b: u64) -> str { std.text.from_utf8_lossy(raw[a..b]) }
 
+/// What a script passes on from others: `export { a as b } from './c'` as (b, a, ./c), `export * from './c'`
+/// with stars for both, and what it exports itself with nothing for the file.
+pub fn passed_on(raw: [u8]) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let taken: Vec<(str, str, str)> = []
+    let n = raw.len()
+    for (word_, ours) in [("import", false), ("export", true)] {
+        let w = std.bytes.of_str(word_)
+        let i = std.bytes.find(raw, 0, n, w)
+        while i < n {
+            let a = i + 6
+            let start = i == 0 || raw[i - 1] == '\n' || raw[i - 1] == ';' || raw[i - 1] == ' ' || raw[i - 1] == '\t'
+            i = std.bytes.find(raw, a, n, w)
+            if !start || a >= n || letter(raw[a]) { continue }
+            let k = a
+            while k < n && (raw[k] == ' ' || raw[k] == '\n') { k += 1 }
+            if std.bytes.starts_with(raw[k..n], std.bytes.of_str("type ")) { k += 5 }
+            while k < n && raw[k] == ' ' { k += 1 }
+            if k >= n { continue }
+            // `export const a`, `export default`: its own.
+            if raw[k] != '{' && raw[k] != '*' {
+                if !ours { continue }
+                while k < n && (letter(raw[k]) || raw[k] == ' ' || raw[k] == '*') {
+                    let from = k
+                    while k < n && letter(raw[k]) { k += 1 }
+                    let name = piece(raw, from, k)
+                    if name == "default" { out.push((name.clone(), name, "")); break }
+                    if name != "" && !one_of(name, " const let var function async class abstract interface type enum declare namespace ") { out.push((name.clone(), name, "")); break }
+                    while k < n && (raw[k] == ' ' || raw[k] == '*') { k += 1 }
+                }
+                continue
+            }
+            let end = if raw[k] == '{' { std.bytes.find_byte(raw, k, n, '}') + 1 } else { k + 1 }
+            if end > n { continue }
+            let q = end
+            while q < n && (raw[q] == ' ' || raw[q] == '\n') { q += 1 }
+            let from = std.bytes.starts_with(raw[std.num.min(q, n)..n], std.bytes.of_str("from"))
+            let file = if from { quoted(raw, q) } else { "" }
+            if raw[k] == '*' { if ours && file != "" { out.push(("*", "*", file)) }; continue }
+            for pair in names_in(piece(raw, k + 1, end - 1)) {
+                let (was, now) = (pair.0.clone(), pair.1.clone())
+                if !ours { taken.push((now, was, file.clone())); continue }
+                if file != "" { out.push((now, was, file.clone())); continue }
+                let far = taken.find_index({ t => t.0 == was })
+                if far is .Some(x) { out.push((now, taken[x].1.clone(), taken[x].2.clone())) } else { out.push((now, was, "")) }
+            }
+        }
+    }
+    out
+}
+
+/// `a, type b as c` as (a, a) and (b, c).
+priv fn names_in(list: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in list.replace("\n", " ").split(",") {
+        let w: Vec<str> = []
+        for x in p.split(" ") { if x != "" && x != "\t" && !(x == "type" && w.len() == 0) { w.push(std.text.trim(x)) } }
+        if w.len() == 0 { continue }
+        out.push((w[0].clone(), w[w.len() - 1].clone()))
+    }
+    out
+}
+
 /// Imports of scripts: a text after `from`, `import`, `require(`, `import(`, `new URL(` and the like.
 priv fn in_script(raw: [u8], mut out: Vec<Mention>) {
     let (i, line, n) = (0u64, 1u64, raw.len())
     // The last word, and whether only an open bracket came after it.
     let (from, to, near) = (0u64, 0u64, false)
     let globs = false
+    // What's in the brackets before `from`.
+    let (list, listed): (Vec<str>, bool) = ([], false)
     while i < n {
         let c = raw[i]
         if c == '\n' { line += 1; i += 1; continue }
@@ -99,11 +164,16 @@ priv fn in_script(raw: [u8], mut out: Vec<Mention>) {
             if globs { if end > a && raw[a] == '.' || raw[a] == '/' { out.push(Mention { word: piece(raw, a, end), line, sort: .Glob }) } }
             else if near && end > a && end < n && raw[end] == c {
                 let w = piece(raw, from, to)
-                if w == "from" || w == "import" || w == "require" || w == "URL" || w == "importScripts" || w == "Worker" || w == "mock" { out.push(Mention { word: piece(raw, a, end), line }) }
+                if w == "from" || w == "import" || w == "require" || w == "URL" || w == "importScripts" || w == "Worker" || w == "mock" { out.push(Mention { word: piece(raw, a, end), line, names: if w == "from" && listed { list.clone() } else { [] } }) }
             }
             if i < n && raw[i] == c { i += 1 }
             near = false; continue
         }
+        if c == '{' && near && (piece(raw, from, to) == "import" || piece(raw, from, to) == "type") {
+            let end = std.bytes.find_byte(raw, i, n, '}')
+            list = []; listed = true
+            for x in names_in(piece(raw, i + 1, end)) { list.push(x.0.clone()) }
+        } else if c == ';' || c == '*' { listed = false }
         if letter(c) { from = i; while i < n && letter(raw[i]) { i += 1 }; to = i; near = true; continue }
         if c == '(' && near && piece(raw, from, to) == "glob" { globs = true }
         if c == ')' { globs = false }
@@ -511,6 +581,66 @@ pub fn Library.resolve(l: Library, from: u64, m: Mention) -> Vec<u64> {
     []
 }
 
+/// What scripts pass on, read once each.
+priv struct Passing { at: Map<u64, u64> = Map.new<u64, u64>(), all: Vec<Vec<(str, str, str)>> = [] }
+
+priv fn Library.passing(l: Library, i: u64, mut p: Passing) -> u64 needs { std.sys.Fs } {
+    let known: Option<u64> = try { .Some(p.at.get(i)?) } catch { std.NotFound { .. } => .None }
+    if known is .Some(k) { return k }
+    let raw = read_start(l.paths[i], MOST_SOURCE, false) ?? []
+    p.all.push(passed_on(raw)); p.at.insert(i, p.all.len() - 1)
+    p.all.len() - 1
+}
+
+/// The file that `name` of file `i` is written in: `i` itself, unless that only passes it on.
+priv fn Library.home_of(l: Library, i: u64, name: str, depth: u64, mut p: Passing) -> Option<u64> needs { std.sys.Fs } {
+    if depth > 8 { return .None }
+    let k = l.passing(i, mut p)
+    let list = p.all[k].clone()
+    for e in list {
+        if e.0 != name { continue }
+        if e.2 == "" { return .Some(i) }
+        let to = l.resolve(i, Mention { word: e.2.clone(), line: 0 })
+        if to.len() == 0 { return .Some(i) }
+        return .Some(l.home_of(to[0], e.1, depth + 1, mut p) ?? to[0])
+    }
+    for e in list {
+        if e.0 != "*" { continue }
+        let to = l.resolve(i, Mention { word: e.2.clone(), line: 0 })
+        if to.len() > 0 { if l.home_of(to[0], name, depth + 1, mut p) is .Some(h) { return .Some(h) } }
+    }
+    .None
+}
+
+/// Like `resolve`, and through files that only pass things on to where those are written.
+priv fn Library.reach(l: Library, from: u64, m: Mention, mut p: Passing) -> Vec<u64> needs { std.sys.Fs } {
+    let first = l.resolve(from, m)
+    if m.names.len() == 0 || first.len() != 1 { return first }
+    let out: Vec<u64> = []
+    for n in m.names { let h = l.home_of(first[0], n, 0, mut p) ?? first[0]; if h != from && !out.contains(h) { out.push(h) } }
+    out
+}
+
+/// Files that pass on something from file `me`, directly or through others.
+priv fn Library.passers(l: Library, me: u64, mut p: Passing) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = [me]
+    let some: Vec<u64> = []
+    for i in 0..l.paths.len() { let n = name_part(l.paths[i]); if (n.starts_with("index.") || n.starts_with("main.") || n.starts_with("mod.")) && one_of(file_end(n), SCRIPTS) { some.push(i) } }
+    for k in l.packs { for x in k.exports { if l.guess(joined(k.dir, x.1)) is .Some(i) { if !some.contains(i) && one_of(file_end(l.paths[i]), SCRIPTS) { some.push(i) } } } }
+    let from: u64 = 0
+    while from < out.len() && out.len() < 40 {
+        for i in some {
+            if out.contains(i) { continue }
+            let k = l.passing(i, mut p)
+            let files: Vec<str> = []
+            for e in p.all[k] { if e.2 != "" && !files.contains(e.2) { files.push(e.2.clone()) } }
+            for f in files { if l.resolve(i, Mention { word: f.clone(), line: 0 }).contains(out[from]) { out.push(i); break } }
+        }
+        from += 1
+    }
+    out
+}
+
 /// Whether `word` is in a source as a word of its own, and on which line.
 priv fn said_on(raw: [u8], word: [u8]) -> u64 {
     let i = std.bytes.find(raw, 0, raw.len(), word)
@@ -540,15 +670,19 @@ pub fn hints(l: Library, i: u64) -> Vec<str> {
 pub fn Library.ties(l: Library, me: u64) -> Vec<FileTie> needs { std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<FileTie> = []
     let mine = read_start(l.paths[me], MOST_SOURCE, false) ?? []
-    for m in mentions(l.paths[me], mine) { for i in l.resolve(me, m) { l.note(mut out, i, m.line, true) } }
+    let passing = Passing {}
+    for m in mentions(l.paths[me], mine) { for i in l.reach(me, m, mut passing) { l.note(mut out, i, m.line, true) } }
     let end = file_end(l.paths[me])
     let types = if one_of(end, NAMED) { declared(mine) } else { [] }
-    let words = hints(l, me)
+    let words: Vec<str> = []
+    let through: Vec<u64> = if one_of(end, SCRIPTS) { l.passers(me, mut passing) } else { [me] }
+    for i in through { for w in hints(l, i) { if w != "" && !words.contains(w) { words.push(w.clone()) } } }
     let next = std.sync.Atomic.new(0u64)
     let own_root = l.whose[me]
     // Everything else in parts of 64 files. Most don't have the word, and are done after one look.
     let found = std.tasks.run_workers<Vec<(u64, u64, u64, u64)>>(6, { _lane =>
         let got: Vec<(u64, u64, u64, u64)> = []
+        let passing = Passing {}
         loop {
             let from = next.fetch_add(64u64, std.sync.Ordering.Relaxed)
             if from >= l.paths.len() { break }
@@ -567,7 +701,7 @@ pub fn Library.ties(l: Library, me: u64) -> Vec<FileTie> needs { std.sys.Fs, std
                 let any = false
                 for w in words { if w != "" && std.bytes.find(raw, 0, raw.len(), std.bytes.of_str(w)) < raw.len() { any = true; break } }
                 if !any { continue }
-                for m in mentions(l.paths[i], raw) { if l.resolve(i, m).contains(me) { got.push((i, m.line, 0, 0)); break } }
+                for m in mentions(l.paths[i], raw) { if l.reach(i, m, mut passing).contains(me) { got.push((i, m.line, 0, 0)); break } }
             }
         }
         got

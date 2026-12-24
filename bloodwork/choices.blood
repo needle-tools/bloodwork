@@ -1,0 +1,59 @@
+/// The menu that a right click opens.
+namespace bloodwork
+
+/// A line of it: a system symbol, what it says and what it does. One without words is a gap.
+pub struct Choice { pub icon: str = "", pub text: str = "", pub go: Msg = .Wake }
+
+/// What can be done with the file or folder at `path`. `root` is its project's folder, or empty.
+pub fn choices_for(path: str, root: str, id: u32, file: bool) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    if !file { out.push(Choice { icon: "plus.magnifyingglass", text: "Zoom In", go: .GoTo(id) }) }
+    else { out.push(Choice { icon: "arrow.up.forward.app", text: "Open", go: .OpenWith(path.clone()) }) }
+    out.push(Choice { icon: "folder", text: "Show in Finder", go: .RevealAt(path.clone()) })
+    out.push(Choice {})
+    out.push(Choice { icon: "doc.on.doc", text: "Copy Path", go: .Copy(path.clone()) })
+    if root != "" && path.starts_with("$root/") { out.push(Choice { icon: "arrow.turn.down.right", text: "Copy Relative Path", go: .Copy(std.text.from_utf8_lossy(std.bytes.of_str(path)[(root.len() + 1)..path.len()])) }) }
+    out.push(Choice { icon: "textformat", text: "Copy Name", go: .Copy(name_part(path)) })
+    out
+}
+
+priv fn put_choice(mut all: Vec<Choice>, at: u64, move c: Choice) {
+    let old = std.mem.replace(mut all, [])
+    let n: u64 = 0
+    for k in old { if n == at { all.push(c.clone()) }; all.push(k.clone()); n += 1 }
+}
+
+/// What can be done with what's at a point of the map.
+pub fn App.choices_at(s: App, t: Tree, x: f64, y: f64) -> Vec<Choice> {
+    let m = s.map()
+    if s.reader.open || s.jump || !s.on_map(x.to_f32(), y.to_f32()) { return [] }
+    if s.strand_at(x, y) is .Some(n) { let e = s.ties[s.strands[n].tie].clone(); let r = s.full.list[e.project].path.clone(); let c = choices_for("$r/${e.path}", r, 0u32, true); put_choice(mut c, 0, Choice { icon: "scope", text: "Go to File", go: e.go() }); return c }
+    let .Some(i) = m.hit(x, y) else { return [] }
+    let d = m.cells[i]
+    let inner = d.id == LEAF || d.id == FILES || d.id == REST
+    let id = if inner { d.up } else { d.id }
+    if id == NONE || id == 0u32 { return [] }
+    let folder = path_str(t, id)
+    let root = if s.project_at(folder) is .Some(k) { s.full.list[k].path.clone() } else { "" }
+    if m.leaf(d) is .Some(f) {
+        let c = choices_for("$folder/${f.name}", root, id, true)
+        if root != "" { put_choice(mut c, 0, Choice { icon: "scope", text: "Show on Map", go: .ReadLine(s.project_at(folder) ?? 0, std.text.from_utf8_lossy(std.bytes.of_str("$folder/${f.name}")[(root.len() + 1)..(folder.len() + 1 + f.name.len())]), 0) }) }
+        return c
+    }
+    let c = choices_for(folder, if root == folder { "" } else { root }, id, false)
+    if s.mode == .Projects { if s.whole_of(id) is .Some(k) {
+        put_choice(mut c, 1, if s.scope_ == .Around(k) { Choice { icon: "circle.grid.2x2", text: "Show All Projects", go: .ShowAll } } else { Choice { icon: "point.3.connected.trianglepath.dotted", text: "Show Only Its Connections", go: .Isolate(k) } })
+        put_choice(mut c, 2, Choice { icon: "clock.arrow.circlepath", text: "History", go: .Tell(.Past(k)) })
+    } }
+    c
+}
+
+pub fn App.open_choices(mut s: App, live: Mutex<Live>) needs { DesktopSys } {
+    let at: [f32; 2] = [0.0; 2]
+    DesktopSys.right_at(mut at)
+    s.choices = live.with { mut l => s.choices_at(l.index.tree, at[0].to_f64(), at[1].to_f64()) }
+    if s.choices.len() == 0 { return }
+    let lines: str = ""
+    for c in s.choices { if lines != "" { lines = "$lines\n" }; if c.text != "" { lines = "$lines${c.icon}\t${c.text}" } }
+    DesktopSys.choose(std.bytes.of_str(lines))
+}

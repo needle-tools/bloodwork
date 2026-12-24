@@ -47,6 +47,11 @@ pub enum Msg {
     Tie(u64, u64)
     /// A line of a project's file.
     ReadLine(u64, str, u64)
+    /// To the clipboard.
+    Copy(str)
+    /// In its usual app, and in Finder.
+    OpenWith(str)
+    RevealAt(str)
     /// The viewer's file, on the map.
     OnMap
     /// Settings have been left alone for a moment.
@@ -356,6 +361,8 @@ pub struct App {
     strung: f64 = 0.0
     strung_from: Spot = Spot {}
     strand: Option<u64> = .None
+    /// What the open menu does, line by line.
+    choices: Vec<Choice> = []
     link_tint: Vec<u32> = []
     /// Per link: how far its middle dips under the plane in focus.
     link_dip: Vec<f64> = []
@@ -1765,7 +1772,11 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Wake => {
             let raw: [u8; 64] = [0u8; 64]
             let n = DesktopSys.read(mut raw)
-            for i in 0..n { s.menu(raw[i], live) }
+            for i in 0..n {
+                if raw[i] == 'r' { s.open_choices(live) }
+                else if raw[i] == 'p' { let k = DesktopSys.choice(); if k < s.choices.len() { s.on(s.choices[k].go.clone(), live, study, model) } }
+                else { s.menu(raw[i], live) }
+            }
             s.attend(live, study)
             if s.due == 0 || s.looked == 0 { s.due = s.looked + (match s.gaze() { .Here => REFRESH_NS, .Beside => BESIDE_NS, .Away => HIDDEN_NS }) }
             return
@@ -1907,6 +1918,9 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .ReadPath(i, path) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
         .Tie(a, b) => { s.selected = 0u32; s.tied = .Some((a, b)); s.listed += 1 }
         .ReadLine(i, path, line) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", line, live, study) } }
+        .Copy(words) => { DesktopSys.copy_text(std.bytes.of_str(words)); return }
+        .OpenWith(path) => { DesktopSys.open_file(std.bytes.of_str(path)); return }
+        .RevealAt(path) => { DesktopSys.show_in_finder(std.bytes.of_str(path)); return }
         .OnMap => { let full = "${s.reader.root}/${s.reader.path}"; s.show_there(full, 0, live, study) }
         .CloseReader => s.reader.open = false
         .Narrow(q) => s.reader.narrow_to(q)
