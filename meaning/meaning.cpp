@@ -13,6 +13,12 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 static const int LONGEST = 1024, AT_ONCE = 16, ROOM = 4096;
 
@@ -20,11 +26,21 @@ static bool take(void *to, size_t n) { return fread(to, 1, n, stdin) == n; }
 
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
+    std::string path = argv[1];
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    // 'argv' has lost letters that aren't in the system's own alphabet.
+    if (wchar_t **words = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        path.resize(WideCharToMultiByte(CP_UTF8, 0, words[1], -1, nullptr, 0, nullptr, nullptr));
+        WideCharToMultiByte(CP_UTF8, 0, words[1], -1, path.data(), (int)path.size(), nullptr, nullptr);
+    }
+#endif
     llama_log_set([](ggml_log_level level, const char *text, void *) { if (level == GGML_LOG_LEVEL_ERROR) fputs(text, stderr); }, nullptr);
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = argc > 2 ? atoi(argv[2]) : 99;
-    llama_model *model = llama_model_load_from_file(argv[1], mp);
+    llama_model *model = llama_model_load_from_file(path.c_str(), mp);
     if (!model) return 1;
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = cp.n_batch = cp.n_ubatch = ROOM;

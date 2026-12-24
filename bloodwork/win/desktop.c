@@ -259,4 +259,17 @@ uint64_t bloodwork_install_on(void) { return 0; }
 void bloodwork_install_toggle(void) {}
 uint64_t bloodwork_update_ready(void) { return 0; }
 uint64_t bloodwork_newest(uint8_t *out, uint64_t room) { (void)out; (void)room; return 0; }
-uint64_t bloodwork_version(uint8_t *out, uint64_t room) { (void)out; (void)room; return 0; }
+
+// The version that app.ps1 has put into the program.
+uint64_t bloodwork_version(uint8_t *out, uint64_t room) {
+    HRSRC at = FindResourceW(NULL, MAKEINTRESOURCEW(1), (LPCWSTR)RT_VERSION);
+    HGLOBAL held = at ? LoadResource(NULL, at) : NULL;
+    const uint8_t *raw = held ? LockResource(held) : NULL;
+    for (DWORD i = 0; raw && i + sizeof(VS_FIXEDFILEINFO) <= SizeofResource(NULL, at); i += 4) {
+        const VS_FIXEDFILEINFO *v = (const void *)(raw + i);
+        if (v->dwSignature != 0xFEEF04BD) continue;
+        const int n = snprintf((char *)out, room, "%u.%u.%u", HIWORD(v->dwFileVersionMS), LOWORD(v->dwFileVersionMS), HIWORD(v->dwFileVersionLS));
+        return n > 0 && (uint64_t)n < room ? (uint64_t)n : 0;
+    }
+    return 0;
+}

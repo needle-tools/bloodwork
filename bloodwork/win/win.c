@@ -143,5 +143,8 @@ __attribute__((constructor)) static void set_up(void) {
     wchar_t at[4096];
     const DWORD n = GetCurrentDirectoryW(4096, at);
     if (n && n < 4096) SetEnvironmentVariableW(L"PWD", at);
+    // A double click brings a console of its own on older systems, which nobody wants to see.
+    DWORD here[2];
+    if (count == 1 && GetConsoleProcessList(here, 2) == 1) FreeConsole();
     if (GetConsoleWindow()) SetConsoleOutputCP(CP_UTF8);
 }
