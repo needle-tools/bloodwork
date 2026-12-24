@@ -49,6 +49,11 @@ pub enum Msg {
     ReadLine(u64, str, u64)
     /// Compares with this commit from now on, or no longer.
     Baseline_
+    EditHere(str)
+    /// Saves, or overwrites what somebody else changed.
+    EditSave(bool)
+    EditDrop
+    EditClose
     /// The folders of one kind, or all kinds again.
     Heap_(str)
     Contents
@@ -388,6 +393,10 @@ pub struct App {
     churn_for: str = ""
     churn_known: bool = false
     churn_sort: ChurnSort = .Most
+    /// The file that's edited, texts that aren't saved yet, and where those are kept.
+    edit: Editing = Editing {}
+    drafts: Vec<Draft> = []
+    drafts_at: str = ""
     /// What takes up room in projects, by kind, the kind that's looked at, and when that was added up.
     heaps: Vec<Heap> = []
     heap: str = ""
@@ -956,6 +965,7 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         p.size = ""
         let m = s.map()
         if m.leaves_of(id) is .Some(k) { for f in m.shelf[k].files { if f.name == s.file { p.size = size_text(f.bytes) } } }
+        if sort_for(s.file) == .Text { p.rows.push(Row { name: if s.draft_of(p.path) is .Some(_) { "Continue editing" } else { "Edit" }, value: if s.draft_of(p.path) is .Some(_) { "not saved" } else { "" }, go: .Some(.EditHere(p.path.clone())) }) }
         s.tell_ties(mut p)
         return p
     }
@@ -1087,6 +1097,7 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { s
     // The GPU gets ready while the first file may be open already.
     if s.reader.open { let _new = s.reader.learn_colours() }
     s.now_s = std.time.wall_ns() / 1_000_000_000
+    s.follow_edit()
     live.with { mut l =>
         s.due = 0
         s.looked = std.perf.now_ns()
@@ -1817,7 +1828,10 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             for i in 0..n {
                 if raw[i] == 'r' { s.open_choices(live) }
                 else if raw[i] == 'p' { let k = DesktopSys.choice(); if k < s.choices.len() { s.on(s.choices[k].go.clone(), live, study, model) } }
-                else { s.menu(raw[i], live) }
+                else if raw[i] == 'E' { s.take_edit(true) }
+                else if raw[i] == 'S' { s.save_edit(false) }
+                else if raw[i] == 'X' { s.stop_edit() }
+                else { if raw[i] == 'q' { s.stop_edit() }; s.menu(raw[i], live) }
             }
             s.attend(live, study)
             if s.due == 0 || s.looked == 0 { s.due = s.looked + (match s.gaze() { .Here => REFRESH_NS, .Beside => BESIDE_NS, .Away => HIDDEN_NS }) }
@@ -1825,7 +1839,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         }
         .Refresh => {}
         .Fly => {}
-        .Close => { s.shown = false; DesktopSys.step_back(); s.attend(live, study) }
+        .Close => { s.stop_edit(); s.shown = false; DesktopSys.step_back(); s.attend(live, study) }
         .Resized { w, h } => s.resize(w, h)
         .Down { x, y, clicks: _ } if s.on_ruler(x, y) => { s.scrubbing = true; s.reel.playing = false; s.past_open = false; s.scrub(x) }
         .Down { x, y, clicks } => {
@@ -1917,6 +1931,14 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Peek => { if s.tied is .Some(_) { s.tied = .None; s.peek = false; s.selected = 0u32 } else if s.selected != 0u32 { s.peek = false; s.selected = 0u32 } else { s.peek = !s.peek }; s.theme = false; s.rearrange() }
         .Theme => { s.theme = !s.theme; s.login = DesktopSys.opens_at_login() == 1; s.updates = DesktopSys.looks_for_updates() == 1; s.filters_open = false; s.jump = false }
         .Optics(v) => { s.settings.optics = v.to_f64(); s.changed() }
+        .EditHere(path) => { live.with { mut l =>
+            // Without a path it's the selected file.
+            let which = if path != "" { path.clone() } else if s.has_file() && sort_for(s.file) == .Text { "${path_str(l.index.tree, s.file_of)}/${s.file}" } else { "" }
+            if which != "" { s.start_edit(which, l.index.tree, l.version) }
+        } }
+        .EditSave(anyway) => s.save_edit(anyway)
+        .EditDrop => { live.with { mut l => s.drop_edit(l.index.tree, l.version) } }
+        .EditClose => s.stop_edit()
         .Heap_(kind) => { s.heap = kind.clone(); s.listed += 1 }
         .Contents => { s.settings.contents = !s.settings.contents; s.changed() }
         .Wrap => {

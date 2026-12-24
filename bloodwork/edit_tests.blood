@@ -1,0 +1,28 @@
+namespace bloodwork
+
+test "line endings come back the way they were" {
+    let (plain, crlf) = unix_lines("a\r\nb\r\n") ?? ([], false)
+    assert crlf && std.text.from_utf8_lossy(plain) == "a\nb\n"
+    assert std.text.from_utf8_lossy(dos_lines(plain)) == "a\r\nb\r\n"
+    let (same, dos) = unix_lines("a\nb\rc") ?? ([], false)
+    assert !dos && std.text.from_utf8_lossy(same) == "a\nb\rc"
+    assert unix_lines("a\r\nb\n") is .None
+}
+
+test "files that would be damaged can't be edited" {
+    assert no_edit("let a = 'ä'\n") == "" && no_edit("") == ""
+    assert no_edit([65u8, 0u8]) == "This file isn't text"
+    assert no_edit([65u8, 0xffu8]) == "This file isn't in UTF-8"
+    assert no_edit("a\r\nb\n") == "This file mixes line endings"
+}
+
+test "drafts keep" {
+    let d: Vec<Draft> = [Draft { path: "/w/a b.ts", stamp: 12, text: "one\ntwo ä\n" }, Draft { path: "/w/c", stamp: 0, text: "" }]
+    assert unpack_drafts(std.bytes.of_str(pack_drafts(d))) == d
+    assert unpack_drafts("/w/x\n1\n99\ncut").len() == 0
+}
+
+test "colours are told in bytes of the whole text" {
+    let r = Reader { path: "a.ts", size: 20, lines: ["", "ä", "ab"], inks: [Ink { from: 0u32, to: 2u32, tint: 1u32 }, Ink { from: 1u32, to: 2u32, tint: 2u32 }], starts: [0u32, 0u32, 1u32, 2u32] }
+    assert runs_of(r) == [1u32, 3, 1, 5, 6, 2]
+}

@@ -1,0 +1,216 @@
+/// Editing a file in its cell. Whatever isn't saved is a draft, which is kept when the file is closed
+/// or the app quits, and never overwrites what somebody else changed meanwhile.
+namespace bloodwork
+
+/// Text that isn't saved, and when its file had last changed as it was opened.
+@derive(Eq)
+pub struct Draft { pub path: str, pub stamp: i64, pub text: str }
+
+pub struct Editing {
+    /// The file, or nothing.
+    pub path: str = ""
+    pub stamp: i64 = 0
+    /// What's in the file, with lines that end the Unix way, and whether they end the Windows way there.
+    pub saved: str = ""
+    pub crlf: bool = false
+    pub changed: bool = false
+    /// What went wrong, and whether saving would overwrite somebody's changes.
+    pub note: str = ""
+    pub conflict: bool = false
+}
+
+pub const MOST_EDIT: u64 = 1_048_576
+pub const EDIT_HEAD: f64 = 38.0
+
+/// A text with only `\n` at the ends of lines, and whether they all were `\r\n`. `None` when it's
+/// a mix, which couldn't be put back the way it was.
+pub fn unix_lines(raw: [u8]) -> Option<(Vec<u8>, bool)> {
+    let out: Vec<u8> = []
+    let (both, plain) = (0u64, 0u64)
+    for i in 0..raw.len() {
+        if raw[i] == '\n' { if i > 0 && raw[i - 1] == '\r' { let _cr = out.pop() ?? 0u8; both += 1 } else { plain += 1 } }
+        out.push(raw[i])
+    }
+    if both > 0 && plain > 0 { .None } else { .Some((out, both > 0)) }
+}
+pub fn dos_lines(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in raw { if b == '\n' { out.push('\r') }; out.push(b) }
+    out
+}
+
+/// Why a file can't be edited here, or nothing.
+pub fn no_edit(raw: [u8]) -> str {
+    if raw.len() > MOST_EDIT { return "This file is too big to edit here" }
+    for b in raw { if b == 0 { return "This file isn't text" } }
+    if !std.bytes.eq(std.bytes.of_str(std.text.from_utf8_lossy(raw)), raw) { return "This file isn't in UTF-8" }
+    if unix_lines(raw) is .None { return "This file mixes line endings" }
+    ""
+}
+
+/// Drafts as bytes: for each one its path, stamp and length in a line each, then its text.
+pub fn pack_drafts(all: Vec<Draft>) -> str {
+    let out: str = ""
+    for d in all { out = "$out${d.path}\n${d.stamp}\n${d.text.len()}\n${d.text}" }
+    out
+}
+pub fn unpack_drafts(raw: [u8]) -> Vec<Draft> {
+    let out: Vec<Draft> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let parts: Vec<str> = []
+        for _i in 0..3 { let end = std.bytes.find_byte(raw, at, raw.len(), 10); parts.push(std.text.from_utf8_lossy(raw[at..end])); at = std.num.min(end + 1, raw.len()) }
+        let n = parts[2].parse_u64() ?? NOWHERE
+        if n > raw.len() - at { return out }
+        out.push(Draft { path: parts[0].clone(), stamp: (parts[1].parse_u64() ?? 0).to_i64(), text: std.text.from_utf8_lossy(raw[at..(at + n)]) })
+        at += n
+    }
+    out
+}
+
+priv fn stamp_of(path: str) -> i64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0i64 } }
+
+pub fn App.draft_of(s: App, path: str) -> Option<u64> { s.drafts.find_index({ d => d.path == path }) }
+
+/// Where the sheet is: about where an open file's text is, but never too small to work in.
+pub fn App.edit_box(s: App) -> Pane {
+    let v = view_of(s.map())
+    let w = std.f64.min(v.w - 24.0, std.f64.max(720.0, s.span() * PAGE_FIT * 1.44))
+    let h = std.f64.min(v.h - 24.0, std.f64.max(420.0, s.span() * PAGE_FIT * 1.5))
+    Pane { x: v.x + (v.w - w) / 2.0, y: v.y + (v.h - h) / 2.0, w, h }
+}
+
+/// Opens a file to edit, with its draft if there's one.
+pub fn App.start_edit(mut s: App, asked: str, t: Tree, version: u64) needs { DesktopSys, LexSys, std.sys.Fs } {
+    s.stop_edit()
+    let path = if asked.starts_with("//") { std.text.from_utf8_lossy(std.bytes.of_str(asked)[1..asked.len()]) } else { asked.clone() }
+    let stamp = stamp_of(path)
+    let .Some(raw) = read_start(path, MOST_EDIT + 1, true) else { s.edit = Editing { note: "This file can't be read" }; return }
+    let bad = no_edit(raw)
+    if bad != "" { s.doing = bad; return }
+    let .Some((plain, crlf)) = unix_lines(raw) else { return }
+    s.reader.open = false; s.jump = false; s.theme = false; s.filters_open = false
+    if s.file == "" || asked != "${path_str(t, s.file_of)}/${s.file}" { let _there = s.aim_at(t, version, path, 0) }
+    s.edit = Editing { path: path.clone(), stamp, saved: std.text.from_utf8_lossy(plain), crlf }
+    let shown = s.edit.saved.clone()
+    if s.draft_of(path) is .Some(i) {
+        shown = s.drafts[i].text.clone()
+        s.edit.stamp = s.drafts[i].stamp
+        s.edit.changed = true
+        if stamp != s.edit.stamp { s.tell_conflict() }
+    }
+    let b = s.edit_box()
+    if DesktopSys.edit_open(std.bytes.of_str(shown), b.x.to_f32(), (b.y + EDIT_HEAD).to_f32(), b.w.to_f32(), (b.h - EDIT_HEAD).to_f32()) == 0 { s.edit = Editing {}; return }
+    s.colour_edit(shown)
+}
+
+priv fn App.tell_conflict(mut s: App) { s.edit.conflict = true; s.edit.note = "Changed on disk. Your draft is still here." }
+
+/// Leaves the editor. What isn't saved stays a draft.
+pub fn App.stop_edit(mut s: App) needs { DesktopSys, std.sys.Fs, LexSys } {
+    if s.edit.path == "" { return }
+    s.take_edit(false)
+    DesktopSys.edit_close()
+    s.edit = Editing {}
+    s.listed += 1
+}
+
+priv fn edited_text() -> str needs { DesktopSys } {
+    let n = DesktopSys.edit_size()
+    let raw = std.bytes.Bytes.zeroed(n)
+    let got = DesktopSys.edit_text(mut raw.slice_mut(0, n))
+    std.text.from_utf8_lossy(raw.view_of()[0..got])
+}
+
+/// Takes what was typed as the draft, and gives it colours.
+pub fn App.take_edit(mut s: App, colours: bool) needs { DesktopSys, std.sys.Fs, LexSys } {
+    if s.edit.path == "" { return }
+    let now = edited_text()
+    let had = s.draft_of(s.edit.path)
+    s.edit.changed = now != s.edit.saved
+    let same = if had is .Some(i) { s.edit.changed && s.drafts[i].text == now } else { !s.edit.changed }
+    if !same {
+        s.drafts = s.drafts.filter({ d => d.path != s.edit.path })
+        if s.edit.changed { s.drafts.push(Draft { path: s.edit.path.clone(), stamp: s.edit.stamp, text: now.clone() }) }
+        s.keep_drafts()
+    }
+    if colours { s.colour_edit(now) }
+}
+
+priv fn App.keep_drafts(s: App) needs { std.sys.Fs } {
+    if s.drafts_at == "" { return }
+    try { std.sys.Fs.write_atomic(s.drafts_at, std.bytes.of_str(pack_drafts(s.drafts)))? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Bytes and colours of a text, three numbers each.
+pub fn runs_of(r: Reader) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u32 = 0
+    for i in 0..r.lines.len() {
+        if i + 1 < r.starts.len() { for k in r.starts[i]..r.starts[i + 1] { let n = r.inks[k.to_u64()]; out.push(at + n.from); out.push(at + n.to); out.push(n.tint) } }
+        at += r.lines[i].len().to_u32() + 1
+    }
+    out
+}
+
+priv fn App.colour_edit(s: App, now: str) needs { LexSys, DesktopSys } {
+    let r = Reader { path: s.edit.path.clone(), size: now.len() }
+    for l in now.split("\n") { r.lines.push(l.clone()) }
+    if !r.learn_colours() { r.colour() }
+    DesktopSys.edit_colours(runs_of(r))
+}
+
+/// Saves, unless the file changed since it was opened. `anyway` overwrites it even then.
+pub fn App.save_edit(mut s: App, anyway: bool) needs { DesktopSys, std.sys.Fs, LexSys } {
+    if s.edit.path == "" { return }
+    s.take_edit(false)
+    if !s.edit.changed { return }
+    if !anyway && stamp_of(s.edit.path) != s.edit.stamp { s.tell_conflict(); return }
+    let now = edited_text()
+    let raw: Vec<u8> = if s.edit.crlf { dos_lines(std.bytes.of_str(now)) } else { std.bytes.of_str(now) }
+    if DesktopSys.replace_file(std.bytes.of_str(s.edit.path), raw) == 0 { s.edit.note = "This file couldn't be saved"; return }
+    s.edit.saved = now
+    s.edit.stamp = stamp_of(s.edit.path)
+    s.edit.note = ""; s.edit.conflict = false
+    s.take_edit(false)
+}
+
+/// Forgets a draft and shows what's in the file.
+pub fn App.drop_edit(mut s: App, t: Tree, version: u64) needs { DesktopSys, std.sys.Fs, LexSys } {
+    let path = s.edit.path.clone()
+    if path == "" { return }
+    DesktopSys.edit_close()
+    s.drafts = s.drafts.filter({ d => d.path != path })
+    s.keep_drafts()
+    s.edit = Editing {}
+    s.start_edit(path, t, version)
+}
+
+/// Keeps the text where its sheet is, and closes it when something else opens.
+pub fn App.follow_edit(mut s: App) needs { DesktopSys, std.sys.Fs, LexSys } {
+    if s.edit.path == "" { return }
+    if s.jump || s.theme || s.filters_open || s.reader.open || s.map_only || !s.has_file() || !s.edit.path.ends_with("/${s.file}") { s.stop_edit(); return }
+    let b = s.edit_box()
+    DesktopSys.edit_place(b.x.to_f32(), (b.y + EDIT_HEAD).to_f32(), b.w.to_f32(), (b.h - EDIT_HEAD).to_f32())
+}
+
+pub fn draw_edit(s: App, mut v: ui.View<Msg>) {
+    let b = s.edit_box()
+    let e = s.edit
+    let around = v.style(ui.Style { blocks_input: true, pad: ui.Insets { left: b.x.to_f32(), top: b.y.to_f32() } })
+    v.col("edit", ui.Box { w: .Fill, h: .Fill, style: around }) { mut v =>
+        let back = v.style(ui.Style { blocks_input: true, bg: .Some(ink(PAPER_TINT)), radius: 9.0, shadow_blur: 40.0, shadow_dy: 14.0, fade_enter: true, fade_exit: true })
+        v.col("sheet", ui.Box { w: .Fixed(b.w.to_f32()), h: .Fixed(b.h.to_f32()), style: back }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(EDIT_HEAD.to_f32() - 1.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.text("name", name_part(e.path), words(mut v, 12.5, ui.FACE_SEMIBOLD, TEXT))
+                v.text_box("note", if e.note != "" { e.note.clone() } else if e.changed { "Not saved" } else { "" }, .Fill, .Fixed(15.0), words(mut v, 11.0, ui.FACE_REGULAR, if e.note != "" { GREW } else { MUTED }))
+                if e.changed {
+                    tool(mut v, "drop", "", "Discard", false, TEXT, .EditDrop)
+                    if e.conflict { tool(mut v, "anyway", "", "Overwrite", false, TEXT, .EditSave(true)) } else { tool(mut v, "save", "", "Save", true, TEXT, .EditSave(false)) }
+                }
+                tool(mut v, "close", "close", "", false, TEXT, .EditClose)
+            }
+            v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(LINE)) }) })
+        }
+    }
+}

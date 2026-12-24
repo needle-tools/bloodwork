@@ -491,3 +491,5 @@ uint64_t bloodwork_only_one(const uint8_t *path, uint64_t len) {
 }
 
 void bloodwork_trim(void) { malloc_zone_pressure_relief(NULL, 0); }
+
+#include "edit.inc"
