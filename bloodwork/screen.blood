@@ -23,6 +23,28 @@ priv fn draw_labels(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Names of regions on open files, and the line at the top.
+priv fn draw_tags(s: App, mut v: ui.View<Msg>) {
+    for t in s.tags {
+        let on = !t.note && !s.pressed && s.tag_at(s.px.to_f64(), s.py.to_f64()) is .Some(_) && s.px.to_f64() >= t.x && s.px.to_f64() < t.x + t.w && s.py.to_f64() >= t.y && s.py.to_f64() < t.y + NAME_H
+        let much = t.alpha.to_f32()
+        v.col_ix(0x7000_0000 + t.key, ui.Box { w: .Fixed((t.x + t.w).to_f32()), h: .Hug, pad: ui.Insets { left: t.x.to_f32(), top: t.y.to_f32() } }) { mut v =>
+            let look = v.style(ui.Style { font: ui.Font.aligned(if t.note { 11.0 } else { 10.5 }, ui.FACE_REGULAR, if t.note { .Center } else { .Left }), color: .Some(pane(if t.note { MUTED } else if on { 0xffffffu32 } else { 0xcfe8f1u32 }, much)) })
+            if t.note { v.text_box("name", t.text, .Fixed(t.w.to_f32()), .Fixed(16.0), look) }
+            else { v.row("tag", ui.Box { w: .Fixed(t.w.to_f32()), h: .Fixed(NAME_H.to_f32() - 1.0), align: .Center, style: v.style(ui.Style { bg: .Some(pane(if on { 0x2c6076u32 } else { 0x0d181eu32 }, 0.84 * much)), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v => v.text_box("name", t.text, .Fill, .Fixed(14.0), look) } }
+        }
+    }
+    let h = s.heading_
+    if h.alpha <= 0.0 { return }
+    v.col("heading", ui.Box { w: .Fixed((h.x + h.w).to_f32()), h: .Hug, pad: ui.Insets { left: h.x.to_f32(), top: h.y.to_f32() } }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(pane(0x0a1014u32, h.alpha.to_f32())), radius: 11.0, pad: ui.Insets.xy(11.0, 0.0) })
+        v.row("box", ui.Box { w: .Fixed(h.w.to_f32()), h: .Fixed(22.0), align: .Center, justify: .Center, gap: 9.0, style: back }) { mut v =>
+            v.text("name", h.name, v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(pane(TEXT, h.alpha.to_f32())) }))
+            v.text("about", h.about, v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MONO), color: .Some(pane(MUTED, h.alpha.to_f32())) }))
+        }
+    }
+}
+
 /// Thin enough to let the glass below show.
 priv fn pane(rgb: u32, much: f32) -> ui.Color { ui.Color.from_rgb(rgb, much) }
 
@@ -403,7 +425,7 @@ priv fn draw_toast(s: App, mut v: ui.View<Msg>) {
 
 pub fn draw_app(s: App, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box.fill()) { mut v =>
-        v.stack("map", ui.Box.fill()) { mut v => draw_labels(s, mut v) }
+        v.stack("map", ui.Box.fill()) { mut v => draw_labels(s, mut v); draw_tags(s, mut v) }
         v.on_input { move e =>
             match e.kind {
                 .Down { button, clicks } => if button == .Left { .Send(.Down { x: e.x, y: e.y, clicks }) } else { .Pass }
@@ -519,6 +541,8 @@ pub fn run_app(args: Vec<str>) -> u8
     // For images of a history: the branch, and the year or month.
     let (branch, year, month) = ("", 0i64, 0i64)
     let why = false
+    // For images: a file of the selected folder to go to, and a line of it.
+    let (file, line) = ("", 0u64)
     let settled = false
     let after: f64 = 0.0
     let model_path = std.sys.Env.var("BLOODWORK_MODEL") ?? ""
@@ -552,6 +576,8 @@ pub fn run_app(args: Vec<str>) -> u8
         if args[i] == "--year" && i + 1 < args.len() { year = (args[i + 1].parse_u64() ?? 0).to_i64() }
         if args[i] == "--month" && i + 1 < args.len() { month = (args[i + 1].parse_u64() ?? 0).to_i64() }
         if args[i] == "--why" { why = true }
+        if args[i] == "--file" && i + 1 < args.len() { file = args[i + 1].clone() }
+        if args[i] == "--line" && i + 1 < args.len() { line = args[i + 1].parse_u64() ?? 0 }
         // Waits for git, sessions and texts before the image is taken.
         if args[i] == "--settled" { settled = true }
         if args[i] == "--sessions" { s.tales = true; s.browse = true }
@@ -612,6 +638,7 @@ pub fn run_app(args: Vec<str>) -> u8
             let student = fork { if !frozen { run_study(study, model, path.replace("/index-", "/study-")) } }
             let librarian = fork { run_leaves(study, "$dir/sessions.bin.words") }
             let historian = fork { if !frozen { run_sessions(study, model, homes, "$dir/sessions.bin") } }
+            let typist = fork { run_pages(study) }
             let quiet_run = s.headless
             let scout = fork { if !frozen && !quiet_run { run_places(live, study, home_dir, temp, "$dir/places.bin") } }
             s.refresh(live, study)
@@ -679,6 +706,14 @@ pub fn run_app(args: Vec<str>) -> u8
                 }
                 if bench { std.sys.Stdio.eprintln("replay frame: ${s.measure_reel(live, study)} us") }
             }
+            if file != "" && s.headless {
+                for _i in 0..60 { if live.with({ mut l => s.show_file(l.index.tree, file) }) { break }; std.time.sleep(std.time.millis(20)); s.refresh(live, study) }
+                // Its colours come a moment after its words.
+                for _i in 0..40 { std.time.sleep(std.time.millis(20)); s.refresh(live, study) }
+                if line > 0 { s.show_line(line); s.refresh(live, study) }
+                s.closer(closer / 100.0)
+                s.refresh(live, study)
+            }
             if pointer[0] > 0.0 { s.refresh(live, study); s.px = pointer[0]; s.py = pointer[1]; s.point(s.px, s.py); s.looked = 0; s.refresh(live, study) }
             // For measuring from outside.
             if hold > 0 { std.time.sleep(std.time.millis(hold * 1000)) }
@@ -716,8 +751,10 @@ pub fn run_app(args: Vec<str>) -> u8
             study.with { mut t => t.stop = true }
             EventSys.poke()
             EventSys.nudge()
+            EventSys.rouse()
             std.tasks.Task.join_ok(move engine)
             std.tasks.Task.join_ok(move student)
+            std.tasks.Task.join_ok(move typist)
             std.tasks.Task.join_ok(move librarian)
             std.tasks.Task.join_ok(move historian)
             std.tasks.Task.join_ok(move scout)

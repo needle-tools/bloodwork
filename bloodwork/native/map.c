@@ -52,6 +52,8 @@ static struct {
 
 static const char SHADER[] = {
 #embed "map.wgsl"
+,
+#embed "page.wgsl"
 , 0 };
 
 extern uint32_t bloodwork_icons(uint8_t *alpha, uint32_t tile, uint32_t room);
@@ -208,6 +210,8 @@ static WGPUSampler sampler(WGPUAddressMode mode) {
     return wgpuDeviceCreateSampler(M.device, &sd);
 }
 
+#include "page.inc"
+
 static void drop_prior(void);
 static void fit_sunk(bool there);
 static void drop_scene(void) {
@@ -229,6 +233,7 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     }
     if (M.group) { wgpuBindGroupRelease(M.group); wgpuBindGroupRelease(M.below_group); }
     drop_scene();
+    pages_release();
     if (M.device) {
         wgpuRenderPipelineRelease(M.ground); wgpuRenderPipelineRelease(M.tile); wgpuRenderPipelineRelease(M.cell);
         wgpuRenderPipelineRelease(M.wire); wgpuRenderPipelineRelease(M.mark); wgpuRenderPipelineRelease(M.show);
@@ -297,6 +302,7 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     wgpuPipelineLayoutRelease(blur);
     wgpuPipelineLayoutRelease(layout);
     wgpuPipelineLayoutRelease(show);
+    pages_prepare(device, queue, module);
     wgpuShaderModuleRelease(module);
 
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -509,6 +515,7 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         wgpuQueueWriteBuffer(queue, M.glass, 0, M.panes, sizeof M.panes);
         M.scale = scale;
         upload(queue);
+        pages_upload(queue);
         WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
         if (hold) {
             WGPUTexelCopyTextureInfo old = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, copy = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -541,6 +548,7 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         run(p, &ground, 1);
         if (sunk) { wgpuRenderPassEncoderSetBindGroup(p, 1, M.sunk_group[1], 0, NULL); run(p, &compose, 1); }
         run(p, things, many);
+        pages_draw(p);
         wgpuRenderPassEncoderEnd(p);
         wgpuRenderPassEncoderRelease(p);
         fill(encoder, M.soft[2], M.down, M.group, M.blur_group[0]);

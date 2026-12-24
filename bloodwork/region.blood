@@ -1,0 +1,373 @@
+/// The parts a file says it has: headings in documents and pages, and the fold markers editors know in
+/// code. They name the places on a page that's too far away to read.
+namespace bloodwork
+
+/// Lines count from 1, and `end` is part of it. `depth` is how many others it's in.
+pub struct Region { pub name: str, pub line: u64, pub end: u64, pub depth: u64 = 0 }
+
+priv struct Heading { level: u64, at: u64 }
+priv struct Opening { name: str, line: u64, bare: bool }
+
+priv fn is_blank(b: u8) -> bool { b == 32 || b == 9 || b == 13 }
+priv fn is_letter(b: u8) -> bool { b >= 0x80u8 || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// Where `want` starts in `raw` at or after `from`, or the end. `want` is lower case, and matches both.
+priv fn seek_(raw: [u8], want: str, from: u64) -> u64 {
+    let w = std.bytes.of_str(want)
+    let i = from
+    while i + w.len() <= raw.len() {
+        let k: u64 = 0
+        while k < w.len() && low_byte(raw[i + k]) == w[k] { k += 1 }
+        if k == w.len() { return i }
+        i += 1
+    }
+    raw.len()
+}
+priv fn low_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+
+/// Whether `want` is right at `from`.
+priv fn is_at(raw: [u8], want: str, from: u64) -> bool {
+    let n = std.bytes.of_str(want).len()
+    from + n <= raw.len() && seek_(raw[from..(from + n)], want, 0) == 0
+}
+
+/// How many of `mark` are at `from`.
+priv fn run_of(raw: [u8], from: u64, mark: u8) -> u64 { let i = from; while i < raw.len() && raw[i] == mark { i += 1 }; i - from }
+
+/// Takes `lead` off the front, whatever its case. Nothing when it isn't there.
+priv fn after_lead(text: str, lead: str) -> Option<str> {
+    let raw = std.bytes.of_str(text)
+    let n = std.bytes.of_str(lead).len()
+    if !is_at(raw, lead, 0) { return .None }
+    .Some(text_of(raw[n..raw.len()]))
+}
+
+/// A heading without its markup.
+priv fn heading_text(title: str, markdown: bool) -> str {
+    let raw = std.bytes.of_str(title)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if markdown && b == '`' {
+            let n = run_of(raw, i, '`')
+            let end = i + n
+            while end < raw.len() && raw[end] != '`' { end += 1 }
+            for k in (i + n)..end { out.push(raw[k]) }
+            i = end + run_of(raw, end, '`')
+            continue
+        }
+        if markdown && (b == '*' || b == '_') && run_of(raw, i, b) >= 2 { i += 2; continue }
+        if markdown && b == '[' {
+            let close = seek_(raw, "](", i)
+            let end = seek_(raw, ")", close)
+            if end < raw.len() {
+                // The words of a link stay, and may have markup of their own.
+                for c in std.bytes.of_str(heading_text(text_of(raw[(i + 1)..close]), markdown)) { out.push(c) }
+                i = end + 1
+                continue
+            }
+        }
+        if b == '<' && i + 1 < raw.len() && (raw[i + 1] == '/' || (low_byte(raw[i + 1]) >= 'a' && low_byte(raw[i + 1]) <= 'z')) {
+            let end = seek_(raw, ">", i)
+            if end < raw.len() { i = end + 1; continue }
+        }
+        if b == '&' {
+            let hit = false
+            for (code, sign) in [("&amp;", 38u8), ("&lt;", 60u8), ("&gt;", 62u8), ("&quot;", 34u8), ("&#39;", 39u8), ("&apos;", 39u8), ("&nbsp;", 32u8)] {
+                if !hit && is_at(raw, code, i) { out.push(sign); i += std.bytes.of_str(code).len(); hit = true }
+            }
+            if hit { continue }
+        }
+        // Any gap becomes one space.
+        if is_blank(b) || b == 10 { if out.len() > 0 && out[out.len() - 1] != 32 { out.push(32u8) } } else { out.push(b) }
+        i += 1
+    }
+    std.text.trim(text_of(out))
+}
+
+/// Collects headings, and ends each where the next one as high up starts.
+priv struct Outline { out: Vec<Region> = [], open: Vec<Heading> = [], lines: u64 }
+
+priv fn Outline.add(mut o: Outline, line: u64, level: u64, title: str, markdown: bool) {
+    let name = heading_text(title, markdown)
+    if name == "" { return }
+    if o.out.len() > 0 && o.out[o.out.len() - 1].line == line { return }
+    while o.open.len() > 0 && o.open[o.open.len() - 1].level >= level {
+        let at = o.open[o.open.len() - 1].at
+        o.out[at].end = line - 1
+        let n = o.open.len() - 1
+        o.open.truncate(n)
+    }
+    o.open.push(Heading { level, at: o.out.len() })
+    o.out.push(Region { name, line, end: o.lines })
+}
+
+/// The tag at `i`, as its name in lower case, when it's one that matters here.
+priv fn tag_at(raw: [u8], i: u64) -> str {
+    let end = i + 1
+    if end < raw.len() && raw[end] == '/' { end += 1 }
+    while end < raw.len() && is_letter(raw[end]) { end += 1 }
+    if end < raw.len() && raw[end] != '>' && !is_blank(raw[end]) { return "" }
+    let name = lower(text_of(raw[(i + 1)..end]))
+    if " script style textarea pre h1 h2 h3 h4 h5 h6 /h1 /h2 /h3 /h4 /h5 /h6 ".contains(" $name ") { name } else { "" }
+}
+
+/// The headings of a document or page. Says which lines are comments, where fold markers may be.
+priv fn headings(lines: Vec<str>, markdown: bool, mut o: Outline) -> Vec<bool> {
+    let comments: Vec<bool> = Vec.filled(lines.len(), false)
+    // What ends the part that's being skipped.
+    let hidden = ""
+    let (fence, fence_n) = (0u8, 0u64)
+    // A tag that isn't closed yet, and the quote it's in.
+    let (tag, tag_line, quote) = ("", 0u64, 0u8)
+    let (html, html_line) = ("", 0u64)
+    let words_ = ""
+    let above = ""
+    let from: u64 = 0
+    if markdown && lines.len() > 0 && std.text.trim(lines[0]) == "---" {
+        for i in 1..lines.len() { let t = std.text.trim(lines[i]); if t == "---" || t == "..." { from = i + 1; break } }
+    }
+    for i in from..lines.len() {
+        let raw = std.bytes.of_str(lines[i])
+        let prior = above
+        above = ""
+        let pad: u64 = 0
+        while pad < raw.len() && is_blank(raw[pad]) { pad += 1 }
+        let start = if pad < raw.len() { raw[pad] } else { 0u8 }
+        if markdown && hidden == "" && html == "" && tag == "" {
+            if pad <= 3 && (start == '`' || start == '~') {
+                let n = run_of(raw, pad, start)
+                if fence == 0 && n >= 3 { fence = start; fence_n = n; continue }
+                if fence == start && n >= fence_n && std.text.trim(text_of(raw[(pad + n)..raw.len()])) == "" { fence = 0u8; continue }
+            }
+            if fence != 0 { continue }
+            if pad >= 4 || (raw.len() > 0 && raw[0] == 9) { continue }
+            if start == '#' {
+                let n = run_of(raw, pad, '#')
+                if n <= 6 && pad + n < raw.len() && is_blank(raw[pad + n]) {
+                    // It may be closed with more of them.
+                    let title = std.text.trim(text_of(raw[(pad + n)..raw.len()]))
+                    let t = std.bytes.of_str(title)
+                    let end = t.len()
+                    while end > 0 && t[end - 1] == '#' { end -= 1 }
+                    if end > 0 && end < t.len() && is_blank(t[end - 1]) { title = text_of(t[0..end]) }
+                    o.add(i + 1, n, title, true)
+                    continue
+                }
+            }
+            if start == '=' || start == '-' {
+                if std.text.trim(text_of(raw[(pad + run_of(raw, pad, start))..raw.len()])) == "" {
+                    if prior != "" { o.add(i, if start == '=' { 1 } else { 2 }, prior, true) }
+                    continue
+                }
+            }
+            if start != '<' {
+                let next = if pad + 1 < raw.len() { raw[pad + 1] } else { 0u8 }
+                let digits = pad
+                while digits < raw.len() && raw[digits] >= '0' && raw[digits] <= '9' { digits += 1 }
+                let listed = ((start == '-' || start == '+' || start == '*' || start == '>') && is_blank(next)) || (digits > pad && digits < raw.len() && (raw[digits] == '.' || raw[digits] == ')'))
+                if !listed { above = std.text.trim(lines[i]) }
+                continue
+            }
+        }
+        if (hidden == "" && is_at(raw, "<!--", pad)) || ((hidden == "</script" || hidden == "</style") && (start == '*' || (start == '/' && pad + 1 < raw.len() && (raw[pad + 1] == '/' || raw[pad + 1] == '*')))) { comments[i] = true }
+        let at: u64 = 0
+        while at < raw.len() {
+            if hidden != "" {
+                at = seek_(raw, hidden, at)
+                if at >= raw.len() { break }
+                at += std.bytes.of_str(hidden).len()
+                if hidden != "-->" { at = seek_(raw, ">", at) + 1 }
+                hidden = ""
+                continue
+            }
+            if tag == "" {
+                let next = at
+                while next < raw.len() && !(raw[next] == '<' && (is_at(raw, "<!--", next) || tag_at(raw, next) != "")) { next += 1 }
+                if html != "" { words_ = "$words_ ${text_of(raw[at..next])}" }
+                if next >= raw.len() { break }
+                if raw[next + 1] == '!' { hidden = "-->"; at = next + 4; continue }
+                tag = tag_at(raw, next)
+                tag_line = i + 1
+                quote = 0u8
+                at = next + 1 + std.bytes.of_str(tag).len()
+            }
+            // An arrow inside quotes doesn't end the tag.
+            while at < raw.len() {
+                let b = raw[at]
+                if quote != 0 { if b == quote { quote = 0u8 } } else if b == '"' || b == '\'' { quote = b } else if b == '>' { break }
+                at += 1
+            }
+            if at >= raw.len() { break }
+            at += 1
+            let done = tag
+            tag = ""
+            if done == "script" || done == "style" || done == "pre" || done == "textarea" { hidden = "</$done" }
+            else if done.starts_with("h") { html = done; html_line = tag_line; words_ = "" }
+            else if html != "" && done == "/$html" { o.add(html_line, (std.bytes.of_str(html)[1] - '0').to_u64(), words_, markdown); html = "" }
+        }
+    }
+    comments
+}
+
+/// The word after a `#` or `//`: whether it opens or closes, and what's behind it.
+priv fn marker_of(text: str) -> Option<(bool, str)> {
+    for (word, closes) in [("endregion", true), ("end region", true), ("region", false)] {
+        if after_lead(text, word) is .Some(rest) {
+            let raw = std.bytes.of_str(rest)
+            if raw.len() > 0 && !is_blank(raw[0]) && raw[0] != ':' { return .None }
+            let name = std.text.trim(rest)
+            if after_lead(name, ":") is .Some(more) { name = std.text.trim(more) }
+            return .Some((closes, name))
+        }
+    }
+    .None
+}
+
+/// The name in a comment like `MARK: Name` or `---- Name ----`. `said` is the comment without its signs.
+priv fn ruler_name(line: str, said: str) -> str {
+    let text = said.clone()
+    // In a language whose comments start with one it's still there.
+    if line.starts_with("# ") { text = std.text.trim(text_of(std.bytes.of_str(line)[2..std.bytes.of_str(line).len()])) }
+    else if !line.starts_with("//") && !line.starts_with("/*") { return "" }
+    if text.starts_with("MARK:") { let r = std.bytes.of_str(text); return std.text.trim(trim_run(text_of(r[5..r.len()]))) }
+    let r = std.bytes.of_str(text)
+    if r.len() < 5 || (r[0] != '-' && r[0] != '=') { return "" }
+    let n = run_of(r, 0, r[0])
+    if n < 3 || n >= r.len() || !is_blank(r[n]) { return "" }
+    let name = std.text.trim(trim_run(text))
+    let b = std.bytes.of_str(name)
+    if b.len() == 0 || b.len() > 60 || !is_letter(b[0]) || name.ends_with(".") { "" } else { name }
+}
+
+/// Text without dashes, equals signs and gaps around it.
+priv fn trim_run(text: str) -> str {
+    let r = std.bytes.of_str(text)
+    let (a, b) = (0u64, r.len())
+    while a < b && (r[a] == '-' || r[a] == '=' || is_blank(r[a])) { a += 1 }
+    while b > a && (r[b - 1] == '-' || r[b - 1] == '=' || is_blank(r[b - 1])) { b -= 1 }
+    text_of(r[a..b])
+}
+
+/// Whether a line declares a class or an interface.
+priv fn is_type_line(line: str) -> bool {
+    let rest = line.clone()
+    loop {
+        let more = false
+        for word in ["export ", "default ", "abstract ", "declare ", "public ", "final "] { if rest.starts_with(word) { rest = std.text.trim(text_of(std.bytes.of_str(rest)[std.bytes.of_str(word).len()..std.bytes.of_str(rest).len()])); more = true } }
+        if !more { break }
+    }
+    rest.starts_with("class ") || rest.starts_with("interface ")
+}
+
+priv fn trim_marks(text: str, lead: bool, tail: bool) -> str {
+    let raw = std.bytes.of_str(text)
+    let (a, b) = (0u64, raw.len())
+    if lead { while a < b && (raw[a] == '/' || raw[a] == '*' || is_blank(raw[a])) { a += 1 } }
+    if tail { while b > a && (raw[b - 1] == '/' || raw[b - 1] == '*' || is_blank(raw[b - 1])) { b -= 1 } }
+    text_of(raw[a..b])
+}
+
+/// Everything in a file that has a name, in order.
+pub fn regions_of(path: str, lines: Vec<str>) -> Vec<Region> {
+    let kind = ending(path)
+    let markdown = kind == "md" || kind == "mdx" || kind == "markdown"
+    let markup = markdown || " html htm vue svelte astro xml ".contains(" $kind ") && kind != ""
+    let o = Outline { lines: lines.len() }
+    let comments: Vec<bool> = if markup { headings(lines, markdown, mut o) } else { [] }
+    let out = std.mem.take(mut o.out)
+    let open: Vec<Opening> = []
+    let (banner, title) = (NOWHERE, NOWHERE)
+    for i in 0..lines.len() {
+        if markup && !comments[i] { continue }
+        let t = std.text.trim(lines[i])
+        if t == "" { continue }
+        if !markup && t.starts_with("/**") {
+            let raw = std.bytes.of_str(t)
+            if run_of(raw, 1, '*') >= 3 && t.ends_with("***/") {
+                let name = trim_marks(t, true, true)
+                if name != "" && !name.contains("*") {
+                    if banner != NOWHERE { out[banner].end = i }
+                    if title != NOWHERE { out[title].end = i }
+                    title = NOWHERE
+                    banner = out.len()
+                    out.push(Region { name, line: i + 1, end: lines.len() })
+                    continue
+                }
+            }
+            // What's said about a type names it. What's said about anything else is a sentence.
+            if lines[i].starts_with("/**") && !lines[i].starts_with("/***") {
+                let end = i
+                while end < lines.len() && !lines[end].contains("*/") { end += 1 }
+                if end + 1 < lines.len() && is_type_line(lines[end + 1]) {
+                    let first = if t == "/**" { i + 1 } else { i }
+                    let name = trim_marks(lines[first], true, lines[first].contains("*/"))
+                    let n = std.bytes.of_str(name)
+                    if n.len() > 0 && n.len() <= 90 && is_letter(n[0]) && !".:!?".contains(text_of(n[(n.len() - 1)..n.len()])) {
+                        if title != NOWHERE { out[title].end = i }
+                        title = out.len()
+                        out.push(Region { name, line: first + 1, end: lines.len() })
+                    }
+                }
+            }
+        }
+        // What the line says without the signs of a comment.
+        let said = t.clone()
+        for lead in ["//", "/*", "<!--", "::", "rem ", "--", "*"] { if after_lead(t, lead) is .Some(rest) { said = trim_marks(rest, lead == "/*", false); said = std.text.trim(said); break } }
+        for tail in ["*/", "-->"] { if said.ends_with(tail) { let r = std.bytes.of_str(said); said = std.text.trim(text_of(r[0..(r.len() - std.bytes.of_str(tail).len())])) } }
+        // A mark for Xcode, or a ruler with a name on it, starts a part that lasts until the next.
+        let ruled = if markup { "" } else { ruler_name(t, said) }
+        if ruled != "" {
+            if banner != NOWHERE { out[banner].end = i }
+            if title != NOWHERE { out[title].end = i }
+            title = NOWHERE
+            banner = out.len()
+            out.push(Region { name: ruled, line: i + 1, end: lines.len() })
+            continue
+        }
+        let found: Option<(bool, str)> = .None
+        let bare = false
+        if after_lead(said, "#") is .Some(rest) {
+            let body = std.text.trim(rest)
+            if after_lead(body, "pragma ") is .Some(more) { body = std.text.trim(more) }
+            found = marker_of(body)
+        }
+        if found is .None { if after_lead(t, "(#_") is .Some(rest) { let r = std.bytes.of_str(rest); found = marker_of(text_of(r[0..seek_(r, ")", 0)])) } }
+        if found is .None { if after_lead(t, "//") is .Some(rest) { let body = std.text.trim(rest); if body.starts_with("region") || body.starts_with("endregion") { found = marker_of(body); bare = true } } }
+        if found is .None { if after_lead(said, "<editor-fold") is .Some(rest) {
+            let r = std.bytes.of_str(rest)
+            let name = ""
+            for key in ["desc=", "name="] {
+                let at = seek_(r, key, 0) + 6
+                if name == "" && at < r.len() { let quote = text_of(r[(at - 1)..at]); name = text_of(r[at..seek_(r, quote, at)]) }
+            }
+            found = .Some((false, name))
+        } }
+        if found is .None { if after_lead(said, "</editor-fold") is .Some(_) { found = .Some((true, "")) } }
+        let pod = false
+        if found is .None { if after_lead(t, "=pod") is .Some(rest) { found = .Some((false, std.text.trim(rest))); pod = true } else if after_lead(t, "=cut") is .Some(_) { found = .Some((true, "")) } }
+        let .Some((closes, name)) = found else { continue }
+        if closes {
+            if open.len() == 0 { continue }
+            // A real end belongs to a real start, not to a sentence that began with the word.
+            let at = open.len() - 1
+            if !bare { let k = open.len(); while k > 0 { k -= 1; if !open[k].bare { at = k; break } } }
+            out.push(Region { name: open[at].name.clone(), line: open[at].line, end: i + 1 })
+            open.truncate(at)
+            continue
+        }
+        let n = std.bytes.of_str(name)
+        if n.len() > 1 && (n[0] == '"' || n[0] == '\'') && n[n.len() - 1] == n[0] { name = text_of(n[1..(n.len() - 1)]) }
+        open.push(Opening { name: if name != "" { name } else if pod { "POD" } else { "Region" }, line: i + 1, bare })
+    }
+    out.sort_by_key({ r => r.line.to_i64() })
+    // How many each is in. Two can overlap without one being in the other.
+    let ends: Vec<u64> = []
+    for r in mut out {
+        ends = ends.filter({ e => e >= r.line })
+        r.depth = ends.len()
+        ends.push(r.end)
+    }
+    out
+}

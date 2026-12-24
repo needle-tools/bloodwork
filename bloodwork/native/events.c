@@ -150,6 +150,22 @@ void bloodwork_events_poke(void) {
 static pthread_mutex_t g_nap = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_nudged = PTHREAD_COND_INITIALIZER;
 static bool g_awake;
+static pthread_mutex_t g_doze = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_roused = PTHREAD_COND_INITIALIZER;
+static bool g_up;
+void bloodwork_doze(void) {
+    pthread_mutex_lock(&g_doze);
+    while (!g_up) pthread_cond_wait(&g_roused, &g_doze);
+    g_up = false;
+    pthread_mutex_unlock(&g_doze);
+}
+void bloodwork_rouse(void) {
+    pthread_mutex_lock(&g_doze);
+    g_up = true;
+    pthread_cond_signal(&g_roused);
+    pthread_mutex_unlock(&g_doze);
+}
+
 void bloodwork_nap(void) {
     pthread_mutex_lock(&g_nap);
     while (!g_awake) pthread_cond_wait(&g_nudged, &g_nap);

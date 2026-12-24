@@ -1,0 +1,379 @@
+/// A file as a page inside its cell. From far away its words are bars, closer they turn into letters.
+/// Everything is laid out once, in rows and columns. Where it ends up on screen is one step and a few
+/// numbers, so the GPU keeps the page and a frame costs next to nothing.
+namespace bloodwork
+
+/// One bar, letter or digit, as the shader reads it.
+@derive(Copy)
+@repr(C)
+pub struct Stroke {
+    pub row: u32
+    /// Its column plus `LEFT`, and how many it covers in the upper half.
+    pub at: u32
+    /// Its place in the atlas, or `BAR`.
+    pub slot: u32
+    pub tint: u32
+}
+
+pub const BAR: u32 = 0xFFFF_FFFF
+/// Line numbers are left of the first column.
+priv const LEFT: i64 = 16
+/// Rows end here.
+priv const PAGE_WRAP: u64 = 88
+priv const LEAST_CHARS: u64 = 32
+priv const MOST_LETTERS: u64 = 1_000_000
+
+pub fn Stroke.col(s: Stroke) -> i64 { (s.at & 0xFFFFu32).to_i64() - LEFT }
+pub fn Stroke.wide(s: Stroke) -> u64 { (s.at >> 16u32).to_u64() }
+priv fn stroke(row: u64, col: i64, wide: u64, slot: u32, tint: u32) -> Stroke { Stroke { row: row.to_u32(), at: (col + LEFT).to_u32() | (wide.to_u32() << 16u32), slot, tint } }
+
+/// Which letters are in the atlas. ASCII is there from the start.
+pub struct Letters {
+    slots: Map<u32, u32> = Map.new<u32, u32>()
+    used: u32 = 96
+    fresh: Vec<u32> = []
+}
+/// Places in the atlas. The one after ASCII stands for letters that no longer fit.
+pub const ATLAS_SLOTS: u32 = 1024
+priv const NO_ROOM: u32 = 95
+
+/// Letters that are twice as wide: Chinese, Japanese, Korean and emoji.
+pub fn is_wide(c: u32) -> bool {
+    (c >= 0x1100u32 && c <= 0x115Fu32) || (c >= 0x2E80u32 && c <= 0xA4CFu32) || (c >= 0xAC00u32 && c <= 0xD7A3u32) || (c >= 0xF900u32 && c <= 0xFAFFu32)
+        || (c >= 0xFE30u32 && c <= 0xFE6Fu32) || (c >= 0xFF00u32 && c <= 0xFF60u32) || (c >= 0x1F300u32 && c <= 0x1FAFFu32) || (c >= 0x20000u32 && c <= 0x3FFFDu32)
+}
+
+/// Accents and joiners that belong to the letter before them.
+priv fn is_joined(c: u32) -> bool { (c >= 0x300u32 && c <= 0x36Fu32) || (c >= 0x200Bu32 && c <= 0x200Fu32) || (c >= 0xFE00u32 && c <= 0xFE0Fu32) || c == 0xFEFFu32 }
+
+priv fn Letters.slot_of(mut l: Letters, c: u32) -> u32 {
+    if c < 32u32 { return NO_ROOM }
+    if c < 127u32 { return c - 32u32 }
+    let known: Option<u32> = try { .Some(l.slots.get(c)?) } catch { std.NotFound { .. } => .None }
+    if known is .Some(k) { return k }
+    let room: u32 = if is_wide(c) { 2 } else { 1 }
+    // The atlas has 32 in a row, and a wide one doesn't go over its end.
+    if room == 2 && l.used % 32u32 == 31u32 { l.used += 1 }
+    if l.used + room > ATLAS_SLOTS { return NO_ROOM }
+    let at = l.used
+    l.slots.insert(c, at)
+    l.fresh.push(c)
+    l.used += room
+    at
+}
+
+/// The letters that came since last time, in the order of their places.
+pub fn Letters.take_new(mut l: Letters) -> Vec<u32> { std.mem.take(mut l.fresh) }
+
+pub struct Paper {
+    pub lines: u64 = 0
+    pub rows: u64 = 0
+    /// How many letters the widest row has.
+    pub chars: u64 = 32
+    /// All bars, then all letters, both by row.
+    pub strokes: Vec<Stroke> = []
+    pub bars_at: Vec<u32> = [0u32]
+    pub letters_at: Vec<u32> = [0u32]
+    /// The first row of each line, and the line of each row, both from 0.
+    pub starts: Vec<u32> = []
+    pub source: Vec<u32> = []
+    pub regions: Vec<Region> = []
+    pub size: u64 = 0
+    /// Why there's nothing to see.
+    pub note: str = ""
+    /// A picture instead of text: its size, and where the GPU's side keeps it until it's uploaded.
+    pub pic_w: f64 = 0.0
+    pub pic_h: f64 = 0.0
+    pub picture: u64 = 0
+}
+
+/// The next letter at `at`, and where the one after it starts.
+priv fn letter_at(raw: [u8], at: u64) -> (u32, u64) {
+    let b = raw[at].to_u32()
+    let n: u64 = if b < 0x80u32 { 1 } else if b < 0xE0u32 { 2 } else if b < 0xF0u32 { 3 } else { 4 }
+    if n == 1 || at + n > raw.len() { return (b, at + 1) }
+    let c = b & (0xFFu32 >> (n.to_u32() + 1u32))
+    for k in 1..n { c = (c << 6u32) | (raw[at + k].to_u32() & 0x3Fu32) }
+    (c, at + n)
+}
+
+/// Lays a file out in rows. Words that don't fit go on below, at the indent of their line.
+pub fn paper_of(r: Reader, mut atlas: Letters) -> Paper {
+    let p = Paper { size: r.size, note: r.note.clone(), lines: r.lines.len(), chars: LEAST_CHARS }
+    let bars: Vec<Stroke> = []
+    let letters: Vec<Stroke> = []
+    let digits = "${r.lines.len()}".char_count()
+    for i in 0..r.lines.len() {
+        if letters.len() > MOST_LETTERS { p.lines = i; break }
+        let raw = std.bytes.of_str(r.lines[i])
+        let number = std.bytes.of_str("${i + 1}")
+        p.starts.push(p.rows.to_u32())
+        p.source.push(i.to_u32())
+        if digits < 9 { for k in 0..number.len() { letters.push(stroke(p.rows, k.to_i64() - number.len().to_i64() - 1, 1, (number[k] - 32u8).to_u32(), LINE_TINT)) } }
+        let (at, col, indent, end) = (0u64, 0u64, 0u64, 0u64)
+        let first = true
+        let row_bar = bars.len()
+        let k = r.starts[i].to_u64()
+        while at < raw.len() {
+            if raw[at] == 32 { at += 1; col += 1; continue }
+            if at >= end {
+                // A new word. How much room it takes decides whether it goes on this row.
+                if first { indent = if col < PAGE_WRAP / 4 { col } else { PAGE_WRAP / 4 }; first = false }
+                let cells: u64 = 0
+                end = at
+                while end < raw.len() && raw[end] != 32 { let (c, next) = letter_at(raw, end); if !is_joined(c) { cells += if is_wide(c) { 2 } else { 1 } }; end = next }
+                if col + cells > PAGE_WRAP {
+                    if bars.len() > row_bar { p.new_row(i, bars.len(), letters.len()); row_bar = bars.len(); col = indent } else if col > indent { col = indent }
+                }
+            }
+            let (c, next) = letter_at(raw, at)
+            while k + 1 < r.starts[i + 1].to_u64() && r.inks[k].to.to_u64() <= at { k += 1 }
+            let tint = if k < r.inks.len() { r.inks[k].tint } else { 0xe8eee8u32 }
+            at = next
+            if is_joined(c) { continue }
+            let wide: u64 = if is_wide(c) { 2 } else { 1 }
+            if col + wide > PAGE_WRAP { p.new_row(i, bars.len(), letters.len()); row_bar = bars.len(); col = indent }
+            letters.push(stroke(p.rows, col.to_i64(), wide, atlas.slot_of(c), tint))
+            let last = bars.len()
+            if last > row_bar && bars[last - 1].tint == tint && bars[last - 1].col() + bars[last - 1].wide().to_i64() == col.to_i64() { bars[last - 1].at += wide.to_u32() << 16u32 }
+            else { bars.push(stroke(p.rows, col.to_i64(), wide, BAR, tint)) }
+            col += wide
+            if col > p.chars { p.chars = col }
+        }
+        p.rows += 1
+        p.bars_at.push(bars.len().to_u32())
+        p.letters_at.push(letters.len().to_u32())
+    }
+    // The letters come after the bars.
+    for a in mut p.letters_at { a += bars.len().to_u32() }
+    for l in letters { bars.push(l) }
+    p.strokes = move bars
+    p.regions = regions_of(r.path, r.lines)
+    p.regions = p.regions.filter({ g => g.line <= p.lines })
+    p
+}
+
+priv const LINE_TINT: u32 = 0x708892
+
+priv fn Paper.new_row(mut p: Paper, line: u64, bars: u64, letters: u64) {
+    p.rows += 1
+    p.bars_at.push(bars.to_u32())
+    p.letters_at.push(letters.to_u32())
+    p.source.push(line.to_u32())
+}
+
+/// Part of the screen, in points.
+@derive(Copy)
+pub struct Pane { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+pub fn Pane.has(p: Pane, x: f64, y: f64) -> bool { x >= p.x && y >= p.y && x < p.x + p.w && y < p.y + p.h }
+
+/// How a page is split into columns, at the size where its paper just fits the window. Widths are in
+/// rows, so they're the same at every size.
+@derive(Copy)
+pub struct Grid { pub cols: u64 = 1, pub rows: u64 = 1, pub pitch: f64 = 0.0, pub wide: f64 = 0.0, pub step: f64 = 0.0, pub w: f64 = 0.0, pub gutter: f64 = 0.0 }
+
+/// The paper's size in radii of its cell. Its corners stay clear of the membrane.
+pub const PAPER_W: f64 = 1.2648
+pub const PAPER_H: f64 = 1.0912
+/// The radius at which the paper fits, as a part of the window's shorter side.
+pub const PAGE_FIT: f64 = 0.677
+/// How wide a letter is and how high its row, at the size it's read at.
+pub const LETTER: f64 = 0.4
+pub const LETTER_ROW: f64 = 20.0
+/// As close as it gets.
+priv const MOST_ROW: f64 = 27.0
+priv const PAPER_HEAD: f64 = 34.0
+priv const STRIP_W: f64 = 132.0
+priv const STRIP_GAP: f64 = 18.0
+priv const COLUMN_GAP: f64 = 5.0
+pub const NAME_H: f64 = 17.0
+
+/// The biggest letters that fit, and the columns they need.
+pub fn grid_of(rows: u64, chars: u64, r: f64) -> Grid {
+    let w = r * PAPER_W - 30.0
+    let h = r * PAPER_H - PAPER_HEAD - 24.0
+    let wide = chars.to_f64() * LETTER
+    let step = wide + COLUMN_GAP
+    // Once it can be read, the strip at the side shouldn't cover the last column.
+    let reserve = (STRIP_W + STRIP_GAP) / 16.6
+    let gutter = ("$rows".char_count() + 2).to_f64() * LETTER
+    let pitch: f64 = 0.0
+    let cols: u64 = 1
+    while cols <= rows {
+        let most = std.f64.min(LETTER_ROW, w / (cols.to_f64() * step - COLUMN_GAP + reserve + gutter))
+        if most <= pitch { break }
+        pitch = std.f64.max(pitch, std.f64.min(most, h / ((rows + cols - 1) / cols).to_f64()))
+        cols += 1
+    }
+    if pitch <= 0.0 { return Grid { wide, step, w: wide, gutter } }
+    let per = (h / pitch + 0.000001).to_u64()
+    if per > rows { per = rows }
+    if per == 0 { per = 1 }
+    let n = (rows + per - 1) / per
+    Grid { cols: n, rows: per, pitch, wide, step, w: n.to_f64() * step - COLUMN_GAP, gutter }
+}
+
+/// Where a page is on screen, and which of its parts can be seen.
+pub struct Spread {
+    pub grid: Grid = Grid {}
+    pub paper: Pane = Pane {}
+    /// The columns: where the first starts, and how high a row is.
+    pub sheet: Lane = Lane {}
+    /// The whole file as one narrow column at the side, and as a small copy of the page.
+    pub strip: Lane = Lane {}
+    pub small: Lane = Lane {}
+    pub small_box: Pane = Pane {}
+    pub pic: Pane = Pane {}
+    /// How far bars have turned into letters, and how much of the strip is there.
+    pub letters: f64 = 0.0
+    pub rail: f64 = 0.0
+    /// What's free to read in, and the first and last row of the column in its middle.
+    pub free: Pane = Pane {}
+    pub seen: [u64; 2] = [0u64; 2]
+}
+
+@derive(Copy)
+pub struct Lane { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub pitch: f64 = 0.0 }
+
+/// How much of a page is there in a cell of this size.
+pub fn page_part(r: f64, span: f64) -> f64 { smooth((r / span - 0.085) / 0.13) }
+
+/// The radius a page can grow to.
+pub fn page_limit(p: Paper, span: f64) -> f64 {
+    let fit = span * PAGE_FIT
+    if p.pic_w > 0.0 || p.rows == 0 { return fit * 6.0 }
+    std.f64.max(fit, fit * MOST_ROW / grid_of(p.rows, p.chars, fit).pitch)
+}
+
+/// Lays page `p` out in a cell at cx,cy. `span` is the window's shorter side, and `view` what panels leave.
+pub fn lay(p: Paper, cx: f64, cy: f64, r: f64, span: f64, view: Pane) -> Spread {
+    let fit = span * PAGE_FIT
+    let k = r / fit
+    let paper = Pane { x: cx - r * PAPER_W / 2.0, y: cy - r * PAPER_H / 2.0, w: r * PAPER_W, h: r * PAPER_H }
+    let s = Spread { paper, free: view }
+    if p.pic_w > 0.0 {
+        let pad = 12.0 * k
+        let head = PAPER_HEAD * k
+        let scale = std.f64.min((paper.w - pad * 2.0) / p.pic_w, (paper.h - head - pad * 2.0) / p.pic_h)
+        s.pic = Pane { w: p.pic_w * scale, h: p.pic_h * scale, x: cx - p.pic_w * scale / 2.0, y: cy + (head - p.pic_h * scale) / 2.0 }
+        return s
+    }
+    if p.rows == 0 { return s }
+    let g = grid_of(p.rows, p.chars, fit)
+    s.grid = g
+    let pitch = g.pitch * k
+    let left = std.f64.max(15.0, g.gutter * g.pitch)
+    // What's left over goes on both sides.
+    let over = std.f64.max(0.0, fit * PAPER_W - left - g.w * g.pitch - 15.0) / 2.0
+    s.sheet = Lane { x: paper.x + (left + over) * k, y: paper.y + (PAPER_HEAD + 12.0) * k, w: g.wide * pitch, pitch }
+    s.letters = ramp(pitch, 5.6, 10.0)
+    // A strip only helps when there's more than what's in view.
+    s.rail = ramp(pitch, 11.5, 16.0) * ramp(std.f64.max(g.rows.to_f64() * pitch / view.h, g.w * pitch / view.w), 1.0, 1.2)
+    let strip_w = std.f64.min(STRIP_W, view.w * 0.2)
+    s.strip = Lane { x: view.x + view.w - strip_w - 12.0, y: view.y + 12.0, w: strip_w, pitch: std.f64.min(3.0, std.f64.max(0.0, view.h - 24.0) / p.rows.to_f64()) }
+    s.free = Pane { x: view.x, y: view.y, w: view.w - (strip_w + STRIP_GAP) * s.rail, h: view.h }
+    if g.cols > 2 {
+        let size = std.f64.min(142.0, std.f64.min(view.w * 0.24, view.h * 0.34))
+        s.small_box = Pane { x: s.strip.x - size - 12.0, y: view.y + view.h - size - 12.0, w: size, h: size }
+        let small = std.f64.min((size - 14.0) / g.w, (size - 14.0) / g.rows.to_f64())
+        s.small = Lane { x: s.small_box.x + (size - g.w * small) / 2.0, y: s.small_box.y + (size - g.rows.to_f64() * small) / 2.0, w: g.wide * small, pitch: small }
+    }
+    let col = whole_part((s.free.x + s.free.w / 2.0 - s.sheet.x) / (g.step * pitch), g.cols)
+    let from = col * g.rows
+    let last = if from + g.rows < p.rows { from + g.rows - 1 } else { p.rows - 1 }
+    let a = from + whole_part((s.free.y - s.sheet.y) / pitch, g.rows)
+    let b = from + whole_part((s.free.y + s.free.h - s.sheet.y) / pitch, g.rows)
+    s.seen = [if a < last { a } else { last }, if b < last { b } else { last }]
+    s
+}
+
+/// The whole part of a number, from 0 to one less than `n`.
+pub fn whole_part(x: f64, n: u64) -> u64 { if x <= 0.0 { 0 } else if x >= n.to_f64() { n - 1 } else { x.to_u64() } }
+
+/// Rows in view, as runs from a first to just before a last one.
+pub fn Spread.parts(s: Spread, rows: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let g = s.grid
+    let v = s.free
+    for c in 0..g.cols {
+        let x = s.sheet.x + c.to_f64() * g.step * s.sheet.pitch
+        if x > v.x + v.w || x + s.sheet.w < v.x { continue }
+        if s.sheet.y > v.y + v.h || s.sheet.y + g.rows.to_f64() * s.sheet.pitch < v.y { continue }
+        let from = c * g.rows + whole_part((v.y - s.sheet.y) / s.sheet.pitch, g.rows)
+        let to = c * g.rows + whole_part((v.y + v.h - s.sheet.y) / s.sheet.pitch, g.rows) + 1
+        if to > rows { to = rows }
+        if from >= to { continue }
+        let n = out.len()
+        if n > 0 && out[n - 1].1 == from { out[n - 1].1 = to } else { out.push((from, to)) }
+    }
+    out
+}
+
+/// The row at a point of the strip or the small copy.
+pub fn Spread.row_at(s: Spread, x: f64, y: f64, rows: u64) -> Option<u64> {
+    if s.rail < 0.5 || rows == 0 { return .None }
+    if Pane.has(Pane { x: s.strip.x - 4.0, y: s.strip.y, w: s.strip.w + 8.0, h: s.strip.pitch * rows.to_f64() }, x, y) { return .Some(whole_part((y - s.strip.y) / s.strip.pitch, rows)) }
+    if s.small_box.w > 0.0 && s.small_box.has(x, y) {
+        let c = whole_part((x - s.small.x) / (s.grid.step * s.small.pitch), s.grid.cols)
+        let row = c * s.grid.rows + whole_part((y - s.small.y) / s.small.pitch, s.grid.rows)
+        return .Some(if row < rows { row } else { rows - 1 })
+    }
+    .None
+}
+
+/// The middle of a row on the sheet.
+pub fn Spread.place_of(s: Spread, row: u64) -> Pt {
+    let g = s.grid
+    Pt { x: s.sheet.x + (row / g.rows).to_f64() * g.step * s.sheet.pitch + s.sheet.w / 2.0, y: s.sheet.y + ((row % g.rows).to_f64() + 0.5) * s.sheet.pitch }
+}
+
+/// The part of `lane` that shows the rows in view.
+pub fn Spread.range_in(s: Spread, lane: Lane, one: bool) -> Pane {
+    let g = s.grid
+    let (a, b) = (s.seen[0], s.seen[1])
+    if one { return Pane { x: lane.x - 4.0, y: lane.y + a.to_f64() * lane.pitch, w: lane.w + 8.0, h: std.f64.max(3.0, (b + 1 - a).to_f64() * lane.pitch) } }
+    Pane { x: lane.x + (a / g.rows).to_f64() * g.step * lane.pitch - 2.0, y: lane.y + (a % g.rows).to_f64() * lane.pitch, w: lane.w + 4.0, h: std.f64.max(3.0, (b + 1 - a).to_f64() * lane.pitch) }
+}
+
+/// The name of a region where it starts.
+@derive(Copy)
+pub struct Tag { pub part: u64, pub row: u64, pub x: f64, pub y: f64, pub w: f64 }
+
+priv fn name_width(name: str) -> f64 { name.char_count().to_f64() * 6.1 + 14.0 }
+
+/// Puts names where they don't cover each other. The outermost go first.
+priv fn set_names(p: Paper, places: Vec<(f64, f64, f64)>, view: Pane, most: u64) -> Vec<Tag> {
+    let order: Vec<u64> = []
+    for i in 0..p.regions.len() { order.push(i) }
+    order.sort_by_key({ i => p.regions[i].depth.to_i64() * 10_000_000 + i.to_i64() })
+    let out: Vec<Tag> = []
+    for i in order {
+        if out.len() >= most { break }
+        let (x, y, room) = places[i]
+        let w = std.f64.min(name_width(p.regions[i].name), room)
+        if w < 26.0 || x + w < view.x || x > view.x + view.w || y < view.y || y + NAME_H > view.y + view.h { continue }
+        if out.any({ t => x < t.x + t.w && t.x < x + w && y < t.y + NAME_H && t.y < y + NAME_H }) { continue }
+        out.push(Tag { part: i, row: p.starts[p.regions[i].line - 1].to_u64(), x, y, w })
+    }
+    out
+}
+
+/// Names on the sheet, for when its letters are too small.
+pub fn Spread.names(s: Spread, p: Paper) -> Vec<Tag> {
+    let places: Vec<(f64, f64, f64)> = []
+    let g = s.grid
+    for r in p.regions {
+        let at = s.place_of(p.starts[r.line - 1].to_u64())
+        places.push((at.x - s.sheet.w / 2.0 - 3.0, at.y - s.sheet.pitch / 2.0, std.f64.max(s.sheet.w, 60.0)))
+    }
+    if g.cols == 0 { return [] }
+    set_names(p, places, s.free, 60)
+}
+
+/// Names on the strip.
+pub fn Spread.strip_names(s: Spread, p: Paper) -> Vec<Tag> {
+    let places: Vec<(f64, f64, f64)> = []
+    for r in p.regions { places.push((s.strip.x, s.strip.y + p.starts[r.line - 1].to_f64() * s.strip.pitch, s.strip.w)) }
+    set_names(p, places, Pane { x: s.strip.x - 10.0, y: s.strip.y, w: s.strip.w + 20.0, h: s.free.h }, 40)
+}

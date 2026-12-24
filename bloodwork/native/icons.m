@@ -1,6 +1,8 @@
 // The icons on the map, as one row of white pictures.
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
+#import <ImageIO/ImageIO.h>
+#import <QuickLookThumbnailing/QuickLookThumbnailing.h>
 #include <string.h>
 
 static NSString *const ICONS[] = {
@@ -111,4 +113,120 @@ uint32_t bloodwork_icons(uint8_t *alpha, uint32_t tile, uint32_t room) {
     CGColorSpaceRelease(space);
     free(rgba);
     return count;
+}
+
+// Draws letters into the places of an atlas, `across` wide, that says how much each point is covered. A
+// letter that's twice as wide takes two places.
+void bloodwork_letters(uint8_t *atlas, uint32_t across, uint32_t slot_w, uint32_t slot_h, uint32_t first, const uint32_t *codes, uint64_t count) {
+    @autoreleasepool {
+        // As big as makes its letters 0.4 of a row wide.
+        NSFont *font = CFBridgingRelease(CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, 100, NULL));
+        const CGFloat step = [@"0" sizeWithAttributes:@{ NSFontAttributeName: font }].width;
+        font = [NSFont fontWithDescriptor:font.fontDescriptor size:100 * 0.4 * slot_h / step];
+        NSDictionary *look = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: NSColor.whiteColor };
+        const size_t w = slot_w * 2, h = slot_h;
+        uint8_t *rgba = malloc(w * h * 4);
+        if (!rgba) abort();
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cg = CGBitmapContextCreate(rgba, w, h, 8, w * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:NO];
+        const CGFloat base = (slot_h - (font.ascender - font.descender)) / 2 - font.descender;
+        uint32_t slot = first;
+        for (uint64_t i = 0; i < count; i++) {
+            const uint32_t c = codes[i];
+            const bool wide = (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF)
+                || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF00 && c <= 0xFF60) || (c >= 0x1F300 && c <= 0x1FAFF) || (c >= 0x20000 && c <= 0x3FFFD);
+            const size_t cells = wide ? 2 : 1;
+            // It doesn't start in the last place of a row.
+            if (wide && slot % (across / slot_w) == across / slot_w - 1) slot++;
+            const size_t left = slot % (across / slot_w), top = slot / (across / slot_w);
+            slot += (uint32_t)cells;
+            NSString *s = [[NSString alloc] initWithBytes:&c length:4 encoding:NSUTF32LittleEndianStringEncoding];
+            if (!s) continue;
+            memset(rgba, 0, w * h * 4);
+            NSAttributedString *text = [[NSAttributedString alloc] initWithString:s attributes:look];
+            CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+            const CGFloat width = CTLineGetTypographicBounds(line, NULL, NULL, NULL), room = slot_w * cells, most = 0.4 * slot_h * cells;
+            // One from another font may be wider than its place.
+            const CGFloat fit = width > most * 1.08 ? most / width : 1;
+            CGContextSaveGState(cg);
+            CGContextTranslateCTM(cg, (room - width * fit) / 2, base);
+            CGContextScaleCTM(cg, fit, fit);
+            CGContextSetTextPosition(cg, 0, 0);
+            CTLineDraw(line, cg);
+            CGContextRestoreGState(cg);
+            CFRelease(line);
+            for (size_t y = 0; y < h; y++) for (size_t x = 0; x < (size_t)room; x++) {
+                atlas[(top * slot_h + y) * across + left * slot_w + x] = rgba[(y * w + x) * 4 + 3];
+            }
+        }
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRelease(cg); CGColorSpaceRelease(space); free(rgba);
+    }
+}
+
+typedef struct { uint8_t *data; uint32_t w, h; } Shot;
+
+// Reads a picture, or what the system shows for a file, to at most `MOST` points a side. Gives a handle
+// for the map and the picture's own size, or 0. Slow, so not for the ui's thread.
+uint64_t bloodwork_picture_read(const uint8_t *path, uint64_t len, bool any, float *size, uint64_t room) {
+    enum { MOST = 2048 };
+    if (room < 2) return 0;
+    @autoreleasepool {
+        NSString *name = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+        if (!name) return 0;
+        NSURL *url = [NSURL fileURLWithPath:name];
+        CGImageRef image = NULL;
+        NSImage *drawing = nil;
+        CGFloat w = 0, h = 0;
+        const bool svg = [name.pathExtension.lowercaseString isEqualToString:@"svg"];
+        if (svg) {
+            drawing = [[NSImage alloc] initWithContentsOfURL:url];
+            w = drawing.size.width; h = drawing.size.height;
+        } else if (any) {
+            QLThumbnailGenerationRequest *ask = [[QLThumbnailGenerationRequest alloc] initWithFileAtURL:url size:CGSizeMake(MOST / 2, MOST / 2) scale:2 representationTypes:QLThumbnailGenerationRequestRepresentationTypeThumbnail];
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            __block CGImageRef got = NULL;
+            [QLThumbnailGenerator.sharedGenerator generateBestRepresentationForRequest:ask completionHandler:^(QLThumbnailRepresentation *r, NSError *e) {
+                (void)e;
+                if (r) got = CGImageRetain(r.CGImage);
+                dispatch_semaphore_signal(done);
+            }];
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0) { [QLThumbnailGenerator.sharedGenerator cancelRequest:ask]; return 0; }
+            image = got;
+        } else {
+            CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+            if (!source) return 0;
+            NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+            w = [about[(__bridge NSString *)kCGImagePropertyPixelWidth] doubleValue]; h = [about[(__bridge NSString *)kCGImagePropertyPixelHeight] doubleValue];
+            NSDictionary *how = @{ (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES, (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES, (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(MOST) };
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)how);
+            CFRelease(source);
+            // Turned upright by its own data.
+            if (image && (CGImageGetWidth(image) > CGImageGetHeight(image)) != (w > h)) { const CGFloat t = w; w = h; h = t; }
+        }
+        if (image && (w <= 0 || any)) { w = CGImageGetWidth(image); h = CGImageGetHeight(image); }
+        if ((!image && !drawing) || w <= 0 || h <= 0) { CGImageRelease(image); return 0; }
+        // A drawing is sharp at any size.
+        const CGFloat fit = drawing ? MOST / fmax(w, h) : fmin(1, MOST / fmax(w, h));
+        const size_t pw = (size_t)fmax(1, round(w * fit)), ph = (size_t)fmax(1, round(h * fit));
+        Shot *p = malloc(sizeof *p);
+        uint8_t *data = calloc(pw * ph, 4);
+        if (!p || !data) abort();
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef cg = CGBitmapContextCreate(data, pw, ph, 8, pw * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
+        if (image) CGContextDrawImage(cg, CGRectMake(0, 0, pw, ph), image);
+        else {
+            [NSGraphicsContext saveGraphicsState];
+            NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:NO];
+            [drawing drawInRect:NSMakeRect(0, 0, pw, ph)];
+            [NSGraphicsContext restoreGraphicsState];
+        }
+        CGContextRelease(cg); CGColorSpaceRelease(space); CGImageRelease(image);
+        *p = (Shot){ data, (uint32_t)pw, (uint32_t)ph };
+        size[0] = (float)w; size[1] = (float)h;
+        return (uint64_t)(uintptr_t)p;
+    }
 }

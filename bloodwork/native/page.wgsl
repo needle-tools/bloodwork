@@ -1,0 +1,56 @@
+
+// Files as pages in their cells. A page's bars and letters stay on the GPU. `nums` says where they go:
+// first the lanes they run in, three rows each, then from 512 on the plates under them, two rows each.
+struct Stroke { row: u32, at: u32, slot: u32, tint: u32 }
+@group(1) @binding(0) var<uniform> nums: array<vec4f, 1024>;
+@group(1) @binding(1) var<storage, read> strokes: array<Stroke>;
+@group(1) @binding(2) var letters: texture_2d<f32>;
+@group(1) @binding(3) var picture: texture_2d<f32>;
+
+struct StrokeOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) tint: u32,
+  @location(2) @interpolate(flat) alpha: f32, // Below 0 for a bar.
+  @location(3) @interpolate(flat) blur: f32 }
+@vertex fn stroke_v(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> StrokeOut {
+  let s = strokes[i]; let k = v / 6u * 3u; let q = corner(v % 6u) * 0.5 + 0.5;
+  // Where the lane starts and the size of a letter; rows in a column, how far apart columns are, how much
+  // bars have turned into letters, and how much of it is there.
+  let a = nums[k]; let b = nums[k + 1u]; let c = nums[k + 2u];
+  let rows = u32(b.x); let wide = f32(s.at >> 16u);
+  let at = a.xy + vec2f(f32(s.row / rows) * b.y + (f32(s.at & 65535u) - 16.0) * a.z, f32(s.row % rows) * a.w);
+  if (s.slot == 0xffffffffu) {
+    // A bar thinner than a point of the screen gets fainter instead.
+    let full = vec2f(wide * a.z, a.w * 0.68); let least = 1.0 / frame.scale; let size = max(full, vec2f(least));
+    let part = full.x / size.x * full.y / size.y;
+    return StrokeOut(clip(at + vec2f(0.0, a.w * 0.16) + q * size), vec2f(0.0), s.tint, 0.62 * pow(1.0 - b.z, 4.0) * b.w * part, -1.0); }
+  // A place in the atlas is half as wide as it's high, with room around the letter.
+  let size = vec2f(a.w * 0.5 * wide, a.w); let from_ = at - vec2f((size.x - a.z * wide) * 0.5, 0.0);
+  let place = vec2f(f32(s.slot % 32u), f32(s.slot / 32u));
+  return StrokeOut(clip(from_ + q * size), (place + q * vec2f(wide, 1.0)) / 32.0, s.tint, b.z * b.w, c.x); }
+@fragment fn stroke_f(in: StrokeOut) -> @location(0) vec4f {
+  let ink = textureSampleBias(letters, flat_, in.uv, max(in.blur, 0.0) - 0.35).r;
+  return vec4f(hex(in.tint), in.alpha * select(ink, 1.0, in.blur < 0.0)); }
+
+struct PlateOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) k: u32 }
+@vertex fn plate_v(@builtin(vertex_index) v: u32) -> PlateOut {
+  let k = 512u + v / 6u * 2u; let q = corner(v % 6u);
+  let box = nums[k]; let half_ = (box.zw - box.xy) * 0.5;
+  return PlateOut(clip((box.xy + box.zw) * 0.5 + q * half_), q * half_, k); }
+@fragment fn plate_f(in: PlateOut) -> @location(0) vec4f {
+  let box = nums[in.k]; let about = nums[in.k + 1u]; let half_ = (box.zw - box.xy) * 0.5;
+  let uv = in.p / (half_ * 2.0) + 0.5;
+  let shot = textureSampleBias(picture, flat_, uv, about.z);
+  let tint = hex(u32(about.x)); let kind = u32(about.w);
+  if (kind == 0u) {
+    // A stain that takes in the middle of the cell, with a little of its grain.
+    let far = length(in.p) / half_.x;
+    let grain = textureSampleLevel(specimen, round_, uv * 1.7, 1.0).r - 0.502;
+    return vec4f(tint * (1.0 + grain * 0.10 - 0.16 * far * far), about.y * (1.0 - steps(0.845, 0.975, far))); }
+  if (kind == 1u) {
+    let edge = min(half_.x - abs(in.p.x), half_.y - abs(in.p.y));
+    let c = shot.rgb / max(shot.a, 0.004);
+    return vec4f(light(min(c, vec3f(1.0))), shot.a * about.y * clamp(edge * frame.scale + 0.5, 0.0, 1.0)); }
+  let from_ = abs(in.p) - half_ + about.z; let edge = length(max(from_, vec2f(0.0))) + min(max(from_.x, from_.y), 0.0) - about.z;
+  let cover = clamp(0.5 - edge * frame.scale, 0.0, 1.0);
+  if (kind == 2u) { return vec4f(tint, about.y * cover); }
+  // What's in view: a faint light with a thin rim.
+  return vec4f(tint, about.y * cover * mix(0.16, 0.85, clamp(edge * frame.scale + 2.2, 0.0, 1.0))); }

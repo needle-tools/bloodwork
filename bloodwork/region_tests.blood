@@ -1,0 +1,64 @@
+namespace bloodwork
+
+priv fn parts_text(path: str, text: str) -> str {
+    let out = ""
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(l.clone()) }
+    for r in regions_of(path, lines) { out = "$out${r.name}|${r.line}-${r.end}|${r.depth};" }
+    out
+}
+
+test "Markdown headings are parts of the page, nested by level" {
+    assert parts_text("a.md", "# One\ntext\n## Two\nmore\n## Three\n# Four") == "One|1-5|0;Two|3-4|1;Three|5-5|1;Four|6-6|0;"
+    assert parts_text("a.md", "Title\n=====\nx\n\nPart\n---\ny") == "Title|1-7|0;Part|5-7|1;"
+}
+
+test "Markdown that only looks like a heading isn't one" {
+    assert parts_text("a.md", "---\ntitle: # no\n---\n```sh\n# no\n```\n    # no\n<!-- # no\n# no -->\n# Yes") == "Yes|10-10|0;"
+    // A rule after a list or an empty line isn't an underline.
+    assert parts_text("a.md", "- item\n---\n\n---\n#hashtag") == ""
+}
+
+test "headings lose their markup" {
+    assert parts_text("a.md", "# A **bold** [link](http://x.y) `Vec<T>` &amp; <b>more</b> ##") == "A bold link Vec<T> & more|1-1|0;"
+}
+
+test "headings in pages count, with attributes across lines, but not in scripts or comments" {
+    assert parts_text("a.html", "<h1 title=\"a > b\"\n class='x'>Hello\n <em>there</em></h1>\n<script>\nvar a = '<h2>no</h2>'\n</script>\n<!-- <h2>no</h2> -->\n<h2>Yes</h2>") == "Hello there|1-8|0;Yes|8-8|1;"
+    assert parts_text("App.svelte", "<script>\n// #region Setup\nlet a\n// #endregion\n</script>\n<h1>Hi</h1>") == "Setup|2-4|0;Hi|6-6|0;"
+}
+
+test "fold markers in all kinds of comments are regions" {
+    for (path, open, close) in [
+        ("a.ts", "// #region Mesh", "// #endregion"), ("a.cs", "#region Mesh", "#endregion"), ("a.cpp", "#pragma region Mesh", "#pragma endregion"),
+        ("a.py", "# region Mesh", "# endregion"), ("a.css", "/* #region Mesh */", "/* #endregion */"), ("a.sql", "-- #region Mesh", "-- #endregion"),
+        ("a.go", "//region Mesh", "//endregion"), ("a.fs", "(#_region Mesh)", "(#_endregion)"), ("a.java", "//<editor-fold desc=\"Mesh\">", "//</editor-fold>"),
+        ("a.vb", "#Region \"Mesh\"", "#End Region"), ("a.html", "<!-- #region Mesh -->", "<!-- #endregion -->")
+    ] {
+        assert parts_text(path, "x\n$open\ny\n$close\nz") == "Mesh|2-4|0;"
+    }
+    assert parts_text("a.pl", "=pod Notes\nx\n=cut") == "Notes|1-3|0;"
+    assert parts_text("a.ts", "// #region\nx\n// #endregion") == "Region|1-3|0;"
+}
+
+test "regions nest, and ones that never close don't count" {
+    assert parts_text("a.ts", "// #region A\n// #region B\n// #endregion\n// #endregion\n// #region C") == "A|1-4|0;B|2-3|1;"
+    // Prose that starts with the word can't take the end of a real one.
+    assert parts_text("a.ts", "// #region A\n// region of interest\nx\n// #endregion") == "A|1-4|0;"
+}
+
+test "banners and titles above types are parts too" {
+    assert parts_text("a.ts", "/*** Setup ***/\na\n/*** Drawing ***/\nb") == "Setup|1-2|0;Drawing|3-4|0;"
+    assert parts_text("a.ts", "/** The scene */\nexport class Scene {}\n/** Does a thing. */\nclass B {}\n/** no type */\nlet a = 1") == "The scene|1-6|0;"
+}
+
+test "a file without parts has none" {
+    assert parts_text("a.ts", "") == ""
+    assert parts_text("a.ts", "let a = 1\nregions(a)") == ""
+}
+
+test "marks and rulers in comments start a part that lasts until the next" {
+    assert parts_text("a.swift", "// MARK: - Life cycle\na\n// MARK: Drawing\nb") == "Life cycle|1-2|0;Drawing|3-4|0;"
+    assert parts_text("a.c", "// ---- Buffers\na\n/* ==== Drawing ==== */\nb") == "Buffers|1-2|0;Drawing|3-4|0;"
+    assert parts_text("a.py", "# --- Setup ---\na\n# -----------\nb\nx = a --- b") == "Setup|1-5|0;"
+}

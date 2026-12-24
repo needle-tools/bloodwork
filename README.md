@@ -69,9 +69,11 @@ Uncommitted, unpushed, unpublished, behind main, last commit, number of files, o
 
 ### Code viewer
 
-Double-click a file to read it. Highlighting runs on the GPU with [gpu-lexer](https://www.npmjs.com/package/gpu-lexer).
+Zoom into a file to read it on the map, with syntax highlighting, line numbers and a minimap. Headings and regions are named; click one to go there. Pictures, SVGs, videos, PDFs and fonts show in their cells.
 
-![A TypeScript file open over the map, next to the project's file list](docs/file.webp)
+Highlighting runs on the GPU with [gpu-lexer](https://www.npmjs.com/package/gpu-lexer).
+
+![A TypeScript file on the map, zoomed in until its text is readable](docs/file.webp)
 
 ## Install
 

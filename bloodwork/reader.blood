@@ -84,7 +84,7 @@ pub fn language_of(path: str) -> str {
 pub fn Reader.fill(mut r: Reader, path: str, raw: [u8]) { r.take(path, raw); r.colour() }
 
 /// Takes a file's lines, without colours yet.
-priv fn Reader.take(mut r: Reader, path: str, raw: [u8]) {
+pub fn Reader.take(mut r: Reader, path: str, raw: [u8]) {
     r.path = path.clone()
     r.size = raw.len()
     r.lines.clear(); r.inks.clear(); r.starts.clear(); r.starts.push(0u32)
@@ -126,7 +126,7 @@ pub fn Reader.whole(r: Reader) -> Vec<u8> {
 
 /// Asks the model for the colours. Leaves them alone when it isn't ready or the file is too long.
 pub fn Reader.learn_colours(mut r: Reader) -> bool needs { LexSys } {
-    if r.learned || r.note != "" || r.size > MOST_LEARNED || r.lines.len() == 0 || LexSys.lexer_ready() == 0 { return false }
+    if r.learned || r.note != "" || is_document(r.path) || r.size > MOST_LEARNED || r.lines.len() == 0 || LexSys.lexer_ready() == 0 { return false }
     let kinds = kinds_of(r.whole())
     if kinds.len() == 0 { return false }
     r.colour_as(kinds)
@@ -134,7 +134,8 @@ pub fn Reader.learn_colours(mut r: Reader) -> bool needs { LexSys } {
 }
 
 /// Simple colours, from rules for the most common languages.
-priv fn Reader.colour(mut r: Reader) {
+pub fn Reader.colour(mut r: Reader) {
+    if is_document(r.path) { r.colour_document(); return }
     let lexer = syntax.start(language_of(r.path))
     let spans: Vec<syntax.Span> = []
     for i in 0..r.lines.len() {
@@ -154,6 +155,85 @@ priv fn Reader.colour(mut r: Reader) {
         if end.to_u64() < plain.len() { r.inks.push(Ink { from: end, to: plain.len().to_u32(), tint: 0xe8eee8 }) }
         r.starts.push(r.inks.len().to_u32())
     }
+}
+
+pub const MD_TITLE: u32 = 0x9fdcf5
+pub const MD_TEXT: u32 = 0xdbe4e4
+pub const MD_CODE: u32 = 0xb9e28c
+pub const MD_BOLD: u32 = 0xffffff
+priv const MD_LINK: u32 = 0x93c7ff
+priv const MD_SIGN: u32 = 0xffb479
+priv const MD_QUIET: u32 = 0x86999c
+
+pub fn is_document(path: str) -> bool { let e = ending(path); e == "md" || e == "mdx" || e == "markdown" }
+
+/// Colours Markdown by what its marks mean, and the code in it by its own language.
+priv fn Reader.colour_document(mut r: Reader) {
+    let fence = ""
+    let inside = Reader {}
+    let block: Vec<u8> = []
+    let at: u64 = 0
+    while at < r.lines.len() {
+        let line = r.lines[at].clone()
+        let raw = std.bytes.of_str(line)
+        let t = std.text.trim(line)
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = std.text.from_utf8_lossy(std.bytes.of_str(t)[0..3])
+            r.ink_line(raw.len(), MD_QUIET)
+            // Its language comes after the marks, and may have more behind it.
+            let name = std.bytes.of_str(t)
+            let (a, b) = (3u64, 3u64)
+            while b < name.len() && is_letter(name[b]) { b += 1 }
+            let kind = lower(std.text.from_utf8_lossy(name[a..b]))
+            let end = at + 1
+            while end < r.lines.len() && !std.text.trim(r.lines[end]).starts_with(fence) { end += 1 }
+            block.clear()
+            for k in (at + 1)..end { for b_ in std.bytes.of_str(r.lines[k]) { block.push(b_) }; block.push(10u8) }
+            if end > at + 1 {
+                inside.fill("a.${if kind == "" { "txt" } else { kind }}", block)
+                for k in (at + 1)..end {
+                    let i = k - at - 1
+                    if i < inside.lines.len() && inside.lines[i] == r.lines[k] { for n in inside.inks_of(i) { r.inks.push(n) }; r.starts.push(r.inks.len().to_u32()) }
+                    else { r.ink_line(std.bytes.of_str(r.lines[k]).len(), MD_TEXT) }
+                }
+            }
+            if end < r.lines.len() { r.ink_line(std.bytes.of_str(r.lines[end]).len(), MD_QUIET) }
+            at = end + 1
+            continue
+        }
+        at += 1
+        if t.starts_with("#") { let n = run_of(std.bytes.of_str(t), 0, '#'); if n <= 6 && std.bytes.of_str(t).len() > n && std.bytes.of_str(t)[n] == 32 { r.ink_line(raw.len(), MD_TITLE); continue } }
+        if t.starts_with(">") || t.starts_with("<!--") { r.ink_line(raw.len(), MD_QUIET); continue }
+        let tints: Vec<u32> = Vec.filled(raw.len(), MD_TEXT)
+        let i: u64 = 0
+        while i < raw.len() && raw[i] == 32 { i += 1 }
+        // What a list or table is made of.
+        if i + 1 < raw.len() && (raw[i] == '-' || raw[i] == '*' || raw[i] == '+') && raw[i + 1] == 32 { tints[i] = MD_SIGN; i += 1 }
+        else { let d = i; while d < raw.len() && raw[d] >= '0' && raw[d] <= '9' { d += 1 }; if d > i && d < raw.len() && raw[d] == '.' { for k in i..(d + 1) { tints[k] = MD_SIGN }; i = d + 1 } }
+        while i < raw.len() {
+            let b = raw[i]
+            let (to, tint) = (i + 1, MD_TEXT)
+            if b == '`' { let n = run_of(raw, i, b); let e = i + n; while e < raw.len() && raw[e] != b { e += 1 }; to = e + run_of(raw, e, b); tint = MD_CODE }
+            else if (b == '*' || b == '_') && run_of(raw, i, b) >= 2 { let e = seek_(raw, if b == '*' { "**" } else { "__" }, i + 2); if e < raw.len() { to = e + 2; tint = MD_BOLD } else { to = i + 2 } }
+            else if b == '[' { let e = seek_(raw, "](", i); let f = seek_(raw, ")", e); if f < raw.len() { to = f + 1; tint = MD_LINK } }
+            else if b == '<' { let e = seek_(raw, ">", i); if e < raw.len() { to = e + 1; tint = MD_QUIET } }
+            else if b == '|' { tint = MD_QUIET }
+            else if is_at(raw, "http", i) { let e = i; while e < raw.len() && raw[e] != 32 && raw[e] != ')' { e += 1 }; to = e; tint = MD_LINK }
+            for k in i..to { tints[k] = tint }
+            i = to
+        }
+        for k in 0..raw.len() {
+            let n = r.inks.len()
+            if n > r.starts[r.starts.len() - 1].to_u64() && r.inks[n - 1].tint == tints[k] { r.inks[n - 1].to = k.to_u32() + 1 } else { r.inks.push(Ink { from: k.to_u32(), to: k.to_u32() + 1, tint: tints[k] }) }
+        }
+        r.starts.push(r.inks.len().to_u32())
+    }
+}
+
+/// A whole line in one colour.
+priv fn Reader.ink_line(mut r: Reader, len: u64, tint: u32) {
+    if len > 0 { r.inks.push(Ink { from: 0, to: len.to_u32(), tint }) }
+    r.starts.push(r.inks.len().to_u32())
 }
 
 /// Tabs as spaces, and no carriage returns.

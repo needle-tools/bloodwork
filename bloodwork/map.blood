@@ -467,7 +467,7 @@ pub fn DiskMap.cx(m: DiskMap) -> f64 { m.w / 2.0 }
 pub fn DiskMap.cy(m: DiskMap) -> f64 { m.h / 2.0 }
 
 /// The view with a point in the middle of what the panels leave free.
-priv fn DiskMap.centred(m: DiskMap, x: f64, y: f64, zoom: f64) -> Camera {
+pub fn DiskMap.centred(m: DiskMap, x: f64, y: f64, zoom: f64) -> Camera {
     Camera { x: x + (m.right - m.left) / 2.0 / zoom, y: y + (m.bottom - m.top) / 2.0 / zoom, zoom }
 }
 
@@ -545,6 +545,58 @@ pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
         up = kid
     }
     m.centred(x, y, std.f64.min(m.free_w(), m.free_h()) * 0.46 / r)
+}
+
+/// Where a file is on the map right now, whether or not it's in view.
+pub fn DiskMap.where_is(mut m: DiskMap, t: Tree, folder: u32, name: str) -> Option<Spot> {
+    let chain: Vec<u32> = []
+    let at = folder
+    while at != 0u32 && at != NONE { chain.push(at); at = t.dirs[at.to_u64()].up }
+    let here = Spot { x: 0.0, y: 0.0, r: 1.0 }
+    let (up, skip, within) = (0u32, 0u64, 1.0f64)
+    for k in 0..chain.len() {
+        for top in m.tops { if top.id == chain[chain.len() - 1 - k] { here = top.spot; up = top.id; skip = k + 1; within = 0.96 } }
+        if skip > 0 { break }
+    }
+    if m.tops.len() > 0 && skip == 0 { return .None }
+    for k in skip..chain.len() {
+        let kid = chain[chain.len() - 1 - k]
+        let .Some(next) = m.step_to(here, up, kid, within) else { return .None }
+        here = next; up = kid; within = 1.0
+    }
+    // Its files have a cell of their own, unless there's nothing else in the folder.
+    if m.nest_of(up) is .Some(ix) { if m.nests[ix].kids.len() != 1 || m.nests[ix].kids[0].id != FILES { let .Some(next) = m.step_to(here, up, FILES, within) else { return .None }; here = next } }
+    let .Some(k) = m.leaves_of(folder) else { return .None }
+    let turn = m.along_(m.shelf[k].turned, TURN_NS)
+    for n in m.shelf[k].kids {
+        if n.id == NONE { continue }
+        if m.shelf[k].files[n.id.to_u64()].name != name { continue }
+        let p = between(n.was, n.spot, turn)
+        return .Some(Spot { x: here.x + p.x * here.r, y: here.y + p.y * here.r, r: p.r * here.r })
+    }
+    .None
+}
+
+/// Where cell `kid` of `up` is, when `up` is at `here`.
+priv fn DiskMap.step_to(mut m: DiskMap, here: Spot, up: u32, kid: u32, within: f64) -> Option<Spot> {
+    let .Some(ix) = m.nest_of(up) else { return .None }
+    let turn = m.along_(m.nests[ix].turned, TURN_NS)
+    for n in m.nests[ix].kids {
+        if n.id != kid { continue }
+        let p = between(n.was, n.spot, turn)
+        let r = here.r * within
+        return .Some(Spot { x: here.x + p.x * r, y: here.y + p.y * r, r: p.r * r })
+    }
+    .None
+}
+
+/// Moves the view along with something that went from `was` to `now`, so it doesn't move on screen.
+pub fn DiskMap.keep_hold(mut m: DiskMap, was: Spot, now: Spot) {
+    if now.r <= 0.0 || was.r <= 0.0 { return }
+    let (x, y) = ((was.x - m.cam.x) * m.cam.zoom, (was.y - m.cam.y) * m.cam.zoom)
+    m.cam.zoom *= was.r / now.r
+    m.cam.x = now.x - x / m.cam.zoom
+    m.cam.y = now.y - y / m.cam.zoom
 }
 
 /// The view part of the way from `a` to `b`. Zoom moves by ratio, and the middle keeps pace with it,

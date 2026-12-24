@@ -1,0 +1,82 @@
+namespace bloodwork
+
+/// The disk map with one long file open in the middle, as big as its paper fits.
+priv fn reading(lines: u64) -> (App, Tree) {
+    let t = sample()
+    let s = App { mode: .Disk }
+    let deep = t.child(t.child(0u32, "a"), "deep")
+    s.disk.w = 1240.0; s.disk.h = 800.0
+    s.disk.put_leaves(t, deep, [Leaf { name: "one.md", bytes: 500 }, Leaf { name: "two.ts", bytes: 400 }])
+    s.disk.cam = s.disk.frame(t, deep, 1)
+    s.disk.layout(t, 1)
+    let text = ""
+    for i in 0..lines { text = "$text${if i % 50 == 0 { "# Part $i" } else { "line $i" }}\n" }
+    let r = Reader {}
+    r.fill("one.md", std.bytes.of_str(text))
+    s.desk.push(Sheet { path: "one.md", paper: paper_of(r, mut Letters {}), born: 1 })
+    s.selected = deep
+    assert s.show_file(t, "one.md")
+    s.see(t)
+    (s, t)
+}
+
+/// What a frame does to the open file, without a GPU.
+priv fn App.see(mut s: App, t: Tree) {
+    s.disk.layout(t, 1)
+    let .Some(at) = s.disk.where_is(t, s.selected, "one.md") else { assert false }
+    let m = s.disk
+    let (x, y, r) = (m.cx() + (at.x - m.cam.x) * m.cam.zoom, m.cy() + (at.y - m.cam.y) * m.cam.zoom, at.r * m.cam.zoom)
+    s.open = [Shown_ { at: 0, part: 1.0, cx: x, cy: y, r, folder: s.selected, name: "one.md", lay: lay(s.desk[0].paper, x, y, r, s.span(), view_of(m)) }]
+    s.name_pages(view_of(m), 0)
+}
+
+test "a file that's shown whole sits in the middle, with the names of its parts" {
+    let (s, _t) = reading(900)
+    assert std.f64.abs(s.open[0].cy - (s.disk.top + s.disk.free_h() / 2.0)) < 1.0
+    assert s.open[0].lay.letters < 0.5 && s.tags.any({ g => g.text == "Part 0" })
+}
+
+test "a click on a name goes there, close enough to read" {
+    let (s, t) = reading(900)
+    let .Some(k) = s.tags.find_index({ g => g.text == "Part 400" }) else { assert false }
+    assert s.follow_tag(s.tags[k].x + 3.0, s.tags[k].y + 3.0)
+    s.arrive(); s.see(t)
+    let l = s.open[0].lay
+    assert l.letters == 1.0 && l.seen[0] <= 400 && l.seen[1] >= 400
+    assert !s.follow_tag(2.0, 300.0)
+}
+
+test "two clicks go to the place that was clicked, and two more back to the whole file" {
+    let (s, t) = reading(900)
+    let at = s.open[0].lay.place_of(333)
+    assert s.step_in(at.x, at.y)
+    s.arrive(); s.see(t)
+    assert s.open[0].lay.seen[0] <= 333 && s.open[0].lay.seen[1] >= 333
+    let zoom = s.disk.cam.zoom
+    assert s.step_in(s.disk.cx(), s.disk.cy())
+    s.arrive()
+    assert s.disk.cam.zoom < zoom * 0.7
+}
+
+test "dragging along the strip moves through the file" {
+    let (s, t) = reading(900)
+    s.go_row(0, 100, false); s.see(t)
+    let l = s.open[0].lay
+    assert l.rail == 1.0
+    assert s.skim(l.strip.x + 9.0, l.strip.y + l.strip.pitch * 700.5)
+    s.see(t)
+    assert s.open[0].lay.seen[0] <= 700 && s.open[0].lay.seen[1] >= 700
+    assert !s.skim(l.strip.x - 300.0, 300.0)
+}
+
+test "zooming in stops where the letters are as big as they get" {
+    let (s, t) = reading(900)
+    s.disk.cam.zoom *= s.closest(s.disk.cx(), s.disk.cy()) / s.disk.cam.zoom
+    s.see(t)
+    assert s.open[0].lay.sheet.pitch > LETTER_ROW && s.open[0].lay.sheet.pitch < 30.0
+}
+
+test "files are read as text, drawn as pictures or shown by the system" {
+    assert sort_for("a.rs") == .Text && sort_for("Makefile") == .Text && sort_for("a.svg") == .Picture
+    assert sort_for("a.PNG") == .Picture && sort_for("a.pdf") == .Preview && sort_for("a.mp4") == .Preview
+}

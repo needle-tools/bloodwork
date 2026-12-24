@@ -77,3 +77,25 @@ test "a folder's files are listed with their names and sizes" {
     assert list_files(std.bytes.of_str("$dir/not-there")).len() == 0
 }
 }
+
+test "a file someone looks at stays where it is while its folder is arranged again" {
+    let t = sample()
+    let m = DiskMap {}
+    let deep = t.child(t.child(0u32, "a"), "deep")
+    m.put_leaves(t, deep, holding([("one.ts", 500), ("two.ts", 400)]))
+    m.cam = m.frame(t, deep, 1)
+    m.layout(t, 1)
+    let .Some(before) = m.where_is(t, deep, "two.ts") else { assert false }
+    let .Some(cell) = m.cells.find_index({ c => c.id == LEAF && c.up == deep && c.leaf == 1u32 }) else { assert false }
+    let (x, y, r) = (m.cells[cell].x, m.cells[cell].y, m.cells[cell].r)
+    // The place is where it's drawn.
+    assert std.f64.abs(m.cx() + (before.x - m.cam.x) * m.cam.zoom - x) < 0.01 && std.f64.abs(before.r * m.cam.zoom - r) < 0.01
+    m.put_leaves(t, deep, holding([("one.ts", 500), ("two.ts", 400), ("huge.mp4", 90000), ("more.ts", 700)]))
+    let .Some(after) = m.where_is(t, deep, "two.ts") else { assert false }
+    assert std.f64.abs(after.r - before.r) > 0.0001
+    m.keep_hold(before, after)
+    m.layout(t, 1)
+    let .Some(now) = m.cells.find_index({ c => c.id == LEAF && c.up == deep && c.leaf == 3u32 }) else { assert false }
+    assert std.f64.abs(m.cells[now].x - x) < 0.01 && std.f64.abs(m.cells[now].y - y) < 0.01 && std.f64.abs(m.cells[now].r - r) < 0.01
+    assert m.where_is(t, deep, "gone.ts") is .None
+}

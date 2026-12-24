@@ -1,6 +1,14 @@
 # Changelog
 
-## 1.0.1 – Unreleased – In the Dock
+## 1.1.0 – Unreleased – Down to the text
+
+### Added
+
+- Zoom into a file on the map to read it: from far away a minimap of its words in colour, up close the text, with line numbers.
+- Long files are laid out in columns, with a strip of the whole file at the side. Click or drag along it to move through the file.
+- Headings and regions in Markdown, HTML and code are named on the map. Click a name to go there.
+- Pictures, SVGs, videos, PDFs and fonts show in their cells.
+- Double-click a file to see all of it, and again to read the place you clicked.
 
 ### Improved
 

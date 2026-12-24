@@ -21,7 +21,7 @@ take() {
 }
 # Four at a time.
 take map & take isolate --isolate "$shop" & take search --query "planets and galaxies" & take packages --package three & wait
-take sessions --sessions --play all --at 95 & take session --sessions --play 6 --at 100 & take history --play "$shop" --at 80 & take file --read "$shop/src/checkout/slots.ts" & wait
+take sessions --sessions --play all --at 95 & take session --sessions --play 6 --at 100 & take history --play "$shop" --at 80 & take file --select "$shop/src/checkout" --file slots.ts & wait
 
 # The menu: look once, let four projects grow, look again.
 grow() { mkdir -p "$projects/$1"; dd if=/dev/urandom of="$projects/$1/big.bin" bs=1m count="$2" 2>/dev/null; }

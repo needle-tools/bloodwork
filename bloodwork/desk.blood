@@ -1,0 +1,385 @@
+/// The files that are open on the map. Whatever is big enough to see something of gets read, laid out
+/// on a thread of its own, and shown in its cell. The closer it is, the more of it there is to see.
+namespace bloodwork
+
+/// Something for the GPU to draw: a plate, or a run of strokes in a lane.
+@derive(Copy)
+@repr(C)
+pub struct Go { pub slot: u32, pub plate: u32, pub index: u32, pub first: u32, pub count: u32, pub pad: u32 = 0 }
+
+/// A file to read, and what's known of it: when it last changed.
+pub struct PageAsk { pub path: str, pub stamp: i64 }
+/// A file that was read. `fresh` are letters the atlas doesn't have yet, from place `from` on.
+pub struct PageRead { pub path: str, pub paper: Paper, pub stamp: i64, pub fresh: Vec<u32> = [], pub from: u32 = 0 }
+
+/// A page that's on the GPU, in one of its places.
+pub struct Sheet { path: str = "", paper: Paper = Paper {}, stamp: i64 = 0, born: u64 = 0, used: u64 = 0, asked: u64 = 0 }
+
+/// A page in view: where it lies in `App.desk`, its cell, how much of it is there, and its layout.
+pub struct Shown_ { pub at: u64, pub part: f64, pub cx: f64, pub cy: f64, pub r: f64, pub folder: u32, pub name: str, pub lay: Spread }
+
+/// A name on a page, or a note in a cell that has none.
+pub struct NameTag { pub key: u64, pub text: str, pub x: f64, pub y: f64, pub w: f64, pub alpha: f64, pub page: u64, pub row: u64, pub note: bool = false }
+
+/// What the page is called and which lines are in view, once its cell's outline is out of sight.
+pub struct Heading_ { pub name: str = "", pub about: str = "", pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub alpha: f64 = 0.0 }
+
+/// The file that's being looked at, and where on the map it was in the last frame.
+pub struct Held { folder: u32 = 0, name: str = "", spot: Spot = Spot {} }
+
+/// The GPU has this many places.
+pub const DESK: u64 = 12
+pub const MOST_OPEN: u64 = 10
+pub const FOCUS_NS: u64 = 240_000_000
+pub const MOST_FILE: u64 = 1_500_000
+/// How high a row gets when a click asks to read it.
+pub const READ_ROW: f64 = 17.0
+
+/// How a file is shown.
+@derive(Copy, Eq)
+pub enum Sort_ { Text, Picture, Preview }
+pub fn sort_for(name: str) -> Sort_ {
+    let kind = type_of(name).0
+    if kind == "Picture" { return .Picture }
+    let e = ending(name)
+    if kind == "Video" || kind == "3D model" || kind == "Font" || " pdf doc docx rtf ".contains(" $e ") && e != "" { return .Preview }
+    .Text
+}
+
+/// Reads one file and lays it out.
+pub fn read_page(path: str, stamp: i64, size: u64, mut letters: Letters) -> PageRead needs { LexSys, DesktopSys, std.sys.Fs } {
+    let sort = sort_for(path)
+    if sort != .Text {
+        let room: [f32; 2] = [0.0; 2]
+        let handle = DesktopSys.read_picture(std.bytes.of_str(path), sort == .Preview, mut room)
+        if handle != 0 { return PageRead { path: path.clone(), stamp, paper: Paper { size, pic_w: room[0].to_f64(), pic_h: room[1].to_f64(), picture: handle } } }
+        return PageRead { path: path.clone(), stamp, paper: Paper { size, note: if sort == .Picture { "This picture can't be read" } else { "No preview for this file" } } }
+    }
+    if size > MOST_FILE { return PageRead { path: path.clone(), stamp, paper: Paper { size, note: "Too big to show here" } } }
+    let .Some(raw) = read_start(path, MOST_FILE, true) else { return PageRead { path: path.clone(), stamp, paper: Paper { size, note: "This file can't be read" } } }
+    let r = Reader {}
+    r.take(path, raw)
+    if r.note != "" { return PageRead { path: path.clone(), stamp, paper: Paper { size, note: if raw.len() == 0 { "Empty" } else { "Not a text file" } } } }
+    if !r.learn_colours() { r.colour() }
+    let from = letters.used
+    let paper = paper_of(r, mut letters)
+    PageRead { path: path.clone(), stamp, paper, fresh: letters.take_new(), from }
+}
+
+/// Reads files for the map until told to stop. It sleeps while there's nothing to read.
+pub fn run_pages(study: Mutex<Study>) needs { LexSys, DesktopSys, EventSys, std.sys.Fs } {
+    let letters = Letters {}
+    let first = true
+    loop {
+        let (stop, ask) = study.with { mut s => (s.stop, std.mem.take(mut s.pages)) }
+        if stop { return }
+        if ask.len() == 0 { EventSys.doze(); continue }
+        let again: Vec<PageAsk> = []
+        for a in ask {
+            let (stamp, size) = try { let f = std.sys.Fs.stat(a.path)?; (f.modified.ns, f.len) } catch { std.sys.IoError { .. } => (0i64, 0u64) }
+            if stamp == a.stamp { continue }
+            if first && sort_for(a.path) == .Text { again.push(PageAsk { path: a.path.clone(), stamp: 0i64 }) }
+            let got = read_page(a.path, stamp, size, mut letters)
+            study.with { mut s => s.read.push(got.clone()) }
+            DesktopSys.send('l')
+        }
+        // The good colours need the GPU, and getting that ready would have kept the first page waiting.
+        if first && again.len() > 0 {
+            first = false
+            LexSys.open_lexer()
+            study.with { mut s => for a in again { s.pages.push(a.clone()) } }
+        }
+    }
+}
+
+pub fn App.span(s: App) -> f64 { std.f64.min(s.map().w, s.map().h) }
+
+/// What the panels leave of the window.
+pub fn view_of(m: DiskMap) -> Pane { Pane { x: m.left, y: m.top, w: m.free_w(), h: m.free_h() } }
+
+/// Takes pages that were read, asks for missing ones, and sends where they all are to the GPU.
+pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) needs { DesktopSys, EventSys } {
+    let got = study.with { mut u => std.mem.take(mut u.read) }
+    for g in mut got {
+        if g.fresh.len() > 0 { DesktopSys.page_letters(g.from, g.fresh) }
+        s.put_page(mut g)
+    }
+    let span = s.span()
+    let view = view_of(s.map())
+    let near: Vec<(u64, f64)> = []
+    for i in 0..s.map().cells.len() {
+        let d = s.map().cells[i]
+        if d.id == LEAF && d.leaf != NONE && d.r > span * 0.08 && d.alpha > 0.2 { near.push((i, d.r)) }
+    }
+    near.sort_by_key({ n => -(n.1 * 16.0).to_i64() })
+    s.open.clear()
+    let ask: Vec<PageAsk> = []
+    for n in near {
+        if s.open.len() >= MOST_OPEN { break }
+        let d = s.map().cells[n.0]
+        let .Some(file) = s.map().leaf(d) else { continue }
+        let path = "${path_str(t, d.up)}/${file.name}"
+        if path.starts_with("//") { path = std.text.from_utf8_lossy(std.bytes.of_str(path)[1..std.bytes.of_str(path).len()]) }
+        let at = s.desk.find_index({ p => p.path == path }) ?? NOWHERE
+        if at == NOWHERE {
+            // The one that wasn't looked at for longest makes room.
+            at = s.desk.len()
+            if at < DESK { s.desk.push(Sheet {}) } else { at = 0; for k in 1..s.desk.len() { if s.desk[k].used < s.desk[at].used { at = k } } }
+            s.desk[at] = Sheet { path: path.clone() }
+            s.settle_page(at)
+        }
+        s.desk[at].used = s.clock
+        if DesktopSys.page_lost(at.to_u32()) == 1 { s.desk[at].asked = 0; s.desk[at].stamp = 0; s.desk[at].born = 0 }
+        // When something changed on the disk, it may have been this file.
+        if s.desk[at].asked != version + 1 { s.desk[at].asked = version + 1; ask.push(PageAsk { path, stamp: s.desk[at].stamp }) }
+        let p = s.desk[at]
+        if p.born == 0 { continue }
+        let part = if p.paper.note != "" { 0.0 } else { page_part(d.r, span) * d.alpha * (if s.headless { 1.0 } else { smooth((s.clock - p.born).to_f64() / FOCUS_NS.to_f64()) }) }
+        if !s.headless && s.clock - p.born < FOCUS_NS { s.fading = true }
+        // Its name moves up to the outline, as it does for a folder that opens.
+        if s.mode == .Disk { s.disk.cells[n.0].open = part } else { s.graph.cells[n.0].open = part }
+        let lay_ = lay(p.paper, d.x, d.y, d.r, span, view)
+        s.open.push(Shown_ { at, part, cx: d.x, cy: d.y, r: d.r, folder: d.up, name: file.name.clone(), lay: lay_ })
+    }
+    // Only the page in the middle has a strip and a title.
+    let mid = s.page_at(view.x + view.w / 2.0, view.y + view.h / 2.0) ?? NOWHERE
+    for i in 0..s.open.len() { if i != mid { s.open[i].lay.rail = 0.0 } }
+    s.held = Held {}
+    if mid != NOWHERE {
+        if s.open[mid].r > span * 0.24 {
+            let (folder, name) = (s.open[mid].folder, s.open[mid].name.clone())
+            let there = if s.mode == .Disk { s.disk.where_is(t, folder, name) } else { s.graph.where_is(t, folder, name) }
+            if there is .Some(spot) { s.held = Held { folder, name, spot } }
+        }
+    }
+    if ask.len() > 0 { study.with { mut u => for a in ask { u.pages.push(a.clone()) } }; EventSys.rouse() }
+    s.send_pages()
+    s.name_pages(view, mid)
+}
+
+/// Keeps the open file where it is on screen while the map around it is arranged again.
+pub fn App.hold_page(mut s: App, t: Tree, version: u64) {
+    if s.held.name == "" || s.flying || s.reel.what != .Nothing { return }
+    let (folder, name, was) = (s.held.folder, s.held.name.clone(), s.held.spot)
+    let there = if s.mode == .Disk { s.disk.where_is(t, folder, name) } else { s.graph.where_is(t, folder, name) }
+    let .Some(now) = there else { s.held = Held {}; return }
+    if now.x == was.x && now.y == was.y && now.r == was.r { return }
+    s.held.spot = now
+    if s.mode == .Disk { s.disk.keep_hold(was, now); s.disk.layout(t, version) } else { s.graph.keep_hold(was, now); s.graph.layout(t, version) }
+}
+
+/// Puts a page that was read in its place, if that's still waiting for it.
+pub fn App.put_page(mut s: App, mut g: PageRead) needs { DesktopSys } {
+    let at = s.desk.find_index({ p => p.path == g.path }) ?? NOWHERE
+    if at == NOWHERE { DesktopSys.drop_picture(g.paper.picture); return }
+    if !s.lettered { s.lettered = true; DesktopSys.page_letters(96u32, []) }
+    DesktopSys.put_page(at.to_u32(), g.paper.strokes, g.paper.picture)
+    g.paper.picture = 0
+    // The GPU has them now.
+    g.paper.strokes = []
+    s.desk[at].paper = std.mem.replace(mut g.paper, Paper {})
+    s.desk[at].stamp = g.stamp
+    if s.desk[at].born == 0 { s.desk[at].born = if s.clock > 0 { s.clock } else { 1 } }
+}
+
+/// Gives a place's memory back.
+pub fn App.settle_page(mut s: App, at: u64) needs { DesktopSys } { DesktopSys.put_page(at.to_u32(), [], 0) }
+
+/// Lanes, plates and the order they're drawn in.
+struct Drawing { lanes: Vec<f32> = [], plates: Vec<f32> = [], steps: Vec<Go> = [] }
+
+pub fn Drawing.plate(mut d: Drawing, slot: u32, p: Pane, tint: u32, alpha: f64, about: f64, kind: f64) {
+    if d.plates.len() >= 2040 || alpha <= 0.0 { return }
+    d.steps.push(Go { slot, plate: 1, index: (d.plates.len() / 8).to_u32(), first: 0, count: 1 })
+    for x in [p.x, p.y, p.x + p.w, p.y + p.h, tint.to_f64(), alpha, about, kind] { d.plates.push(x.to_f32()) }
+}
+
+/// Starts a lane and says which it is. `rows` and `step` split it into columns.
+pub fn Drawing.lane(mut d: Drawing, l: Lane, letter: f64, rows: u64, step: f64, letters: f64, alpha: f64, blur: f64) -> u32 {
+    if d.lanes.len() >= 2040 { return 0u32 }
+    let at = (d.lanes.len() / 12).to_u32()
+    for x in [l.x, l.y, letter, l.pitch, rows.to_f64(), step, letters, alpha, blur, 0.0, 0.0, 0.0] { d.lanes.push(x.to_f32()) }
+    at
+}
+
+pub fn App.send_pages(s: App) needs { DesktopSys } {
+    let d = Drawing {}
+    for n in 0..s.open.len() {
+        // The biggest is on top.
+        let o = s.open[s.open.len() - 1 - n]
+        if o.part <= 0.0 { continue }
+        let p = s.desk[o.at].paper
+        let slot = o.at.to_u32()
+        let l = o.lay
+        // It comes into focus as it gets closer.
+        let blur = (1.0 - o.part) * 3.0
+        d.plate(slot, Pane { x: o.cx - o.r, y: o.cy - o.r, w: o.r * 2.0, h: o.r * 2.0 }, PAPER_TINT, o.part * 0.94, 0.0, 0.0)
+        if p.pic_w > 0.0 { d.plate(slot, l.pic, 0u32, o.part, blur, 1.0); continue }
+        if p.rows == 0 { continue }
+        let sheet = d.lane(l.sheet, l.sheet.pitch * LETTER, l.grid.rows, l.grid.step * l.sheet.pitch, l.letters, o.part, blur)
+        for run in l.parts(p.rows) {
+            if l.letters < 1.0 { d.run(slot, sheet, p.bars_at, run) }
+            if l.letters > 0.0 { d.run(slot, sheet, p.letters_at, run) }
+        }
+        if l.rail <= 0.0 { continue }
+        let much = l.rail * o.part
+        let whole = l.strip.pitch * p.rows.to_f64()
+        d.plate(slot, Pane { x: l.strip.x - 10.0, y: l.strip.y - 8.0, w: l.strip.w + 20.0, h: whole + 16.0 }, STRIP_TINT, much, 7.0, 2.0)
+        let strip = d.lane(l.strip, l.strip.w / p.chars.to_f64(), p.rows, 0.0, 0.0, much, 0.0)
+        d.run(slot, strip, p.bars_at, (0, p.rows))
+        d.plate(slot, l.range_in(l.strip, true), RANGE_TINT, much, 3.0, 3.0)
+        if l.small_box.w > 0.0 {
+            d.plate(slot, l.small_box, STRIP_TINT, much, 7.0, 2.0)
+            let small = d.lane(l.small, l.small.pitch * LETTER, l.grid.rows, l.grid.step * l.small.pitch, 0.0, much, 0.0)
+            d.run(slot, small, p.bars_at, (0, p.rows))
+            d.plate(slot, l.range_in(l.small, false), RANGE_TINT, much, 2.0, 3.0)
+        }
+    }
+    DesktopSys.set_pages(d.lanes, d.plates, d.steps)
+}
+
+pub const PAPER_TINT: u32 = 0x1b2932
+pub const STRIP_TINT: u32 = 0x101a20
+pub const RANGE_TINT: u32 = 0xa9d8ea
+
+pub fn Drawing.run(mut d: Drawing, slot: u32, lane: u32, at: Vec<u32>, rows: (u64, u64)) {
+    let (a, b) = (at[rows.0], at[rows.1])
+    if b > a { d.steps.push(Go { slot, plate: 0, index: lane, first: a, count: b - a }) }
+}
+
+/// Names on pages, notes in cells that have none, and the line at the top.
+pub fn App.name_pages(mut s: App, view: Pane, mid: u64) {
+    s.tags.clear()
+    s.heading_ = Heading_ {}
+    for n in 0..s.open.len() {
+        let o = s.open[n]
+        let p = s.desk[o.at].paper
+        let key = o.at * 100_000
+        if p.note != "" {
+            let much = smooth((o.r - 62.0) / 20.0)
+            if much > 0.0 { s.tags.push(NameTag { key: key + 99_999, text: p.note.clone(), x: o.cx - 110.0, y: o.cy + 20.0, w: 220.0, alpha: much, page: o.at, row: 0, note: true }) }
+            continue
+        }
+        // Names of neighbours would run into each other.
+        if o.part < 0.6 { continue }
+        let big = smooth((o.r / s.span() - 0.24) / 0.1)
+        let quiet = o.part * big * (1.0 - s.away)
+        if quiet * (1.0 - o.lay.letters) > 0.02 { for g in o.lay.names(p) { s.tags.push(NameTag { key: key + g.part, text: p.regions[g.part].name.clone(), x: g.x, y: g.y, w: g.w, alpha: quiet * (1.0 - o.lay.letters), page: o.at, row: g.row }) } }
+        if quiet * o.lay.rail > 0.02 { for g in o.lay.strip_names(p) { s.tags.push(NameTag { key: key + 50_000 + g.part, text: p.regions[g.part].name.clone(), x: g.x, y: g.y, w: g.w, alpha: quiet * o.lay.rail, page: o.at, row: g.row }) } }
+        let gone = smooth((22.0 - (o.cy - o.r * 0.96)) / 14.0) * quiet
+        if n == mid && gone > 0.02 {
+            let about = if p.pic_w > 0.0 && sort_for(o.name) == .Preview { type_of(o.name).0 } else if p.pic_w > 0.0 { "${count_text(p.pic_w.to_u64())} × ${count_text(p.pic_h.to_u64())}" }
+                else if o.lay.letters > 0.5 && o.lay.seen[1] + 1 - o.lay.seen[0] < p.rows { "${p.source[o.lay.seen[0]] + 1u32} to ${p.source[o.lay.seen[1]] + 1u32} of ${count_text(p.lines)} lines" }
+                else { "${count_text(p.lines)} lines" }
+            let w = (o.name.char_count() + about.char_count()).to_f64() * 6.7 + 34.0
+            s.heading_ = Heading_ { name: o.name.clone(), about, w, x: view.x + (view.w - w) / 2.0, y: view.y + 2.0, alpha: gone }
+        }
+    }
+}
+
+/// How far in the map may go, with the page in the middle of the view as big as it gets.
+pub fn App.closest(s: App, x: f64, y: f64) -> f64 {
+    for o in s.open {
+        if o.part < 0.5 || std.f64.hypot(x - o.cx, y - o.cy) > o.r { continue }
+        return s.map().cam.zoom * page_limit(s.desk[o.at].paper, s.span()) / o.r
+    }
+    1.0e14
+}
+
+/// The page under a point.
+pub fn App.page_at(s: App, x: f64, y: f64) -> Option<u64> {
+    for i in 0..s.open.len() { let o = s.open[i]; if o.part > 0.5 && std.f64.hypot(x - o.cx, y - o.cy) < o.r { return .Some(i) } }
+    .None
+}
+
+/// Moves the view so that a row of an open page is in the middle, close enough to read.
+pub fn App.go_row(mut s: App, i: u64, row: u64, fly: bool) {
+    let m = s.map()
+    let o = s.open[i]
+    let l = o.lay
+    if l.sheet.pitch <= 0.0 { return }
+    let at = l.place_of(row)
+    let closer = std.f64.max(1.0, std.f64.min(READ_ROW, LETTER_ROW) / l.sheet.pitch)
+    let zoom = m.cam.zoom * closer
+    // The strip will be there, so the middle is a little to the left.
+    let mid = m.left + (m.free_w() - 150.0) / 2.0
+    let to = Camera { x: m.cam.x + (at.x - m.cx()) / m.cam.zoom - (mid - m.cx()) / zoom, y: m.cam.y + (at.y - m.cy()) / m.cam.zoom - (m.top + m.free_h() * 0.42 - m.cy()) / zoom, zoom }
+    if fly { s.fly_to(to); return }
+    s.flying = false; s.zoom_left = 0.0
+    if s.mode == .Disk { s.disk.cam = to } else { s.graph.cam = to }
+}
+
+/// Shows an open page whole.
+pub fn App.frame_page(mut s: App, cx: f64, cy: f64, r: f64) {
+    let m = s.map()
+    let zoom = m.cam.zoom * s.span() * PAGE_FIT / r
+    let to = m.centred(m.cam.x + (cx - m.cx()) / m.cam.zoom, m.cam.y + (cy - m.cy()) / m.cam.zoom, zoom)
+    s.fly_to(to)
+}
+
+/// Two clicks on a file: first all of it, then the place that was clicked, close enough to read.
+pub fn App.step_in(mut s: App, x: f64, y: f64) -> bool {
+    let m = s.map()
+    let .Some(i) = m.hit(x, y) else { return false }
+    let d = m.cells[i]
+    if m.leaf(d) is .None { return false }
+    let whole = s.span() * PAGE_FIT
+    if d.r < whole * 0.9 { s.frame_page(d.x, d.y, d.r); return true }
+    let .Some(k) = s.page_at(x, y) else { return true }
+    let l = s.open[k].lay
+    let p = s.desk[s.open[k].at].paper
+    if p.rows == 0 || l.letters >= 1.0 { s.frame_page(d.x, d.y, d.r); return true }
+    let col = whole_part((x - l.sheet.x) / (l.grid.step * l.sheet.pitch), l.grid.cols)
+    let row = col * l.grid.rows + whole_part((y - l.sheet.y) / l.sheet.pitch, l.grid.rows)
+    s.go_row(k, if row < p.rows { row } else { p.rows - 1 }, true)
+    true
+}
+
+/// The name of a region at a point.
+pub fn App.tag_at(s: App, x: f64, y: f64) -> Option<u64> {
+    s.tags.find_index({ t => !t.note && t.alpha > 0.4 && x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + NAME_H })
+}
+
+/// Goes to the place in the file that the strip or the small copy shows at a point.
+pub fn App.skim(mut s: App, x: f64, y: f64) -> bool {
+    for i in 0..s.open.len() {
+        let o = s.open[i]
+        if o.part < 0.5 { continue }
+        if o.lay.row_at(x, y, s.desk[o.at].paper.rows) is .Some(row) { s.go_row(i, row, false); return true }
+    }
+    false
+}
+
+/// A click on a name goes to where it is.
+pub fn App.follow_tag(mut s: App, x: f64, y: f64) -> bool {
+    let .Some(k) = s.tag_at(x, y) else { return false }
+    let (page, row) = (s.tags[k].page, s.tags[k].row)
+    let .Some(i) = s.open.find_index({ o => o.at == page }) else { return false }
+    s.go_row(i, row, true)
+    true
+}
+
+/// Goes to a file of the folder in view at once, for images.
+pub fn App.show_file(mut s: App, t: Tree, name: str) -> bool {
+    let at = s.selected
+    let there = if s.mode == .Disk { s.disk.where_is(t, at, name) } else { s.graph.where_is(t, at, name) }
+    let .Some(p) = there else { return false }
+    let to = s.map().centred(p.x, p.y, s.span() * PAGE_FIT / p.r)
+    s.fly_to(to)
+    s.arrive()
+    true
+}
+
+pub fn App.show_line(mut s: App, line: u64) {
+    if s.open.len() == 0 { return }
+    let p = s.desk[s.open[0].at].paper
+    if line == 0 || line > p.starts.len() { return }
+    s.go_row(0, p.starts[line - 1].to_u64(), false)
+}
+
+/// How much of the view an open file takes. Light doesn't spill over what's meant to be read.
+pub fn App.glare(s: App) -> f64 {
+    let most: f64 = 0.0
+    for o in s.open { most = std.f64.max(most, o.part * smooth((o.r / s.span() - 0.16) / 0.2)) }
+    most
+}

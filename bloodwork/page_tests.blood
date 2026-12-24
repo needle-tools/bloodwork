@@ -1,0 +1,164 @@
+namespace bloodwork
+
+priv fn page_from(path: str, text: str) -> Paper {
+    let r = Reader {}
+    r.fill(path, std.bytes.of_str(text))
+    paper_of(r, mut Letters {})
+}
+
+/// A row as it's drawn, with a dot for every gap.
+priv fn row_text(p: Paper, row: u64) -> str {
+    let out: Vec<u8> = []
+    for k in p.letters_at[row].to_u64()..p.letters_at[row + 1].to_u64() {
+        let s = p.strokes[k]
+        if s.col() < 0 { continue }
+        while out.len().to_i64() < s.col() { out.push('.') }
+        out.push((s.slot + 32u32).to_u8())
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "a page has a row for every line, and long lines go on below at their indent" {
+    let p = page_from("a.txt", "one\n\n    two three")
+    assert p.rows == 3 && p.lines == 3
+    assert row_text(p, 0) == "one" && row_text(p, 1) == "" && row_text(p, 2) == "....two.three"
+    let long = "    "
+    for _i in 0..30 { long = "${long}word " }
+    let q = page_from("a.txt", "$long\nend")
+    assert q.lines == 2 && q.rows == 3
+    assert row_text(q, 1).starts_with("....word")
+    assert q.starts[1] == 2u32 && q.source[1] == 0u32 && q.source[2] == 1u32
+    // No row is wider than the page, not even with a word that is.
+    let w = ""
+    for _i in 0..300 { w = "${w}x" }
+    let z = page_from("a.txt", w)
+    assert z.rows == 4 && z.chars == 88
+}
+
+test "from far away a page is made of bars, one for each word in one colour" {
+    let p = page_from("a.txt", "ab cde\nf")
+    assert p.bars_at[1] == 2u32 && p.bars_at[2] == 3u32
+    assert p.strokes[0].slot == BAR && p.strokes[0].wide() == 2 && p.strokes[1].col() == 3 && p.strokes[1].wide() == 3
+}
+
+test "every line has its number, only once" {
+    let p = page_from("a.txt", "a\nb")
+    let numbers: u64 = 0
+    for s in p.strokes { if s.slot != BAR && s.col() < 0 { numbers += 1 } }
+    assert numbers == 2
+}
+
+test "letters outside ASCII get a place in the atlas, wide ones two" {
+    let letters = Letters {}
+    let r = Reader {}
+    r.fill("a.txt", std.bytes.of_str("é漢é"))
+    let p = paper_of(r, mut letters)
+    let fresh = letters.take_new()
+    assert fresh.len() == 2 && fresh[0] == 0xe9u32 && fresh[1] == 0x6f22u32
+    let first = p.letters_at[0].to_u64() + 1
+    assert p.strokes[first + 1].col() == 1 && p.strokes[first + 2].col() == 3
+    assert p.strokes[first].slot == p.strokes[first + 2].slot && p.strokes[first + 1].slot != p.strokes[first].slot
+    assert letters.take_new().len() == 0
+}
+
+test "a page fills its columns with the biggest letters that fit" {
+    let short = grid_of(20, 40, 540.0)
+    assert short.cols == 1 && short.pitch == LETTER_ROW
+    let long = grid_of(4000, 88, 540.0)
+    assert long.cols > 3 && long.pitch < 4.0
+    assert long.cols * long.rows >= 4000 && (long.cols - 1) * long.rows < 4000
+    // It stays on the paper.
+    assert long.w * long.pitch <= 540.0 * PAPER_W && long.rows.to_f64() * long.pitch <= 540.0 * PAPER_H
+}
+
+priv const VIEW: Pane = Pane { x: 0.0, y: 50.0, w: 1200.0, h: 750.0 }
+
+test "a page keeps its columns at every size, and only gets bigger" {
+    let p = page_from("a.txt", many_lines(900))
+    let a = lay(p, 600.0, 400.0, 300.0, 800.0, VIEW)
+    let b = lay(p, 600.0, 400.0, 600.0, 800.0, VIEW)
+    assert a.grid.cols == b.grid.cols && std.f64.abs(b.sheet.pitch / a.sheet.pitch - 2.0) < 0.0001
+    assert a.rail == 0.0 && a.letters < b.letters + 0.0001
+}
+
+priv fn many_lines(n: u64) -> str {
+    let out = ""
+    for i in 0..n { out = "${out}line $i of a file\n" }
+    out
+}
+
+test "up close there are letters, and a strip of the whole file at the side" {
+    let p = page_from("a.txt", many_lines(900))
+    let far = lay(p, 600.0, 400.0, 100.0, 800.0, VIEW)
+    assert far.letters == 0.0 && far.rail == 0.0
+    let near = lay(p, 600.0, 400.0, 540.0 * 18.0 / far.grid.pitch, 800.0, VIEW)
+    assert near.letters == 1.0 && near.rail == 1.0
+    assert near.strip.x + near.strip.w <= VIEW.x + VIEW.w && near.strip.pitch * p.rows.to_f64() <= VIEW.h
+    let (first, last) = (near.seen[0], near.seen[1])
+    assert first < last && last - first < 60
+}
+
+test "a file that fits needs no strip" {
+    let p = page_from("a.txt", many_lines(12))
+    assert lay(p, 600.0, 400.0, 540.0, 800.0, VIEW).rail == 0.0
+}
+
+test "only rows in view are drawn" {
+    let p = page_from("a.txt", many_lines(900))
+    let far = lay(p, 600.0, 400.0, 100.0, 800.0, VIEW)
+    let near = lay(p, 600.0, 400.0, 540.0 * 18.0 / far.grid.pitch, 800.0, VIEW)
+    let rows: u64 = 0
+    for part in near.parts(p.rows) { rows += part.1 - part.0 }
+    assert rows > 20 && rows < 240
+    let all: u64 = 0
+    for part in far.parts(p.rows) { all += part.1 - part.0 }
+    assert all == p.rows
+}
+
+test "a click on the strip finds its line, and flying there puts it in view" {
+    let p = page_from("a.txt", many_lines(900))
+    let far = lay(p, 600.0, 400.0, 100.0, 800.0, VIEW)
+    let r = 540.0 * 18.0 / far.grid.pitch
+    let near = lay(p, 600.0, 400.0, r, 800.0, VIEW)
+    let row = near.row_at(near.strip.x + 5.0, near.strip.y + near.strip.pitch * 450.5, p.rows) ?? 0
+    assert row == 450
+    let at = near.place_of(row)
+    let moved = lay(p, 600.0 + (600.0 - at.x), 400.0 + (400.0 - at.y), r, 800.0, VIEW)
+    assert moved.seen[0] <= row && row <= moved.seen[1]
+    assert near.row_at(100.0, 400.0, p.rows) is .None
+}
+
+test "names of regions keep apart, and outer ones come first" {
+    let text = ""
+    for i in 0..40 { text = "$text# Part $i\n## Detail $i\n\n\n\n\n\n\n" }
+    let p = page_from("a.md", text)
+    assert p.regions.len() == 80
+    let far = lay(p, 600.0, 400.0, 300.0, 800.0, VIEW)
+    let tags = far.names(p)
+    assert tags.len() > 4 && tags.len() < 80
+    for a in 0..tags.len() { for b in (a + 1)..tags.len() {
+        let (s, t) = (tags[a], tags[b])
+        assert s.x + s.w <= t.x || t.x + t.w <= s.x || s.y + NAME_H <= t.y + 0.01 || t.y + NAME_H <= s.y + 0.01
+    } }
+    for t in tags { assert p.regions[t.part].depth == 0 }
+}
+
+test "Markdown has colours for what it means" {
+    let p = page_from("a.md", "# Title\n\ntext `code` **bold**\n```js\nconst a = 1\n```")
+    assert tint_at(p, 0, 2) == MD_TITLE
+    assert tint_at(p, 2, 0) == MD_TEXT && tint_at(p, 2, 6) == MD_CODE && tint_at(p, 2, 14) == MD_BOLD
+    // Code in it is coloured as its own language.
+    assert tint_at(p, 4, 0) == 0xc9a7f0u32
+}
+
+priv fn tint_at(p: Paper, row: u64, col: i64) -> u32 {
+    for k in p.letters_at[row].to_u64()..p.letters_at[row + 1].to_u64() { if p.strokes[k].col() == col { return p.strokes[k].tint } }
+    0u32
+}
+
+test "a picture fits the paper and keeps its shape" {
+    let p = Paper { pic_w: 400.0, pic_h: 100.0 }
+    let s = lay(p, 600.0, 400.0, 300.0, 800.0, VIEW)
+    assert std.f64.abs(s.pic.w / s.pic.h - 4.0) < 0.001
+    assert s.pic.w <= 300.0 * PAPER_W && s.pic.x > 600.0 - 150.0 * PAPER_W && s.pic.y > 400.0 - 150.0 * PAPER_H
+}

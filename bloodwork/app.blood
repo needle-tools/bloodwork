@@ -188,6 +188,15 @@ priv struct Panel {
 
 pub struct App {
     mode: Mode = .Projects
+    /// Files on the map: what's on the GPU, what's in view, and the names on them.
+    desk: Vec<Sheet> = []
+    pub open: Vec<Shown_> = []
+    pub tags: Vec<NameTag> = []
+    pub heading_: Heading_ = Heading_ {}
+    lettered: bool = false
+    held: Held = Held {}
+    /// The strip at the side of a page is being dragged.
+    skimming: bool = false
     pub disk: DiskMap = DiskMap {}
     graph: DiskMap = DiskMap {}
     /// The projects on the map, and all there are.
@@ -1066,6 +1075,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { DesktopSys
     if !s.asked && l.phase != .Scanning { s.asked = true; s.sized = s.settings.size; l.orders.projects = true; l.orders.size = s.sized; EventSys.poke() }
     if s.mode == .Disk { s.disk.layout(l.index.tree, l.version) }
     else if s.graph.tops.len() > 0 { s.arrange_now(s.now_s, ms); s.graph.layout(l.index.tree, l.version) }
+    s.hold_page(l.index.tree, l.version)
     if s.map().moving { s.fading = true }
     s.follow(l.index.tree)
     if s.grown < 1.0 {
@@ -1076,6 +1086,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { DesktopSys
         s.grown_at = now
     }
     s.fetch_files(l.index.tree, study)
+    s.open_pages(l.index.tree, l.version, study)
     s.light(ms)
     let names = std.mem.replace(mut s.names, Fader {})
     let labels = s.labels_for(l.index.tree, s.map(), mut names)
@@ -1182,7 +1193,7 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
     // For the first picture the lamp comes up and somebody turns the focus until it's sharp.
     let turned = if s.welcome { s.turn } else { 1.0 }
     DesktopSys.set_lamp((1.0 - smooth(turned / 0.3)).to_f32(), (2.7 - 2.15 * smooth(turned * 1.05)).to_f32(), s.welcome)
-    DesktopSys.set_glass([Quad { a: BROWSE_W, b: s.shade_l.to_f32(), c: PANEL_W, d: s.shade_r.to_f32() }, s.lens, Quad { a: s.lensed.to_f32(), b: 9.0 }])
+    DesktopSys.set_glass([Quad { a: BROWSE_W, b: s.shade_l.to_f32(), c: PANEL_W, d: s.shade_r.to_f32() }, s.lens, Quad { a: s.lensed.to_f32(), b: 9.0, c: s.glare().to_f32() }])
 }
 
 /// Details show for something that's selected, or when asked for.
@@ -1210,7 +1221,11 @@ priv fn App.zoom_on(mut s: App, ms: f64) {
     if s.zoom_left == 0.0 { return }
     let step = zoom_step(s.zoom_left, ms)
     s.zoom_left = if step == s.zoom_left { 0.0 } else { s.zoom_left - step }
-    if s.mode == .Disk { s.disk.zoom_at(s.zoom_x, s.zoom_y, std.f64.exp(step)) } else { s.graph.zoom_at(s.zoom_x, s.zoom_y, std.f64.exp(step)) }
+    // A page stops where its letters are as big as they get.
+    let by = std.f64.exp(step)
+    let most = s.closest(s.zoom_x, s.zoom_y) / s.map().cam.zoom
+    if by > 1.0 && by > most { by = std.f64.max(1.0, most); s.zoom_left = 0.0 }
+    if s.mode == .Disk { s.disk.zoom_at(s.zoom_x, s.zoom_y, by) } else { s.graph.zoom_at(s.zoom_x, s.zoom_y, by) }
     if s.zoom_left != 0.0 { s.fading = true }
 }
 
@@ -1218,6 +1233,7 @@ priv fn App.zoom_on(mut s: App, ms: f64) {
 priv fn App.turn_to(mut s: App, mode: Mode) needs { DesktopSys } {
     if mode == s.mode { return }
     s.mode = mode
+    s.held = Held {}
     s.zoom_left = 0.0
     s.names = Fader {}; s.hot = Fader {}; s.chosen_ = Fader {}
     s.linger()
@@ -1709,7 +1725,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if !s.on_map(x, y) { return }
             s.theme = false; s.filters_open = false; s.past_open = false
             s.pressed = true; s.moved = 0.0; s.px = x; s.py = y; s.flying = false; s.zoom_left = 0.0
-            if clicks >= 2u32 && s.has_file() && s.file_at(x, y) == s.file { s.on(.View, live, study, model); return }
+            if s.tag_at(x.to_f64(), y.to_f64()) is .None && s.skim(x.to_f64(), y.to_f64()) { s.skimming = true; s.pressed = false; return }
+            if clicks >= 2u32 && s.tag_at(x.to_f64(), y.to_f64()) is .None && s.step_in(x.to_f64(), y.to_f64()) { return }
             if clicks >= 2u32 {
                 let id = s.folder_at(x, y)
                 live.with { mut l => s.go(l.index.tree, id, l.version) }
@@ -1717,6 +1734,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         }
         .Move { x, y: _ } if s.scrubbing => s.scrub(x)
         .Up { x: _, y: _ } if s.scrubbing => s.scrubbing = false
+        .Move { x, y } if s.skimming => { let _there = s.skim(x.to_f64(), y.to_f64()) }
+        .Up { x: _, y: _ } if s.skimming => s.skimming = false
         .Move { x, y } => {
             if s.pressed {
                 s.moved += std.f32.abs(x - s.px) + std.f32.abs(y - s.py)
@@ -1737,6 +1756,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Up { x, y } => {
             if !s.pressed { return }
             s.pressed = false
+            if s.moved <= 4.0 && !s.flying && s.follow_tag(x.to_f64(), y.to_f64()) { return }
             if s.moved <= 4.0 && !s.flying { s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
         }
         .Leave => { s.hover = NONE; s.hover_up = NONE }

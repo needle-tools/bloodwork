@@ -362,7 +362,7 @@ fn defocused(at: vec2f, r: f32) -> vec3f {
   let slip = glass.card_.x * (1.0 - smoothstep(-0.6, 0.6, edge));
   if (slip > 0.002) { raw = mix(raw, defocused(at.xy, 17.0), slip); }
   // Bright spots spill a little light, as they do in a real eyepiece.
-  var c = shown(raw + max(spread - 0.12, vec3f(0.0)) * 0.16 * (1.0 - away));
+  var c = shown(raw + max(spread - 0.12, vec3f(0.0)) * 0.16 * (1.0 - away) * (1.0 - glass.card_.z));
   let t = length((p / frame.map - vec2f(0.5, 0.49)) / vec2f(0.75, 0.79));
   let a = select(mix(0.10, 0.50, clamp((t - 0.78) / 0.22, 0.0, 1.0)), 0.10 * clamp((t - 0.52) / 0.26, 0.0, 1.0), t < 0.78);
   c = mix(c, vec3f(0.0, 7.0, 14.0) / 255.0, a);
