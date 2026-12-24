@@ -19,7 +19,7 @@ cat > "$dest/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIconFile</key><string>Bloodwork</string>
 <key>CFBundleExecutable</key><string>bloodwork</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleShortVersionString</key><string>1.1.0</string>
 <key>CFBundleVersion</key><string>BUILD</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>

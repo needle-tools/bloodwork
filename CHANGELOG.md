@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 – Unreleased – Down to the text
+## 1.1.0 – 2026-12-24 – Down to the text
 
 ### Added
 
@@ -11,12 +11,20 @@
 - Double-click a file to see all of it, and again to read the place you clicked.
 - Search results and changed files open on the map.
 - Select a file to see lines to every file it uses, and to every file that uses it, across projects too. Works for TypeScript, JavaScript, Svelte, Vue, HTML, CSS, Markdown, Python, Rust, Go, C, C++, C#, Swift, Java, Kotlin, shaders and Blood.
+- Edit a file right in its cell with ⌘E. What you don't save is kept as a draft, and a file that changed meanwhile isn't overwritten.
+- See what takes up the room in your projects: packages, build files, caches, git history, and how much of it is in projects untouched for 90 days.
+- See the lines added and removed in each file of a commit, or compare any two commits.
+- Find commits by SHA, and the last commit that touched a file, with ⌘K.
+- "To review" lists what agents changed and nobody committed yet, with the diff.
+- Show only one kind of step in a session, open the diff of a commit an agent made, and jump to the session that started it.
+- List only sessions from today, this week or this month.
 - Right-click anything on the map to open it, show it in Finder, or copy its path.
 - Filter projects by where agents are at work now, by any local work, and by how much of it is yours.
 - Point at a line between two projects to see which version is used and where it's written down. Click it to open that file at the right line, double-click to go to its other end.
 
 ### Improved
 
+- Long lines can go on without wrapping, and file contents can be hidden from the map.
 - What's under the pointer shows on blurred glass, with symbols for dependencies, uncommitted changes and growth instead of a list.
 
 ### Fixed

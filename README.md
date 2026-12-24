@@ -27,13 +27,17 @@ The menu bar shows free space over a day, week or month, when the disk will be f
 
 Also: swap, caches, logs and temporary files.
 
+On the map, projects are broken down into packages, build files, caches and git history, with how much of it is in projects untouched for 90 days.
+
 ### Who depends on what
 
-Select a project to see what it uses and what uses it. Isolate it to hide everything unrelated.
+Select a project to see what it uses and what uses it. Isolate it to hide everything unrelated. Point at a line to see the version and where it's written down.
 
 ![sourdough-shop and the 16 projects connected to it, with details in a panel](docs/isolate.webp)
 
 Supports npm, pnpm, Yarn, Bun, Cargo, Go, Python, Unity and git submodules.
+
+Select a file to see every file that uses it, across projects.
 
 ### Who's still on the old version
 
@@ -47,15 +51,15 @@ Replay Claude Code and Codex sessions on the map, all at once or one at a time.
 
 ![Seven agent sessions replayed together, with the projects they worked in lit up](docs/sessions.webp)
 
-Orange is a change, green is a commit. Open any step to read that part of the transcript.
+Orange is a change, green is a commit. Open any step to read that part of the transcript. "To review" lists what agents changed and nobody committed yet.
 
 ![One session step by step: changes in orange, commits in green, across several projects](docs/session.webp)
 
 ### Git history
 
-Play a project's commits by branch, year or month. Marks above the timeline are agent sessions from the same time.
+Play a project's commits by branch, year or month. Marks above the timeline are agent sessions from the same time. Compare any two commits to see the lines added and removed in each file.
 
-![Commit 31 of 39 in sourdough-shop, with the folders that changed lit up](docs/history.webp)
+![Commit 31 of 39 in sourdough-shop compared with an older one, with the lines added and removed in each file](docs/history.webp)
 
 ### Search
 
@@ -65,11 +69,13 @@ Play a project's commits by branch, year or month. Marks above the timeline are 
 
 ### Filters
 
-Uncommitted, unpushed, unpublished, behind main, last commit, number of files, owner.
+Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, your share of the commits, number of files, owner.
 
-### Code viewer
+### Code viewer and editor
 
 Zoom into a file to read it on the map, with syntax highlighting, line numbers and a minimap. Headings and regions are named; click one to go there. Pictures, SVGs, videos, PDFs and fonts show in their cells.
+
+⌘E edits a file in its cell. Unsaved changes are kept as drafts, and a file that changed meanwhile isn't overwritten.
 
 Highlighting runs on the GPU with [gpu-lexer](https://www.npmjs.com/package/gpu-lexer).
 
@@ -83,7 +89,7 @@ Download the zip from the [latest release](https://github.com/needle-tools/blood
 
 It maps your home folder by default. Pick another folder or the whole disk in the settings.
 
-Indexing and search run on your Mac. Your files and repositories are never changed. The index is in `~/Library/Application Support/Bloodwork`.
+Indexing and search run on your Mac. Your files only change when you edit and save them. The index and drafts are in `~/Library/Application Support/Bloodwork`.
 
 ## Performance
 
