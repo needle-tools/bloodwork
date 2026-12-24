@@ -57,6 +57,7 @@ uint64_t bloodwork_ui_read(uint8_t *out, uint64_t len) {
 @end
 @implementation BloodworkMenu
 - (void)pick:(NSMenuItem *)item { bloodwork_ui_send((uint8_t)item.tag); }
+- (void)quit:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply { (void)event; (void)reply; bloodwork_ui_send('q'); }
 @end
 static BloodworkMenu *g_menu;
 
@@ -78,6 +79,31 @@ static NSMenuItem *add(NSMenu *menu, NSString *title, NSString *key, char what) 
     item.target = g_menu;
     item.tag = what;
     return item;
+}
+
+// The ui makes the app's own menu with hiding and quitting. What else belongs there goes above that.
+static void fill_app_menu(void) {
+    NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;
+    if (!menu) return;
+    [menu insertItemWithTitle:@"About Bloodwork" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@"" atIndex:0].target = NSApp;
+    NSInteger at = 1;
+    if (g_updates) {
+        g_update_top = [menu insertItemWithTitle:g_update.title action:@selector(pick:) keyEquivalent:@"" atIndex:at++];
+        g_update_top.target = g_menu;
+        g_update_top.tag = 'w';
+    }
+    [menu insertItem:NSMenuItem.separatorItem atIndex:at++];
+    NSMenuItem *settings = [menu insertItemWithTitle:@"Settings…" action:@selector(pick:) keyEquivalent:@"," atIndex:at++];
+    settings.target = g_menu;
+    settings.tag = 's';
+    [menu insertItem:NSMenuItem.separatorItem atIndex:at];
+    // The ui takes every wish to quit as closing the window, which leaves the menu bar item running.
+    NSMenuItem *quit = menu.itemArray.lastObject;
+    quit.action = @selector(pick:);
+    quit.target = g_menu;
+    quit.tag = 'q';
+    // From the Dock, from a script, and at logout.
+    [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_menu andSelector:@selector(quit:reply:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
 }
 
 // Asked to end from outside, by `kill` or at logout: quit as the menu does, which saves the index.
@@ -122,12 +148,14 @@ void bloodwork_tray_open(uint64_t window) {
         [menu addItem:g_head];
         for (int i = 0; i < 6; i++) { g_mover[i] = add(menu, @"", @"", 0); g_mover[i].hidden = YES; }
         [menu addItem:NSMenuItem.separatorItem];
-        g_update = add(menu, @"Check for Updates…", @"", 'w');
         add(menu, @"Open Bloodwork", @"", 'o');
+        [menu addItem:NSMenuItem.separatorItem];
+        g_update = add(menu, @"Check for Updates…", @"", 'w');
         add(menu, @"Quit Bloodwork", @"q", 'q');
         g_item.menu = menu;
         start_updates();
         g_update.hidden = !g_updates;
+        fill_app_menu();
         // Tells the version, too.
         if (g_updates) bloodwork_ui_send('u');
         // WebGPU refuses to draw into a window nobody can see, so say when that changes.

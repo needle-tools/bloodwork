@@ -20,7 +20,8 @@
 @end
 
 static id<BloodworkUpdates> g_updates;
-static NSMenuItem *g_update;
+// In the menu bar item's menu, and in the app's own.
+static NSMenuItem *g_update, *g_update_top;
 static NSString *g_newest;
 // Downloaded, and put in place at the next quit.
 static bool g_ready;
@@ -31,6 +32,7 @@ static void newest_is(NSString *version, bool ready) {
     g_newest = version;
     g_ready = ready;
     g_update.title = ready ? @"Update ready, restart now?" : version ? [NSString stringWithFormat:@"Update to %@…", version] : @"Check for Updates…";
+    g_update_top.title = g_update.title;
     bloodwork_ui_send('u');
 }
 
