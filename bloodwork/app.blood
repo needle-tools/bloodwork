@@ -43,6 +43,8 @@ pub enum Msg {
     Rims
     Growth(f32)
     Size(f32)
+    /// The viewer's file, on the map.
+    OnMap
     /// Settings have been left alone for a moment.
     Settle
     OpenJump
@@ -195,6 +197,7 @@ pub struct App {
     pub heading_: Heading_ = Heading_ {}
     lettered: bool = false
     held: Held = Held {}
+    aim: Aim = Aim {}
     /// The strip at the side of a page is being dragged.
     skimming: bool = false
     pub disk: DiskMap = DiskMap {}
@@ -1007,7 +1010,7 @@ pub fn folder_text(path: str, home: str) -> str {
 }
 
 /// Works out everything on screen again.
-pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     s.learn(study)
     s.take_answers(live, study)
     // The GPU gets ready while the first file may be open already.
@@ -1040,13 +1043,13 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { D
 }
 
 /// Moves everything on by `after` milliseconds in small steps, and stops time there.
-pub fn App.part_way(mut s: App, after: f64, live: Mutex<Live>, study: Mutex<Study>) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.part_way(mut s: App, after: f64, live: Mutex<Live>, study: Mutex<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     s.frame_ms = 8.0
     for _i in 0..(after / 8.0).to_u64() { s.refresh(live, study) }
     s.frame_ms = 0.0
 }
 
-pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, std.sys.Fs, DesktopSys, EventSys, std.sys.Clock } {
     if l.projects is .Some(_) {
         let home = s.graph.at_home() || !s.framed
         s.full = Option.unwrap_or(std.mem.replace(mut l.projects, .None), Projects {})
@@ -1087,6 +1090,8 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { DesktopSys
     }
     s.fetch_files(l.index.tree, study)
     s.open_pages(l.index.tree, l.version, study)
+    let far = s.aim.path.clone()
+    if s.take_aim(l.index.tree) { s.read_full(far, study) }
     s.light(ms)
     let names = std.mem.replace(mut s.names, Fader {})
     let labels = s.labels_for(l.index.tree, s.map(), mut names)
@@ -1230,7 +1235,7 @@ priv fn App.zoom_on(mut s: App, ms: f64) {
 }
 
 /// Goes over to the other map. The picture from before fades out over it.
-priv fn App.turn_to(mut s: App, mode: Mode) needs { DesktopSys } {
+pub fn App.turn_to(mut s: App, mode: Mode) needs { DesktopSys } {
     if mode == s.mode { return }
     s.mode = mode
     s.held = Held {}
@@ -1617,7 +1622,7 @@ pub fn App.arrive(mut s: App) { s.clock += s.flight_ns + 1; s.fly() }
 
 /// Zooms in and back out again and says how long the work for one frame takes, in microseconds:
 /// typical, and the slowest of a hundred.
-pub fn App.measure(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> (u64, u64) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.measure(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> (u64, u64) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     let times: Vec<u64> = []
     for i in 0..400 {
         s.closer(if i < 200 { 1.03 } else { 1.0 / 1.03 })
@@ -1630,7 +1635,7 @@ pub fn App.measure(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> (u64, 
 }
 
 /// Plays the reel from the start and says how long the work for a frame usually takes, and at worst.
-pub fn App.measure_reel(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> str needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.measure_reel(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> str needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     let times: Vec<u64> = []
     let was = s.reel.cursor
     for i in 0..300 {
@@ -1724,6 +1729,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Down { x, y, clicks } => {
             if !s.on_map(x, y) { return }
             s.theme = false; s.filters_open = false; s.past_open = false
+            s.aim = Aim {}
             s.pressed = true; s.moved = 0.0; s.px = x; s.py = y; s.flying = false; s.zoom_left = 0.0
             if s.tag_at(x.to_f64(), y.to_f64()) is .None && s.skim(x.to_f64(), y.to_f64()) { s.skimming = true; s.pressed = false; return }
             if clicks >= 2u32 && s.tag_at(x.to_f64(), y.to_f64()) is .None && s.step_in(x.to_f64(), y.to_f64()) { return }
@@ -1762,7 +1768,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Leave => { s.hover = NONE; s.hover_up = NONE }
         .Wheel { x, y, dx, dy, zoom } => {
             if !s.on_map(x, y) { return }
-            s.flying = false; s.reel.follow = false
+            s.flying = false; s.reel.follow = false; s.aim = Aim {}
             let (px, py) = (x.to_f64(), y.to_f64())
             if zoom {
                 s.zoom_left = std.f64.max(-3.0, std.f64.min(3.0, s.zoom_left - dy.to_f64() / 140.0))
@@ -1837,14 +1843,12 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .View => {
             if !s.has_file() { return }
             let full = s.panel.path.clone()
-            // A project's file shows with the rest of the project beside it.
-            let best: Option<u64> = .None
-            for i in 0..s.full.list.len() { if full.starts_with("${s.full.list[i].path}/") { if best is .Some(b) { if s.full.list[b].path.len() > s.full.list[i].path.len() { continue } }; best = .Some(i) } }
-            if best is .Some(i) { s.read_in(i, std.text.from_utf8_lossy(std.bytes.of_str(full)[(s.full.list[i].path.len() + 1)..full.len()]), study) } else { s.read_beside(full) }
+            s.show_there(full, 0, live, study)
         }
         .Read(i, f) if i == NOWHERE => { if f.to_u64() < s.reader.files.len() { let path = s.reader.files.path(f.to_u64()); s.reader.read(path) } }
-        .Read(i, f) => { let path = study.with { mut t => if i < t.files.len() && f.to_u64() < t.files[i].len() { t.files[i].path(f.to_u64()) } else { "" } }; s.read_in(i, path, study) }
-        .ReadPath(i, path) => s.read_in(i, path, study)
+        .Read(i, f) => { let path = study.with { mut t => if i < t.files.len() && f.to_u64() < t.files[i].len() { t.files[i].path(f.to_u64()) } else { "" } }; if s.reader.open { s.read_in(i, path, study) } else { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
+        .ReadPath(i, path) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
+        .OnMap => { let full = "${s.reader.root}/${s.reader.path}"; s.show_there(full, 0, live, study) }
         .CloseReader => s.reader.open = false
         .Narrow(q) => s.reader.narrow_to(q)
         .ScrollText { dx, dy } => {
@@ -1898,6 +1902,17 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
 
 /// How much height the viewer has for lines.
 pub fn App.reader_h(s: App) -> f64 { std.f64.max(60.0, s.h.to_f64() - (TOP_H.to_f64() + 10.0) - 12.0 - 46.0) }
+
+/// Shows a file on the map, or in the viewer when the map doesn't have it.
+pub fn App.show_there(mut s: App, full: str, line: u64, live: Mutex<Live>, study: Mutex<Study>) needs { LexSys, DesktopSys, std.sys.Fs } {
+    s.jump = false; s.theme = false; s.filters_open = false; s.reader.open = false
+    if !live.with({ mut l => s.uncover(l.index.tree, full); s.aim_at(l.index.tree, l.version, full, line) }) { s.read_full(full, study) }
+}
+
+/// Opens the viewer on a file, with the rest of its project beside it if it's in one.
+pub fn App.read_full(mut s: App, full: str, study: Mutex<Study>) needs { LexSys, std.sys.Fs } {
+    if s.project_at(full) is .Some(i) { s.read_in(i, std.text.from_utf8_lossy(std.bytes.of_str(full)[(s.full.list[i].path.len() + 1)..full.len()]), study) } else { s.read_beside(full) }
+}
 
 /// Opens the viewer on a file of a project, or on what introduces it.
 pub fn App.read_in(mut s: App, i: u64, path: str, study: Mutex<Study>) needs { LexSys, std.sys.Fs } {

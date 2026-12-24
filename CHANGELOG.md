@@ -9,6 +9,7 @@
 - Headings and regions in Markdown, HTML and code are named on the map. Click a name to go there.
 - Pictures, SVGs, videos, PDFs and fonts show in their cells.
 - Double-click a file to see all of it, and again to read the place you clicked.
+- Search results and changed files open on the map.
 
 ### Improved
 

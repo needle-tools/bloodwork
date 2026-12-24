@@ -27,11 +27,14 @@ pub struct Heading_ { pub name: str = "", pub about: str = "", pub x: f64 = 0.0,
 /// The file that's being looked at, and where on the map it was in the last frame.
 pub struct Held { folder: u32 = 0, name: str = "", spot: Spot = Spot {} }
 
+/// A file the view is on its way to, and a line in it. 0 is all of it.
+pub struct Aim { folder: u32 = 0, name: str = "", path: str = "", line: u64 = 0, near: bool = false }
+
 /// The GPU has this many places.
 pub const DESK: u64 = 12
 pub const MOST_OPEN: u64 = 10
 pub const FOCUS_NS: u64 = 240_000_000
-pub const MOST_FILE: u64 = 1_500_000
+pub const MOST_FILE: u64 = 2_097_152
 /// How high a row gets when a click asks to read it.
 pub const READ_ROW: f64 = 17.0
 
@@ -55,7 +58,6 @@ pub fn read_page(path: str, stamp: i64, size: u64, mut letters: Letters) -> Page
         if handle != 0 { return PageRead { path: path.clone(), stamp, paper: Paper { size, pic_w: room[0].to_f64(), pic_h: room[1].to_f64(), picture: handle } } }
         return PageRead { path: path.clone(), stamp, paper: Paper { size, note: if sort == .Picture { "This picture can't be read" } else { "No preview for this file" } } }
     }
-    if size > MOST_FILE { return PageRead { path: path.clone(), stamp, paper: Paper { size, note: "Too big to show here" } } }
     let .Some(raw) = read_start(path, MOST_FILE, true) else { return PageRead { path: path.clone(), stamp, paper: Paper { size, note: "This file can't be read" } } }
     let r = Reader {}
     r.take(path, raw)
@@ -63,6 +65,7 @@ pub fn read_page(path: str, stamp: i64, size: u64, mut letters: Letters) -> Page
     if !r.learn_colours() { r.colour() }
     let from = letters.used
     let paper = paper_of(r, mut letters)
+    paper.cut = paper.cut || size > MOST_FILE
     PageRead { path: path.clone(), stamp, paper, fresh: letters.take_new(), from }
 }
 
@@ -106,6 +109,8 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) ne
     }
     let span = s.span()
     let view = view_of(s.map())
+    // The map of an old commit has the folders of that day, but what's in the files is from today.
+    if s.reel.what is .Past(_) { s.open.clear(); s.tags.clear(); s.heading_ = Heading_ {}; s.held = Held {}; s.send_pages(); return }
     let near: Vec<(u64, f64)> = []
     for i in 0..s.map().cells.len() {
         let d = s.map().cells[i]
@@ -269,8 +274,8 @@ pub fn App.name_pages(mut s: App, view: Pane, mid: u64) {
         let gone = smooth((22.0 - (o.cy - o.r * 0.96)) / 14.0) * quiet
         if n == mid && gone > 0.02 {
             let about = if p.pic_w > 0.0 && sort_for(o.name) == .Preview { type_of(o.name).0 } else if p.pic_w > 0.0 { "${count_text(p.pic_w.to_u64())} × ${count_text(p.pic_h.to_u64())}" }
-                else if o.lay.letters > 0.5 && o.lay.seen[1] + 1 - o.lay.seen[0] < p.rows { "${p.source[o.lay.seen[0]] + 1u32} to ${p.source[o.lay.seen[1]] + 1u32} of ${count_text(p.lines)} lines" }
-                else { "${count_text(p.lines)} lines" }
+                else if o.lay.letters > 0.5 && o.lay.seen[1] + 1 - o.lay.seen[0] < p.rows { "${p.source[o.lay.seen[0]] + 1u32} to ${p.source[o.lay.seen[1]] + 1u32} of ${p.lines_text()}" }
+                else { p.lines_text() }
             let w = (o.name.char_count() + about.char_count()).to_f64() * 6.7 + 34.0
             s.heading_ = Heading_ { name: o.name.clone(), about, w, x: view.x + (view.w - w) / 2.0, y: view.y + 2.0, alpha: gone }
         }
@@ -382,4 +387,52 @@ pub fn App.glare(s: App) -> f64 {
     let most: f64 = 0.0
     for o in s.open { most = std.f64.max(most, o.part * smooth((o.r / s.span() - 0.16) / 0.2)) }
     most
+}
+
+/// Makes sure the map that's shown has the folder at `path`.
+pub fn App.uncover(mut s: App, t: Tree, path: str) needs { DesktopSys } {
+    if s.mode != .Projects { return }
+    let at = t.locate(std.bytes.of_str(path)).0
+    while at != 0u32 && at != NONE {
+        if s.whole_of(at) is .Some(_) { if s.project_of(at) is .None { s.rescope(.All, true); s.turn = 1.0 }; return }
+        at = t.dirs[at.to_u64()].up
+    }
+    s.turn_to(.Disk)
+}
+
+/// Flies to a file on the map, and to a line in it. False when the map doesn't have its folder.
+pub fn App.aim_at(mut s: App, t: Tree, version: u64, path: str, line: u64) -> bool {
+    let raw = std.bytes.of_str(path)
+    let cut = std.bytes.rfind_byte(raw, '/') ?? 0
+    let (folder, whole) = t.locate(raw[0..cut])
+    if !whole || cut + 1 >= raw.len() { return false }
+    s.go(t, folder, version)
+    s.file = std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()]); s.file_of = folder
+    s.aim = Aim { folder, name: s.file.clone(), path: path.clone(), line }
+    if s.mode == .Disk { s.disk.prepare(t, folder, version) } else { s.graph.prepare(t, folder, version) }
+    let _missing = s.take_aim(t)
+    true
+}
+
+/// Follows up on `aim_at` once the folder's files are known, and once the file was read. True when
+/// the file has no cell of its own.
+pub fn App.take_aim(mut s: App, t: Tree) -> bool {
+    if s.aim.name == "" { return false }
+    let a = s.aim.clone()
+    if !a.near {
+        if s.map().leaves_of(a.folder) is .None { return false }
+        let there = if s.mode == .Disk { s.disk.where_is(t, a.folder, a.name) } else { s.graph.where_is(t, a.folder, a.name) }
+        let .Some(p) = there else { s.aim = Aim {}; return true }
+        let to = s.map().centred(p.x, p.y, s.span() * PAGE_FIT / p.r)
+        s.fly_to(to)
+        s.aim.near = true
+        if a.line == 0 { s.aim = Aim {} }
+        return false
+    }
+    if s.flying { return false }
+    let .Some(i) = s.open.find_index({ o => o.folder == a.folder && o.name == a.name }) else { return false }
+    let p = s.desk[s.open[i].at].paper
+    if a.line <= p.starts.len() { s.go_row(i, p.starts[a.line - 1].to_u64(), true) }
+    s.aim = Aim {}
+    false
 }
