@@ -1,5 +1,6 @@
 // The icons on the map, as one row of white pictures.
 #import <AppKit/AppKit.h>
+#import <CoreText/CoreText.h>
 #include <string.h>
 
 static NSString *const ICONS[] = {
@@ -35,6 +36,12 @@ static const struct { NSString *__unsafe_unretained name; int box; NSString *__u
     { @"chevron-down", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M5 9l7 7 7-7'/></g>" },
     { @"filter", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 6h16M7 12h10M10 18h4'/></g>" },
     { @"package", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9'/></g>" },
+    { @"folder", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M3 6.5h6.500l2 2.500H21v10.500H3z'/></g>" },
+    { @"uses", 24, @"<g fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='6.500' cy='17.500' r='3'/><path d='M9.500 14.500L20 4M12.500 4H20v7.500'/></g>" },
+    { @"used-by", 24, @"<g fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='6.500' cy='17.500' r='3'/><path d='M20 4L11 13M11 6v7h7'/></g>" },
+    { @"changed", 24, @"<g fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M4 20l1-4.500L16.500 4 20 7.500 8.500 19zM14 6.500l3.500 3.500'/></g>" },
+    { @"grew", 24, @"<g fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 20V5M5.500 11.500L12 5l6.500 6.500'/></g>" },
+    { @"shrank", 24, @"<g fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 4v15M5.500 12.500L12 19l6.500-6.500'/></g>" },
     { @"file", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6'/></g>" },
     { @"isolate", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3.5'/><path d='M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4'/></g>" },
     { @"sound", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 9.5v5h3.5L12 18.5v-13L7.500 9.500z'/><path d='M15.500 9a4.200 4.200 0 0 1 0 6M18 6.500a7.800 7.800 0 0 1 0 11'/></g>" },
@@ -68,6 +75,15 @@ static NSImage *find_icon(NSString *name) {
     NSString *svg = [NSString stringWithFormat:@"<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' viewBox='0 0 %d %d'>%@</svg>", box, box, box, box, body];
     return [[NSImage alloc] initWithData:[svg dataUsingEncoding:NSUTF8StringEncoding]];
 }
+// How wide a line gets, in the fonts the ui draws with.
+float bloodwork_text_width(const uint8_t *text, uint64_t len, float size, bool mono) {
+    @autoreleasepool {
+        NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        NSFont *font = mono ? CFBridgingRelease(CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, size, NULL)) : [NSFont systemFontOfSize:size];
+        return s && font ? (float)[s sizeWithAttributes:@{ NSFontAttributeName: font }].width : 0;
+    }
+}
+
 extern NSImage *(*ui_named_icon)(NSString *name);
 __attribute__((constructor)) static void offer_icons(void) { ui_named_icon = find_icon; }
 

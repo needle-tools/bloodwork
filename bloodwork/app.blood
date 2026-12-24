@@ -130,7 +130,47 @@ priv enum Role { Name, Edge, Group }
 priv struct Label { x: f32, y: f32, w: f32, text: str, sub: str, role: Role, tint: u32 = 0xf6fbff, size: f32 = 11.5, alpha: f32 = 1.0, key: u64 = 0, below: f32 = 0.0, sunk: f32 = 0.0 }
 
 /// What's under the pointer, in a few words beside it.
-priv struct Card { x: f32 = 0.0, y: f32 = 0.0, title: str = "", lines: Vec<(str, u32)> = [] }
+/// A number with a symbol that says what it counts. The size needs none.
+pub struct Sign { pub icon: str = "", pub text: str = "", pub color: u32 = 0, w: f32 = 0.0 }
+
+/// What's under the pointer: what it is, its name, and a line of signs.
+priv struct Card { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, icon: str = "", tint: u32 = 0, title: str = "", signs: Vec<Sign> = [] }
+
+pub const CARD_H: f32 = 52.0
+pub const CARD_PAD: f32 = 12.0
+pub const SIGN_GAP: f32 = 12.0
+/// A sign's symbol, with the space behind it.
+pub const SIGN_ICON: f32 = 16.0
+priv const CARD_MOST: f32 = 320.0
+
+pub fn project_signs(bytes: i64, uses: u64, used: u64, changed: u64) -> Vec<Sign> {
+    let out: Vec<Sign> = [Sign { text: size_text(bytes), color: 0xb4c6d8u32 }]
+    if uses > 0 { out.push(Sign { icon: "uses", text: "$uses", color: USES }) }
+    if used > 0 { out.push(Sign { icon: "used-by", text: "$used", color: USED_BY }) }
+    if changed > 0 { out.push(Sign { icon: "changed", text: "$changed", color: 0xf4a8bau32 }) }
+    out
+}
+
+pub fn place_signs(bytes: i64, grew: i64) -> Vec<Sign> {
+    let out: Vec<Sign> = [Sign { text: size_text(bytes), color: 0xb4c6d8u32 }]
+    if grew > 1_000_000 { out.push(Sign { icon: "grew", text: size_text(grew), color: GREW }) }
+    if grew < -1_000_000 { out.push(Sign { icon: "shrank", text: size_text(-grew), color: SHRANK }) }
+    out
+}
+
+/// Where a card goes: below and right of the pointer, or on its other side where there's no room.
+pub fn card_spot(px: f32, py: f32, w: f32, h: f32, most_x: f32, most_y: f32) -> (f32, f32) {
+    let x = if px + 16.0 + w > most_x - 8.0 { px - 14.0 - w } else { px + 16.0 }
+    let y = if py + 16.0 + h > most_y - 8.0 { py - 14.0 - h } else { py + 16.0 }
+    (std.f32.max(8.0, x), std.f32.max(8.0, y))
+}
+
+/// How much of some words is there beside the card. Under it they'd shine through.
+pub fn beside_card(card: Quad, x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let dx = std.f32.max(card.a - (x + w), x - (card.a + card.c))
+    let dy = std.f32.max(card.b - (y + h), y - (card.b + card.d))
+    std.f32.max(0.0, std.f32.min(1.0, std.f32.max(dx, dy) / 12.0))
+}
 
 priv struct Row { name: str, value: str, share: f32 = 0.0, color: u32 = 0xa1b4a9, go: Option<Msg> = .None }
 
@@ -297,6 +337,9 @@ pub struct App {
     last_focus: u64 = 0
     /// How dark the picture gets behind the two panels.
     shade_l: f64 = 0.0
+    /// Where the card was last, and how much of its glass is there.
+    lens: Quad = Quad {}
+    lensed: f64 = 0.0
     shade_r: f64 = 0.0
     /// How far the map is out of focus, and how much of the captions around it is there.
     away: f64 = 0.0
@@ -1045,6 +1088,14 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { DesktopSys
     // Letters stay in the plane that's in focus.
     for l in mut s.labels { l.alpha *= 1.0 - l.sunk }
     s.card = s.card_for(l.index.tree)
+    let there: f64 = if s.card.title != "" { 1.0 } else { 0.0 }
+    if there > 0.0 { s.lens = Quad { a: s.card.x, b: s.card.y, c: s.card.w, d: CARD_H } }
+    s.lensed = glide(s.lensed, there, ms, 45.0)
+    if s.lensed != there { s.fading = true }
+    if s.lensed > 0.0 {
+        let (lens, much) = (s.lens, s.lensed.to_f32())
+        for l in mut s.labels { l.alpha *= 1.0 - much * (1.0 - beside_card(lens, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 })) }
+    }
     s.glaze(ms)
     s.still = !s.fading && !s.flying && s.grown >= 1.0 && s.turn >= 1.0
     s.hum()
@@ -1078,33 +1129,40 @@ priv fn App.fetch_files(mut s: App, t: Tree, study: Mutex<Study>) needs { EventS
 }
 
 /// A few words about what's under the pointer, unless its name is there to read already.
-priv fn App.card_for(s: App, t: Tree) -> Card {
+priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
     let m = s.map()
     if s.hover == NONE || s.pressed || s.flying || s.jump || s.reader.open { return Card {} }
     let .Some(i) = m.hit(s.px.to_f64(), s.py.to_f64()) else { return Card {} }
     let d = m.cells[i]
     if d.id == 0u32 || d.open > 0.12 { return Card {} }
-    let c = Card { x: s.px, y: s.py, title: cell_name(t, m, d) }
+    let c = Card { title: cell_name(t, m, d), icon: "folder", tint: 0xb4c6d8u32 }
     if s.mode == .Projects && d.depth == 0u32 {
         let k = s.projects.order[d.top]
         let p = s.projects.list[k]
-        c.lines.push(("${kind_word(p)}${size_text(p.bytes)}", 0xb4c6d8u32))
+        if kind_icon(p) != "" { c.icon = kind_icon(p) }
         let (uses, used) = (0u64, 0u64)
         for l in s.projects.links { if l.user.to_u64() == k { uses += 1 }; if l.used.to_u64() == k { used += 1 } }
-        if uses > 0 { c.lines.push(("Uses $uses", USES)) }
-        if used > 0 { c.lines.push(("Used by $used", USED_BY)) }
-        let g = s.git_of(k)
-        if g.local() > 0 { c.lines.push(("${g.local()} uncommitted", 0xf4a8bau32)) }
-        if g.last() > 0 { c.lines.push(("Last commit ${ago(g.last(), s.now_s)}", MUTED)) }
-        return c
+        c.signs = project_signs(p.bytes, uses, used, s.git_of(k).local())
+        return s.set_down(move c)
     }
     if d.r > 40.0 && c.title.char_count().to_f64() * 6.5 < d.r * 1.8 { return Card {} }
-    let kind = if m.leaf(d) is .Some(f) { "${type_of(f.name).0}, " } else { "" }
-    c.lines.push(("$kind${size_text(d.weight)}", 0xb4c6d8u32))
-    if d.id != LEAF && d.id != FILES && d.id != REST && t.dirs[0].base > 0 {
-        let g = growth_of(t, d.id)
-        if g > 1_000_000 || g < -1_000_000 { c.lines.push((growth_text(g), if g > 0 { GREW } else { SHRANK })) }
+    if m.leaf(d) is .Some(f) { c.icon = "file"; c.tint = blend(type_of(f.name).1, 0xffffffu32, 0.35, 1.0) } else if d.id == FILES || d.id == LEAF { c.icon = "file" }
+    let known = d.id != LEAF && d.id != FILES && d.id != REST && t.dirs[0].base > 0
+    c.signs = place_signs(d.weight, if known { growth_of(t, d.id) } else { 0 })
+    s.set_down(move c)
+}
+
+/// Measures a card and puts it beside the pointer.
+priv fn App.set_down(s: App, move c: Card) -> Card needs { DesktopSys } {
+    let line: f32 = 0.0
+    for i in 0..c.signs.len() {
+        c.signs[i].w = DesktopSys.text_width(std.bytes.of_str(c.signs[i].text), 10.5, true) + 2.0
+        line += c.signs[i].w + (if c.signs[i].icon != "" { SIGN_ICON } else { 0.0 }) + (if i > 0 { SIGN_GAP } else { 0.0 })
     }
+    let title = 21.0 + DesktopSys.text_width(std.bytes.of_str(c.title), 12.5, false) + 2.0
+    c.w = std.f32.min(CARD_MOST, std.f32.ceil(std.f32.max(title, line) + CARD_PAD * 2.0))
+    let (x, y) = card_spot(s.px, s.py, c.w, CARD_H, s.w, s.h)
+    c.x = x; c.y = y
     c
 }
 
@@ -1124,7 +1182,7 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
     // For the first picture the lamp comes up and somebody turns the focus until it's sharp.
     let turned = if s.welcome { s.turn } else { 1.0 }
     DesktopSys.set_lamp((1.0 - smooth(turned / 0.3)).to_f32(), (2.7 - 2.15 * smooth(turned * 1.05)).to_f32(), s.welcome)
-    DesktopSys.set_glass([Quad { a: BROWSE_W, b: s.shade_l.to_f32(), c: PANEL_W, d: s.shade_r.to_f32() }])
+    DesktopSys.set_glass([Quad { a: BROWSE_W, b: s.shade_l.to_f32(), c: PANEL_W, d: s.shade_r.to_f32() }, s.lens, Quad { a: s.lensed.to_f32(), b: 9.0 }])
 }
 
 /// Details show for something that's selected, or when asked for.

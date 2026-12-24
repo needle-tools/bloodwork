@@ -2,6 +2,10 @@
 
 ## 1.0.1 – Unreleased – In the Dock
 
+### Improved
+
+- What's under the pointer shows on blurred glass, with symbols for dependencies, uncommitted changes and growth instead of a list.
+
 ### Fixed
 
 - Bloodwork is in the Dock and ⌘Tab while its window is open.

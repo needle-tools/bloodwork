@@ -372,17 +372,23 @@ priv fn draw_panel(s: App, mut v: ui.View<Msg>) {
 priv fn draw_card(s: App, mut v: ui.View<Msg>) {
     let c = s.card
     if c.title == "" { return }
-    let wide = v.measure_text(c.title, ui.Font.sized(11.5, ui.FACE_REGULAR))
-    for l in c.lines { wide = std.f32.max(wide, v.measure_text(l.0, ui.Font.sized(10.0, ui.FACE_MONO))) }
-    let w = std.f32.min(wide + 20.0, 320.0)
-    let h = 28.0 + c.lines.len().to_f32() * 14.0
-    let x = if c.x + 16.0 + w > s.w - 8.0 { c.x - 12.0 - w } else { c.x + 16.0 }
-    let y = std.f32.max(8.0, std.f32.min(s.h - h - 8.0, c.y + 14.0))
-    v.col("card", ui.Box { w: .Fixed(x + w), h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
-        let back = v.style(ui.Style { bg: .Some(pane(0x080c0fu32, 0.78)), radius: 6.0, pad: ui.Insets.xy(9.0, 6.0), fade_enter: true, fade_exit: true })
-        v.col("box", ui.Box { w: .Fixed(w), style: back, gap: 1.0 }) { mut v =>
-            v.text_box("title", c.title, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
-            for i in 0..c.lines.len() { v.row_ix(i, ui.Box {}) { mut v => v.text_box("t", c.lines[i].0, .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, c.lines[i].1)) } }
+    v.col("card", ui.Box { w: .Fixed(c.x + c.w), h: .Hug, pad: ui.Insets { left: c.x, top: c.y } }) { mut v =>
+        // Its glass is part of the map, which is what it blurs.
+        let back = v.style(ui.Style { pad: ui.Insets.xy(CARD_PAD, 9.0), fade_enter: true, fade_exit: true })
+        v.col("box", ui.Box { w: .Fixed(c.w), h: .Fixed(CARD_H), style: back, gap: 4.0 }) { mut v =>
+            v.row("name", ui.Box { w: .Fill, h: .Fixed(16.0), align: .Center, gap: 7.0 }) { mut v =>
+                icon(mut v, "icon", c.icon, 14.0, c.tint)
+                v.text_box("title", c.title, .Fill, .Fixed(16.0), words(mut v, 12.5, ui.FACE_REGULAR, TEXT))
+            }
+            v.row("signs", ui.Box { w: .Fill, h: .Fixed(14.0), align: .Center, gap: SIGN_GAP }) { mut v =>
+                for i in 0..c.signs.len() {
+                    let g = c.signs[i]
+                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(14.0), align: .Center, gap: 4.0 }) { mut v =>
+                        if g.icon != "" { icon(mut v, "icon", g.icon, 12.0, g.color) }
+                        v.text_box("t", g.text, .Fixed(g.w), .Fixed(14.0), words(mut v, 10.5, ui.FACE_MONO, g.color))
+                    }
+                }
+            }
         }
     }
 }
@@ -502,6 +508,7 @@ pub fn run_app(args: Vec<str>) -> u8
     let select: str = ""
     // How much closer or farther than usual an image is, in percent.
     let closer: f64 = 100.0
+    let pointer: [f32; 2] = [0.0; 2]
     let bench = false
     let chosen = false
     // For images: a project to isolate, a package to compare, a file to read, a search, a filter.
@@ -523,6 +530,8 @@ pub fn run_app(args: Vec<str>) -> u8
         if args[i] == "--projects" { s.mode = .Projects; chosen = true }
         if args[i] == "--disk" { s.mode = .Disk; chosen = true }
         if args[i] == "--select" && i + 1 < args.len() { select = args[i + 1].clone() }
+        // For images: where the pointer is.
+        if args[i] == "--point" && i + 2 < args.len() { pointer = [(args[i + 1].parse_u64() ?? 0).to_f32(), (args[i + 2].parse_u64() ?? 0).to_f32()] }
         if args[i] == "--zoom" && i + 1 < args.len() { closer = (args[i + 1].parse_u64() ?? 100).to_f64() }
         if args[i] == "--isolate" && i + 1 < args.len() { alone = args[i + 1].clone() }
         if args[i] == "--package" && i + 1 < args.len() { package = args[i + 1].clone() }
@@ -670,6 +679,7 @@ pub fn run_app(args: Vec<str>) -> u8
                 }
                 if bench { std.sys.Stdio.eprintln("replay frame: ${s.measure_reel(live, study)} us") }
             }
+            if pointer[0] > 0.0 { s.refresh(live, study); s.px = pointer[0]; s.py = pointer[1]; s.point(s.px, s.py); s.looked = 0; s.refresh(live, study) }
             // For measuring from outside.
             if hold > 0 { std.time.sleep(std.time.millis(hold * 1000)) }
             if save_shot != "" { std.sys.Stdio.eprintln("snapshot saved: ${export_shot(save_shot, live, s, study)}") }
