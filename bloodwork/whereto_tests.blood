@@ -163,3 +163,24 @@ test "a cell's dot grows with what came, and stays empty when it isn't worth a r
     // A gigabyte is where it turns red.
     assert cell_level(500_000_000) < 60 && cell_level(GB) >= 60 && cell_level(GB) < 75
 }
+
+test "looking around leaves out what macOS would ask about" {
+    assert asks_first(std.bytes.of_str("/me/Library/Caches/com.apple.TV")) && asks_first(std.bytes.of_str("/me/Library/Caches/com.apple.Music"))
+    assert !asks_first(std.bytes.of_str("/me/Library/Caches/com.apple.TVs")) && !asks_first(std.bytes.of_str("/me/Library/Caches/pip"))
+    provide { std.sys.Host, DiskSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-shy", |dir: str| {
+            let caches = "$dir/Library/Caches"
+            for name in ["pip", "com.apple.TV"] {
+                std.sys.Fs.make_dir_all("$caches/$name")?
+                std.sys.Fs.write("$caches/$name/film", std.bytes.of_str("a film"))?
+            }
+            let .Some(all) = Index.open(std.bytes.of_str(caches)) else { assert false; return }
+            all.drain()
+            assert all.tree.files == 2 && all.tree.blocked == 0
+            let .Some(some) = Index.open(std.bytes.of_str(caches)) else { assert false; return }
+            some.shy = true
+            some.drain()
+            assert some.tree.files == 1 && some.tree.blocked == 1
+        })?
+    }
+}

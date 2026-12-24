@@ -62,6 +62,8 @@ pub struct Job {
     pub id: u32
     pub path: Vec<u8>
     pub deep: bool
+    /// Leaves out what macOS would ask about, since nobody asked to see it.
+    pub shy: bool = false
 }
 
 /// What one lane read. The first `jobs.len()` rows are the jobs themselves, in order.
@@ -90,6 +92,12 @@ pub fn is_mount_root(path: [u8]) -> bool {
     for root in ["/Volumes", "/System/Volumes", "/Network", "/net", "/dev", "/home"] {
         if std.bytes.eq(path, root) { return true }
     }
+    false
+}
+
+/// Caches macOS counts as someone's music and films. Opening one makes it ask for access to them.
+pub fn asks_first(path: [u8]) -> bool {
+    for end in ["/Library/Caches/com.apple.TV", "/Library/Caches/com.apple.Music"] { if std.bytes.ends_with(path, end) { return true } }
     false
 }
 
@@ -236,6 +244,7 @@ pub fn read_lane(jobs: [Job], dev: u32, budget: u64, mut buf: std.bytes.Bytes) -
         row_path(p, jobs, at, mut path)
         if is_mount_root(path.view_of()[0..(path.len() - 1)]) { p.rows[at].listed = true; continue }
         p.rows[at].listed = true
+        if jobs[0].shy && asks_first(path.view_of()[0..(path.len() - 1)]) { p.rows[at].blocked = true; continue }
         p.listed += 1
         if !list_row(mut p, at, path.view_of(), dev, mut buf) {
             p.rows[at].blocked = true
