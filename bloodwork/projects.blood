@@ -58,6 +58,8 @@ pub struct Projects {
     pub list: Vec<Project> = []
     /// Indexes into `list`.
     pub links: Vec<Link> = []
+    /// Why each of them is there. By place in the full list.
+    pub proofs: Vec<Proof> = []
     /// Where each project sits, for `DiskMap.tops`.
     pub spots: Vec<Kid> = []
     pub clusters: Vec<Cluster> = []
@@ -203,6 +205,7 @@ pub fn attach_modules(t: Tree, mut all: Projects, from: u64, said: Vec<Vec<Modul
                 all.list.len() - 1
             }
             add_link(mut all.links, user.to_u32(), used.to_u32(), 5.5, 1.0)
+            if user != used { all.proofs.push(Proof { user: user.to_u32(), used: used.to_u32(), file: ".gitmodules", name: m.path.clone() }) }
         }
     }
 }
@@ -284,16 +287,17 @@ priv fn read_project(p: Project, who: u64) -> Said needs { std.sys.Fs } {
         let dir = place.1
         if read_file("$dir/package.json") is .Some(raw) {
             let m = read_npm(raw)
+            m.file = "package.json"
             kinds = kinds | npm_kinds(raw, m)
             if n == 0 { about = "$about ${npm_about(raw)}" }
             out.found.push((who.to_u32(), n, .Npm, m, dir.clone()))
         }
         if dir.ends_with("/Packages") {
-            if read_file("$dir/manifest.json") is .Some(raw) { kinds = kinds | UNITY; out.found.push((who.to_u32(), n, .Npm, read_npm(raw), dir.clone())) }
+            if read_file("$dir/manifest.json") is .Some(raw) { kinds = kinds | UNITY; out.found.push((who.to_u32(), n, .Npm, { let u = read_npm(raw); u.file = "manifest.json"; u }, dir.clone())) }
         }
-        if read_file("$dir/Cargo.toml") is .Some(raw) { kinds = kinds | RUST; out.found.push((who.to_u32(), n, .Cargo, read_cargo(raw), dir.clone())) }
-        if read_file("$dir/go.mod") is .Some(raw) { kinds = kinds | GO; out.found.push((who.to_u32(), n, .Go, read_go(raw), dir.clone())) }
-        if read_file("$dir/pyproject.toml") is .Some(raw) { kinds = kinds | PYTHON; out.found.push((who.to_u32(), n, .Python, read_python(raw), dir.clone())) }
+        if read_file("$dir/Cargo.toml") is .Some(raw) { kinds = kinds | RUST; out.found.push((who.to_u32(), n, .Cargo, { let u = read_cargo(raw); u.file = "Cargo.toml"; u }, dir.clone())) }
+        if read_file("$dir/go.mod") is .Some(raw) { kinds = kinds | GO; out.found.push((who.to_u32(), n, .Go, { let u = read_go(raw); u.file = "go.mod"; u }, dir.clone())) }
+        if read_file("$dir/pyproject.toml") is .Some(raw) { kinds = kinds | PYTHON; out.found.push((who.to_u32(), n, .Python, { let u = read_python(raw); u.file = "pyproject.toml"; u }, dir.clone())) }
         // These only say what kind of project it is, which the top folders show.
         if n < 12 {
             for (file, bit) in [("CMakeLists.txt", NATIVE), ("Package.swift", SWIFT), ("requirements.txt", PYTHON), ("setup.py", PYTHON), ("bun.lock", BUN)] {
@@ -366,15 +370,28 @@ pub fn link_projects(mut all: Projects) needs { std.sys.Fs, std.tasks.Tasks } {
     }
     // Submodules are in here already.
     let links: Vec<Link> = std.mem.take(mut all.links)
+    let proofs: Vec<Proof> = std.mem.take(mut all.proofs)
     for f in found {
+        let root = all.list[f.0.to_u64()].path.clone()
+        let file = if f.4 == root { f.3.file.clone() } else { "${std.text.from_utf8_lossy(std.bytes.of_str(f.4)[(root.len() + 1)..f.4.len()])}/${f.3.file}" }
         for u in f.3.uses {
-            if held(owner, eco_key(u.eco, u.name)) is .Some(k) { if found[k].0 != f.0 { add_link(mut links, f.0, found[k].0, if u.dev { 2.5 } else { 5.0 }, 2.0) } }
+            let .Some(k) = held(owner, eco_key(u.eco, u.name)) else { continue }
+            if found[k].0 == f.0 { continue }
+            add_link(mut links, f.0, found[k].0, if u.dev { 2.5 } else { 5.0 }, 2.0)
+            let have: str = ""
+            for n in all.list[f.0.to_u64()].needs_ { if n.eco == u.eco && n.name == u.name && n.want == u.want && n.have != "" { have = n.have.clone(); break } }
+            proofs.push(Proof { user: f.0, used: found[k].0, file: file.clone(), name: u.name.clone(), want: u.want.clone(), have, dev: u.dev })
         }
         for rel in f.3.paths {
             let full = joined(f.4, rel)
-            if project_at(all.list, full) is .Some(k) { add_link(mut links, f.0, k, 9.0, 1.0) }
+            let .Some(k) = project_at(all.list, full) else { continue }
+            if k == f.0 { continue }
+            add_link(mut links, f.0, k, 9.0, 1.0)
+            proofs.push(Proof { user: f.0, used: k, file: file.clone(), name: rel.clone() })
         }
     }
+    find_lines(all.list, mut proofs)
+    all.proofs = move proofs
     all.links = move links
 }
 

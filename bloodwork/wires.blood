@@ -1,0 +1,182 @@
+/// Lines on the map that answer: what's under the pointer, what two projects have to do with each
+/// other, and where that's written down.
+namespace bloodwork
+
+/// Why one project uses another: the file that says so, the line, and what it asks for.
+pub struct Proof {
+    pub user: u32
+    pub used: u32
+    /// Below the user's own folder.
+    pub file: str
+    /// From 1. 0 when it isn't known.
+    pub line: u64 = 0
+    pub name: str = ""
+    pub want: str = ""
+    pub have: str = ""
+    pub dev: bool = false
+}
+
+/// A point on a line, as the shader draws it.
+pub fn Wire.at(w: Wire, t: f64) -> Pt {
+    let u = 1.0 - t
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    let bent = 16.0 * u * t * u * t
+    Pt {
+        x: a * w.x0.to_f64() + b * w.x1.to_f64() + c * w.x2.to_f64() + d * w.x3.to_f64() + bent * w.bow_x.to_f64()
+        y: a * w.y0.to_f64() + b * w.y1.to_f64() + c * w.y2.to_f64() + d * w.y3.to_f64() + bent * w.bow_y.to_f64()
+    }
+}
+
+/// How far a point is from a piece of a straight line.
+priv fn off_piece(x: f64, y: f64, a: Pt, b: Pt) -> f64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let len = dx * dx + dy * dy
+    let t = if len <= 0.0 { 0.0 } else { std.f64.max(0.0, std.f64.min(1.0, ((x - a.x) * dx + (y - a.y) * dy) / len)) }
+    std.f64.hypot(x - a.x - dx * t, y - a.y - dy * t)
+}
+
+pub fn Wire.distance(w: Wire, x: f64, y: f64) -> f64 {
+    let best = std.f64.INFINITY
+    let last = w.at(0.0)
+    for i in 1..25 {
+        let next = w.at(i.to_f64() / 24.0)
+        best = std.f64.min(best, off_piece(x, y, last, next))
+        last = next
+    }
+    best
+}
+
+/// How close to a line the pointer has to be, in points.
+pub const WIRE_REACH: f64 = 7.0
+
+/// The nearest line under a point that can be seen, as its place in `wires`.
+pub fn wire_near(wires: Vec<Wire>, x: f64, y: f64) -> Option<u64> {
+    let (best, at) = (WIRE_REACH, NOWHERE)
+    for i in 0..wires.len() {
+        let w = wires[i]
+        // What hangs below the plane in focus is out of reach.
+        if w.alpha < 0.12 || (w.from >> 24u32) > 128u32 { continue }
+        let d = w.distance(x, y)
+        if d < best { best = d; at = i }
+    }
+    if at == NOWHERE { .None } else { .Some(at) }
+}
+
+priv fn in_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '/' || b == '@' }
+
+/// The line, from 1, that has `word` as a word of its own. One that starts with it is best.
+pub fn line_with(raw: [u8], word: str) -> u64 {
+    let w = std.bytes.of_str(word)
+    if w.len() == 0 { return 0 }
+    let (line, found, i) = (1u64, 0u64, 0u64)
+    let fresh = true
+    while i < raw.len() {
+        if raw[i] == '\n' { line += 1; fresh = true; i += 1; continue }
+        if i + w.len() <= raw.len() && raw[i] == w[0] && (i == 0 || !in_name(raw[i - 1])) && std.bytes.eq(raw[i..(i + w.len())], w) && (i + w.len() == raw.len() || !in_name(raw[i + w.len()])) {
+            if fresh { return line }
+            if found == 0 { found = line }
+        }
+        if raw[i] != 32 && raw[i] != 9 && raw[i] != '"' && raw[i] != '\'' { fresh = false }
+        i += 1
+    }
+    found
+}
+
+/// Looks up the lines the reasons are on. Reasons in the same file follow each other.
+pub fn find_lines(list: Vec<Project>, mut proofs: Vec<Proof>) needs { std.sys.Fs } {
+    let (open, raw): (str, Vec<u8>) = ("", [])
+    for p in mut proofs {
+        let path = "${list[p.user.to_u64()].path}/${p.file}"
+        if path != open { open = path.clone(); raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] } }
+        p.line = line_with(raw, p.name)
+    }
+}
+
+/// Why project `user` of the full list uses `used`.
+pub fn Projects.why(all: Projects, user: u64, used: u64) -> Vec<Proof> { all.proofs.filter({ p => p.user.to_u64() == user && p.used.to_u64() == used }) }
+
+/// What a reason asks for, in a few letters.
+pub fn Proof.asks(p: Proof) -> str {
+    if p.have != "" { return p.have.clone() }
+    if p.want != "" { return p.want.clone() }
+    if p.file.ends_with(".gitmodules") { "submodule" } else { "by folder" }
+}
+
+/// The version one project has of another, or how it gets it.
+pub fn Projects.has_of(all: Projects, user: u64, used: u64) -> str {
+    for p in all.proofs { if p.user.to_u64() == user && p.used.to_u64() == used { return p.asks() } }
+    ""
+}
+
+/// The line under the pointer, as its place in the list of links.
+pub fn App.wire_at(s: App, x: f64, y: f64) -> Option<u64> {
+    if s.mode != .Projects || s.reel.what != .Nothing || s.reader.open || s.jump { return .None }
+    let (wires, whose): (Vec<Wire>, Vec<u64>) = ([], [])
+    let _under = s.wires(s.graph, mut wires, mut whose)
+    wires.truncate(whose.len())
+    let .Some(i) = wire_near(wires, x, y) else { return .None }
+    .Some(whose[i])
+}
+
+/// The two projects of a link, by their place in the full list.
+pub fn App.ends_of(s: App, link: u64) -> (u64, u64) {
+    let l = s.projects.links[link]
+    (s.projects.list[l.user.to_u64()].of, s.projects.list[l.used.to_u64()].of)
+}
+
+/// The link between two projects on the map that's shown.
+pub fn App.link_of(s: App, ends: (u64, u64)) -> Option<u64> {
+    for i in 0..s.projects.links.len() { if s.ends_of(i) == ends { return .Some(i) } }
+    .None
+}
+
+/// What's said beside the pointer about a line.
+pub fn wire_words(all: Projects, ends: (u64, u64)) -> (str, Vec<Sign>) {
+    let out: Vec<Sign> = []
+    let why = all.why(ends.0, ends.1)
+    if why.len() > 0 {
+        out.push(Sign { text: why[0].asks(), color: USES })
+        out.push(Sign { text: if why.len() > 1 { "${why.len()} files" } else { why[0].file.clone() }, color: 0xb4c6d8u32 })
+    }
+    ("${all.list[ends.0].name} → ${all.list[ends.1].name}", out)
+}
+
+/// The details of a line somebody clicked: both ends, and where it's written down.
+pub fn App.describe_wire(s: App, ends: (u64, u64)) -> Panel {
+    let p = Panel {}
+    let (a, b) = (s.full.list[ends.0].clone(), s.full.list[ends.1].clone())
+    p.title = "${a.name} → ${b.name}"
+    p.size = s.full.has_of(ends.0, ends.1)
+
+    p.heads.push((0, "Projects"))
+    p.rows.push(Row { name: a.name.clone(), value: "uses it", color: USES, go: .Some(.GoTo(a.id)) })
+    p.rows.push(Row { name: b.name.clone(), value: "is used", color: USED_BY, go: .Some(.GoTo(b.id)) })
+    let why = s.full.why(ends.0, ends.1)
+    if why.len() > 0 { p.heads.push((p.rows.len(), "Written in")) }
+    for w in why {
+        p.rows.push(Row { name: if w.line > 0 { "${w.file}:${w.line}" } else { w.file.clone() }, value: if w.dev { "${w.asks()}, dev" } else { w.asks() }, color: MUTED, go: .Some(.ReadLine(ends.0, w.file.clone(), w.line)) })
+    }
+    if s.full.why(ends.1, ends.0).len() > 0 { p.rows.push(Row { name: "${b.name} uses ${a.name} too", value: "", go: .Some(.Tie(ends.1, ends.0)) }) }
+    p
+}
+
+/// The project at the end of a line that's further from a point.
+pub fn App.far_end(s: App, link: u64, x: f64, y: f64) -> u32 {
+    let l = s.projects.links[link]
+    let m = s.graph
+    let (best, id) = (-1.0f64, 0u32)
+    for k in [l.user.to_u64(), l.used.to_u64()] {
+        let at = m.tops[s.seat[k]].spot
+        let d = std.f64.hypot(m.cx() + (at.x - m.cam.x) * m.cam.zoom - x, m.cy() + (at.y - m.cam.y) * m.cam.zoom - y)
+        if d > best { best = d; id = s.projects.list[k].id }
+    }
+    id
+}
+
+/// The middle of the nth line that's in view, for pictures.
+pub fn App.wire_middle(s: App, n: u64) -> Pt {
+    let (wires, whose): (Vec<Wire>, Vec<u64>) = ([], [])
+    let _under = s.wires(s.graph, mut wires, mut whose)
+    if whose.len() == 0 { return Pt {} }
+    wires[n % whose.len()].at(0.5)
+}

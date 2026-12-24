@@ -43,6 +43,10 @@ pub enum Msg {
     Rims
     Growth(f32)
     Size(f32)
+    /// What two projects have to do with each other.
+    Tie(u64, u64)
+    /// A line of a project's file.
+    ReadLine(u64, str, u64)
     /// The viewer's file, on the map.
     OnMap
     /// Settings have been left alone for a moment.
@@ -340,6 +344,10 @@ pub struct App {
     /// Per link: how visible it is, how much it's one of the selected project's own, and its colour then.
     link_on: Vec<f64> = []
     link_own: Vec<f64> = []
+    /// The line under the pointer, and the one whose details show, as both ends in the full list.
+    wire: Option<u64> = .None
+    tied: Option<(u64, u64)> = .None
+    wire_glow: Fader = Fader {}
     link_tint: Vec<u32> = []
     /// Per link: how far its middle dips under the plane in focus.
     link_dip: Vec<f64> = []
@@ -556,7 +564,8 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     }
     let wires: Vec<Wire> = []
     let under: u64 = 0
-    if s.mode == .Projects { under = s.wires(m, mut wires) }
+    let whose: Vec<u64> = []
+    if s.mode == .Projects { under = s.wires(m, mut wires, mut whose) }
     for w in play.wires { wires.push(w) }
     s.skin(m)
     DesktopSys.set_look((s.settings.optics / 100.0).to_f32(), if s.settings.rims { 1.0 } else { 0.0 }, s.grown.to_f32())
@@ -646,8 +655,9 @@ pub fn App.skin(s: App, m: DiskMap) needs { DesktopSys } {
     DesktopSys.set_skin(circles, tiles, s.skin_ids, k.to_f32(), (near * near * (3.0 - 2.0 * near)).to_f32())
 }
 
-/// The wires inside every cluster, and all of the selected project's. Returns how many go under the cells.
-pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>) -> u64 {
+/// The wires inside every cluster, and all of the selected project's. Returns how many go under the
+/// cells. The first ones are links, and `whose` says which.
+pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) -> u64 {
     let all = s.projects
     if all.spots.len() == 0 { return 0 }
     let k = all.scale * m.cam.zoom
@@ -661,9 +671,11 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>) -> u64 {
         let (from, to, lit) = (all.spots[c.from].look.tint, all.spots[c.to].look.tint, s.link_tint[link])
         // One end out of focus takes the whole wire with it, and there it keeps its own colours.
         let (one, two) = (all.order[c.from], all.order[c.to])
-        let f = f * std.f64.min(s.focus_of(one), s.focus_of(two))
+        let near = s.wire_glow.of(link)
+        let f = std.f64.max(near, f * std.f64.min(s.focus_of(one), s.focus_of(two)))
         let p: [Pt; 4] = [s.carried(m, c.from, c.p[0]), s.carried(m, c.from, c.p[1]), s.carried(m, c.to, c.p[2]), s.carried(m, c.to, c.p[3])]
-        push_wire(mut out, p, c.bow, k, m, if f <= 0.0 { from } else if f >= 1.0 { lit } else { blend(from, lit, f, 1.0) }, if f <= 0.0 { to } else if f >= 1.0 { lit } else { blend(to, lit, f, 1.0) }, s.link_own[link], f, plain, there, s.grow[link], std.f64.max(s.sunk(one), s.sunk(two)), s.link_dip[link])
+        push_wire(mut out, p, c.bow, k, m, if f <= 0.0 { from } else if f >= 1.0 { lit } else { blend(from, lit, f, 1.0) }, if f <= 0.0 { to } else if f >= 1.0 { lit } else { blend(to, lit, f, 1.0) }, std.f64.max(near, s.link_own[link]), f, plain, there, s.grow[link], std.f64.max(s.sunk(one), s.sunk(two)), s.link_dip[link])
+        if out.len() > whose.len() { whose.push(link) }
     }
     // Wires to other clusters only show for a selected project. They run from skin to skin.
     for i in 0..all.links.len() {
@@ -674,7 +686,8 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>) -> u64 {
         let (a, b) = (s.seat[l.user.to_u64()], s.seat[l.used.to_u64()])
         let c = curve(rim_port(all, m, a, b, true), rim_port(all, m, b, a, false), i)
         let p: [Pt; 4] = [on_screen(all, m, c.p[0]), on_screen(all, m, c.p[1]), on_screen(all, m, c.p[2]), on_screen(all, m, c.p[3])]
-        push_wire(mut out, p, c.bow, k, m, s.link_tint[i], s.link_tint[i], s.link_own[i], 1.0, 1.0, there, s.grow[i], std.f64.max(s.sunk(l.user.to_u64()), s.sunk(l.used.to_u64())), s.link_dip[i])
+        push_wire(mut out, p, c.bow, k, m, s.link_tint[i], s.link_tint[i], std.f64.max(s.wire_glow.of(i), s.link_own[i]), 1.0, 1.0, there, s.grow[i], std.f64.max(s.sunk(l.user.to_u64()), s.sunk(l.used.to_u64())), s.link_dip[i])
+        if out.len() > whose.len() { whose.push(i) }
     }
     let under = out.len()
     if k < 0.45 { return under }
@@ -841,6 +854,7 @@ pub fn App.name_groups(s: App, m: DiskMap, mut names: Fader, mut out: Vec<Label>
 pub fn App.describe(s: App, t: Tree) -> Panel {
     let p = Panel {}
     if s.selected == 0u32 && s.reel.what != .Nothing { return s.describe_reel() }
+    if s.mode == .Projects && s.selected == 0u32 { if s.tied is .Some(ends) { if ends.0 < s.full.list.len() && ends.1 < s.full.list.len() { return s.describe_wire(ends) } } }
     let project: Option<u64> = if s.mode == .Projects { s.project_of(s.selected) } else { .None }
     if s.mode == .Projects && project is .None && s.selected == 0u32 && s.scope_ is .Package(k) {
         let q = s.full.packages[k]
@@ -902,7 +916,8 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
                 let other = (if uses { l.used } else { l.user }).to_u64()
                 if me.to_u64() != k || p.rows.len() - first >= 12 { continue }
                 let o = s.projects.list[other]
-                p.rows.push(Row { name: o.name.clone(), value: size_text(o.bytes), color: if uses { USES } else { USED_BY }, go: .Some(.GoTo(o.id)) })
+                let ends = if uses { (q.of, o.of) } else { (o.of, q.of) }
+                p.rows.push(Row { name: o.name.clone(), value: s.full.has_of(ends.0, ends.1), color: if uses { USES } else { USED_BY }, go: .Some(.Tie(ends.0, ends.1)) })
             }
             if p.rows.len() > first { p.heads.push((first, title.clone())) }
         }
@@ -1147,7 +1162,12 @@ priv fn App.fetch_files(mut s: App, t: Tree, study: Mutex<Study>) needs { EventS
 /// A few words about what's under the pointer, unless its name is there to read already.
 priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
     let m = s.map()
-    if s.hover == NONE || s.pressed || s.flying || s.jump || s.reader.open { return Card {} }
+    if s.pressed || s.flying || s.jump || s.reader.open { return Card {} }
+    if s.hover == NONE {
+        let .Some(k) = s.wire else { return Card {} }
+        let (title, signs) = wire_words(s.full, s.ends_of(k))
+        return s.set_down(Card { title, icon: "uses", tint: USES, signs })
+    }
     let .Some(i) = m.hit(s.px.to_f64(), s.py.to_f64()) else { return Card {} }
     let d = m.cells[i]
     if d.id == 0u32 || d.open > 0.12 { return Card {} }
@@ -1202,7 +1222,7 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
 }
 
 /// Details show for something that's selected, or when asked for.
-pub fn App.has_panel(s: App) -> bool { !s.map_only && (s.selected != 0u32 || s.peek) }
+pub fn App.has_panel(s: App) -> bool { !s.map_only && (s.selected != 0u32 || s.peek || s.tied is .Some(_)) }
 
 /// Tells both maps what's covered. The view stays where it is.
 pub fn App.make_room(mut s: App) {
@@ -1239,6 +1259,7 @@ pub fn App.turn_to(mut s: App, mode: Mode) needs { DesktopSys } {
     if mode == s.mode { return }
     s.mode = mode
     s.held = Held {}
+    s.wire = .None; s.tied = .None
     s.zoom_left = 0.0
     s.names = Fader {}; s.hot = Fader {}; s.chosen_ = Fader {}
     s.linger()
@@ -1267,6 +1288,10 @@ priv fn App.light(mut s: App, ms: f64) {
         if s.has_file() { if m.leaves_of(s.selected) is .Some(k) { if m.shelf[k].files.find_index({ f => f.name == s.file }) is .Some(i) { picked = i.to_u32() } } }
         s.chosen_.ask(if picked == NONE { (NONE.to_u64() << 32) | s.selected.to_u64() } else { (s.selected.to_u64() << 32) | picked.to_u64() })
     }
+    s.wire_glow.begin()
+    if s.wire is .Some(k) { s.wire_glow.ask(k) }
+    if s.tied is .Some(ends) { if s.link_of(ends) is .Some(k) { s.wire_glow.ask(k) } }
+    if s.wire_glow.step(ms, 70.0) { moving = true }
     if s.hot.step(ms, 60.0) { moving = true }
     if s.chosen_.step(ms, 80.0) { moving = true }
     let n = s.projects.list.len()
@@ -1591,6 +1616,7 @@ pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
 /// Selects a folder and flies to it.
 pub fn App.go(mut s: App, t: Tree, id: u32, version: u64) {
     s.selected = id
+    s.tied = .None
     s.file = ""
     s.cluster = .None
     s.make_room()
@@ -1684,6 +1710,7 @@ pub fn App.point(mut s: App, x: f32, y: f32) {
     let m = s.map()
     let hit = m.hit(x.to_f64(), y.to_f64())
     if hit is .Some(i) { let d = m.cells[i]; s.hover = d.id; s.hover_up = d.up; s.hover_leaf = d.leaf }
+    s.wire = if s.hover == NONE { s.wire_at(x.to_f64(), y.to_f64()) } else { .None }
 }
 
 /// The name of the file at a point, or nothing.
@@ -1733,6 +1760,12 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.pressed = true; s.moved = 0.0; s.px = x; s.py = y; s.flying = false; s.zoom_left = 0.0
             if s.tag_at(x.to_f64(), y.to_f64()) is .None && s.skim(x.to_f64(), y.to_f64()) { s.skimming = true; s.pressed = false; return }
             if clicks >= 2u32 && s.tag_at(x.to_f64(), y.to_f64()) is .None && s.step_in(x.to_f64(), y.to_f64()) { return }
+            // Along a line, to the end that's further away.
+            if clicks >= 2u32 && s.hover == NONE { if s.wire is .Some(k) {
+                let id = s.far_end(k, x.to_f64(), y.to_f64())
+                live.with { mut l => s.go(l.index.tree, id, l.version) }
+                return
+            } }
             if clicks >= 2u32 {
                 let id = s.folder_at(x, y)
                 live.with { mut l => s.go(l.index.tree, id, l.version) }
@@ -1753,19 +1786,20 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 }
                 s.px = x; s.py = y
             } else {
-                let (a, b, c) = (s.hover, s.hover_up, s.hover_leaf)
-                if s.on_map(x, y) { s.point(x, y) } else { s.hover = NONE; s.hover_up = NONE }
+                let (a, b, c, wire) = (s.hover, s.hover_up, s.hover_leaf, s.wire)
+                if s.on_map(x, y) { s.point(x, y) } else { s.hover = NONE; s.hover_up = NONE; s.wire = .None }
                 s.px = x; s.py = y
-                if a == s.hover && b == s.hover_up && c == s.hover_leaf && s.card.title == "" { return }
+                if a == s.hover && b == s.hover_up && c == s.hover_leaf && wire == s.wire && s.card.title == "" { return }
             }
         }
         .Up { x, y } => {
             if !s.pressed { return }
             s.pressed = false
             if s.moved <= 4.0 && !s.flying && s.follow_tag(x.to_f64(), y.to_f64()) { return }
-            if s.moved <= 4.0 && !s.flying { s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
+            if s.moved <= 4.0 && !s.flying && s.hover == NONE { if s.wire is .Some(k) { s.tied = .Some(s.ends_of(k)); s.selected = 0u32; s.listed += 1; s.make_room(); return } }
+            if s.moved <= 4.0 && !s.flying { s.tied = .None; s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
         }
-        .Leave => { s.hover = NONE; s.hover_up = NONE }
+        .Leave => { s.hover = NONE; s.hover_up = NONE; s.wire = .None }
         .Wheel { x, y, dx, dy, zoom } => {
             if !s.on_map(x, y) { return }
             s.flying = false; s.reel.follow = false; s.aim = Aim {}
@@ -1783,7 +1817,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             // A project that isn't on this map brings back the map of all of them.
             if s.mode == .Projects && s.scope_ != .All && s.whole_of(id) is .Some(_) && s.project_of(id) is .None { s.rescope(.All, true); s.turn = 1.0 }
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.rescope(.All, true) } else { live.with { mut l =>
+        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.rescope(.All, true) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
             // Leaving a project's own cell goes back to all of them.
             let top = s.mode == .Projects && s.project_of(s.selected) is .Some(_)
@@ -1804,7 +1838,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Rescan => { s.jump = false; s.order(live, 'r') }
         .Browse => { s.browse = !s.browse; s.rearrange() }
         .MapOnly => { s.map_only = !s.map_only; s.peek = false; s.theme = false; s.jump = false; s.rearrange() }
-        .Peek => { if s.selected != 0u32 { s.peek = false; s.selected = 0u32 } else { s.peek = !s.peek }; s.theme = false; s.rearrange() }
+        .Peek => { if s.tied is .Some(_) { s.tied = .None; s.peek = false; s.selected = 0u32 } else if s.selected != 0u32 { s.peek = false; s.selected = 0u32 } else { s.peek = !s.peek }; s.theme = false; s.rearrange() }
         .Theme => { s.theme = !s.theme; s.login = DesktopSys.opens_at_login() == 1; s.updates = DesktopSys.looks_for_updates() == 1; s.filters_open = false; s.jump = false }
         .Optics(v) => { s.settings.optics = v.to_f64(); s.changed() }
         .Rims => { s.settings.rims = !s.settings.rims; s.changed() }
@@ -1848,6 +1882,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Read(i, f) if i == NOWHERE => { if f.to_u64() < s.reader.files.len() { let path = s.reader.files.path(f.to_u64()); s.reader.read(path) } }
         .Read(i, f) => { let path = study.with { mut t => if i < t.files.len() && f.to_u64() < t.files[i].len() { t.files[i].path(f.to_u64()) } else { "" } }; if s.reader.open { s.read_in(i, path, study) } else { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
         .ReadPath(i, path) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
+        .Tie(a, b) => { s.selected = 0u32; s.tied = .Some((a, b)); s.listed += 1 }
+        .ReadLine(i, path, line) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", line, live, study) } }
         .OnMap => { let full = "${s.reader.root}/${s.reader.path}"; s.show_there(full, 0, live, study) }
         .CloseReader => s.reader.open = false
         .Narrow(q) => s.reader.narrow_to(q)

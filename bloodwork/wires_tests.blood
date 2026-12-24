@@ -1,0 +1,42 @@
+namespace bloodwork
+
+test "the pointer finds the nearest line it can see" {
+    let straight = Wire { x0: 0.0, y0: 0.0, x1: 33.0, y1: 0.0, x2: 66.0, y2: 0.0, x3: 100.0, y3: 0.0, width: 1.0, alpha: 0.5, from: 0u32, to: 0u32 }
+    let bent = Wire { x0: 0.0, y0: 0.0, x1: 33.0, y1: 0.0, x2: 66.0, y2: 0.0, x3: 100.0, y3: 0.0, width: 1.0, alpha: 0.5, from: 0u32, to: 0u32, bow_y: 30.0 }
+    assert wire_near([straight, bent], 50.0, 3.0) == .Some(0u64)
+    // It's drawn through where it bends to.
+    assert wire_near([straight, bent], 50.0, 28.0) == .Some(1u64)
+    assert wire_near([straight, bent], 50.0, 15.0) is .None
+    assert std.f64.abs(bent.at(0.5).y - 30.0) < 0.001
+    let faint = Wire { x0: 0.0, y0: 0.0, x1: 33.0, y1: 0.0, x2: 66.0, y2: 0.0, x3: 100.0, y3: 0.0, width: 1.0, alpha: 0.05, from: 0u32, to: 0u32 }
+    assert wire_near([faint], 0.0, 0.0) is .None
+}
+
+test "the line of a dependency is the one that starts with it" {
+    let raw = std.bytes.of_str("{\n  \"name\": \"three-app\",\n  \"about\": \"for three\",\n  \"dependencies\": {\n    \"three\": \"^0.160\",\n    \"@x/three\": \"1\"\n  }\n}")
+    assert line_with(raw, "three") == 5
+    assert line_with(raw, "@x/three") == 6
+    assert line_with(raw, "four") == 0
+    assert line_with("[dependencies]\nserde = \"1\"\n", "serde") == 2
+}
+
+test "a link says which file it's from, the line and the version" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-why", |dir: str| {
+            for name in ["app", "app/web", "lib", "tool"] { std.sys.Fs.create_dir("$dir/$name")? }
+            std.sys.Fs.write("$dir/app/web/package.json", std.bytes.of_str("{\"name\":\"app\",\n\"devDependencies\":{\n\"@x/lib\":\"^1.2\",\n\"t\":\"file:../../tool\"}}"))?
+            std.sys.Fs.write("$dir/lib/package.json", std.bytes.of_str("{\"name\":\"@x/lib\"}"))?
+            let all = Projects {}
+            let i: u32 = 0
+            for name in ["app", "lib", "tool"] {
+                all.list.push(Project { id: i, path: "$dir/$name", name: name.clone(), of: i.to_u64(), places: if i == 0u32 { [(i, "$dir/app"), (i, "$dir/app/web")] } else { [(i, "$dir/$name")] } })
+                i += 1u32
+            }
+            link_projects(mut all)
+            let why = all.why(0, 1)
+            assert why.len() == 1 && why[0].file == "web/package.json" && why[0].line == 3 && why[0].want == "^1.2" && why[0].dev
+            assert all.has_of(0, 2) == "by folder" && all.why(0, 2)[0].line == 4
+            assert all.why(1, 0).len() == 0
+        })?
+    }
+}

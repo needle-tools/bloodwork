@@ -3,7 +3,7 @@
 /// that's old, cut short or damaged only costs time.
 namespace bloodwork
 
-priv const PROJECTS_MAGIC: u64 = 0x3130_4A50_534E_454Cu64
+priv const PROJECTS_MAGIC: u64 = 0x3230_4A50_534E_454Cu64
 priv const SESSIONS_MAGIC: u64 = 0x3230_5345_534E_454Cu64
 priv const STUDY_MAGIC: u64 = 0x3130_5453_534E_454Cu64
 
@@ -70,6 +70,11 @@ pub fn Projects.pack(p: Projects) -> std.bytes.Bytes {
     }
     b.push_u64_le(p.links.len())
     for l in p.links { b.push_u32_le(l.user); b.push_u32_le(l.used); put_share(mut b, l.weight); put_share(mut b, l.cost) }
+    b.push_u64_le(p.proofs.len())
+    for w in p.proofs {
+        b.push_u32_le(w.user); b.push_u32_le(w.used); b.push_u64_le(w.line)
+        put_text(mut b, w.file); put_text(mut b, w.name); put_text(mut b, w.want); put_text(mut b, w.have); put_flag(mut b, w.dev)
+    }
     put_vectors(mut b, p.vectors)
     b
 }
@@ -100,6 +105,11 @@ pub fn Projects.unpack(raw: [u8], t: Tree) -> Option<Projects> {
         let l = Link { user: e.short(raw), used: e.short(raw), weight: e.share(raw), cost: e.share(raw) }
         if l.user.to_u64() >= out.list.len() || l.used.to_u64() >= out.list.len() { return .None }
         out.links.push(l)
+    }
+    for _i in 0..e.count(raw) {
+        let (user, used, line) = (e.short(raw), e.short(raw), e.whole(raw))
+        if user.to_u64() >= out.list.len() || used.to_u64() >= out.list.len() { return .None }
+        out.proofs.push(Proof { user, used, line, file: e.text(raw), name: e.text(raw), want: e.text(raw), have: e.text(raw), dev: e.flag(raw) })
     }
     out.vectors = e.vectors(raw)
     if !e.ok || e.at != raw.len() || out.list.len() == 0 { return .None }
