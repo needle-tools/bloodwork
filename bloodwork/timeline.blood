@@ -128,11 +128,13 @@ priv fn draw_tales(s: App, mut v: ui.View<Msg>) {
         if here != "" && !b.at.any({ a => a.0 == here }) { continue }
         if want.len() > 0 { let low_ = lower(b.title); if want.any({ w => !low_.contains(w) }) { continue } }
         if s.since_days > 0 && b.ended / 1000 < s.now_s - s.since_days * 86_400 { continue }
+        if s.leaky && b.leaks.len() == 0 { continue }
         list.push(i)
     }
     let spans: Vec<(str, bool, Msg)> = []
-    for d in [0i64, 1, 7, 30] { spans.push((if d == 0 { "All" } else if d == 1 { "Today" } else if d == 7 { "Week" } else { "Month" }, s.since_days == d && !s.reviewing, .SinceDays(d))) }
+    for d in [0i64, 1, 7, 30] { spans.push((if d == 0 { "All" } else if d == 1 { "Today" } else if d == 7 { "Week" } else { "Month" }, s.since_days == d && !s.reviewing && !s.leaky, .SinceDays(d))) }
     spans.push(("To review", s.reviewing, .Review))
+    if s.briefs.any({ b => b.leaks.len() > 0 }) { spans.push(("Keys", s.leaky, .Leaky)) }
     v.row("spans", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 7.0 } }) { mut v => chips(mut v, "c", spans) }
     if s.reviewing { draw_rounds(s, mut v, want, here); return }
     v.row("head", ui.Box { align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 5.0 } }) { mut v =>
@@ -150,9 +152,11 @@ priv fn draw_tales(s: App, mut v: ui.View<Msg>) {
         v.col_ix(list[k], ui.Box { style: look, gap: 2.0 }) { mut v =>
             v.row("name", ui.Box { h: .Fixed(15.0), align: .Center, gap: 6.0 }) { mut v =>
                 v.text_box("title", b.title, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+                if b.leaks.len() > 0 { v.row("keys", ui.Box { w: .Fixed(22.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: quiet(mut v, false) }) { mut v => icon(mut v, "icon", "key", 12.0, NEEDS_YOU); v.on_click(.Quote(b.leaks[0].0, b.leaks[0].1.line)) } }
                 // It's at work, and can be followed instead of replayed.
                 if s.is_live(b) { v.row("live", ui.Box { w: .Fixed(24.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: quiet(mut v, s.watch.on && s.watch.only.contains(b.key)) }) { mut v => icon(mut v, "icon", "live", 13.0, s.watch.tint_of(b.key)); v.on_click(.WatchOnly(b.key)) } }
             }
+            if s.leaky { v.text_box("keys", leak_text(b.leaks.map({ l => l.1 })), .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, NEEDS_YOU)) }
             caption(mut v, "about", "${ago(b.ended / 1000, s.now_s)}, ${b.teller.name()}${if b.edits > 0 { ", ${if b.edits == 1 { "1 change" } else { "${count_text(b.edits)} changes" }}" } else { "" }}")
             v.on_click(if on { .Untell } else { .Tell(.One(list[k])) })
         }

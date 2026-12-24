@@ -9,6 +9,7 @@
 - Click a live session, in the list or on the map, to follow only that one. The timeline below it goes back to its first question: drag it, or pick a round, and it plays from there. Live takes you back to now. `[` and `]` go from round to round.
 - The menu lists the last three agent sessions, with the projects they worked in. Click one to see on the map where it is now.
 - Find a session by what you remember of it: press ⌘K and write "the session where we converted the models". It looks at everything that was said, and at what questions and answers were about. Misspelt words are fine.
+- See which sessions contain keys, tokens or passwords: they have a key symbol in the Sessions list, and Keys shows only those. Click it to go to the place. Bloodwork knows the keys of 23 services, and finds random values in anything called a password, token or secret. It doesn't store or send them. In the terminal, use `bloodwork keys`.
 - Sessions of opencode and pi, next to those of Claude Code and Codex.
 - Bloodwork in the terminal, for you and your agents: find sessions, projects and files, see where the space went, which sessions changed a file, what a session left on the disk, and what can be made again. Every command has `--json`, and none changes anything. See the README.
 

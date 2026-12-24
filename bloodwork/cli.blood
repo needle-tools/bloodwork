@@ -9,6 +9,7 @@ It only reads. Nothing is ever deleted or changed.
   bloodwork sessions [WORDS…]  Sessions of Claude Code, Codex, opencode and pi. Without words, the last ones
   bloodwork session [ID]       What happened in a session: questions, answers, files, commits
   bloodwork changed PATH       The sessions that changed a file, or something in a folder
+  bloodwork keys [ID]          Keys, tokens and passwords in sessions: whose, and where. Never the key itself
   bloodwork left [ID]          What a session left on the disk
   bloodwork left --all         Temporary folders of all sessions, the biggest first
   bloodwork disk               Free space, how fast it goes, and what grew
@@ -35,7 +36,7 @@ Exit code 0: found. 1: nothing found, or it can't be read. 2: the command isn't 
 
 pub struct Asked { pub what: str = "", pub words: Vec<str> = [], pub json: bool = false, pub all: bool = false, pub limit: u64 = 0, pub since: i64 = 0, pub agent: str = "", pub folder: str = "", pub line: Option<u64> = .None, pub wrong: str = "" }
 
-priv const COMMANDS: [str; 11] = ["changed", "version", "find", "sessions", "session", "left", "disk", "size", "spare", "project", "help"]
+priv const COMMANDS: [str; 12] = ["keys", "changed", "version", "find", "sessions", "session", "left", "disk", "size", "spare", "project", "help"]
 
 /// Seconds in `7d` and the like, or 0.
 priv fn span_of(s: str) -> i64 {
@@ -70,7 +71,7 @@ pub fn command_in(args: Vec<str>) -> Option<Asked> {
         else { a.words.push(w) }
         i += 1
     }
-    if a.wrong == "" && ((a.words.len() > 0 && (first == "disk" || first == "spare" || first == "version")) || (a.words.len() > 1 && (first == "session" || first == "left" || first == "size" || first == "changed"))) { a.wrong = "That's more than $first takes: ${a.words[a.words.len() - 1]}" }
+    if a.wrong == "" && ((a.words.len() > 0 && (first == "disk" || first == "spare" || first == "version")) || (a.words.len() > 1 && (first == "session" || first == "keys" || first == "left" || first == "size" || first == "changed"))) { a.wrong = "That's more than $first takes: ${a.words[a.words.len() - 1]}" }
     if (first == "find" || first == "project" || first == "changed") && a.words.len() == 0 && a.what != "help" && a.wrong == "" { a.wrong = "What should it look for?" }
     .Some(move a)
 }
@@ -207,6 +208,53 @@ pub fn changed_by(all: Vec<Session>, path: str) -> Vec<(u64, u64, i64, u64)> {
     }
     out.sort_by_key({ o => -o.2 })
     out
+}
+
+/// Every key once, the one that was seen last first, with the sessions it's in.
+priv fn show_keys(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 needs { UnpackSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let t = sessions_now(dir, home, model, false)
+    let only: Option<u64> = .None
+    if a.words.len() > 0 {
+        only = session_named(t.all, a.words[0])
+        if only is .None { return refuse(a, "There's no session ${a.words[0]}") }
+    }
+    let m = map_file("$dir/sessions.bin.keys")
+    let known = unpack_checked(m.view_of())
+    unmap(move m)
+    let looked: Vec<Session> = if only is .Some(k) { t.all.filter({ s => s.file == t.all[k].file || (s.parent != "" && s.parent == t.all[k].id) }) } else { t.all.clone() }
+    let (kept, due) = to_check(looked, move known)
+    if due.len() > 200 { grumble("Looking through ${count_text(due.len())} sessions. While Bloodwork runs, it does that in the background.") }
+    let (news, _left) = check_some(due, 6, 3_600_000)
+    for c in news { kept.push(c.clone()) }
+    if only is .None && news.len() > 0 { save_checked(kept, "$dir/sessions.bin.keys") }
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..t.all.len() { at.insert(t.all[i].file.clone(), i) }
+    let folder = if a.folder == "" { "" } else { full_folder(a.folder) }
+    let found: Vec<(Leak, Vec<(u64, u64)>)> = []
+    let which: Map<u64, u64> = Map.new<u64, u64>()
+    for c in kept {
+        let k = at.get(c.file) ?? NOWHERE
+        if k == NOWHERE { continue }
+        let s = t.all[k]
+        if (a.agent != "" && lower(s.teller.name()) != a.agent) || (a.since != 0 && now - s.ended / 1000 > a.since) || (folder != "" && !worked_in(s, folder)) { continue }
+        for l in c.leaks { let i = which.get(l.mark) ?? NOWHERE; if i == NOWHERE { which.insert(l.mark, found.len()); found.push((l, [(k, l.line)])) } else { found[i].1.push((k, l.line)) } }
+    }
+    for f in mut found { f.1.sort_by_key({ p => -t.all[p.0].ended }) }
+    found.sort_by_key({ f => -t.all[f.1[0].0].ended })
+    let most = if a.limit > 0 { a.limit } else { 40 }
+    let rows: Vec<str> = []
+    for i in 0..std.num.min(most, found.len()) {
+        let f = found[i]
+        let places: Vec<str> = []
+        for p in f.1 { let s = t.all[p.0]; places.push(object([("id", jtext(if s.id == "" { s.file } else { s.id })), ("file", jtext(s.file)), ("title", jtext(first_line(s.title))), ("at", "${p.1}"), ("ended", "${s.ended / 1000}")])) }
+        if a.json { rows.push(object([("service", jtext(service_name(f.0.kind))), ("sessions", array(places))])); continue }
+        put("\n  ${service_name(f.0.kind)}, in ${if f.1.len() == 1 { "1 session" } else { "${count_text(f.1.len())} sessions" }}")
+        for j in 0..std.num.min(3u64, f.1.len()) { let s = t.all[f.1[j].0]; put("  ${ago_text(s.ended / 1000, now)}, ${s.teller.name()}: ${shorter(first_line(s.title), 70)}\n  bloodwork session ${if s.id == "" { s.file } else { s.id }} --at ${f.1[j].1}") }
+    }
+    if a.json { put(object([("keys", array(rows)), ("count", "${found.len()}")])) }
+    else if found.len() == 0 { put("No keys found") }
+    else { put("\n${if found.len() == 1 { "1 key" } else { "${count_text(found.len())} keys" }}. Sessions are plain text that any program you run can read. Replace the keys that still work.") }
+    if found.len() > 0 { 0u8 } else { 1u8 }
 }
 
 priv fn show_changed(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 needs { UnpackSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
@@ -909,6 +957,7 @@ pub fn run_command(a: Asked) -> u8 needs { UnpackSys, DiskSys, EventSys, Desktop
     let at = std.sys.Env.var("BLOODWORK_MODEL") ?? ""
     let model = read_model(if at == "" { beside_app("model.bin") } else { at })
     if a.what == "session" { return show_session(a, dir, home, model, now) }
+    if a.what == "keys" { return show_keys(a, dir, home, model, now) }
     if a.what == "changed" { return show_changed(a, dir, home, model, now) }
     if a.what == "left" { return show_left(a, dir, home, model, now) }
     if a.what == "project" { return show_project(a, dir, home, model, now) }

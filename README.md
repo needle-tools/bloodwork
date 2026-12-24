@@ -61,6 +61,10 @@ Press L to follow every session that's at work, or pick one or several. Each has
 
 Click one to follow only that. Its timeline appears at the bottom, with every question you asked. Drag it to go back and replay what happened, and press Live to return to now.
 
+### Keys in your sessions
+
+Agents print environment files and commands with passwords in them, and all of it stays in the transcripts as plain text. Bloodwork marks sessions that contain keys of 23 services, private keys, or random values in anything called a password, token or secret. Click the key to see the place. Keys aren't stored or sent anywhere.
+
 ### Git history
 
 Play a project's commits by branch, year or month. Marks above the timeline are agent sessions from the same time. Compare any two commits to see the lines added and removed in each file.
@@ -84,6 +88,7 @@ bloodwork left --all            # temporary folders of all sessions, the biggest
 bloodwork spare                 # packages, build files and caches that can be made again
 bloodwork size ~/shop           # how big a folder is, what's in it, and what grew
 bloodwork find "the session where we moved the shop to another host"
+bloodwork keys                  # keys, tokens and passwords that ended up in sessions, and where
 bloodwork session ID            # what happened in a session: questions, answers, files, commits
 bloodwork session ID --at 1234  # all of what was said there. Searches give the position
 bloodwork changed src/cart.ts   # which sessions changed a file, or something in a folder

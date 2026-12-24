@@ -128,6 +128,8 @@ pub struct Brief {
     pub at: Vec<(str, u64)> = []
     /// The same as its `Runner` has, for following it.
     pub key: u64 = 0
+    /// Keys in it and in those it started: which one has it, and where.
+    pub leaks: Vec<(u64, Leak)> = []
 }
 
 /// The project folder that `path` is in: the deepest one of `roots`.
@@ -309,11 +311,19 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
     }
     // One is no good without the other.
     if list.len() == 0 || !(try { std.sys.Fs.exists(words)? } catch { _ => false }) { list = []; try { std.sys.Fs.remove(words)? } catch { _ => {} } }
+    let secrets = "$keep.keys"
+    let safe = map_file(secrets)
+    let checked = unpack_checked(safe.view_of())
+    unmap(move safe)
+    study.with { mut s => s.checked = checked.clone() }
     let (looked, saved, round): (u64, u64, u64) = (0, std.perf.now_ns(), 0)
     let unsaved = false
+    let keyed: u64 = 0
+    // There may be some that nobody has looked through.
+    let look_for_keys = true
     let database: i64 = 0
     let checkouts: Map<str, str> = Map.new<str, str>()
-    if list.len() > 0 { study.with { mut s => s.briefs = brief(list, s.roots); s.sessions = move list }; tell_menu(study) }
+    if list.len() > 0 { study.with { mut s => s.briefs = brief(list, s.roots); flag(mut s.briefs, s.checked); s.sessions = move list }; tell_menu(study) }
     loop {
         let (stop, now_round, roots) = study.with { mut s => (s.stop, s.round, if s.round != round { s.roots.clone() } else { [] }) }
         if stop || (unsaved && std.perf.now_ns() - saved > SAVE_NS) {
@@ -324,7 +334,7 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
         // Which project a path belongs to needs the projects.
         if now_round != round {
             round = now_round
-            study.with { mut s => if s.round == round { s.briefs = brief(s.sessions, roots); s.told_of += 1; s.version += 1 } }
+            study.with { mut s => if s.round == round { s.briefs = brief(s.sessions, roots); flag(mut s.briefs, s.checked); s.told_of += 1; s.version += 1 } }
             DesktopSys.send('c')
         }
         let pause = study.with { mut s => match s.gaze { .Here => LOOK_EVERY_NS, .Beside => 5 * LOOK_EVERY_NS, .Away => LOOK_AWAY_NS } }
@@ -348,19 +358,46 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
                 for s in mut all { s.understand(model) }
                 let names = try { codex_names(std.sys.Fs.read("${homes.codex}/session_index.jsonl")?) } catch { std.sys.IoError { .. } => Map.new<str, str>() }
                 for s in mut all { if s.teller == .Codex { let n = names.get(s.id) ?? ""; if n != "" { s.title = n.clone() } } }
-                study.with { mut s => s.briefs = brief(all, s.roots); s.sessions = move all; s.told_of += 1; s.version += 1 }
+                study.with { mut s => s.briefs = brief(all, s.roots); flag(mut s.briefs, s.checked); s.sessions = move all; s.told_of += 1; s.version += 1 }
                 if fresh > 2_000_000_000 { note(study, "") }
                 tell_menu(study)
                 DesktopSys.trim()
                 DesktopSys.send('c')
-                unsaved = true
+                unsaved = true; look_for_keys = true
                 // Nobody wants to read all of it twice, so a big reading is saved at once.
                 if fresh > 2_000_000_000 { save_sessions(study, keep); unsaved = false; saved = std.perf.now_ns() }
             }
             looked = std.perf.now_ns()
         }
+        // Nobody waits for this, so it takes what's left of the time.
+        if look_for_keys && round != 0 && looked != 0 && study.with({ mut s => s.gaze != .Away }) {
+            look_for_keys = false
+            let all = study.with { mut s => if s.sessions.len() > 0 { s.sessions.map({ q => Session { file: q.file.clone(), changed: q.changed } }) } else { [] } }
+            let (safe_, due) = to_check(all, checked.clone())
+            if due.len() > 0 {
+                let (news, left) = check_some(due, 3, 4000)
+                // The others are looked through next time.
+                let new: Map<str, bool> = Map.new<str, bool>()
+                for c in news { new.insert(c.file.clone(), true) }
+                let next: Vec<Checked> = []
+                for c in safe_ { next.push(c.clone()) }
+                for c in news { next.push(c.clone()) }
+                for d in due { if !new.contains(d.0.file) && d.0.done > 0 { next.push(d.0.clone()) } }
+                checked = move next
+                study.with { mut s => s.checked = checked.clone(); flag(mut s.briefs, s.checked); s.told_of += 1; s.version += 1 }
+                DesktopSys.send('c')
+                if left == 0 || std.perf.now_ns() - keyed > SAVE_NS { save_checked(checked, secrets); keyed = std.perf.now_ns() }
+                if left > 0 { look_for_keys = true; continue }
+            }
+        }
         std.time.sleep(std.time.millis(PAUSE_MS))
     }
+}
+
+pub fn save_checked(all: Vec<Checked>, file: str) needs { std.sys.Fs } {
+    let .Some(f) = Saver.open(file) else { return }
+    f.b.push_bytes(pack_checked(all).view_of())
+    let _ = f.finish()
 }
 
 priv fn save_sessions(study: Mutex<Study>, keep: str) needs { std.sys.Fs } {

@@ -1,0 +1,146 @@
+/// Keys, tokens and passwords that ended up in transcripts, where any program can read them. Only
+/// where they are is kept, never what they are, and nothing leaves this Mac.
+namespace bloodwork
+
+@derive(Copy)
+pub struct Leak {
+    pub kind: u8
+    /// Where its line starts in the transcript.
+    pub line: u64
+    /// The same for the same key, wherever it is.
+    pub mark: u64
+}
+
+pub struct Checked {
+    pub file: str = ""
+    /// How much has been looked through, and when the file had last changed.
+    pub done: u64 = 0
+    pub changed: i64 = 0
+    pub leaks: Vec<Leak> = []
+}
+
+priv const SERVICES: [str; 24] = ["", "Anthropic", "OpenRouter", "OpenAI", "GitHub", "GitLab", "AWS", "Google", "Slack", "Stripe", "Hugging Face", "npm", "Tavily", "Notion", "Groq", "xAI", "Replicate", "DigitalOcean", "Shopify", "PyPI", "Linear", "Supabase", "Figma", "Square"]
+pub fn service_name(kind: u8) -> str { if kind == 30u8 { "Private key" } else if kind.to_u64() < SERVICES.len() && kind > 0u8 { SERVICES[kind.to_u64()].clone() } else { "Password or secret" } }
+
+priv const MOST_AT_ONCE: u64 = 3000
+/// One for each key and line in `raw`, which starts at `base` of the transcript.
+pub fn keys_in(raw: [u8], base: u64) -> Vec<Leak> needs { UnpackSys } {
+    let found: Vec<u64> = Vec.filled(MOST_AT_ONCE, 0u64)
+    let out: Vec<Leak> = []
+    let from: u64 = 0
+    loop {
+        let n = UnpackSys.keys(raw[from..raw.len()], mut found)
+        for i in 0..n {
+            let at = from + found[i * 3 + 1]
+            let line = if at == 0 { 0 } else if std.bytes.rfind_byte(raw[0..at], 10) is .Some(b) { b + 1 } else { 0 }
+            let mark = mark_of(raw[at..(at + found[i * 3 + 2])])
+            if !out.any({ l => l.mark == mark && l.line == base + line }) { out.push(Leak { kind: found[i * 3].to_u8(), line: base + line, mark }) }
+        }
+        if (n + 1) * 3 <= MOST_AT_ONCE { break }
+        from += found[(n - 1) * 3 + 1] + found[(n - 1) * 3 + 2]
+    }
+    out
+}
+
+/// Every key once, where it's first. Someone who repeats it a thousand times still only has to replace one.
+priv fn Checked.add(mut c: Checked, some: Vec<Leak>) { for l in some { if !c.leaks.any({ o => o.mark == l.mark }) { c.leaks.push(l) } } }
+
+/// Looks through what's new in the transcript.
+pub fn Checked.look(mut c: Checked, changed: i64) needs { UnpackSys, std.sys.Fs } {
+    if is_packed(c.file) {
+        c.leaks = []
+        let file = c.file.clone()
+        for_pieces(file, |raw: [u8], base: u64| { c.add(keys_in(raw, base)) })
+        c.changed = changed
+        return
+    }
+    let m = map_file(c.file)
+    let raw = m.view_of()
+    if raw.len() < c.done { c.done = 0; c.leaks = [] }
+    // The last line may still be on its way.
+    let end = if std.bytes.rfind_byte(raw[c.done..raw.len()], 10) is .Some(e) { c.done + e + 1 } else { c.done }
+    c.add(keys_in(raw[c.done..end], c.done))
+    unmap(move m)
+    c.done = end
+    c.changed = changed
+}
+
+priv const CHECKED_MAGIC: u64 = 0x3130_5359_454B_4442u64
+pub fn pack_checked(all: Vec<Checked>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(CHECKED_MAGIC); b.push_u64_le(all.len())
+    for c in all {
+        put_text(mut b, c.file); b.push_u64_le(c.done); b.push_u64_le(c.changed.to_u64()); b.push_u64_le(c.leaks.len())
+        for l in c.leaks { b.push_u64_le(l.kind.to_u64()); b.push_u64_le(l.line); b.push_u64_le(l.mark) }
+    }
+    b
+}
+/// Empty when the file is no good.
+pub fn unpack_checked(raw: [u8]) -> Vec<Checked> {
+    let e = Eye {}
+    if e.whole(raw) != CHECKED_MAGIC { return [] }
+    let out: Vec<Checked> = []
+    for _i in 0..e.count(raw) {
+        let c = Checked { file: e.text(raw), done: e.whole(raw), changed: e.whole(raw).to_i64() }
+        for _k in 0..e.count(raw) { c.leaks.push(Leak { kind: (e.whole(raw) & 255).to_u8(), line: e.whole(raw), mark: e.whole(raw) }) }
+        out.push(move c)
+    }
+    if e.ok { out } else { [] }
+}
+
+/// The transcripts that changed since they were looked through, the latest first, and what's known about the others.
+pub fn to_check(all: Vec<Session>, move known: Vec<Checked>) -> (Vec<Checked>, Vec<(Checked, i64)>) {
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..known.len() { at.insert(known[i].file.clone(), i) }
+    let (kept, due): (Vec<Checked>, Vec<(Checked, i64)>) = ([], [])
+    for s in all {
+        if s.file == "" { continue }
+        let k = at.get(s.file) ?? NOWHERE
+        let c = if k == NOWHERE { Checked { file: s.file.clone(), changed: i64.MIN } } else { known[k].clone() }
+        if c.changed == s.changed { kept.push(move c) } else { due.push((move c, s.changed)) }
+    }
+    (kept, due)
+}
+
+/// Looks through as many of them as it can in `ms`. Gives those that were, and how many are left.
+pub fn check_some(due: Vec<(Checked, i64)>, lanes: u64, ms: u64) -> (Vec<Checked>, u64) needs { UnpackSys, std.sys.Fs, std.tasks.Tasks } {
+    if due.len() == 0 { return ([], 0) }
+    let began = std.perf.now_ns()
+    let next = std.sync.Atomic.new(0u64)
+    let done = std.tasks.run_workers<Vec<Checked>>(std.num.min(lanes, due.len()), { _lane =>
+        let out: Vec<Checked> = []
+        loop {
+            if std.perf.now_ns() - began > ms * 1_000_000 { break }
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= due.len() { break }
+            let c = due[i].0.clone()
+            c.look(due[i].1)
+            out.push(move c)
+        }
+        out
+    })
+    let out: Vec<Checked> = []
+    for lane in done { for c in lane { out.push(c.clone()) } }
+    let left = due.len() - out.len()
+    (out, left)
+}
+
+/// Puts what was found to the sessions it was found in. Those that another one started count for that.
+pub fn flag(mut briefs: Vec<Brief>, checked: Vec<Checked>) {
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..checked.len() { if checked[i].leaks.len() > 0 { at.insert(mark_of(std.bytes.of_str(checked[i].file)), i) } }
+    for i in 0..briefs.len() {
+        briefs[i].leaks = []
+        let k = at.get(briefs[i].key) ?? NOWHERE
+        if k != NOWHERE { for l in checked[k].leaks { briefs[i].leaks.push((i, l)) } }
+    }
+    for i in 0..briefs.len() { for q in briefs[i].kids.clone() { for l in briefs[q].leaks.clone() { if l.0 == q && !briefs[i].leaks.any({ o => o.1.mark == l.1.mark }) { briefs[i].leaks.push(l) } } } }
+}
+
+/// `GitHub, 2 passwords or secrets`
+pub fn leak_text(leaks: Vec<Leak>) -> str {
+    let many: Vec<(str, u64)> = []
+    for l in leaks { let n = service_name(l.kind); if many.find_index({ m => m.0 == n }) is .Some(i) { many[i].1 += 1 } else { many.push((n.clone(), 1)) } }
+    many.sort_by_key({ m => if m.0 == "Password or secret" { 1i64 } else { 0i64 } })
+    std.text.join(many.map({ m => if m.1 == 1 { m.0.clone() } else if m.0 == "Password or secret" { "${m.1} passwords or secrets" } else if m.0 == "Private key" { "${m.1} private keys" } else { "${m.1} ${m.0} keys" } }), ", ")
+}

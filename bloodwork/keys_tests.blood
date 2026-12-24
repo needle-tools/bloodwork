@@ -1,0 +1,73 @@
+namespace bloodwork
+
+/// Made up for this test, and put together here, so nobody's scanner takes them for real ones.
+priv fn made_up(start: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str(start))
+    let x: u64 = 77
+    let all = std.bytes.of_str("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")
+    for _i in 0..n { x = (x * 1103 + 12345) % 1_000_003; out.push_byte(all[x % all.len()]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn kinds_in(text: str) -> Vec<str> needs { UnpackSys } { keys_in(std.bytes.of_str(text), 0).map({ l => service_name(l.kind) }) }
+
+test "keys of services are found by how they're made" {
+    provide { UnpackSys } {
+        assert kinds_in("{\"text\":\"use ${made_up("ghp_", 36)} for it\"}") == ["GitHub"]
+        assert kinds_in("KEY=${made_up("sk-ant-api03-", 93)}\n") == ["Anthropic"]
+        assert kinds_in("a\\n${made_up("hf_", 34)}\\nb") == ["Hugging Face"]
+        assert kinds_in("https://maps.example.com/?key=${made_up("AIza", 35)}&v=1") == ["Google"]
+    }
+}
+
+test "something random in what's called a secret is one" {
+    provide { UnpackSys } {
+        assert kinds_in("export SHOP_PASSWORD=${made_up("", 24)}") == ["Password or secret"]
+        assert kinds_in("{\\\"client_secret\\\": \\\"${made_up("", 40)}\\\"}") == ["Password or secret"]
+        assert kinds_in("export SHOP_COLOUR=${made_up("", 24)}").len() == 0
+    }
+}
+
+test "examples, names and data aren't keys" {
+    provide { UnpackSys } {
+        for fine in ["token = process.env.GITHUB_TOKEN_FOR_THE_SHOP_2", "password: xxxxxxxxxxxxxxxxxxxxxxxxxxx1234", "\"max_tokens\":32000", "sk-learn-and-other-things-that-are-long-enough-to-be-one", "data:image/png;base64,iVBOR/${made_up("ghp_", 36)}", "AKIAIOSFODNN7EXAMPLE", "x${made_up("ghp_", 36)}", "data-requesttoken=${made_up("", 44)}", "token: abcdefghijklmnopqrstuvwxyz123456"] {
+            let got = kinds_in(fine)
+            assert got.len() == 0
+        }
+    }
+}
+
+test "a key is known by its line, and what it is isn't kept" {
+    provide { UnpackSys } {
+        let key = made_up("glpat-", 26)
+        let all = keys_in(std.bytes.of_str("one\ntwo $key\nthree $key\n"), 100)
+        assert all.len() == 2 && all[0].line == 104 && all[0].mark == all[1].mark && all[0].mark != 0
+    }
+}
+
+test "only what's new in a transcript is looked through" {
+    provide { std.sys.Host, UnpackSys } {
+        std.r#test.with_temp_dir("bloodwork-keys", |dir: str| {
+            let file = "$dir/a.jsonl"
+            std.sys.Fs.write(file, std.bytes.of_str("{}\npassword=${made_up("", 24)}\nunfinish"))?
+            let c = Checked { file: file.clone() }
+            c.look(1)
+            assert c.leaks.len() == 1
+            let done = c.done
+            std.sys.Fs.write(file, std.bytes.of_str("{}\npassword=${made_up("", 24)}\nunfinished ${made_up("npm_", 36)}\n"))?
+            c.look(2)
+            assert c.done > done && c.leaks.len() == 2 && service_name(c.leaks[1].kind) == "npm"
+            let again = unpack_checked(pack_checked([c.clone()]).view_of())
+            assert again.len() == 1 && again[0].done == c.done && again[0].leaks.len() == 2 && again[0].leaks[1].mark == c.leaks[1].mark
+        })?
+    }
+}
+
+test "a session answers for those it started, and the same key counts once" {
+    let l = Leak { kind: 4u8, line: 0, mark: 9 }
+    let briefs: Vec<Brief> = [Brief { key: mark_of(std.bytes.of_str("a")), kids: [1] }, Brief { key: mark_of(std.bytes.of_str("b")), inner: true }, Brief { key: 5 }]
+    flag(mut briefs, [Checked { file: "b", leaks: [l, Leak { kind: 31u8, line: 4, mark: 10 }] }, Checked { file: "a", leaks: [l] }])
+    assert briefs[0].leaks.len() == 2 && briefs[1].leaks.len() == 2 && briefs[2].leaks.len() == 0
+    assert leak_text(briefs[0].leaks.map({ x => x.1 })) == "GitHub, Password or secret"
+}

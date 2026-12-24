@@ -8,6 +8,9 @@ pub shareable extern service UnpackSys {
     fn next(handle: u64, mut out: [u8]) -> i64 = "bloodwork_unpack_next";
     @target(os: "macos")
     fn close(handle: u64) = "bloodwork_unpack_close";
+    /// Three numbers for each key in `raw`: what kind, where it starts and how long it is.
+    @target(os: "macos")
+    fn keys(raw: [u8], mut out: [u64]) -> u64 = "bloodwork_keys";
 }
 
 priv const UNPACKED: u64 = 4_194_304
@@ -19,6 +22,13 @@ pub fn bare_name(file: str) -> str { if is_packed(file) { std.text.from_utf8_los
 
 /// Reads all of a packed transcript, a piece at a time, since some are gigabytes. False when it's damaged.
 pub fn Session.read_packed(mut s: Session, file: str, teller: Teller) -> bool needs { UnpackSys } {
+    let whole = for_pieces(file, |raw: [u8], base: u64| { s.read_lines(raw, base, teller) })
+    s.done_reading()
+    whole
+}
+
+/// Gives `take` whole lines of a packed file, and where they start. False when it's damaged.
+pub fn for_pieces(file: str, take: |[u8], u64|) -> bool needs { UnpackSys } {
     let h = UnpackSys.open(std.bytes.of_str(file))
     if h == 0 { return false }
     let hold = std.bytes.Bytes.new()
@@ -33,7 +43,7 @@ pub fn Session.read_packed(mut s: Session, file: str, teller: Teller) -> bool ne
         let end = std.bytes.rfind_byte(hold.view_of()[seen..hold.len()], 10) ?? NOWHERE
         if end == NOWHERE { seen = hold.len(); continue }
         let cut = seen + end + 1
-        s.read_lines(hold.view_of()[0..cut], base, teller)
+        take(hold.view_of()[0..cut], base)
         base += cut
         let left = std.bytes.Bytes.new()
         left.push_bytes(hold.view_of()[cut..hold.len()])
@@ -41,7 +51,6 @@ pub fn Session.read_packed(mut s: Session, file: str, teller: Teller) -> bool ne
         seen = hold.len()
     }
     UnpackSys.close(h)
-    s.done_reading()
     got == 0
 }
 
