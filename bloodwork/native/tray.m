@@ -371,7 +371,10 @@ void bloodwork_show_in_finder(const uint8_t *path, uint64_t len) {
 
 uint64_t bloodwork_resources(uint8_t *out, uint64_t len) {
     @autoreleasepool {
-        const char *at = NSBundle.mainBundle.resourcePath.fileSystemRepresentation;
+        // Started through a link, as in a terminal, macOS doesn't see that it's in an app.
+        NSString *program = NSBundle.mainBundle.executablePath.stringByResolvingSymlinksInPath;
+        NSString *beside = [program.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Resources"];
+        const char *at = ([NSFileManager.defaultManager fileExistsAtPath:beside] ? beside : NSBundle.mainBundle.resourcePath).fileSystemRepresentation;
         size_t n = at ? strlen(at) : 0;
         if (n > len) return 0;
         memcpy(out, at, n);

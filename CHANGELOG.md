@@ -7,6 +7,7 @@
 - The menu lists the last three agent sessions, with the projects they worked in. Click one to see on the map where it is now.
 - Find a session by what you remember of it: press ⌘K and write "the session where we converted the models". It looks at everything that was said, and at what questions and answers were about.
 - Sessions of opencode and pi, next to those of Claude Code and Codex.
+- Bloodwork in the terminal, for you and your agents: find sessions, projects and files, see where the space went, what a session left on the disk, and what can be made again. Every command has `--json`, and none changes anything. See the README.
 
 ### Improved
 

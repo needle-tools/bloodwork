@@ -1,0 +1,70 @@
+namespace bloodwork
+
+test "a command says what's asked, and what's wrong with it" {
+    assert command_in([]) is .None && command_in(["--root", "/x"]) is .None && command_in(["scan", "/x"]) is .None
+    let a = command_in(["sessions", "moved", "the", "shop", "--since", "2w", "--limit", "3", "--json", "--agent", "Pi"]) ?? Asked {}
+    assert a.what == "sessions" && a.words == ["moved", "the", "shop"] && a.since == 1_209_600 && a.limit == 3 && a.json && a.agent == "pi" && a.wrong == ""
+    assert (command_in(["--help"]) ?? Asked {}).what == "help" && (command_in(["left", "--help"]) ?? Asked {}).what == "help"
+    for bad in ["find --json", "sessions --since soon", "sessions --limit many", "disk --quick", "session --at here", "sessions --agent bob", "sessions --limit"] {
+        assert (command_in(bad.split(" ").map({ b => b.clone() })) ?? Asked {}).wrong != ""
+    }
+}
+
+test "a session is found by its ID, the start of it, or its file" {
+    let all: Vec<Session> = [Session { id: "0a1b2c3d-1", file: "/a.jsonl" }, Session { id: "0a1b2c99-2", file: "/b.jsonl" }]
+    assert session_named(all, "0a1b2c99-2") == .Some(1) && session_named(all, "0a1b2c9") == .Some(1) && session_named(all, "/a.jsonl") == .Some(0)
+    // Too short to mean one.
+    assert session_named(all, "0a1") is .None && session_named(all, "") is .None
+}
+
+test "temporary folders of a session are told from others" {
+    assert scratch_of("/private/tmp/claude-501/s/1234/scratchpad/a.txt") == "/private/tmp/claude-501/s/1234"
+    assert scratch_of("/private/tmp/claude-501/-home-shop/00000000-0000-4000-8000-000000000001/x") == "/private/tmp/claude-501/-home-shop/00000000-0000-4000-8000-000000000001"
+    assert scratch_of("/private/tmp/claude-501/bundled/1/x") == "" && scratch_of("/private/tmp/other/s/1/x") == "" && scratch_of("/home/ada/a") == ""
+}
+
+test "many new files in a folder become one entry of their kind" {
+    let all: Vec<Trace> = [Trace { path: "/s/target", bytes: 50, folder: true, kind: "ignored" }]
+    for i in 0..7 { all.push(Trace { path: "/s/logs/$i.txt", bytes: 2, folder: false, kind: "new" }) }
+    all.push(Trace { path: "/s/logs/kept.txt", bytes: 3, folder: false, kind: "git" })
+    let g = grouped(all)
+    assert g.len() == 3
+    let logs = g[g.find_index({ t => t.many > 1 }) ?? 9]
+    assert logs.path == "/s/logs" && logs.bytes == 14 && logs.many == 7 && logs.kind == "new"
+    assert g.any({ t => t.path == "/s/logs/kept.txt" && t.kind == "git" })
+}
+
+test "what's in a new folder isn't counted beside it" {
+    let some = outermost([Trace { path: "/film", bytes: 9, folder: true }, Trace { path: "/film/app/build", bytes: 4, folder: true }, Trace { path: "/films", bytes: 1, folder: true }, Trace { path: "/shop", bytes: 2, folder: true, many: 7 }, Trace { path: "/shop/target", bytes: 3, folder: true }])
+    assert some.map({ t => t.path.clone() }) == ["/film", "/films", "/shop", "/shop/target"]
+}
+
+test "what's new in a repository is found and sorted by what git knows of it" {
+    provide { std.sys.Host, EventSys } {
+        std.r#test.with_temp_dir("bloodwork-left", |dir: str| {
+            let git = find_git()
+            let now = std.time.wall_ns() / 1_000_000_000
+            std.sys.Fs.write("$dir/kept.txt", std.bytes.of_str("kept"))?
+            std.sys.Fs.write("$dir/.gitignore", std.bytes.of_str("target\n"))?
+            std.sys.Fs.write("$dir/loose.txt", std.bytes.of_str("loose"))?
+            std.sys.Fs.create_dir("$dir/target")?
+            std.sys.Fs.write("$dir/target/big", std.bytes.of_str("0123456789".repeat(5000)))?
+            assert git_in(git, dir, ["init", "-q"]) is .Some(_)
+            assert git_in(git, dir, ["add", "kept.txt", ".gitignore"]) is .Some(_)
+            let all = born_in(dir, now - 60, now + 60)
+            sort_traces(mut all, dir, git)
+            let kind_of = all.map({ t => "${name_part(t.path)} ${t.kind}" })
+            for want in ["kept.txt git", "loose.txt new", "target ignored", ".git history"] { assert kind_of.contains(want) }
+            let target = all[all.find_index({ t => t.path == "$dir/target" }) ?? 99]
+            assert target.folder && target.bytes >= 50_000
+            // Nothing of it was there before that.
+            assert born_in(dir, now - 7200, now - 3600).len() == 0
+            assert EventSys.made(std.bytes.of_str("$dir/kept.txt")) >= now - 60 && EventSys.made(std.bytes.of_str("$dir/none")) == 0
+        })?
+    }
+}
+
+test "~ is the home folder of whoever ran the command" {
+    assert full_path("~/shop/a.ts", "/home/ada/other/deep") == "/home/ada/shop/a.ts"
+    assert full_path("~", "/Users/ada/x") == "/Users/ada" && full_path("a~b", "/home/ada") == "/home/ada/a~b"
+}

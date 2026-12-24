@@ -178,3 +178,65 @@ void bloodwork_nudge(void) {
     pthread_cond_signal(&g_nudged);
     pthread_mutex_unlock(&g_nap);
 }
+
+// When a file or folder was made, in seconds since 1970, or 0 when it isn't there.
+int64_t bloodwork_made(const uint8_t *path, uint64_t len) {
+    char at[4096];
+    struct stat s;
+    if (len == 0 || len >= sizeof at) return 0;
+    memcpy(at, path, len);
+    at[len] = 0;
+    return lstat(at, &s) == 0 ? s.st_birthtimespec.tv_sec : 0;
+}
+
+// What came into a folder in a span of time: whole folders where they're new, else single files, and
+// all of a .git folder's new files as one. For each: bytes, when it was made, whether it's a folder,
+// and its path.
+#include <fts.h>
+uint64_t bloodwork_born(const uint8_t *path, uint64_t len, int64_t since, int64_t until, uint8_t *out, uint64_t cap) {
+    char root[4096];
+    if (len == 0 || len >= sizeof root) return 0;
+    memcpy(root, path, len);
+    root[len] = 0;
+    char *roots[] = {root, NULL};
+    FTS *f = fts_open(roots, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, NULL);
+    if (!f) return 0;
+    uint64_t at = 0, sum = 0;
+    int unit = -1;  // How deep the folder is that counts as one.
+    bool git = false;
+    for (FTSENT *e; (e = fts_read(f));) {
+        if (e->fts_info == FTS_DC || e->fts_info == FTS_DNR || e->fts_info == FTS_ERR || e->fts_info == FTS_NS) continue;
+        const struct stat *s = e->fts_statp;
+        const int64_t born = s->st_birthtimespec.tv_sec;
+        const bool fresh = born >= since && born <= until;
+        if (e->fts_info == FTS_D) {
+            if (unit < 0 && e->fts_level > 0 && (fresh || strcmp(e->fts_name, ".git") == 0)) { unit = e->fts_level; sum = 0; git = !fresh; }
+            continue;
+        }
+        uint64_t bytes;
+        bool folder = false;
+        if (e->fts_info == FTS_DP) {
+            if (e->fts_level != unit) continue;
+            unit = -1;
+            bytes = sum;
+            folder = true;
+            if (git && bytes == 0) continue;
+        } else {
+            bytes = (uint64_t)s->st_blocks * 512;
+            if (s->st_nlink > 1) bytes /= s->st_nlink;
+            if (unit >= 0) { if (!git || fresh) sum += bytes; continue; }
+            if (!fresh) continue;
+        }
+        const uint32_t n = e->fts_pathlen;
+        if (at + 24 + n > cap) break;
+        const uint32_t kind = folder;
+        memcpy(out + at, &bytes, 8);
+        memcpy(out + at + 8, &born, 8);
+        memcpy(out + at + 16, &kind, 4);
+        memcpy(out + at + 20, &n, 4);
+        memcpy(out + at + 24, e->fts_path, n);
+        at += 24 + n;
+    }
+    fts_close(f);
+    return at;
+}

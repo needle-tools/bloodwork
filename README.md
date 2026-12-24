@@ -67,6 +67,36 @@ Play a project's commits by branch, year or month. Marks above the timeline are 
 
 ![Searching for "planets and galaxies" finds exoplanet-notes, moon-phases, light-pollution and star-atlas](docs/search.webp)
 
+### In the terminal
+
+For you and your coding agents. No command changes or deletes anything.
+
+```sh
+bloodwork disk                  # free space, how fast it goes, and what grew
+bloodwork left                  # what this agent session left on the disk
+bloodwork left --all            # temporary folders of all sessions, the biggest first
+bloodwork spare                 # packages, build files and caches that can be made again
+bloodwork size ~/shop           # how big a folder is, what's in it, and what grew
+bloodwork find "the session where we moved the shop to another host"
+bloodwork session ID            # what happened in a session: questions, answers, files, commits
+bloodwork project shop          # what it uses, what uses it, and its sessions
+```
+
+Add `--json` for programs. `bloodwork help` lists everything.
+
+To install the command:
+
+```sh
+ln -s /Applications/Bloodwork.app/Contents/MacOS/bloodwork ~/.local/bin/bloodwork
+```
+
+For agents, add this to your `AGENTS.md` or `CLAUDE.md`:
+
+```
+`bloodwork help` shows how to find old agent sessions, projects and files, and where disk space went.
+When you're done, run `bloodwork left` to see what your session left on the disk.
+```
+
 ### Filters
 
 Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, your share of the commits, number of files, owner.
@@ -126,7 +156,7 @@ With 1.15 million folders and 9.9 million files:
 | First scan | 80 s |
 | Reopening | 35 ms |
 | Search, per key press | 0.8 to 4 ms |
-| Search in 17 GB of agent transcripts | 15 to 30 ms |
+| Search in 17 GB of agent transcripts | 50 to 110 ms |
 | Memory, window open | about 400 MB |
 | Memory, menu bar only | about 270 MB |
 
