@@ -1,0 +1,49 @@
+namespace bloodwork
+
+test "a command says what it's for" {
+    let all: Vec<(str, Act, str)> = [
+        ("cd /w/shop && bun test src/cart.test.ts 2>&1 | tail -5", .Test, "Testing cart.test.ts"),
+        ("npm run test:unit", .Test, "Testing with npm"),
+        ("python3 -m pytest tests/api", .Test, "Testing api"),
+        ("export PATH=$$HOME/bin:$$PATH; cargo build --release", .Build, "Building"),
+        ("npx tsc --noEmit", .Build, "Building"),
+        ("pnpm add three", .Install, "Installing three"),
+        ("git add -A && git commit -m 'Bake; then push' ", .Commit, "Committing"),
+        ("git -C /w/shop push origin main", .Push, "Pushing"),
+        ("git status --short; git diff --stat", .Git, "git status"),
+        ("rm -rf dist", .Gone, "Deleting dist"),
+        ("grep -rn 'flour' src | head", .Search, "Looking for flour"),
+        ("cat package.json", .Read, "Reading package.json"),
+        ("sed -i '' 's/a/b/' src/oven.ts", .Edit, "Changing oven.ts"),
+        ("python3 - <<'E'\nimport os\nos.remove('rm -rf x')\nE\nls", .Run, "Running a script"),
+        ("curl -s https://example.com/bread?x=1 | jq .", .Web, "Fetching example.com"),
+        ("sqlite3 shop.db 'select 1'", .Data, "Asking a database"),
+        ("FOO=1 timeout 20 node bake.js --hot", .Run, "Running bake.js"),
+        ("sleep 5", .Wait, "Waiting"),
+    ]
+    let wrong: str = ""
+    for (line, act, what) in all { let got = act_of(line); if got.0 != act || got.1 != what { wrong = "$wrong$line: ${got.1}\n" } }
+    assert wrong == ""
+}
+
+test "what's typed into a program is no command" {
+    let all = commands_in("cat > a.txt <<'EOF'\ngit push\nEOF\necho done > /dev/null 2>&1")
+    assert all.len() == 2 && all[0].len() == 1 && all[0][0] == "cat" && all[1][0] == "echo" && all[1].len() == 2
+}
+
+test "only lines that differ are counted" {
+    assert lines_changed("a\nb\nc\n", "a\nx\ny\nc\n") == (2, 1)
+    assert lines_changed("", "a\nb\n") == (2, 0)
+    assert lines_changed("a\nb", "a\nb") == (0, 0)
+    assert lines_changed("a\na", "a") == (0, 1)
+    assert patch_lines("--- a\n+++ b\n@@ -1 +1,2 @@\n-x\n+y\n+z\n") == (2, 1)
+}
+
+test "tools are told apart, whatever the agent calls them" {
+    let line = std.bytes.of_str("{\"filePath\":\"src/a.ts\",\"oldString\":\"one\",\"newString\":\"one\\ntwo\"}")
+    let d = deed_of(line, "edit", 0, "/w/shop")
+    assert d.act == .Edit && d.path == "/w/shop/src/a.ts" && d.plus == 1 && d.minus == 0
+    let w = deed_of(std.bytes.of_str("{\"file_path\":\"/w/b.ts\",\"content\":\"1\\n2\\n3\\n\"}"), "Write", 0, "/w")
+    assert w.act == .New && w.plus == 3
+    assert deed_of(std.bytes.of_str("{}"), "mcp__browser__take_screenshot", 0, "/w").what == "take screenshot"
+}

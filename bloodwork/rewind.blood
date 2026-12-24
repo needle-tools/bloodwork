@@ -1,0 +1,200 @@
+/// All that a session that's followed did before, on a ruler below it: what it was asked is marked, and
+/// going back to any of it plays from there on, up to now.
+namespace bloodwork
+
+/// A question that started a round of work, and which beat of the reel that is.
+pub struct Chapter { pub beat: u64, pub at: i64, pub line: u64, pub text: str = "" }
+
+/// What the session itself was asked, not those it started.
+pub fn Reel.find_chapters(mut r: Reel) {
+    r.chapters = []
+    for i in 0..r.beats.len() {
+        let b = r.beats[i]
+        if b.lane == 0u32 && b.end > b.first { if r.touches[b.first.to_u64()].kind == PROMPT { r.chapters.push(Chapter { beat: i, at: b.at, line: b.source }) } }
+    }
+}
+
+/// The round that a beat belongs to.
+pub fn Reel.chapter_at(r: Reel, beat: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..r.chapters.len() { if r.chapters[i].beat <= beat { out = .Some(i) } }
+    out
+}
+
+/// Where the round before or after starts. Back goes to the start of this one first, unless it just began.
+pub fn Reel.round_from(r: Reel, beat: u64, back: bool) -> Option<u64> {
+    if back { for i in 0..r.chapters.len() { let c = r.chapters[r.chapters.len() - 1 - i]; if c.beat + 2 < beat || (c.beat < beat && i + 1 == r.chapters.len()) { return .Some(c.beat) } } }
+    else { for c in r.chapters { if c.beat > beat { return .Some(c.beat) } } }
+    .None
+}
+
+/// Puts in what was asked, once it has been read.
+pub fn Reel.name_chapters(mut r: Reel, file: str, lines: Vec<u64>, texts: Vec<str>) {
+    if r.files.len() == 0 { return }
+    if r.files[0] != file { return }
+    for i in 0..std.num.min(lines.len(), texts.len()) { for c in mut r.chapters { if c.line == lines[i] { c.text = texts[i].clone() } } }
+}
+
+pub fn Reel.ask_chapters(r: Reel, study: Mutex<Study>) needs { EventSys } {
+    let lines: Vec<u64> = []
+    for c in r.chapters { if c.text == "" { lines.push(c.line) } }
+    if lines.len() == 0 { return }
+    let file = r.files[0].clone()
+    study.with { mut u => u.ask.push(.Chapters { file: file.clone(), lines: lines.clone(), teller: teller_of_file(file) }) }
+    EventSys.nudge()
+}
+
+/// The only one that's followed, or 0.
+pub fn App.one_key(s: App) -> u64 { if s.watch.on && s.watch.only.len() == 1 { s.watch.only[0] } else { 0 } }
+/// Whether there's a ruler below the sessions.
+pub fn App.has_line(s: App) -> bool { s.one_key() != 0 && s.watch.line.beats.len() > 1 }
+/// The room below the map for the sessions.
+pub fn App.watch_h(s: App) -> f32 { if s.has_line() { WATCH_H + 42.0 } else { WATCH_H } }
+
+/// Keeps the ruler up with the session.
+pub fn App.load_line(mut s: App, root: str, study: Mutex<Study>) needs { EventSys } {
+    let key = s.one_key()
+    if s.watch.line_of == key && s.watch.line_told == s.told_of { return }
+    s.watch.line_told = s.told_of
+    let old = std.mem.replace(mut s.watch.line, Reel {})
+    let same = s.watch.line_of == key
+    s.watch.line_of = key
+    if key == 0 { return }
+    let .Some(i) = s.briefs.find_index({ b => b.key == key }) else { if same { s.watch.line = move old }; return }
+    let r = s.reel_of_one(i, root, study)
+    r.order()
+    r.rule()
+    r.find_chapters()
+    if same { for c in mut r.chapters { for o in old.chapters { if o.line == c.line { c.text = o.text.clone() } } } }
+    s.watch.line = move r
+    if s.watch.line.chapters.len() > 0 { s.watch.line.ask_chapters(study) }
+}
+
+pub fn App.reel_of_one(s: App, i: u64, root: str, study: Mutex<Study>) -> Reel {
+    let r = Reel { what: .One(i) }
+    study.with { mut u => if i < u.sessions.len() && i < u.briefs.len() {
+        r.title = u.sessions[i].title.clone()
+        r.add_session(u.sessions[i], 0u32, root)
+        let lane: u32 = 1
+        for k in u.briefs[i].kids { r.add_session(u.sessions[k], lane, root); lane += 1u32 }
+    } }
+    r
+}
+
+/// Leaves what's going on now, and plays from a beat of the one that's followed.
+pub fn App.rewind(mut s: App, beat: u64, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys } {
+    let key = s.one_key()
+    let .Some(i) = s.briefs.find_index({ b => b.key == key }) else { return }
+    if key == 0 { return }
+    let whole = s.watch.whole
+    s.start_beat = .Some(beat); s.start_live = key
+    s.tell(.One(i), 0, live, study)
+    s.reel.whole = whole
+}
+
+/// Goes on with what's going on now.
+pub fn App.back_live(mut s: App, study: Mutex<Study>) needs { EventSys } {
+    let key = s.reel.live
+    if key == 0 { return }
+    let whole = s.reel.whole
+    s.untell()
+    s.start_watch([key], study)
+    s.watch.whole = whole
+}
+
+/// Another round, of what's played or of what's followed.
+pub fn App.go_round(mut s: App, back: bool, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys } {
+    if s.reel.what != .Nothing {
+        let r = s.reel
+        if r.round_from(r.aim.to_u64(), back) is .Some(b) { let on = s.reel.playing; s.seek_beat(b); s.reel.then = on; return }
+        if !back && r.live != 0 { s.back_live(study) }
+        return
+    }
+    if !back || !s.has_line() { return }
+    if s.watch.line.round_from(s.watch.line.last() + 1, true) is .Some(b) { s.rewind(b, live, study); s.reel.playing = !s.headless }
+}
+
+/// The question of the round below the pointer on a ruler, and where the pointer is.
+pub fn App.round_below(s: App) -> Option<(f32, str)> {
+    if s.over_ruler < 0.0 { return .None }
+    let r = if s.reel.what != .Nothing { s.reel } else { s.watch.line }
+    if r.chapters.len() == 0 { return .None }
+    let (a, wide) = s.ruler_at()
+    let beat = (r.low.to_f64() + ((s.over_ruler - a) / wide).to_f64() * (r.many() - 1).to_f64()).to_u64()
+    let i = r.chapter_at(beat)?
+    if r.chapters[i].text == "" { .None } else { .Some((s.over_ruler, "${clock_time(r.beats[std.num.min(beat, r.last())].at, s.zone_s)}  ${r.chapters[i].text}")) }
+}
+
+/// The time of day.
+pub fn clock_time(ms: i64, zone_s: i64) -> str {
+    let m = (ms / 1000 + zone_s) / 60 % 1440
+    "${two(m / 60)}:${two(m % 60)}"
+}
+
+/// Bars for how much was done, marks for what was asked and committed, and where it is now.
+priv fn draw_ruler(mut v: ui.View<Msg>, r: Reel, wide: f32, live: bool, much: f32) {
+    v.stack("ruler", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H) }) { mut v =>
+        let n = r.bars.len()
+        let step = wide / std.f32.max(1.0, n.to_f32())
+        let at = if live { wide } else if r.many() > 1 { ((r.cursor - r.low.to_f64()) / (r.many() - 1).to_f64()).to_f32() * wide } else { 0.0 }
+        v.row("bars", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H), align: .End }) { mut v => for i in 0..n {
+            let x = i.to_f32() * step
+            // What's been played is brighter.
+            let lit = smooth(((at - x) / step).to_f64()).to_f32()
+            v.col_ix(i, ui.Box { w: .Fixed(step), h: .Fixed(RULER_H), justify: .End }) { mut v =>
+                // Agents that were at work then, brighter where one of them committed.
+                if i < r.beside.len() { if r.beside[i] > 0u8 {
+                    v.rect("beside", ui.Box { w: .Fixed(step + 0.5), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(pane(SAID, if r.beside[i] == 2u8 { 0.95 } else { 0.4 })) }) })
+                    v.spacer("over", .Fixed(1.0), .Fill)
+                } }
+                v.rect("b", ui.Box { w: .Fixed(std.f32.max(1.0, step * 0.34)), h: .Fixed(2.0 + r.bars[i].to_f32() * (RULER_H - 12.0)), style: v.style(ui.Style { bg: .Some(pane(0xdfe6e7u32, 0.2 + 0.62 * lit)) }) })
+            }
+        } }
+        // Where a round begins. When there are too many, they'd be a line.
+        if r.chapters.len() > 0 && r.many() > 1 {
+            let last: f32 = -9.0
+            for i in 0..r.chapters.len() {
+                let x = (r.chapters[i].beat - std.num.min(r.chapters[i].beat, r.low)).to_f32() / (r.many() - 1).to_f32() * wide
+                if x - last < 4.0 { continue }
+                last = x
+                v.row_ix(0x7000 + i, ui.Box { w: .Fixed(x + 4.0), h: .Fixed(RULER_H) }) { mut v =>
+                    v.spacer("to", .Fixed(x), .Fixed(1.0))
+                    v.rect("c", ui.Box { w: .Fixed(3.0), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, if x <= at { 0.95 } else { 0.45 })), radius: 1.5 }) })
+                }
+            }
+        }
+        v.row("needle", ui.Box { w: .Fixed(wide + 4.0), h: .Fixed(RULER_H), align: .End }) { mut v =>
+            v.spacer("to", .Fixed(at), .Fixed(1.0))
+            v.rect("n", ui.Box { w: .Fixed(if live { 2.0 } else { 1.0 }), h: .Fixed(RULER_H), style: v.style(ui.Style { bg: .Some(pane(if live { ON_AIR } else { 0xffffffu32 }, much)) }) })
+        }
+    }
+}
+pub const ON_AIR: u32 = 0xff5d5d
+
+/// What was asked in the round below the pointer.
+priv fn draw_round_below(s: App, mut v: ui.View<Msg>) {
+    let .Some(b) = s.round_below() else { return }
+    let (left, wide) = s.ruler_at()
+    let text = shorter(b.1, 90)
+    let w = std.f32.min(wide, text.char_count().to_f32() * 6.5 + 20.0)
+    let x = std.f32.max(left, std.f32.min(b.0 - w / 2.0, left + wide - w))
+    v.col("below", ui.Box { w: .Fixed(x + w), h: .Fill, justify: .End, pad: ui.Insets { left: x, bottom: RULER_H + 14.0 } }) { mut v =>
+        v.row("words", ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(pane(0x0a1014u32, 0.92)), radius: 7.0, fade_enter: true }) }) { mut v => v.text_box("t", text, .Fixed(w - 14.0), .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT)) }
+    }
+}
+
+/// All rounds, the last one first.
+priv fn draw_chapters(s: App, mut v: ui.View<Msg>) {
+    let r = if s.reel.what != .Nothing { s.reel } else { s.watch.line }
+    let here = if s.reel.what != .Nothing { r.chapter_at(r.now()) ?? NOWHERE } else { NOWHERE }
+    v.col("panel", ui.Box { w: .Fixed(FILTERS_W + 80.0), style: sheet(mut v, 13.0), gap: 6.0 }) { mut v =>
+        caption(mut v, "t", if r.chapters.len() == 1 { "1 round" } else { "${count_text(r.chapters.len())} rounds" })
+        let n = std.num.min(r.chapters.len(), 200)
+        let tall = std.f32.min(n.to_f32() * ENTRY_H, std.f32.max(80.0, s.h * 0.42))
+        v.scroll("list", ui.Box { h: .Fixed(tall) }) { mut v => v.col("all", ui.Box {}) { mut v => for q in 0..n {
+            let i = r.chapters.len() - 1 - q
+            let c = r.chapters[i]
+            draw_entry(mut v, i, "", if i == here { ON_AIR } else { MUTED }, if c.text == "" { "Round ${i + 1}" } else { c.text.clone() }, clock_time(c.at, s.zone_s), i == here, .GoBeat(c.beat))
+        } } }
+    }
+}

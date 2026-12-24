@@ -1,0 +1,273 @@
+/// What agents do with their tools, in a few words: commands are understood, and changes are counted.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Act { Read, Search, Edit, New, Gone, Run, Test, Build, Install, Commit, Push, Git, Web, Data, Wait, Helper }
+
+pub fn Act.icon(a: Act) -> str {
+    match a { .Read => "file", .Search => "search", .Edit => "changed", .New => "new", .Gone => "gone", .Run => "run", .Test => "test", .Build => "build", .Install => "package", .Commit | .Git => "commit", .Push => "push", .Web => "web", .Data => "data", .Wait => "clock", .Helper => "helper" }
+}
+pub const GREW_LINES: u32 = 0x9fe08a
+pub fn Act.tint(a: Act) -> u32 {
+    match a { .Read | .Search | .Git | .Web => LOOKED, .Edit => WROTE, .New => GREW_LINES, .Gone => GONE, .Commit | .Push => KEPT_, .Test => 0xc4a4ffu32, .Build | .Install => 0xff9d88u32, _ => SAID }
+}
+/// Something that changes files leaves a mark where they are.
+pub fn Act.changes(a: Act) -> bool { a == .Edit || a == .New || a == .Gone }
+
+/// One use of a tool: what it is, for which file if it's about one, how many lines it added and removed,
+/// and when it began and ended, which is 0 while it goes on.
+pub struct Deed {
+    pub id: u64 = 0
+    pub act: Act = .Run
+    pub what: str = ""
+    pub path: str = ""
+    pub plus: u64 = 0
+    pub minus: u64 = 0
+    pub began: i64 = 0
+    pub ended: i64 = 0
+    pub bad: bool = false
+}
+
+/// The commands that a line for the shell is made of, as their words. What's typed into a program and
+/// what's written into a file isn't among them.
+pub fn commands_in(line: str) -> Vec<Vec<str>> {
+    let raw = std.bytes.of_str(line)
+    let most = std.num.min(raw.len(), 20_000)
+    let out: Vec<Vec<str>> = []
+    let now: Vec<str> = []
+    let typed: str = ""
+    let i: u64 = 0
+    while i < most && out.len() < 60 {
+        let b = raw[i]
+        if b == 32 || b == 9 { i += 1; continue }
+        if b == '\\' && i + 1 < most && raw[i + 1] == 10 { i += 2; continue }
+        if b == '#' { i = std.bytes.find_byte(raw, i, most, 10); continue }
+        if b == ';' || b == '|' || b == '&' || b == 10 || b == '(' || b == ')' {
+            if now.len() > 0 { out.push(std.mem.take(mut now)) }
+            i += 1
+            if b == 10 && typed != "" {
+                let end = std.bytes.find(raw, i - 1, most, std.bytes.of_str("\n$typed"))
+                if end >= most { break }
+                i = end + 1 + typed.len(); typed = ""
+            }
+            continue
+        }
+        if b == '<' && i + 1 < most && raw[i + 1] == '<' {
+            i += 2
+            while i < most && (raw[i] == '<' || raw[i] == '-' || raw[i] == 32 || raw[i] == 39 || raw[i] == 34) { i += 1 }
+            let from = i
+            while i < most && raw_word(raw[i]) { i += 1 }
+            typed = std.text.from_utf8_lossy(raw[from..i])
+            if i < most && (raw[i] == 39 || raw[i] == 34) { i += 1 }
+            continue
+        }
+        // Where something is written to or read from.
+        let aside = b == '>' || b == '<' || (b >= '0' && b <= '9' && i + 1 < most && raw[i + 1] == '>')
+        if aside {
+            while i < most && (raw[i] == '>' || raw[i] == '<' || raw[i] == '&' || (raw[i] >= '0' && raw[i] <= '9') || raw[i] == 32) { i += 1 }
+            if i > 0 && raw[i - 1] >= '0' && raw[i - 1] <= '9' { continue }
+        }
+        let word: Vec<u8> = []
+        while i < most {
+            let c = raw[i]
+            if c == 39 || c == 34 {
+                let end = i + 1
+                while end < most && raw[end] != c { if c == 34 && raw[end] == '\\' { end += 1 }; if end < most { word.push(raw[end]) }; end += 1 }
+                i = end + 1
+                continue
+            }
+            if c == 32 || c == 9 || c == 10 || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '>' || c == '<' { break }
+            word.push(c); i += 1
+        }
+        if !aside { now.push(std.text.from_utf8_lossy(word)) }
+        if word.len() == 0 && i < most && raw[i] != 10 && raw[i] != ';' && raw[i] != '|' && raw[i] != '&' && raw[i] != '(' && raw[i] != ')' && raw[i] != 32 && raw[i] != '>' && raw[i] != '<' { i += 1 }
+    }
+    if now.len() > 0 { out.push(move now) }
+    out
+}
+
+priv fn is_count(w: str) -> bool { for c in std.bytes.of_str(w) { if c < '0' || c > '9' { return false } }; w != "" }
+
+/// Words before a command that don't say what it does.
+priv const BEFORE: str = " sudo env nohup nice time command exec caffeinate timeout xargs then do else if while ! { stdbuf npx bunx pnpx uvx "
+priv const RUNNERS: str = " npm pnpm yarn bun cargo go blood deno swift dotnet zig make just gradle mvn rake mix uv poetry "
+
+/// What one command does, about what, and how much that says about the whole line.
+priv fn act_of_words(all: Vec<str>) -> (Act, str, u64) {
+    let i: u64 = 0
+    while i < all.len() {
+        let w = all[i]
+        let eq = std.bytes.find_byte(std.bytes.of_str(w), 0, w.len(), '=')
+        let sets = eq > 0 && eq < w.len() && is_name(std.bytes.of_str(w)[0..eq])
+        if sets || BEFORE.contains(" $w ") || (i > 0 && (w.starts_with("-") || is_count(w))) { i += 1 } else { break }
+    }
+    if i >= all.len() { return (.Run, "", 0) }
+    let p = lower(name_part(all[i]))
+    let rest: Vec<str> = []
+    let flags: Vec<str> = []
+    for k in (i + 1)..all.len() { if all[k].starts_with("-") && all[k].len() > 1 { flags.push(all[k].clone()) } else { rest.push(all[k].clone()) } }
+    let x = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let y = if rest.len() > 1 { rest[1].clone() } else { "" }
+    let end = if rest.len() > 0 { shorter(name_part(rest[rest.len() - 1]), 30) } else { "" }
+    if p == "git" {
+        let k: u64 = 0
+        // -C and -c have a word of their own.
+        for f in flags { if f == "-C" || f == "-c" { k += 1 } }
+        let verb = if k < rest.len() { rest[k].clone() } else { "" }
+        if verb == "commit" { return (.Commit, "Committing", 90) }
+        if verb == "push" { return (.Push, "Pushing", 95) }
+        if verb == "clone" { return (.Install, "Cloning $end", 70) }
+        return (.Git, "git $verb", if " status diff log show rev-parse branch fetch ls-files config remote ".contains(" $verb ") { 20 } else { 35 })
+    }
+    if p == "rm" || p == "trash" || p == "rmdir" || p == "unlink" { return (.Gone, "Deleting $end", 60) }
+    let runs = RUNNERS.contains(" $p ")
+    let verb = if runs && (x == "run" || x == "task") && y != "" { y.clone() } else { x.clone() }
+    if runs {
+        let about = if verb == y && x != verb { if rest.len() > 2 { rest[2].clone() } else { "" } } else { y.clone() }
+        if verb.starts_with("test") || verb == "nextest" || verb == "e2e" { return (.Test, "Testing ${if about != "" { shorter(name_part(about), 30) } else { "with $p" }}", 85) }
+        if verb.starts_with("build") || verb == "check" || verb == "compile" || verb == "clippy" || verb == "bundle" || verb.starts_with("typecheck") || verb.starts_with("lint") || verb == "vet" || ((p == "make" || p == "just") && verb != "install") { return (.Build, "Building ${if about != "" { shorter(name_part(about), 30) } else { "" }}", 80) }
+        if verb == "install" || verb == "add" || verb == "i" || verb == "ci" || verb == "update" || verb == "upgrade" || verb == "sync" || verb == "get" || (p == "yarn" && verb == "") { return (.Install, "Installing ${if about != "" { shorter(about, 30) } else { "packages" }}", 75) }
+        return (.Run, "Running ${if verb != "" { shorter(name_part(verb), 30) } else { p }}", 45)
+    }
+    if " pytest jest vitest playwright phpunit rspec ctest tox mocha ava ".contains(" $p ") { return (.Test, "Testing $end", 85) }
+    if " tsc cmake ninja xcodebuild gcc g++ clang clang++ rustc webpack rollup esbuild vite svelte-check eslint msbuild javac ld ".contains(" $p ") { return (.Build, "Building $end", 80) }
+    if " pip pip3 brew apt apt-get gem composer pod ".contains(" $p ") { return (.Install, "Installing ${if y != "" { shorter(y, 30) } else { "packages" }}", 75) }
+    if " psql mysql mariadb sqlite3 mongosh redis-cli duckdb clickhouse ".contains(" $p ") { return (.Data, "Asking a database", 65) }
+    if p == "gh" || p == "glab" { return (.Web, "GitHub ${if x != "" { "$x $y" } else { "" }}", 55) }
+    if " curl wget http ssh scp rsync ".contains(" $p ") { return (.Web, if p == "curl" || p == "wget" || p == "http" { "Fetching ${host_in(rest)}" } else { "$p ${shorter(x, 24)}" }, 50) }
+    if p.starts_with("python") || " node ruby perl bash sh zsh php osascript lua tsx ts-node ".contains(" $p ") {
+        for q in 0..flags.len() { if flags[q] == "-m" && (x == "pytest" || x == "unittest") { return (.Test, "Testing $end", 85) } }
+        let script = x != "" && x != "-" && !flags.any({ f => f == "-c" || f == "-e" }) && !x.contains(" ") && !x.contains("\n")
+        return (.Run, if script { "Running ${shorter(name_part(x), 30)}" } else { "Running a script" }, 45)
+    }
+    if p == "sed" && flags.any({ f => f.starts_with("-i") }) { return (.Edit, "Changing $end", 57) }
+    if " rg grep egrep find fd ag ack mdfind ".contains(" $p ") { return (.Search, if (p == "find" || p == "fd") || x == "" { "Looking for files" } else { "Looking for ${shorter(x, 28)}" }, 30) }
+    if " cat sed head tail less bat nl wc ls tree stat file du df jq awk diff cmp strings xxd shasum plutil which open cut sort uniq tr ".contains(" $p ") { return (.Read, if end == "" { "Looking around" } else { "Reading $end" }, 25) }
+    if p == "mv" { return (.Edit, "Moving $end", 40) }
+    if p == "cp" || p == "ln" { return (.New, "Copying $end", 40) }
+    if p == "mkdir" || p == "touch" || p == "tee" { return (.New, "Making $end", 22) }
+    if p == "sleep" || p == "wait" { return (.Wait, "Waiting", 10) }
+    if p == "kill" || p == "pkill" || p == "killall" { return (.Run, "Stopping a program", 40) }
+    if " docker podman kubectl ".contains(" $p ") { return if x == "build" { (.Build, "Building $end", 80) } else { (.Run, "$p $x", 45) } }
+    if " cd echo export set true false printf source . : local return fi done esac pwd exit trap test [ [[ unset alias umask date for case ".contains(" $p ") { return (.Run, "", 0) }
+    (.Run, "Running ${shorter(p, 30)}", 24)
+}
+
+priv fn host_in(words: Vec<str>) -> str {
+    for w in words {
+        let raw = std.bytes.of_str(w)
+        let at = std.bytes.find(raw, 0, raw.len(), b"://")
+        if at >= raw.len() { continue }
+        let end = at + 3
+        while end < raw.len() && raw[end] != '/' && raw[end] != ':' && raw[end] != '?' { end += 1 }
+        return std.text.from_utf8_lossy(raw[(at + 3)..end])
+    }
+    "a page"
+}
+
+/// What a line for the shell does. With several commands it's the one that matters most.
+pub fn act_of(line: str) -> (Act, str) {
+    let (act, what, most): (Act, str, u64) = (.Run, "", 0)
+    for c in commands_in(line) { let (a, w, much) = act_of_words(c); if much > most { act = a; what = std.text.trim(w).clone(); most = much } }
+    (act, what)
+}
+
+/// How many lines a change added and removed. What's the same at the start and at the end isn't counted.
+pub fn lines_changed(old: str, new: str) -> (u64, u64) {
+    if old == new { return (0, 0) }
+    let (a, b): (Vec<str>, Vec<str>) = ([], [])
+    if old != "" { for l in old.split("\n") { a.push(l.clone()) } }
+    if new != "" { for l in new.split("\n") { b.push(l.clone()) } }
+    // The end of the last line isn't a line.
+    if a.len() > 0 { if a[a.len() - 1] == "" { a.truncate(a.len() - 1) } }
+    if b.len() > 0 { if b[b.len() - 1] == "" { b.truncate(b.len() - 1) } }
+    let least = std.num.min(a.len(), b.len())
+    let (head, tail): (u64, u64) = (0, 0)
+    while head < least && a[head] == b[head] { head += 1 }
+    while tail < least - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    (b.len() - head - tail, a.len() - head - tail)
+}
+
+/// Lines with a plus and a minus in a patch.
+pub fn patch_lines(patch: str) -> (u64, u64) {
+    let (plus, minus): (u64, u64) = (0, 0)
+    for l in patch.split("\n") { if l.starts_with("+") && !l.starts_with("+++") { plus += 1 } else if l.starts_with("-") && !l.starts_with("---") { minus += 1 } }
+    (plus, minus)
+}
+
+/// What a tool that changes a file does to it, by the names that agents give the old and the new text.
+priv fn change_in(line: [u8], input: u64) -> (Act, u64, u64) {
+    let (plus, minus, some): (u64, u64, bool) = (0, 0, false)
+    let at: Vec<u64> = [input]
+    for name in ["edits", "changes"] { if field(line, input, std.bytes.of_str(name)) is .Some(e) { if line[e] == '[' { for v in values(line, e) { at.push(v) } } } }
+    for v in at { for (old, new) in [("old_string", "new_string"), ("oldText", "newText"), ("oldString", "newString")] {
+        let (a, b) = (field(line, v, std.bytes.of_str(old)), field(line, v, std.bytes.of_str(new)))
+        if a is .None && b is .None { continue }
+        let n = lines_changed(string_in(line, v, std.bytes.of_str(old), 400_000), string_in(line, v, std.bytes.of_str(new), 400_000))
+        plus += n.0; minus += n.1; some = true
+    } }
+    if some { return (.Edit, plus, minus) }
+    for name in ["patchText", "patch"] { let t = string_in(line, input, std.bytes.of_str(name), 400_000); if t != "" { let n = patch_lines(t); return (.Edit, n.0, n.1) } }
+    let text = string_in(line, input, b"content", 400_000)
+    (.New, lines_changed("", text).0, 0)
+}
+
+/// How a change went, as Claude writes it down with the answer: exact, and whether the file is new.
+priv fn change_told(line: [u8]) -> Option<(Act, u64, u64)> {
+    let r = field(line, 0, b"toolUseResult")?
+    if line[r] != '{' { return .None }
+    let p = field(line, r, b"structuredPatch")?
+    if string_in(line, r, b"type", 20) == "create" { return .Some((.New, lines_changed("", string_in(line, r, b"content", 400_000)).0, 0)) }
+    let (plus, minus): (u64, u64) = (0, 0)
+    for h in values(line, p) { if field(line, h, b"lines") is .Some(l) { for v in values(line, l) { if v + 1 < line.len() { if line[v + 1] == '+' { plus += 1 } else if line[v + 1] == '-' { minus += 1 } } } } }
+    .Some((.Edit, plus, minus))
+}
+
+priv const MOST_DEEDS: u64 = 24
+
+/// A tool begins.
+pub fn Tail.begin(mut a: Tail, move d: Deed) {
+    a.turns += 1
+    if d.id != 0 { if a.deeds.find_index({ x => x.id == d.id }) is .Some(_) { return } }
+    a.deeds.push(move d)
+    if a.deeds.len() > MOST_DEEDS { let left: Vec<Deed> = []; for i in 1..a.deeds.len() { left.push(a.deeds[i].clone()) }; a.deeds = left }
+}
+
+/// A tool is done.
+pub fn Tail.end(mut a: Tail, id: u64, at: i64, bad: bool) {
+    for d in mut a.deeds { if d.id == id && d.ended == 0 { d.ended = std.num.max(at, d.began + 1); d.bad = bad; a.turns += 1 } }
+}
+/// Everything is over, whatever was going on.
+pub fn Tail.end_all(mut a: Tail, at: i64) { for d in mut a.deeds { if d.ended == 0 { d.ended = std.num.max(at, d.began + 1); a.turns += 1 } } }
+
+/// A tool of an agent as a deed, by whichever names it goes.
+priv fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed {
+    let name = lower(tool)
+    let path = string_in(line, input, b"file_path", 4000)
+    for other in ["filePath", "notebook_path", "path"] { if path == "" { path = string_in(line, input, std.bytes.of_str(other), 4000) } }
+    if path != "" { path = full_path(path, cwd) }
+    let short = name_part(path)
+    if name == "read" || name == "list" || name == "ls" { return Deed { act: .Read, what: short, path } }
+    if name == "edit" || name == "write" || name == "multiedit" || name == "notebookedit" || name == "apply_patch" || name == "patch" {
+        let (act, plus, minus) = change_in(line, input)
+        return Deed { act, what: if short == "" { "Changing files" } else { short }, path, plus, minus }
+    }
+    if name == "grep" || name == "glob" || name == "find" { return Deed { act: .Search, what: shorter(string_in(line, input, b"pattern", 200), 60) } }
+    if name == "websearch" || name == "webfetch" {
+        let q = string_in(line, input, b"query", 200)
+        return Deed { act: .Web, what: if q != "" { shorter(q, 60) } else { host_in([string_in(line, input, b"url", 2000)]) } }
+    }
+    if name == "task" || name == "agent" { return Deed { act: .Helper, what: shorter(string_in(line, input, b"description", 200), 60) } }
+    if name == "bash" || name == "shell" || name == "exec_command" || name == "shell_command" {
+        let command = string_in(line, input, b"command", 20_000)
+        if command == "" { command = string_in(line, input, b"cmd", 20_000) }
+        let (act, what) = act_of(command)
+        let about = string_in(line, input, b"description", 200)
+        return Deed { act, what: if about != "" { shorter(about, 80) } else if what != "" { what } else { "Running ${short_command(command)}" } }
+    }
+    // Tools that others add have long names, whose last part says what they do.
+    let words = tool.split("__")
+    let last = tool.clone()
+    for w in words { if w != "" { last = w.clone() } }
+    Deed { act: .Run, what: shorter(last.replace("_", " "), 60) }
+}

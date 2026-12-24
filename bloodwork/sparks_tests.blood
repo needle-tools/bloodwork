@@ -1,0 +1,46 @@
+namespace bloodwork
+
+priv fn at_it(move deeds: Vec<Deed>) -> Runner { Runner { key: 7, root: 7, file: "a", title: "a", doing: .Running, deeds } }
+priv fn did(id: u64, act: Act, path: str, ended: i64) -> Deed { Deed { id, act, what: "x", path: path.clone(), plus: 3, minus: 1, began: 1000, ended } }
+
+test "only changes made while someone looks leave sparks, and each only once" {
+    let w = Watch { on: true }
+    w.take([at_it([did(1, .Edit, "/x/a.ts", 2000)])])
+    assert w.tracks[0].bursts.len() == 0
+    let more: Vec<Deed> = [did(1, .Edit, "/x/a.ts", 2000), did(2, .Edit, "/x/b.ts", 3000), did(3, .Read, "/x/c.ts", 3000), did(4, .Edit, "/x/d.ts", 0)]
+    let twice = more.clone()
+    w.take([at_it(move twice)])
+    w.take([at_it(move more)])
+    assert w.tracks[0].bursts.len() == 1 && w.tracks[0].bursts[0].path == "/x/b.ts"
+}
+
+test "a spark waits for the mark, and goes when nobody comes" {
+    let w = Watch { on: true }
+    w.take([at_it([])])
+    w.take([at_it([did(2, .Edit, "/x/b.ts", 3000)])])
+    let _a = w.tracks[0].spark(100.0)
+    assert w.tracks[0].bursts[0].age < 0.0
+    let _b = w.tracks[0].spark(6000.0)
+    assert w.tracks[0].bursts.len() == 0
+}
+
+test "many lines are more sparks than few, but not without end" {
+    assert sparks_for(0) == 0 && sparks_for(1) > 0
+    assert sparks_for(100) > sparks_for(4)
+    assert sparks_for(1_000_000) < 40
+}
+
+test "the last tools are listed, and what still runs is at the end" {
+    let w = Watch { on: true }
+    let many: Vec<Deed> = []
+    for i in 0..9 { many.push(did(i + 1, .Read, "/x/a.ts", 2000 + i.to_i64())) }
+    many[2].ended = 0
+    w.take([at_it(move many)])
+    let f = w.feed(7)
+    assert f.len() == FEED && f[FEED - 1].1 == 2
+    assert w.feed(8).len() == 0
+}
+
+test "how long a tool took is said briefly" {
+    assert took_text(400) == "" && took_text(7_300) == "7 s" && took_text(125_000) == "2 min 5 s" && took_text(3_720_000) == "1 h 2 min"
+}

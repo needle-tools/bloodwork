@@ -23,6 +23,10 @@ def stamp(at):
     return datetime.datetime.fromtimestamp(START + at, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
 
 
+def some_lines():
+    return ['+x'] * rnd.choice([1, 3, 8, 14, 40]) + ['-y'] * rnd.choice([0, 1, 2, 9])
+
+
 class Session:
     def __init__(self, teller, project, title, at, parent=None):
         self.teller, self.cwd, self.id, self.at, self.parent = teller, f'{ROOT}/{project}', ident(), at, parent
@@ -56,12 +60,15 @@ class Session:
     def item(self, item, touch=None):
         self.codex({'type': 'item_completed', 'item': {'id': ident(), **item}}, touch)
 
-    def tool(self, name, given, takes, answer='Done.', touch=None):
+    def tool(self, name, given, takes, answer='Done.', touch=None, told=None, failed=False):
         t = f'toolu_{uuid.uuid4().hex[:20]}'
         self.claude('assistant', [{'type': 'tool_use', 'id': t, 'name': name, 'input': given}], touch, stop_reason='tool_use')
         if takes is not None:
             self.wait(takes)
-            self.claude('user', [{'type': 'tool_result', 'tool_use_id': t, 'content': answer}])
+            self.claude('user', [{'type': 'tool_result', 'tool_use_id': t, 'content': answer, **({'is_error': True} if failed else {})}])
+            if told:
+                at, path, line, _ = events[-1]
+                events[-1] = (at, path, json.dumps({**json.loads(line), 'toolUseResult': told}, separators=(',', ':')) + '\n', None)
         return self.wait(.8, 2.2)
 
     def read(self, *files):
@@ -78,15 +85,23 @@ class Session:
         for f in files:
             path = f'{self.cwd}/{f}'
             if self.teller == 'claude':
-                self.tool('Edit', {'file_path': path, 'old_string': 'a', 'new_string': 'b'}, .3, touch=path)
+                self.tool('Edit', {'file_path': path, 'old_string': 'a', 'new_string': 'b'}, .3, touch=path, told={'structuredPatch': [{'lines': some_lines()}]})
             else:
-                self.item({'type': 'FileChange', 'status': 'completed', 'changes': {path: {'type': 'update', 'unified_diff': '@@\n-a\n+b\n'}}}, path)
+                self.item({'type': 'FileChange', 'status': 'completed', 'changes': {path: {'type': 'update', 'unified_diff': '@@\n' + '\n'.join(some_lines()) + '\n'}}}, path)
             self.wait(1.2, 3)
         return self
 
-    def run(self, command, takes, answer='24 pass\n0 fail'):
+    def write(self, path, lines):
+        self.tool('Write', {'file_path': f'{self.cwd}/{path}', 'content': 'line\n' * lines}, .3, touch=f'{self.cwd}/{path}', told={'type': 'create', 'content': 'line\n' * lines, 'structuredPatch': []})
+        return self.wait(1.2, 3)
+
+    def ask(self, text):
+        self.claude('user', text)
+        return self.wait(1, 2)
+
+    def run(self, command, takes, answer='24 pass\n0 fail', failed=False):
         if self.teller == 'claude':
-            return self.tool('Bash', {'command': command}, takes, answer)
+            return self.tool('Bash', {'command': command}, takes, answer, failed=failed)
         self.codex({'type': 'function_call', 'name': 'exec'})
         self.wait(takes)
         self.item({'type': 'CommandExecution', 'command': ['bash', '-lc', command], 'cwd': self.cwd, 'exit_code': 0, 'aggregated_output': answer})
@@ -117,7 +132,9 @@ def files(project, *starts):
 
 a, b, c, d = files('sourdough-shop', 'src/checkout', 'src/basket', 'src/orders', 'src/catalog', 'test'), files('star-atlas', 'src', 'test'), files('tiny-golem'), files('greenhouse')
 shop = Session('claude', 'sourdough-shop', 'Let customers change their delivery slot', 0)
-shop.wait(1.5).read(*a[:3]).edit(a[1]).read(a[4]).edit(a[5], a[5]).run('bun test', 7).edit(a[1]).run('bun test', 5).commit('Change a delivery slot').say('Customers can move their delivery now.')
+shop.wait(1.5).read(*a[:3]).edit(a[1]).read(a[4]).edit(a[5], a[5]).run('bun test', 7).edit(a[1]).run('bun test', 5, '23 pass\n1 fail', True).commit('Change a delivery slot').say('Customers can move their delivery now.')
+shop.wait(1).ask('Also show it in the order overview').read(a[6]).edit(a[6]).write('src/orders/slot-badge.ts', 34).run('bun test', 4).say('The overview shows the slot now.')
+shop.wait(1).ask('Remove the old picker').read(a[7]).edit(a[7]).run('rm src/checkout/old-picker.ts', .4).run('bun run build', 8).commit('Remove the old picker').say('The old picker is gone.')
 stars = Session('codex', 'star-atlas', 'Speed up the star catalog on old laptops', 1)
 stars.wait(1).read(*b[:4]).edit(b[2]).run('bun run bench', 9).read(b[1], b[3]).edit(b[3], b[2]).run('bun run bench', 12).edit(b[0]).commit('Draw stars in one call').say('Twice as fast.')
 golem = Session('claude', 'tiny-golem', 'Give every level its own music', 2)

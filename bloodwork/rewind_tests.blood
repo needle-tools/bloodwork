@@ -1,0 +1,49 @@
+namespace bloodwork
+
+/// A session with three questions, at beats 0, 3 and 6 of 9, and one of a helper in between.
+priv fn asked_thrice() -> Reel {
+    let r = Reel { what: .One(0), files: ["/x/a.jsonl"], places: ["/x/a.ts"], spots: [(NONE, "")] }
+    for i in 0..9 {
+        let first = r.touches.len().to_u32()
+        r.touches.push(Touch { place: 0u32, kind: if i % 3 == 0 || i == 4 { PROMPT } else { READ } })
+        r.beats.push(Beat { at: i.to_i64() * 60_000, lane: if i == 4 { 1u32 } else { 0u32 }, first, end: first + 1u32, source: i * 10 })
+    }
+    r.find_chapters()
+    r
+}
+
+test "a round begins with what the session was asked, not with what its helpers were" {
+    let r = asked_thrice()
+    let at: Vec<u64> = []
+    for c in r.chapters { at.push(c.beat) }
+    assert at == [0, 3, 6]
+    assert r.chapter_at(4) == .Some(1) && r.chapter_at(6) == .Some(2)
+}
+
+test "back goes to the start of the round first, then to the one before" {
+    let r = asked_thrice()
+    assert r.round_from(6 + 3, true) == .Some(6)
+    assert r.round_from(5, true) == .Some(0)
+    assert r.round_from(3, true) == .Some(0)
+    assert r.round_from(3, false) == .Some(6)
+    assert r.round_from(7, false) == .None
+}
+
+test "what was asked is put to its round, and only for the same transcript" {
+    let r = asked_thrice()
+    r.name_chapters("/x/other.jsonl", [30], ["Bake"])
+    assert r.chapters[1].text == ""
+    r.name_chapters("/x/a.jsonl", [30, 60], ["Bake", "Sell"])
+    assert r.chapters[0].text == "" && r.chapters[1].text == "Bake" && r.chapters[2].text == "Sell"
+}
+
+test "what tools put around a question isn't part of it" {
+    assert std.text.trim(asked_text("<reminder>\nBe kind\n</reminder>\nBake bread")) == "Bake bread"
+    assert std.text.trim(asked_text("[Image #1]\nWhat is this?")) == "What is this?"
+    assert std.text.trim(asked_text("if a < b then stop")) == "if a < b then stop"
+}
+
+test "the time of day follows the clock here" {
+    assert clock_time(3_600_000, 0) == "01:00"
+    assert clock_time(3_600_000, 5400) == "02:30"
+}

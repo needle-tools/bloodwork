@@ -44,9 +44,14 @@ pub struct Track {
     called: f64 = 0.0
     /// How far its ring is closed.
     ring: f64 = 0.5
+    /// What its tools did last, which of that has been shown, what is to be seen of it, and how far it has turned.
+    pub deeds: Vec<Deed> = []
+    seen: Vec<u64> = []
+    pub bursts: Vec<Burst> = []
+    spin: f64 = 0.0
 }
 
-priv struct Tag_ { x: f32, y: f32, w: f32, text: str, tint: u32, alpha: f32, key: u64 }
+priv struct Tag_ { x: f32, y: f32, w: f32, icon: str, text: str, tint: u32, alpha: f32, key: u64 }
 
 pub struct Watch {
     pub on: bool = false
@@ -65,6 +70,11 @@ pub struct Watch {
     off: f64 = 0.0
     pub fresh: bool = true
     tags: Vec<Tag_> = []
+    pops: Vec<Pop> = []
+    /// All that the only one to follow did, whose that is, and how new.
+    pub line: Reel = Reel {}
+    line_of: u64 = 0
+    line_told: u64 = 0
     /// The folder that the top says.
     at: u32 = NONE
     /// Per project on the map, whether someone's there.
@@ -121,6 +131,7 @@ pub fn Watch.take(mut w: Watch, all: Vec<Runner>) {
         if !tops { if w.tracks.find_index({ k => k.r.key == r.root }) is .Some(up) { w.tracks[i].slot = w.tracks[up].slot } }
         let was = w.tracks[i].r.doing
         w.tracks[i].r = Runner { key: r.key, root: r.root, file: r.file.clone(), title: r.title.clone(), doing: r.doing, what: r.what.clone(), since: r.since }
+        w.tracks[i].take_deeds(r.deeds, new)
         if !new && was != r.doing && tops && (r.doing == .Asking || r.doing == .Finished) { w.tracks[i].call(r.doing == .Asking) }
         for h in r.hops {
             let s = Stay { path: h.path.clone(), kind: h.kind }
@@ -265,6 +276,22 @@ pub fn App.watch_only(mut s: App, key: u64, study: Mutex<Study>) needs { EventSy
     s.watch.view = true; s.watch.fresh = true; s.watch.told += 1; s.listed += 1
 }
 
+/// Follows only this one, or all of them again when it's the only one already.
+pub fn App.watch_this(mut s: App, key: u64, study: Mutex<Study>) needs { EventSys } {
+    if !s.watch.on { s.start_watch([key], study); return }
+    s.watch.only = if s.one_key() == key { [] } else { [key] }
+    s.watch.whole = true; s.past_open = false
+    s.watch.view = true; s.watch.fresh = true; s.watch.told += 1; s.listed += 1
+}
+
+/// The session whose mark is at a point of the window, or 0.
+pub fn App.mark_at(s: App, x: f64, y: f64) -> u64 {
+    if s.watch.much < 0.5 { return 0 }
+    let m = s.map()
+    for k in s.watch.tracks { if k.here && k.lit > 0.3 { if k.place(m) is .Some(p) { if std.f64.hypot(p.x + k.dodge.x - x, p.y + k.dodge.y - y) < 17.0 { return k.r.root } } } }
+    0
+}
+
 /// The project of the map that a folder is in, and otherwise the folder.
 priv fn App.home_of(s: App, t: Tree, folder: u32) -> u32 {
     if s.mode != .Projects { return folder }
@@ -274,7 +301,7 @@ priv fn App.home_of(s: App, t: Tree, folder: u32) -> u32 {
 }
 
 /// Moves everyone on by a frame, and the view with them.
-pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Study>) needs { DesktopSys } {
+pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Study>) needs { DesktopSys, EventSys } {
     let on: f64 = if s.watch.on { 1.0 } else { 0.0 }
     if on == 0.0 && s.watch.much == 0.0 { return }
     s.watch.much = glide(s.watch.much, on, ms, 150.0)
@@ -314,6 +341,7 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
             if q == 0 { k.been = last_stays(left, TRAIL) } else { k.next = left }
         }
         if k.step(ms, only.len() == 0 || only.contains(k.r.root)) { s.fading = true }
+        if k.spark(ms) { s.fading = true }
         if k.been.len() != been || k.next.len() != places || (was < 1.0) != (k.part < 1.0) { changed = true }
         if was < 1.0 && k.part >= 1.0 && s.settings.sound > 0.0 && !s.headless && k.lit > 0.5 { if is_write(k.been[k.been.len() - 1].kind) { DesktopSys.play_pulse(0.2 + 0.6 * (k.slot % 5).to_f64() / 5.0, 0.25) } }
         for a in mut k.been {
@@ -341,6 +369,7 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
         if !any { for c in mut w.cast { c = true } }
     }
     s.watch = move w
+    s.load_line(root, study)
     // With one to follow, the top says where that is.
     if s.selected == NONE || s.selected == 0u32 {
         let at = s.one_at()
@@ -517,13 +546,15 @@ pub fn App.set_marks(mut s: App, ms: f64) {
         if !k.top() || k.lit * k.there < 0.02 || at[i].x < -9000.0 { continue }
         let last = k.been[k.been.len() - 1]
         let text = if k.r.doing == .Asking { "Waiting for you" } else if k.r.doing == .Finished { "Finished" } else if last.kind == COMMIT { "Committed" } else if last.kind == PUSH { "Pushed" } else if far && s.place_of(k) != "" { shorter(s.place_of(k), 28) } else { let name = shorter(name_part(last.path), 28); if k.part < 1.0 { "→ $name" } else { name } }
-        let wide = text.char_count().to_f64() * 6.1 + 12.0
+        let sign = if k.r.doing == .Asking || k.r.doing == .Finished { "" } else if k.current() is .Some(j) { k.deeds[j].act.icon() } else { "" }
+        let wide = text.char_count().to_f64() * 6.1 + (if sign == "" { 12.0 } else { 27.0 })
         let (x, y) = (at[i].x + k.dodge.x - wide / 2.0, at[i].y + k.dodge.y + 13.0)
         if taken.any({ o => x < o.0 + o.2 && o.0 < x + wide && std.f64.abs(y - o.1) < 16.0 }) { y -= 42.0 }
         if taken.any({ o => x < o.0 + o.2 && o.0 < x + wide && std.f64.abs(y - o.1) < 16.0 }) || x < m.left || x + wide > m.w - m.right || y < m.top || y > m.h - m.bottom { continue }
         taken.push((x, y, wide))
-        w.tags.push(Tag_ { x: x.to_f32(), y: y.to_f32(), w: wide.to_f32(), text, tint: blend(k.shown(), 0xffffffu32, if k.r.doing == .Asking { 0.35 } else { 0.3 }, 1.0), alpha: (k.lit * k.there * w.much * (1.0 - std.f64.min(1.0, s.away * 2.4)) * (if k.r.doing == .Finished { 0.6 } else { 1.0 })).to_f32(), key: k.slot })
+        w.tags.push(Tag_ { x: x.to_f32(), y: y.to_f32(), w: wide.to_f32(), icon: sign, text, tint: blend(k.shown(), 0xffffffu32, if k.r.doing == .Asking { 0.35 } else { 0.3 }, 1.0), alpha: (k.lit * k.there * w.much * (1.0 - std.f64.min(1.0, s.away * 2.4)) * (if k.r.doing == .Finished { 0.6 } else { 1.0 })).to_f32(), key: k.slot })
     }
+    w.set_pops(m)
     if moving { s.fading = true }
     s.watch = move w
 }
@@ -567,6 +598,7 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
             let p = bend(from, here)
             push_bend(mut out.wires, if i + 1 == n { cut_bend(p, smooth(k.part)) } else { p }, (if k.top() { 1.7 } else { 1.1 }) * (0.55 + 0.45 * left), left * 0.8, blend(tint, 0x0a0e11u32, 0.35, 1.0), tint, m)
         }
+        k.draw_bursts(mut out.wires, much, m)
         let .Some(p) = k.place(m) else { continue }
         let c = Pt { x: p.x + k.dodge.x, y: p.y + k.dodge.y }
         for r in k.ripples {
@@ -591,6 +623,7 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
         let half_ = 3.14159 * k.ring
         push_arc(mut out.wires, c, r, -half_ / 2.0, half_, if asks { 2.2 } else { 1.6 }, much * calm, tint, m)
         push_arc(mut out.wires, c, r, 3.14159 - half_ / 2.0, half_, if asks { 2.2 } else { 1.6 }, much * calm, tint, m)
+        k.draw_run(mut out.wires, c, much, s.now_ms, m)
         if k.r.doing != .Finished { push_line(mut out.wires, c, c, if asks { 6.0 } else { 4.6 }, much, if asks { 0xffffffu32 } else { blend(tint, 0xffffffu32, 0.75, 1.0) }, m) }
     }
     out
@@ -599,7 +632,7 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
 priv fn draw_marks(s: App, mut v: ui.View<Msg>) {
     for g in s.watch.tags {
         v.col_ix(0x6000_0000 + g.key, ui.Box { w: .Fixed(g.x + g.w), h: .Hug, pad: ui.Insets { left: g.x, top: g.y } }) { mut v =>
-            v.col("tag", ui.Box { w: .Fixed(g.w), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(pane(0x0a1014u32, 0.62 * g.alpha)), radius: 8.0 }) }) { mut v => v.text_box("t", g.text, .Fixed(g.w), .Fixed(13.0), v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_MONO, .Center), color: .Some(pane(g.tint, g.alpha)) })) }
+            v.row("tag", ui.Box { w: .Fixed(g.w), h: .Fixed(16.0), align: .Center, justify: .Center, gap: 4.0, style: v.style(ui.Style { bg: .Some(pane(0x0a1014u32, 0.62 * g.alpha)), radius: 8.0 }) }) { mut v => if g.icon != "" { v.row("sign", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: v.style(ui.Style { opacity: g.alpha }) }) { mut v => icon(mut v, "icon", g.icon, 11.0, g.tint) } }; v.text_box("t", g.text, .Fixed(if g.icon == "" { g.w } else { g.w - 22.0 }), .Fixed(13.0), v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_MONO, .Center), color: .Some(pane(g.tint, g.alpha)) })) }
         }
     }
 }
@@ -633,7 +666,10 @@ priv fn draw_watch(s: App, mut v: ui.View<Msg>) {
     for k in s.watch.tracks { if k.top() && k.here { many += 1 } }
     let room = wide - 128.0
     let (fit, each) = lanes_in(room, many)
+    let one = s.one_key()
     v.col("watch", ui.Box { w: .Fixed(left + wide), h: .Fill, justify: .End, style: around }) { mut v =>
+        if s.past_open && s.has_line() { v.row("rounds", ui.Box { pad: ui.Insets { bottom: 6.0 } }) { mut v => draw_chapters(s, mut v) } }
+        else if one != 0 { draw_feed(s, mut v, one) } else if many == 1 { for k in s.watch.tracks { if k.top() && k.here { draw_feed(s, mut v, k.r.key) } } }
         v.row("lanes", ui.Box { w: .Fixed(wide), h: .Fixed(58.0), align: .End }) { mut v =>
             if many == 0 { caption(mut v, "none", if s.watch.version == 0 { "Looking for sessions" } else { "No session is at work" }) }
             for i in s.watch.lanes(fit) {
@@ -647,7 +683,10 @@ priv fn draw_watch(s: App, mut v: ui.View<Msg>) {
                         v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(pane(k.shown(), if full { 1.0 } else { 0.0 })), border_w: 1.4, border: .Some(ink(k.shown())), radius: 4.0 }) })
                         v.text_box("t", if k.r.title == "" { "New session" } else { k.r.title.clone() }, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
                     }
-                    v.text_box("does", k.r.said(s.now_s * 1000), .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, if asks { NEEDS_YOU } else { MUTED }))
+                    v.row("doing", ui.Box { h: .Fixed(13.0), align: .Center, gap: 5.0 }) { mut v =>
+                        if !asks { if k.current() is .Some(j) { icon(mut v, "sign", k.deeds[j].act.icon(), 11.0, k.deeds[j].act.tint()) } }
+                        v.text_box("does", k.r.said(s.now_s * 1000), .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, if asks { NEEDS_YOU } else { MUTED }))
+                    }
                     v.row("pulse", ui.Box { h: .Fixed(BEAT_H), align: .End, gap: if asks || k.beats.len() == 0 { 0.0 } else { 8.0 } }) { mut v =>
                         let at = s.place_of(k)
                         let place = if !asks { at } else if at == "" { waiting_text(k.r, s.now_s * 1000) } else { "$at, ${lower(waiting_text(k.r, s.now_s * 1000))}" }
@@ -660,18 +699,24 @@ priv fn draw_watch(s: App, mut v: ui.View<Msg>) {
                         } }
                         if place != "" { v.text_box("at", place, .Fixed(words_w), .Fixed(12.0), words(mut v, 10.0, ui.FACE_MONO, if asks { blend(NEEDS_YOU, 0x0a0e11u32, 0.3, 1.0) } else { 0x8d9a9eu32 })) }
                     }
-                    v.on_click(.WatchOnly(k.r.key))
+                    v.on_click(.WatchThis(k.r.key))
                 }
             }
             v.spacer("push", .Fill, .Fixed(1.0))
             v.col("set", ui.Box { w: .Fixed(128.0), h: .Fixed(58.0), align: .End, justify: .End }) { mut v =>
                 if many > fit { caption(mut v, "more", "${many - fit} more") }
+                if s.has_line() { v.row("back", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center }) { mut v =>
+                    tool(mut v, "before", "before", "", false, TEXT, .GoRound(true))
+                    tool(mut v, "rounds", "rounds", "", s.past_open, TEXT, .PastOpen)
+                    if many > 1 { tool(mut v, "all", "all", "", false, TEXT, .WatchThis(one)) }
+                } }
                 v.row("do", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center }) { mut v =>
                     tool(mut v, "view", "live", if s.watch.view { "Following" } else { "Follow" }, s.watch.view, if s.watch.view { TEXT } else { MUTED }, .WatchView)
                     tool(mut v, "close", "close", "", false, TEXT, .Watch)
                 }
             }
         }
+        if s.has_line() { v.spacer("gap", .Fixed(1.0), .Fixed(6.0)); draw_ruler(mut v, s.watch.line, wide, true, 0.6 + 0.4 * std.f32.abs(std.f32.sin((s.now_ms % 100_000).to_f32() / 700.0))) }
     }
 }
 

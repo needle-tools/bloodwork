@@ -167,7 +167,10 @@ pub fn App.play_on(mut s: App, t: Tree, version: u64, ms: f64) needs { DesktopSy
     s.reeled = glide(s.reeled, on, ms, 110.0)
     if s.reeled != on { s.fading = true }
     if on == 0.0 { if s.reeled == 0.0 && s.reel.beats.len() > 0 { s.reel = Reel {} }; return }
+    let was = s.reel.playing
     if s.reel.run(if s.headless { 0.0 } else { ms }) { s.fading = true }
+    // Caught up with what's going on now.
+    if was && !s.reel.playing && s.reel.live != 0 { s.caught_up = true }
     let i = s.reel.now()
     if i != s.beaten {
         s.beaten = i
@@ -210,19 +213,16 @@ pub fn App.tell(mut s: App, what: Told, from: u64, live: Mutex<Live>, study: Mut
     }
     let r = Reel { what }
     let root = live.with { mut l => std.text.from_utf8_lossy(l.index.tree.root) }
-    study.with { mut u =>
-        if what is .One(i) { if i < u.sessions.len() {
-            r.title = u.sessions[i].title.clone()
-            r.add_session(u.sessions[i], 0u32, root)
-            let lane: u32 = 1
-            for k in u.briefs[i].kids { r.add_session(u.sessions[k], lane, root); lane += 1u32 }
-        } } else {
-            r.title = "Everything agents did"
-            for k in 0..u.sessions.len() { r.add_session(u.sessions[k], k.to_u32(), root) }
-        }
-    }
+    if what is .One(i) { r = s.reel_of_one(i, root, study) }
+    else { study.with { mut u =>
+        r.title = "Everything agents did"
+        for k in 0..u.sessions.len() { r.add_session(u.sessions[k], k.to_u32(), root) }
+    } }
     r.order()
+    if what is .One(_) { r.find_chapters(); r.live = s.start_live }
     s.start(move r, live)
+    s.start_live = 0; s.start_beat = .None
+    if s.reel.chapters.len() > 0 { s.reel.ask_chapters(study) }
 }
 
 /// Shows a reel that has all its beats.
@@ -233,7 +233,8 @@ pub fn App.start(mut s: App, move r: Reel, live: Mutex<Live>) {
     r.follow = r.what is .One(_)
     if s.start_at != 0 { for i in 0..r.beats.len() { if r.beats[i].source >= s.start_at && r.beats[i].lane == 0u32 { r.cursor = i.to_f64(); r.aim = r.cursor; break } } }
     if s.start_time != 0 { r.cursor = r.nearest(s.start_time).to_f64(); r.aim = r.cursor }
-    r.playing = !s.headless && s.start_at == 0 && s.start_time == 0
+    if s.start_beat is .Some(b) { r.cursor = std.num.min(b, r.beats.len() - 1).to_f64(); r.aim = r.cursor }
+    r.playing = !s.headless && s.start_at == 0 && s.start_time == 0 && s.start_beat is .None
     s.start_at = 0; s.start_time = 0
     s.cast = Vec.filled(s.projects.list.len(), false)
     let part: Vec<bool> = Vec.filled(s.full.list.len(), false)
@@ -256,7 +257,8 @@ pub fn App.start(mut s: App, move r: Reel, live: Mutex<Live>) {
     s.beaten = u64.MAX
     s.selected = 0u32; s.file = ""
     s.baseline = .None; s.churn_for = ""; s.churn_known = false
-    s.peek = true
+    // Who only looks back a little keeps the whole map.
+    s.peek = r.live == 0
     let past = r.what
     s.reel = move r
     let was = if s.flying { s.to } else { s.map().cam }
@@ -343,7 +345,7 @@ pub fn App.ruler_at(s: App) -> (f32, f32) {
 }
 pub fn App.on_ruler(s: App, x: f32, y: f32) -> bool {
     let (a, w) = s.ruler_at()
-    s.reel.what != .Nothing && !s.jump && !s.reader.open && y > s.h - RULER_H - 14.0 && x > a - 8.0 && x < a + w + 8.0
+    (s.reel.what != .Nothing || s.has_line()) && !s.jump && !s.reader.open && y > s.h - RULER_H - 14.0 && x > a - 8.0 && x < a + w + 8.0
 }
 pub fn App.scrub(mut s: App, x: f32) {
     let (a, w) = s.ruler_at()
@@ -383,6 +385,7 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
                 s.past_years = r.years(); s.past_months = []
                 s.start(move r, live)
             }
+            .Chapters { file, lines, teller: _ } => { s.reel.name_chapters(file, lines, a.texts); s.watch.line.name_chapters(file, lines, a.texts); s.listed += 1 }
             .Said(q) => s.take_said(q, a.goals)
             .Ties { path, around: _ } => s.take_ties(path, a.ties.clone())
             .Patch { root: _, id, base: _, path } => s.show_text(if path == "" { "$id.diff" } else { "${name_part(path)}.diff" }, a.text)

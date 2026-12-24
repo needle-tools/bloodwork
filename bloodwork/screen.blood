@@ -438,7 +438,7 @@ priv fn draw_toast(s: App, mut v: ui.View<Msg>) {
 
 pub fn draw_app(s: App, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box.fill()) { mut v =>
-        v.stack("map", ui.Box.fill()) { mut v => draw_labels(s, mut v); draw_marks(s, mut v); draw_tags(s, mut v) }
+        v.stack("map", ui.Box.fill()) { mut v => draw_labels(s, mut v); draw_marks(s, mut v); draw_pops(s, mut v); draw_tags(s, mut v) }
         v.on_input { move e =>
             match e.kind {
                 .Down { button, clicks } => if button == .Left { .Send(.Down { x: e.x, y: e.y, clicks }) } else { .Pass }
@@ -451,6 +451,7 @@ pub fn draw_app(s: App, mut v: ui.View<Msg>) {
             }
         }
         if s.reel.what != .Nothing { if !s.reader.open { draw_reel(s, mut v) } } else if s.watch.on { if !s.reader.open { draw_watch(s, mut v) } } else if !s.map_only && !s.reader.open { draw_foot(s, mut v) }
+        if !s.reader.open { draw_round_below(s, mut v) }
         if s.has_panel() { draw_panel(s, mut v) }
         if s.browse && !s.map_only { draw_browse(s, mut v) }
         draw_tools(s, mut v)
@@ -478,6 +479,8 @@ priv fn draw_keys(mut v: ui.View<Msg>) {
     let cmd = ui.Mods { cmd: true }
     v.key(.Char { ch: 'f' }, none, .Focus)
     v.key(.Char { ch: 'l' }, none, .Watch)
+    v.key(.Char { ch: '[' }, none, .GoRound(true))
+    v.key(.Char { ch: ']' }, none, .GoRound(false))
     v.key(.Enter, none, .Focus)
     v.key(.Down, none, .Walk(.Next))
     v.key(.Up, none, .Walk(.Back))
@@ -648,6 +651,7 @@ pub fn run_app(args: Vec<str>) -> u8
         if args[i] == "--sessions" { s.tales = true; s.browse = true }
         // Follows what's going on: all of it, or one session by words of its title.
         if args[i] == "--follow" && i + 1 < args.len() { follow = args[i + 1].clone() }
+        if args[i] == "--round" && i + 1 < args.len() { s.start_round = args[i + 1].parse_u64() ?? 0 }
         if args[i] == "--packages" { s.packs = true; s.browse = true }
         if args[i] == "--list" { s.browse = true }
         if args[i] == "--filters" { s.filters_open = true }
@@ -803,6 +807,7 @@ pub fn run_app(args: Vec<str>) -> u8
                 for _i in 0..300 { if study.with({ mut t => t.watched.version > 0 }) { break }; std.time.sleep(std.time.millis(10)) }
                 // From here on it moves as it does in a window.
                 if s.headless { std.sys.Stdio.eprintln(s.measure_watch(live, study, std.num.max(1i64, hold).to_u64() * 1000)); s.frame_ms = 0.0; hold = 0 }
+                if s.start_round > 0 && s.start_round <= s.watch.line.chapters.len() { s.rewind(s.watch.line.chapters[s.start_round - 1].beat + 2, live, study); s.past_open = true }
             }
             // For measuring from outside.
             if hold > 0 { std.time.sleep(std.time.millis(hold * 1000)) }

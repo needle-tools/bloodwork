@@ -141,6 +141,13 @@ pub enum Msg {
     Watch
     WatchOnly(u64)
     WatchView
+    /// Only this one, or all again.
+    WatchThis(u64)
+    /// To the round before, or to the next one.
+    GoRound(bool)
+    /// To a beat of what's played or followed.
+    GoBeat(u64)
+    BackLive
     Play
     /// Goes to a beat, or some beats on.
     Seek(u64)
@@ -318,6 +325,17 @@ pub struct App {
     tales: bool = false
     /// The ruler is being dragged.
     scrubbing: bool = false
+    /// Where the pointer is on the ruler, or below 0.
+    pub over_ruler: f32 = -1.0
+    /// Where to start in a session that's followed, and which one that is.
+    pub start_beat: Option<u64> = .None
+    pub start_live: u64 = 0
+    /// For pictures: which round to go back to.
+    pub start_round: u64 = 0
+    pub caught_up: bool = false
+    /// How far the time here is from UTC, in seconds.
+    pub zone_s: i64 = 0
+    pub now_ms: i64 = 0
     /// The beat that was last heard.
     beaten: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
     /// Showing a snapshot from this file instead of the disk.
@@ -1124,6 +1142,8 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { s
     // The GPU gets ready while the first file may be open already.
     if s.reader.open { let _new = s.reader.learn_colours() }
     s.now_s = std.time.wall_ns() / 1_000_000_000
+    s.now_ms = std.time.wall_ns() / 1_000_000
+    s.zone_s = DesktopSys.zone()
     s.follow_edit()
     // What's left to review changes with every commit.
     if s.reviewing && s.tales && s.rounds_of != s.learned { s.rounds_of = s.learned; s.rounds = study.with { mut u => u.rounds() } }
@@ -1187,6 +1207,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if s.flying { s.fly() }
     s.zoom_on(ms)
     s.play_on(l.index.tree, l.version, ms)
+    if s.caught_up { s.caught_up = false; s.back_live(study) }
     s.watch_on(l.index.tree, l.version, ms, study)
     if !s.framed { s.framed = true; s.fit() }
     if s.waiting && l.phase != .Scanning { s.waiting = false; s.turn_to(.Projects); s.selected = 0u32; s.listed += 1 }
@@ -1342,7 +1363,7 @@ pub fn App.make_room(mut s: App) {
     let left = if s.browse && !s.map_only { BROWSE_W.to_f64() } else { 0.0 }
     let right = if s.has_panel() { PANEL_W.to_f64() } else { 0.0 }
     let top: f64 = if s.map_only { 30.0 } else { TOP_H.to_f64() + 6.0 }
-    let bottom: f64 = if s.reel.what != .Nothing { REEL_H.to_f64() } else if s.watch.on { WATCH_H.to_f64() } else if s.map_only { 14.0 } else { 34.0 }
+    let bottom: f64 = if s.reel.what != .Nothing { REEL_H.to_f64() } else if s.watch.on { s.watch_h().to_f64() } else if s.map_only { 14.0 } else { 34.0 }
     s.disk.make_room(left, right, top, bottom)
     s.graph.make_room(left, right, top, bottom)
 }
@@ -1727,7 +1748,7 @@ pub fn App.resize(mut s: App, w: f32, h: f32) {
 pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
     let m = s.map()
     if s.reel.what != .Nothing && y > s.h - REEL_H { return false }
-    if s.watch.on && y > s.h - WATCH_H { return false }
+    if s.watch.on && y > s.h - s.watch_h() { return false }
     // A click beside it closes it, one inside is its own.
     if s.past_open && x > (m.w - m.right).to_f32() - FILTERS_W - 24.0 && y > s.h * 0.3 { return false }
     if s.jump || s.reader.open || x.to_f64() < m.left || x.to_f64() > m.w - m.right { return false }
@@ -1889,7 +1910,15 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Fly => {}
         .Close => { s.stop_edit(); s.shown = false; DesktopSys.step_back(); s.attend(live, study) }
         .Resized { w, h } => s.resize(w, h)
-        .Down { x, y, clicks: _ } if s.on_ruler(x, y) => { s.scrubbing = true; s.reel.playing = false; s.past_open = false; s.scrub(x) }
+        .Down { x, y, clicks: _ } if s.on_ruler(x, y) => {
+            // On the ruler of one that's followed it's the way back.
+            if s.reel.what == .Nothing {
+                let (a, w) = s.ruler_at()
+                let n = s.watch.line.many()
+                s.rewind((std.f64.max(0.0, std.f64.min(1.0, ((x - a) / w).to_f64())) * (n - 1).to_f64()).to_u64(), live, study)
+                if s.reel.what == .Nothing { return }
+            }
+            s.scrubbing = true; s.reel.playing = false; s.past_open = false; s.scrub(x) }
         .Down { x, y, clicks } => {
             if !s.on_map(x, y) { return }
             s.theme = false; s.filters_open = false; s.past_open = false
@@ -1909,7 +1938,11 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             }
         }
         .Move { x, y: _ } if s.scrubbing => s.scrub(x)
-        .Up { x: _, y: _ } if s.scrubbing => s.scrubbing = false
+        .Up { x: _, y: _ } if s.scrubbing => {
+            s.scrubbing = false
+            // All the way to the end is now.
+            if s.reel.live != 0 { if s.reel.aim >= s.reel.last().to_f64() - 0.5 { s.back_live(study) } else { s.reel.then = true } }
+        }
         .Move { x, y } if s.skimming => { let _there = s.skim(x.to_f64(), y.to_f64()) }
         .Up { x: _, y: _ } if s.skimming => s.skimming = false
         .Move { x, y } => {
@@ -1926,18 +1959,21 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 let (a, b, c, wire, strand) = (s.hover, s.hover_up, s.hover_leaf, s.wire, s.strand)
                 if s.on_map(x, y) { s.point(x, y) } else { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None }
                 s.px = x; s.py = y
+                let over = if s.on_ruler(x, y) { x } else { -1.0 }
+                if over != s.over_ruler { s.over_ruler = over; return }
                 if a == s.hover && b == s.hover_up && c == s.hover_leaf && wire == s.wire && strand == s.strand && s.card.title == "" { return }
             }
         }
         .Up { x, y } => {
             if !s.pressed { return }
             s.pressed = false
+            if s.moved <= 4.0 && !s.flying { let k = s.mark_at(x.to_f64(), y.to_f64()); if k != 0 { s.watch_this(k, study); return } }
             if s.moved <= 4.0 && !s.flying && s.follow_tag(x.to_f64(), y.to_f64()) { return }
             if s.moved <= 4.0 && !s.flying { if s.strand is .Some(n) { s.on(s.ties[s.strands[n].tie].go(), live, study, model); return } }
             if s.moved <= 4.0 && !s.flying && s.hover == NONE { if s.wire is .Some(k) { s.tied = .Some(s.ends_of(k)); s.selected = 0u32; s.listed += 1; s.make_room(); return } }
             if s.moved <= 4.0 && !s.flying { s.tied = .None; s.shut = .None; s.trail.clear(); s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
         }
-        .Leave => { s.hover = NONE; s.hover_up = NONE; s.wire = .None }
+        .Leave => { s.over_ruler = -1.0; s.hover = NONE; s.hover_up = NONE; s.wire = .None }
         .Wheel { x, y, dx, dy, zoom } => {
             if !s.on_map(x, y) { return }
             s.flying = false; s.reel.follow = false; s.watch.view = false; s.aim = Aim {}
@@ -2087,6 +2123,10 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Untell => { s.untell(); s.rearrange(); s.look_back() }
         .Watch => { if s.watch.on { s.jump = false; s.stop_watch(study); s.rearrange() } else { s.start_watch([], study) } }
         .WatchOnly(key) => { s.jump = false; s.watch_only(key, study) }
+        .WatchThis(key) => s.watch_this(key, study)
+        .GoRound(back) => s.go_round(back, live, study)
+        .GoBeat(i) => { s.past_open = false; if s.reel.what == .Nothing { s.rewind(i, live, study); s.reel.playing = !s.headless } else { s.seek_beat(i) } }
+        .BackLive => s.back_live(study)
         .WatchView => { s.watch.view = !s.watch.view; s.watch.fresh = s.watch.view }
         .Play => { if !s.reel.playing && s.reel.cursor >= s.reel.last().to_f64() { s.reel.cursor = s.reel.low.to_f64() }; s.reel.playing = !s.reel.playing; s.reel.then = false; s.reel.aim = s.reel.cursor }
         .Seek(i) => s.seek_beat(i)

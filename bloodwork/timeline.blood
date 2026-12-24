@@ -12,9 +12,13 @@ priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
     let (left, wide) = s.ruler_at()
     let around = v.style(ui.Style { fade_enter: true, fade_exit: true, pad: ui.Insets { left, bottom: 10.0 } })
     v.col("reel", ui.Box { w: .Fixed(left + wide), h: .Fill, justify: .End, style: around, gap: 4.0 }) { mut v =>
+        if s.past_open && r.chapters.len() > 0 { v.row("rounds", ui.Box { pad: ui.Insets { bottom: 6.0 } }) { mut v => draw_chapters(s, mut v) } }
         if s.past_open && r.what is .Past(_) { v.row("part", ui.Box { justify: .End, pad: ui.Insets { bottom: 6.0 } }) { mut v => draw_past(s, mut v) } }
         v.row("words", ui.Box { h: .Fixed(28.0), align: .Center, gap: 2.0 }) { mut v =>
+            if r.chapters.len() > 0 { tool(mut v, "before", "before", "", false, TEXT, .GoRound(true)) }
             tool(mut v, "play", if r.playing { "pause" } else { "play" }, "", true, TEXT, .Play)
+            if r.chapters.len() > 0 { tool(mut v, "after", "after", "", false, TEXT, .GoRound(false)); tool(mut v, "rounds", "rounds", "", s.past_open, TEXT, .PastOpen) }
+            if r.live != 0 { tool(mut v, "live", "live", "Live", false, ON_AIR, .BackLive) }
             let i = r.now()
             let b = r.beats[i]
             let c = r.touches[if b.end > b.first { b.first.to_u64() } else { 0 }]
@@ -30,7 +34,7 @@ priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
                 v.spacer("gap2", .Fixed(6.0), .Fixed(1.0))
                 v.text_box("doing", doing, .Fill, .Fixed(14.0), words(mut v, 10.0, ui.FACE_MONO, MUTED))
             } else { v.spacer("push", .Fill, .Fixed(1.0)) }
-            caption(mut v, "when", past_time(b.at))
+            caption(mut v, "when", if r.live != 0 { clock_time(b.at, s.zone_s) } else { past_time(b.at) })
             v.spacer("gap3", .Fixed(8.0), .Fixed(1.0))
             if r.what is .Past(_) { setting(mut v, "part", r.part(), s.past_open, .Hug, .PastOpen) }
             setting(mut v, "pace", "${count_text(r.pace.to_u64())}/s", false, .Fixed(56.0), .Pace)
@@ -45,28 +49,7 @@ priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
             tool(mut v, "why", "file", "", false, TEXT, .Evidence)
             tool(mut v, "close", "close", "", false, TEXT, .Untell)
         }
-        v.stack("ruler", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H) }) { mut v =>
-            let n = r.bars.len()
-            let step = wide / std.f32.max(1.0, n.to_f32())
-            let at = if r.many() > 1 { ((r.cursor - r.low.to_f64()) / (r.many() - 1).to_f64()).to_f32() * wide } else { 0.0 }
-            v.row("bars", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H), align: .End }) { mut v => for i in 0..n {
-                let x = i.to_f32() * step
-                // What's been played is brighter.
-                let lit = smooth(((at - x) / step).to_f64()).to_f32()
-                v.col_ix(i, ui.Box { w: .Fixed(step), h: .Fixed(RULER_H), justify: .End }) { mut v =>
-                    // Agents that were at work then, brighter where one of them committed.
-                    if i < r.beside.len() { if r.beside[i] > 0u8 {
-                        v.rect("beside", ui.Box { w: .Fixed(step + 0.5), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(pane(SAID, if r.beside[i] == 2u8 { 0.95 } else { 0.4 })) }) })
-                        v.spacer("over", .Fixed(1.0), .Fill)
-                    } }
-                    v.rect("b", ui.Box { w: .Fixed(std.f32.max(1.0, step * 0.34)), h: .Fixed(2.0 + r.bars[i].to_f32() * (RULER_H - 12.0)), style: v.style(ui.Style { bg: .Some(pane(0xdfe6e7u32, 0.2 + 0.62 * lit)) }) })
-                }
-            } }
-            v.row("needle", ui.Box { w: .Fixed(wide + 2.0), h: .Fixed(RULER_H) }) { mut v =>
-                v.spacer("to", .Fixed(at), .Fixed(1.0))
-                v.rect("n", ui.Box { w: .Fixed(1.0), h: .Fixed(RULER_H), style: v.style(ui.Style { bg: .Some(ink(0xffffffu32)) }) })
-            }
-        }
+        draw_ruler(mut v, r, wide, false, 1.0)
     }
 }
 

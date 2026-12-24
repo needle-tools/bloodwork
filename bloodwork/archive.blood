@@ -191,9 +191,11 @@ pub enum Ask {
     Ties { path: str, around: Vec<u64> }
     /// A line of a transcript.
     Line { file: str, at: u64, teller: Teller }
+    /// What someone asked in these lines of a transcript.
+    Chapters { file: str, lines: Vec<u64>, teller: Teller }
 }
 
-pub struct Answer { pub to: Ask, pub history: History = History {}, pub text: str = "", pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [] }
+pub struct Answer { pub to: Ask, pub history: History = History {}, pub text: str = "", pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [], pub texts: Vec<str> = [] }
 
 priv const MOST_HISTORY: u64 = 268_435_456
 priv const MOST_LINE: u64 = 8_388_608
@@ -236,6 +238,12 @@ pub fn answer_to(a: Ask, git: str) -> Answer needs { UnpackSys, std.sys.Fs, std.
         .Patch { root, id, base: _, path: _ } => {
             if git_in(git, root, ["show", "--no-ext-diff", "--no-textconv", "--first-parent", "--stat=100", "--patch", "--format=%B", id.clone()]) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) }
             else { out.text = "Git can't show this commit, or it's too big to show here." }
+        }
+        .Chapters { file, lines, teller } => {
+            for line in lines_at(file, lines, MOST_LINE) {
+                let text = without_keys(first_line(asked_text(line_text(line.view_of(), teller))))
+                out.texts.push(if text == "" { "A picture or a file" } else { text })
+            }
         }
         .Line { file, at, teller } => {
             let line = lines_at(file, [at], MOST_LINE)

@@ -59,6 +59,8 @@ Orange is a change, green is a commit. Open any step to read that part of the tr
 
 Press L to follow every session that's at work, or pick one or several. Each has its own colour and leaves a trail from file to file. The line below the map says what it's doing, and when it's waiting for you.
 
+Click one to follow only that. Its timeline appears at the bottom, with every question you asked. Drag it to go back and replay what happened, and press Live to return to now.
+
 ### Git history
 
 Play a project's commits by branch, year or month. Marks above the timeline are agent sessions from the same time. Compare any two commits to see the lines added and removed in each file.
@@ -121,6 +123,7 @@ Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, yo
 | ⌘1 ⌘2 | Projects, Disk |
 | ⌘B ⌘I | List, details |
 | L | Follow live sessions, or stop |
+| [ and ] | To the round before, or the next one |
 | ⌘C | Copy the path |
 | ⌘E | Edit the file |
 | ⌘, | Settings |

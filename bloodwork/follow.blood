@@ -27,6 +27,9 @@ pub struct Tail {
     changed: i64 = 0
     /// How many places have been told, where all of it is read again each time.
     told: u64 = 0
+    /// The last uses of tools, and how often anything about them has changed.
+    pub deeds: Vec<Deed> = []
+    turns: u64 = 0
 }
 
 /// Somewhere a session has been.
@@ -44,6 +47,9 @@ pub struct Runner {
     pub since: i64 = 0
     /// Where it has been since the last time.
     pub hops: Vec<Hop> = []
+    /// What it did with its tools last, and how often that has changed.
+    pub deeds: Vec<Deed> = []
+    pub turns: u64 = 0
 }
 
 /// What the window and whoever looks at the transcripts tell each other. It's in the study.
@@ -147,7 +153,7 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
     let (mine, theirs) = (says(line, t, b"user"), says(line, t, b"assistant"))
     let at = time_in(line)
     if says(line, t, b"system") {
-        if field(line, 0, b"subtype") is .Some(k) { if says(line, k, b"turn_duration") && a.doing != .Asking { a.tools.clear(); a.now(.Finished, "", at) } }
+        if field(line, 0, b"subtype") is .Some(k) { if says(line, k, b"turn_duration") && a.doing != .Asking { a.end_all(at); a.tools.clear(); a.now(.Finished, "", at) } }
         return
     }
     if !mine && !theirs { return }
@@ -166,6 +172,8 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
             let .Some(id) = field(line, v, b"tool_use_id") else { continue }
             let mark = mark_of(line[id..string_end(line, id)])
             a.tools = a.tools.filter({ p => p.id != mark })
+            if change_told(line) is .Some(c) { for d in mut a.deeds { if d.id == mark { d.act = c.0; d.plus = c.1; d.minus = c.2 } } }
+            a.end(mark, at, if field(line, v, b"is_error") is .Some(e) { line[e] == 't' } else { false })
             // What it did last stays readable while it thinks about the answer.
             if a.tools.len() > 0 { let p = a.tools[a.tools.len() - 1].clone(); a.now(p.doing, p.what, p.at) } else if a.doing != .Finished { a.doing = .Thinking; a.since = at }
             a.heard = std.num.max(a.heard, at)
@@ -181,6 +189,11 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
         let .Some(id) = field(line, v, b"id") else { continue }
         let (doing, what, quick) = tool_words(line, string_in(line, v, b"name", 100), input)
         a.now(doing, what, at)
+        if doing != .Asking {
+            let d = deed_of(line, string_in(line, v, b"name", 100), input, a.s.cwd)
+            d.id = mark_of(line[id..string_end(line, id)]); d.began = at
+            a.begin(move d)
+        }
         if a.tools.len() < 64 { a.tools.push(Pending { id: mark_of(line[id..string_end(line, id)]), doing, what, at, quick }) }
     }
     if string_in(line, m, b"stop_reason", 40) == "end_turn" && a.tools.len() == 0 && (said != "" || a.doing != .Asking) { a.ends(said, at) }
@@ -189,6 +202,7 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
 
 /// Someone wrote something, or stopped it.
 priv fn Tail.told_to(mut a: Tail, text: str, at: i64) {
+    a.end_all(at)
     a.tools.clear()
     // Commands of the tool itself, which no agent answers.
     if text.starts_with("[Request interrupted") || text.starts_with("<local-command") { a.now(.Finished, "", at) } else { a.now(.Thinking, "", at) }
@@ -200,19 +214,62 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
     let .Some(t) = field(line, p, b"type") else { return }
     let at = time_in(line)
     if says(line, t, b"task_started") { a.now(.Thinking, "", at); return }
-    if says(line, t, b"turn_aborted") { a.now(.Finished, "", at); return }
-    if says(line, t, b"task_complete") { a.ends(string_in(line, p, b"last_agent_message", 60_000), at); return }
+    if says(line, t, b"turn_aborted") { a.end_all(at); a.now(.Finished, "", at); return }
+    if says(line, t, b"task_complete") { a.end_all(at); a.ends(string_in(line, p, b"last_agent_message", 60_000), at); return }
     if says(line, t, b"function_call") || says(line, t, b"custom_tool_call") {
         let name = string_in(line, p, b"name", 100)
+        if !name.starts_with("request_user_input") { if field(line, p, b"call_id") is .Some(id) {
+            let given = std.bytes.of_str(string_in(line, p, b"arguments", 40_000))
+            // Only the shell's own words are known now. What the rest did is written down later.
+            let d = if given.len() > 1 && given[0] == '{' { deed_of(given, name, 0, a.s.cwd) } else { Deed {} }
+            d.id = mark_of(line[id..string_end(line, id)]); d.began = at
+            a.begin(move d)
+        } }
         if name.starts_with("request_user_input") { a.now(.Asking, "", at) } else { a.doing = .Running; a.heard = std.num.max(a.heard, at) }
         return
     }
-    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
+    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if field(line, p, b"call_id") is .Some(id) { a.end(mark_of(line[id..string_end(line, id)]), at, false) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
     if !says(line, t, b"item_completed") { return }
     let .Some(i) = field(line, p, b"item") else { return }
     let .Some(k) = field(line, i, b"type") else { return }
     if says(line, k, b"UserMessage") { a.now(.Thinking, "", at); return }
-    if says(line, k, b"CommandExecution") { if field(line, i, b"command") is .Some(c) { let all = values(line, c); if all.len() > 0 { a.now(.Running, "Running ${short_command(text_at(line, all[all.len() - 1], 4000))}", at) } } }
+    if says(line, k, b"FileChange") { a.codex_changes(line, i, at) }
+    if says(line, k, b"CommandExecution") { if field(line, i, b"command") is .Some(c) { a.codex_ran(line, i, c, at) }; if field(line, i, b"command") is .Some(c) { let all = values(line, c); if all.len() > 0 { a.now(.Running, "Running ${short_command(text_at(line, all[all.len() - 1], 4000))}", at) } } }
+}
+
+/// The files that Codex changed, with how much.
+priv fn Tail.codex_changes(mut a: Tail, line: [u8], item: u64, at: i64) {
+    let .Some(c) = field(line, item, b"changes") else { return }
+    if line[c] != '{' { return }
+    let bad = if field(line, item, b"status") is .Some(v) { !says(line, v, b"completed") } else { false }
+    let k = c + 1
+    loop {
+        let .Some((x, y)) = next_field(line, mut k) else { break }
+        let path = full_path(plain_text(line, x, y, 4000), a.s.cwd)
+        let patch = string_in(line, k, b"unified_diff", 400_000)
+        let kind = string_in(line, k, b"type", 20)
+        let act: Act = if kind == "add" { .New } else if kind == "delete" { .Gone } else { .Edit }
+        let whole = lines_changed("", string_in(line, k, b"content", 400_000)).0
+        let (plus, minus) = if patch != "" { patch_lines(patch) } else if act == .Gone { (0u64, whole) } else { (whole, 0u64) }
+        // A file can be changed several times in a moment.
+        let mark = mark_of(std.bytes.of_str("$path $at"))
+        a.begin(Deed { id: mark, act, what: name_part(path), path, plus, minus, began: at, ended: at + 1, bad })
+        k = value_end(line, k)
+    }
+}
+
+/// A command of Codex that's done. It says what the tool that's still open is doing, if nothing did.
+priv fn Tail.codex_ran(mut a: Tail, line: [u8], item: u64, c: u64, at: i64) {
+    let all = values(line, c)
+    if all.len() == 0 { return }
+    let command = text_at(line, all[all.len() - 1], 20_000)
+    let (act, what) = act_of(command)
+    if what == "" { what = "Running ${short_command(command)}" }
+    let bad = if field(line, item, b"exit_code") is .Some(v) { line[v] != '0' && line[v] != 'n' } else { false }
+    let i = a.deeds.find_index({ d => d.ended == 0 && d.what == "" }) ?? NOWHERE
+    if i != NOWHERE { a.deeds[i].act = act; a.deeds[i].what = what; a.deeds[i].bad = bad; a.turns += 1; return }
+    if a.deeds.any({ d => d.what == what && (d.ended == 0 || at - d.ended < 2000) }) { return }
+    a.begin(Deed { id: mark_of(std.bytes.of_str("$what $at")), act, what, began: at, ended: at + 1, bad })
 }
 
 /// What someone sees of a tool of the agents that name their tools in lower case.
@@ -235,15 +292,22 @@ priv fn Tail.hear_pi(mut a: Tail, line: [u8]) {
     let .Some(m) = field(line, 0, b"message") else { return }
     let .Some(role) = field(line, m, b"role") else { return }
     let at = time_in(line)
-    if says(line, role, b"user") { a.now(.Thinking, "", at); return }
-    if says(line, role, b"toolResult") { a.doing = .Thinking; a.since = at; a.heard = std.num.max(a.heard, at); return }
+    if says(line, role, b"user") { a.end_all(at); a.now(.Thinking, "", at); return }
+    if says(line, role, b"toolResult") {
+        let bad = if field(line, m, b"isError") is .Some(e) { line[e] == 't' } else { false }
+        if field(line, m, b"toolCallId") is .Some(id) { a.end(mark_of(line[id..string_end(line, id)]), at, bad) }
+        a.doing = .Thinking; a.since = at; a.heard = std.num.max(a.heard, at); return }
     if !says(line, role, b"assistant") { return }
     let said: str = ""
     if field(line, m, b"content") is .Some(c) { for v in values(line, c) {
         let .Some(t) = field(line, v, b"type") else { continue }
         if says(line, t, b"text") { said = string_in(line, v, b"text", 60_000) }
         if !says(line, t, b"toolCall") { continue }
-        if field(line, v, b"arguments") is .Some(i) { let w = small_words(line, string_in(line, v, b"name", 40), i); a.now(w.0, w.1, at) }
+        if field(line, v, b"arguments") is .Some(i) { let w = small_words(line, string_in(line, v, b"name", 40), i); a.now(w.0, w.1, at)
+            let d = deed_of(line, string_in(line, v, b"name", 100), i, a.s.cwd)
+            d.id = if field(line, v, b"id") is .Some(id) { mark_of(line[id..string_end(line, id)]) } else { 0 }
+            d.began = at
+            a.begin(move d) }
     } }
     if string_in(line, m, b"stopReason", 40) != "toolUse" { a.ends(said, at) }
 }
@@ -265,6 +329,10 @@ priv fn Tail.hear_open(mut a: Tail, line: [u8]) {
     let w = small_words(line, string_in(line, 0, b"tool", 60), i)
     let going = if field(line, 0, b"status") is .Some(v) { says(line, v, b"running") || says(line, v, b"pending") } else { false }
     a.now(w.0, w.1, at)
+    let d = deed_of(line, string_in(line, 0, b"tool", 60), i, a.s.cwd)
+    d.id = mark_of(std.bytes.of_str("${string_in(line, 0, b"id", 100)} $at ${d.what}")); d.began = at; d.ended = if going { 0 } else { at + 1 }
+    d.bad = if field(line, 0, b"status") is .Some(v) { says(line, v, b"error") } else { false }
+    a.begin(move d)
     // What it did last stays readable while it thinks about the answer.
     if !going { a.doing = .Thinking }
 }
@@ -281,7 +349,7 @@ pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
     if raw.len() < a.s.done { a.s = Session { file: a.s.file.clone(), title: a.s.title.clone() }; a.tools.clear() }
     // This one is written anew each time, and what's in it already may have changed.
     let known: u64 = 0
-    if teller == .OpenCode { known = a.told; a.s = Session { file: a.s.file.clone() } }
+    if teller == .OpenCode { known = a.told; a.s = Session { file: a.s.file.clone() }; a.deeds.clear() }
     let (at, first) = (a.s.done, a.s.steps.len())
     a.s.read_more(raw, teller)
     a.s.said = Words {}
@@ -361,6 +429,8 @@ pub fn runners(all: Vec<Tail>, now: i64) -> Vec<Runner> {
         let a = all[i]
         let r = Runner { key: mark_of(std.bytes.of_str(a.s.file)), root: mark_of(std.bytes.of_str(all[tops[i]].s.file)), file: a.s.file.clone(), title: a.s.title.clone(), doing: a.state(now), what: a.what.clone(), since: a.since }
         if helpers[i] > 0 && (r.doing == .Finished || r.what.starts_with("Handing over")) { r.doing = .Running; r.what = if helpers[i] == 1 { "1 helper at work" } else { "${helpers[i]} helpers at work" } }
+        r.turns = a.turns
+        r.deeds = a.deeds.clone()
         out.push(move r)
     }
     out
@@ -369,7 +439,7 @@ pub fn runners(all: Vec<Tail>, now: i64) -> Vec<Runner> {
 /// Whether the window would show anything else.
 pub fn same_runners(a: Vec<Runner>, b: Vec<Runner>) -> bool {
     if a.len() != b.len() { return false }
-    for i in 0..a.len() { if a[i].key != b[i].key || a[i].root != b[i].root || a[i].title != b[i].title || a[i].doing != b[i].doing || a[i].what != b[i].what || a[i].since != b[i].since { return false } }
+    for i in 0..a.len() { if a[i].key != b[i].key || a[i].root != b[i].root || a[i].title != b[i].title || a[i].doing != b[i].doing || a[i].what != b[i].what || a[i].since != b[i].since || a[i].turns != b[i].turns { return false } }
     true
 }
 
@@ -500,6 +570,7 @@ pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { std.sys.Fs, std.sys.
         // Codex keeps names somewhere else, and whoever reads everything knows them.
         if told_of != titles_of { titles_of = told_of; for r in mut open { let file = r.s.file.clone(); let title = study.with { mut u => if u.briefs.len() == u.sessions.len() && u.sessions.find_index({ q => q.file == file }) is .Some(k) { u.briefs[k].title.clone() } else { "" } }; if title != "" { r.s.title = title } } }
         let list = runners(open, now)
+        for r in mut list { for d in mut r.deeds { if d.path != "" { d.path = main_checkout(d.path, mut checkouts) } } }
         let changed = study.with { mut u =>
             if !u.watched.on || (fresh.len() == 0 && same_runners(list, u.watched.all) && u.watched.version > 0) { return false }
             // What the window hasn't fetched yet isn't lost.

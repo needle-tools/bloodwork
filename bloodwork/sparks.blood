@@ -1,0 +1,193 @@
+/// What tools do, as it can be seen: lines that fly out of a file where some were added and fall away where
+/// some were removed, a ring that turns while a command runs, and the last tools in a list.
+namespace bloodwork
+
+/// A change where it happened, for a moment.
+pub struct Burst {
+    pub act: Act = .Edit
+    pub plus: u64 = 0
+    pub minus: u64 = 0
+    pub path: str = ""
+    /// Below 0 until the mark gets there.
+    pub age: f64 = -1.0
+    waited: f64 = 0.0
+    pub spot: Spot = Spot {}
+    pub seed: u64 = 0
+}
+
+/// How much a change was, rising from where it happened.
+priv struct Pop { x: f32, y: f32, plus: str, minus: str, alpha: f32, key: u64 }
+
+pub const BURST_MS: f64 = 1700.0
+priv const LONGEST_WAIT: f64 = 5000.0
+
+/// Takes in what the tools of a session did. What they did before anyone looked leaves no spark.
+pub fn Track.take_deeds(mut k: Track, all: Vec<Deed>, new: bool) {
+    for d in all {
+        if d.ended == 0 || k.seen.contains(d.id) { continue }
+        k.seen.push(d.id)
+        if new { continue }
+        if d.act.changes() && d.path != "" && !d.bad { k.bursts.push(Burst { act: d.act, plus: d.plus, minus: d.minus, path: d.path.clone(), seed: d.id % 9973 }) }
+        else if d.bad || d.act == .Test || d.act == .Build { k.ripples.push(Ripple { age: 0.0, tint: if d.bad { GONE } else { KEPT_ }, wide: 38.0 }) }
+    }
+    k.seen = k.seen.filter({ id => all.any({ d => d.id == id }) })
+    k.deeds = all.clone()
+}
+
+/// The tool that's at work, the last one if there are several.
+pub fn Track.current(k: Track) -> Option<u64> {
+    for i in 0..k.deeds.len() { let j = k.deeds.len() - 1 - i; if k.deeds[j].ended == 0 { return .Some(j) } }
+    .None
+}
+pub fn Track.at_work(k: Track) -> u64 { let n: u64 = 0; for d in k.deeds { if d.ended == 0 { n += 1 } }; n }
+
+/// Goes on by `ms`. True while something is to be seen.
+pub fn Track.spark(mut k: Track, ms: f64) -> bool {
+    let moving = false
+    if k.r.doing == .Running && k.here { k.spin += ms / 1000.0; moving = true }
+    let n = k.been.len()
+    for b in mut k.bursts {
+        moving = true
+        if b.age >= 0.0 { b.age += ms; continue }
+        b.waited += ms
+        // Not before the mark gets there, also when it has been there before.
+        let path = b.path.clone()
+        if k.next.any({ x => x.path == path }) || (n > 0 && k.part < 1.0 && k.been[n - 1].path == path) { continue }
+        for i in 0..n { if k.been[i].path == path && k.been[i].known { b.spot = k.been[i].spot; b.age = 0.0 } }
+    }
+    k.bursts = k.bursts.filter({ b => b.age < BURST_MS && b.waited < LONGEST_WAIT })
+    moving
+}
+
+/// Something between 0 and 1 that's the same every time.
+priv fn chance(i: u64, seed: u64) -> f64 { let x = std.f64.sin(i.to_f64() * 12.9898 + seed.to_f64() * 78.233) * 43758.5453; x - std.f64.floor(x) }
+
+/// How many sparks some lines are: few lines one each, many lines not many more.
+pub fn sparks_for(lines: u64) -> u64 { if lines == 0 { 0 } else { std.num.min(26u64, 2 + (std.f64.sqrt(lines.to_f64()) * 2.4).to_u64()) } }
+
+pub fn Track.draw_bursts(k: Track, mut out: Vec<Wire>, much: f64, m: DiskMap) {
+    for b in k.bursts {
+        if b.age < 0.0 { continue }
+        let part = b.age / BURST_MS
+        let c = seen_at(m, b.spot)
+        let out_ = 1.0 - std.f64.pow(1.0 - part, 3.0)
+        let left = std.f64.pow(1.0 - part, 1.6) * much
+        // Lines that were added fly out, and stay bright for long.
+        for i in 0..sparks_for(b.plus) {
+            let way = i.to_f64() * 2.39996 + chance(1, b.seed) * 6.28
+            let far = 9.0 + (14.0 + 52.0 * chance(i + 7, b.seed)) * out_
+            let p = Pt { x: c.x + std.f64.cos(way) * far, y: c.y + std.f64.sin(way) * far }
+            let back = Pt { x: c.x + std.f64.cos(way) * far * (0.5 + 0.4 * out_), y: c.y + std.f64.sin(way) * far * (0.5 + 0.4 * out_) }
+            push_line(mut out, back, p, 1.5, left * 0.75, GREW_LINES, m)
+            push_line(mut out, p, p, 9.0 * (1.0 - part), left * 0.22, GREW_LINES, m)
+            push_line(mut out, p, p, 1.4 + 3.2 * (1.0 - part), left, 0xe6ffd9u32, m)
+        }
+        // Lines that were removed come loose at the rim and sink.
+        for i in 0..sparks_for(b.minus) {
+            let way = i.to_f64() * 2.39996 + 1.1 + chance(2, b.seed) * 6.28
+            let far = 10.0 + 16.0 * chance(i + 31, b.seed) * out_
+            let p = Pt { x: c.x + std.f64.cos(way) * far, y: c.y + std.f64.sin(way) * far + part * part * (24.0 + 26.0 * chance(i + 53, b.seed)) }
+            push_line(mut out, p, p, 9.0 * (1.0 - part), left * 0.2, GONE, m)
+            push_line(mut out, p, p, 4.2 * (1.0 - part) + 0.8, left, GONE, m)
+        }
+        if b.act == .New {
+            // A new file divides from what was there.
+            let by = 11.0 * smooth(part * 2.2)
+            for side in [-1.0f64, 1.0f64] { push_arc(mut out, Pt { x: c.x + by * side, y: c.y }, 9.0, 0.0, 6.2832, 1.6, left, GREW_LINES, m) }
+        } else if b.act == .Gone { push_arc(mut out, c, 24.0 * (1.0 - smooth(part * 1.6)) + 0.5, 0.0, 6.2832, 1.8, left, GONE, m) }
+        else { {
+            push_arc(mut out, c, 6.0 + 40.0 * out_, 0.0, 6.2832, 2.4 * (1.0 - part) + 0.3, left * 0.8, WROTE, m)
+            push_line(mut out, c, c, 46.0 * out_ + 8.0, left * left * 0.25, WROTE, m)
+        } }
+    }
+}
+
+/// While a command runs, arcs turn around the mark, one more for each command beside it, and a thin line
+/// closes once a minute.
+pub fn Track.draw_run(k: Track, mut out: Vec<Wire>, c: Pt, much: f64, now: i64, m: DiskMap) {
+    let .Some(i) = k.current() else { return }
+    if k.r.doing != .Running { return }
+    let tint = k.deeds[i].act.tint()
+    let turn = k.spin * 2.6
+    for q in 0..3 { push_arc(mut out, c, 13.5, turn + q.to_f64() * 2.0944, 1.15, 1.7, much * 0.95, tint, m) }
+    let n = std.num.min(k.at_work(), 6u64)
+    for q in 0..n {
+        // The ones beside it go around further out.
+        let way = 0.0 - k.spin * 1.7 + q.to_f64() * 6.2832 / n.to_f64()
+        let p = Pt { x: c.x + std.f64.cos(way) * 19.0, y: c.y + std.f64.sin(way) * 19.0 }
+        push_line(mut out, p, p, 6.4, much * 0.25, tint, m)
+        push_line(mut out, p, p, 3.0, much, 0xffffffu32, m)
+    }
+    let took = std.num.max(0i64, now - k.deeds[i].began)
+    if took > 3000 { push_arc(mut out, c, 24.0, -1.5708, (took % 60_000).to_f64() / 60_000.0 * 6.2832, 1.0, much * 0.55, tint, m) }
+}
+
+/// The words over a change.
+pub fn Watch.set_pops(mut w: Watch, m: DiskMap) {
+    w.pops = []
+    for k in w.tracks { for b in k.bursts {
+        if b.age < 0.0 || b.plus + b.minus == 0 { continue }
+        let part = b.age / BURST_MS
+        let c = seen_at(m, b.spot)
+        let alpha = std.f64.min(1.0, part * 9.0) * (1.0 - smooth((part - 0.62) / 0.38)) * k.lit * k.there * w.much
+        w.pops.push(Pop { x: (c.x + 14.0).to_f32(), y: (c.y - 26.0 - 20.0 * (1.0 - std.f64.pow(1.0 - part, 3.0))).to_f32(), plus: if b.plus > 0 { "+${count_text(b.plus)}" } else { "" }, minus: if b.minus > 0 { "−${count_text(b.minus)}" } else { "" }, alpha: alpha.to_f32(), key: b.seed })
+    } }
+}
+
+priv fn count_w(text: str) -> f32 { if text == "" { 0.0 } else { text.char_count().to_f32() * 7.4 + 2.0 } }
+
+priv fn draw_pops(s: App, mut v: ui.View<Msg>) {
+    for i in 0..s.watch.pops.len() {
+        let p = s.watch.pops[i]
+        let (a, b) = (count_w(p.plus), count_w(p.minus))
+        let gap: f32 = if a > 0.0 && b > 0.0 { 5.0 } else { 0.0 }
+        v.row_ix(0x6100_0000 + i, ui.Box { w: .Fixed(p.x + a + b + gap + 14.0), h: .Hug, pad: ui.Insets { left: p.x, top: p.y } }) { mut v =>
+            v.row("pop", ui.Box { w: .Fixed(a + b + gap + 14.0), h: .Fixed(20.0), align: .Center, justify: .Center, gap, style: v.style(ui.Style { bg: .Some(pane(0x0a1014u32, 0.72 * p.alpha)), radius: 10.0 }) }) { mut v =>
+                if p.plus != "" { v.text_box("p", p.plus, .Fixed(a), .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MONO, .Center), color: .Some(pane(GREW_LINES, p.alpha)) })) }
+                if p.minus != "" { v.text_box("m", p.minus, .Fixed(b), .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MONO, .Center), color: .Some(pane(GONE, p.alpha)) })) }
+            }
+        }
+    }
+}
+
+/// How long a tool took, or has taken so far. Nothing for less than a second.
+pub fn took_text(ms: i64) -> str {
+    let s = ms / 1000
+    if s < 1 { "" } else if s < 60 { "$s s" } else if s < 3600 { "${s / 60} min${if s % 60 > 0 && s < 600 { " ${s % 60} s" } else { "" }}" } else { "${s / 3600} h ${s / 60 % 60} min" }
+}
+
+pub const FEED: u64 = 6
+/// The last tools of a session and of those that help it, the latest last: which track, and which of its deeds.
+pub fn Watch.feed(w: Watch, root: u64) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = []
+    for i in 0..w.tracks.len() { if w.tracks[i].r.root == root && w.tracks[i].here { for j in 0..w.tracks[i].deeds.len() { all.push((i, j)) } } }
+    // What still goes on stays at the end.
+    all.sort_by_key({ a => let d = w.tracks[a.0].deeds[a.1]; if d.ended == 0 { d.began + 1_000_000_000_000_000 } else { d.began } })
+    let out: Vec<(u64, u64)> = []
+    for i in (if all.len() > FEED { all.len() - FEED } else { 0 })..all.len() { out.push(all[i]) }
+    out
+}
+
+priv const FEED_W: f32 = 380.0
+
+/// The tools of the session that's followed, right above its name.
+priv fn draw_feed(s: App, mut v: ui.View<Msg>, root: u64) {
+    let list = s.watch.feed(root)
+    let now = s.now_ms
+    v.col("feed", ui.Box { w: .Fixed(FEED_W), h: .Hug, gap: 3.0, pad: ui.Insets { bottom: 8.0 } }) { mut v => for i in 0..list.len() {
+        let k = s.watch.tracks[list[i].0]
+        let d = k.deeds[list[i].1]
+        let goes = d.ended == 0
+        let old = (list.len() - 1 - i).to_f32()
+        let look = v.style(ui.Style { bg: .Some(pane(0x0a1014u32, if goes { 0.78 } else { 0.6 })), radius: 11.0, opacity: if goes { 1.0 } else { std.f32.max(0.35, 1.0 - old * 0.12) }, fade_enter: true, enter_dy: 8.0, pad: ui.Insets { left: if k.top() { 8.0 } else { 22.0 }, right: 9.0 } })
+        v.row_ix(d.id % 1_000_000_007, ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, gap: 8.0, style: look }) { mut v =>
+            let beat = if goes { 0.55 + 0.45 * std.f64.abs(std.f64.sin(k.spin * 3.0)) } else { 1.0 }
+            v.row("sign", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: beat.to_f32() }) }) { mut v => icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) }
+            v.text_box("what", d.what, .Fixed(std.f32.min(250.0, v.measure_text(d.what, ui.Font.sized(11.5, ui.FACE_REGULAR)) + 2.0)), .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, if goes { 0xffffffu32 } else { TEXT }))
+            if d.plus > 0 { let t = "+${count_text(d.plus)}"; v.text_box("plus", t, .Fixed(t.char_count().to_f32() * 6.3 + 2.0), .Fixed(14.0), words(mut v, 10.5, ui.FACE_MONO, GREW_LINES)) }
+            if d.minus > 0 { let t = "−${count_text(d.minus)}"; v.text_box("minus", t, .Fixed(t.char_count().to_f32() * 6.3 + 2.0), .Fixed(14.0), words(mut v, 10.5, ui.FACE_MONO, GONE)) }
+            let took = took_text((if goes { now } else { d.ended }) - d.began)
+            if took != "" { caption(mut v, "took", took) }
+        }
+    } }
+}
