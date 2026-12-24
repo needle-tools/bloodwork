@@ -229,11 +229,12 @@ pub fn time_of(raw: [u8]) -> i64 {
 
 /// A path without `.` and `..`, from `cwd` when it doesn't start at the top.
 pub fn full_path(path: str, cwd: str) -> str {
-    let whole = if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
+    let given = tidy_path(path)
+    let whole = if from_top(given) { given } else { "$cwd/$path" }
     // The shell's word for the home folder, which is the start of where it ran.
     if path == "~" || path.starts_with("~/") {
         let up = cwd.split("/")
-        if up.len() > 2 && (up[1] == "Users" || up[1] == "home") { whole = "/${up[1]}/${up[2]}${path.replace("~", "")}" }
+        if up.len() > 2 && (up[1] == "Users" || up[1] == "home") { whole = "${up[0]}/${up[1]}/${up[2]}${path.replace("~", "")}" }
     }
     if !whole.contains("//") && !whole.contains("/.") && !whole.ends_with("/") { return whole }
     let parts: Vec<str> = []
@@ -242,8 +243,7 @@ pub fn full_path(path: str, cwd: str) -> str {
         if p == ".." { if parts.len() > 0 { let n = parts.len() - 1; parts.truncate(n) }; continue }
         parts.push(p.clone())
     }
-    let out: str = ""
-    for p in parts { out = "$out/$p" }
+    let out = path_of_parts(parts)
     if out == "" { "/" } else { out }
 }
 
@@ -313,12 +313,12 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
         // The number of a stream, as in 2>.
         if i < raw.len() && raw[i] == '>' && word.len() == 1 && word[0] >= '0' && word[0] <= '9' { continue }
         let w = std.text.from_utf8_lossy(word)
-        if into { into = false; if !odd && w != "/dev/null" && !(lost && !w.starts_with("/")) { out.push((full_path(w, here), EDIT)) }; continue }
+        if into { into = false; if !odd && w != "/dev/null" && !(lost && !from_top(tidy_path(w))) { out.push((full_path(w, here), EDIT)) }; continue }
         if program == "" { if !odd { program = w }; continue }
         if program == "cd" && odd { lost = true; continue }
         if odd || word[0] == '-' { continue }
-        if program == "cd" { if !lost || w.starts_with("/") || w.starts_with("~") { here = full_path(w, here); lost = false }; continue }
-        if lost && !w.starts_with("/") { continue }
+        if program == "cd" { if !lost || from_top(tidy_path(w)) || w.starts_with("~") { here = full_path(w, here); lost = false }; continue }
+        if lost && !from_top(tidy_path(w)) { continue }
         if !READERS.contains(" $program ") { continue }
         let slash = word.contains('/')
         let dot = std.bytes.rfind_byte(word, '.')
@@ -544,7 +544,7 @@ priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
     let at = if field(line, 0, b"timestamp") is .Some(t) { let e = string_end(line, t); if e > t + 1 { time_of(line[(t + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
     if !item {
         let cwd = string_in(line, p, b"cwd", 4000)
-        if cwd != "" { s.cwd = cwd }
+        if cwd != "" { s.cwd = tidy_path(cwd) }
         // A session that carries on from another begins with a copy of what that one said about itself.
         if meta && s.id == "" { s.id = string_in(line, p, b"id", 200); s.parent = string_in(line, p, b"parent_thread_id", 200) }
         return
@@ -669,7 +669,7 @@ priv fn Session.claude_line(mut s: Session, line: [u8], from: u64) {
         i = value_end(line, i)
     }
     if message == 0 || (!mine && !theirs) { return }
-    if cwd != 0 { let e = string_end(line, cwd); if !std.bytes.eq(line[(cwd + 1)..(e - 1)], std.bytes.of_str(s.cwd)) { s.cwd = text_at(line, cwd, 4000) } }
+    if cwd != 0 { let e = string_end(line, cwd); if !std.bytes.eq(line[(cwd + 1)..(e - 1)], std.bytes.of_str(s.cwd)) { s.cwd = tidy_path(text_at(line, cwd, 4000)) } }
     if s.id == "" && id != 0 { s.id = text_at(line, id, 200) }
     let at = if time != 0 { let e = string_end(line, time); if e > time + 1 { time_of(line[(time + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
     let .Some(c) = field(line, message, b"content") else { return }

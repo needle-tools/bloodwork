@@ -26,8 +26,9 @@ test "files say whose they are" {
     for t in [Teller.Codex, Teller.Claude, Teller.OpenCode, Teller.Pi] { assert teller_of(t.number()) == t }
 }
 
-priv fn sql(db: str, what: str) needs { std.sys.Process } {
-    let c = std.sys.command("/usr/bin/sqlite3")
+priv fn sql(db: str, what: str) needs { std.sys.Env, std.sys.Process } {
+    let c = std.sys.command(db_reader())
+    if on_windows() { std.sys.arg(mut c, "--ask-database-to-write") }
     std.sys.arg(mut c, db); std.sys.arg(mut c, what)
     let fine = try { let out = std.sys.run_bytes(c, 1_000_000)?; match out.status { .Code { code } => code == 0u8, _ => false } } catch { std.sys.IoError { .. } => false }
     assert fine
@@ -35,9 +36,10 @@ priv fn sql(db: str, what: str) needs { std.sys.Process } {
 
 test "opencode's database becomes files that are read like the others" {
     provide { UnpackSys, std.sys.Host, std.tasks.PoolTasks } {
-        std.r#test.with_temp_dir("bloodwork-opencode", |dir: str| {
+        std.r#test.with_temp_dir("bloodwork-opencode", |given: str| {
+            let dir = tidy_path(given)
             let db = "$dir/opencode.db"
-            let homes = Homes { claude: "$dir/none", codex: "$dir/none", opencode: db.clone(), copies: "$dir/copies" }
+            let homes = Homes { claude: "$dir/none", codex: "$dir/none", opencode: db.clone(), copies: "$dir/copies", reader: db_reader() }
             sql(db, "create table session(id text,parent_id text,title text,directory text,time_updated int); create table message(id text,session_id text,data text); create table part(id text,message_id text,session_id text,time_created int,time_updated int,data text); insert into session values('ses_a',null,'Price of bread','/home/ada/shop',5),('ses_b','ses_a','Child session - 1','/home/ada/shop',5); insert into message values('m1','ses_a','{\"role\":\"user\"}'),('m2','ses_a','{\"role\":\"assistant\"}'); insert into part values('p1','m1','ses_a',1000,1000,'{\"type\":\"text\",\"text\":\"What does bread cost?\"}'),('p2','m2','ses_a',2000,2000,'{\"type\":\"tool\",\"tool\":\"edit\",\"state\":{\"status\":\"completed\",\"input\":{\"filePath\":\"/home/ada/shop/price.ts\",\"oldString\":\"1\",\"newString\":\"2\"},\"output\":\"ok\"}}'),('p3','m2','ses_a',3000,3000,'{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"ls\"}}}');")
             let seen: i64 = 0
             copy_opencode(homes, mut seen)

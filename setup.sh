@@ -17,6 +17,8 @@ SPARKLE_SHA=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
 LEXER_URL=https://registry.npmjs.org/gpu-lexer/-/gpu-lexer-0.0.7.tgz
 LEXER_SHA=818a9ff6fbf40c8ed4aea552cb0f0e327f396066139e484c5386191d50f855ce
 
+# For drawings on Windows, which has nothing in C that draws them.
+NANOSVG=239e102ec2c691f2902e20ace2ed36ee4a35cfe6
 ZSTD_URL=https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
 ZSTD_SHA=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
 # llama.cpp v1.2.0
@@ -62,6 +64,12 @@ if [ ! -f .deps/lexer/weights.bin ]; then
     python3 -I pack-lexer.py .deps/lexer/dist/index.js .deps/lexer/lexer.wgsl .deps/lexer/weights.new
     mv .deps/lexer/weights.new .deps/lexer/weights.bin
     rm -r .deps/lexer/package.tgz .deps/lexer/dist
+fi
+if [ ! -f .deps/nanosvg/nanosvgrast.h ]; then
+    rm -rf .deps/nanosvg
+    mkdir -p .deps/nanosvg
+    for f in src/nanosvg.h src/nanosvgrast.h LICENSE.txt; do curl -fsSL "https://raw.githubusercontent.com/memononen/nanosvg/$NANOSVG/$f" -o ".deps/nanosvg/$(basename $f)"; done
+    printf '%s  %s\n' e34fd5d084be106cea972d19ce5d27fd96d17ba89f8d06bdceee058420c8b2b0 .deps/nanosvg/nanosvg.h 79a9c5f4db19debf9f3a648a1589e96d92854f245a5cb4f3d823f263785234d8 .deps/nanosvg/nanosvgrast.h | shasum -a 256 -c - >/dev/null
 fi
 # Unpacks the transcripts that Codex has packed. Only the decoder, as one file.
 if [ ! -f .deps/zstd/zstddeclib.c ]; then
@@ -116,5 +124,6 @@ mkdir -p "$ui/wgpu"
 cp -R .deps/wgpu/include .deps/wgpu/lib "$ui/wgpu/"
 rm -f "$ui/wgpu/lib/"*.dylib
 cp ui-webgpu/*.m ui-webgpu/*.h "$ui/mac/"
+cp ui-webgpu/wgpu_win.c "$ui/win/"
 python3 ui-webgpu/patch.py "$ui"
 echo "$stamp" > .deps/stamp

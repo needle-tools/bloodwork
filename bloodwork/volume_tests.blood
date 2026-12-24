@@ -1,0 +1,37 @@
+namespace bloodwork
+
+/// A map with these records in use.
+priv fn map_with(records: u64, used: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(records / 8, 0u8)
+    for r in used { out[r / 8] = out[r / 8] | (1u64 << (r % 8)).to_u8() }
+    out
+}
+
+test "only the parts of the table that are in use are read" {
+    // 64 steps of 64 records: one piece at the start of the table and one after it, elsewhere on the drive.
+    let pieces = [0u64, 10_000_000, 32 * 65536, 32 * 65536, 90_000_000, 32 * 65536]
+    let all = gulps(pieces, 64 * 65536, 1024, [], 16 * 65536)
+    assert all.len() == 4 && all[2] == Gulp { on_drive: 90_000_000, record: 2048u32, bytes: 16 * 65536 }
+    // In use: steps 0, 2, 20 and the last.
+    let some = gulps(pieces, 64 * 65536, 1024, map_with(4096, [5, 130, 1300, 4095]), 16 * 65536)
+    assert some == [
+        Gulp { on_drive: 10_000_000, record: 0u32, bytes: 3 * 65536 }
+        Gulp { on_drive: 10_000_000 + 20 * 65536, record: 1280u32, bytes: 65536 }
+        Gulp { on_drive: 90_000_000 + 31 * 65536, record: 4032u32, bytes: 65536 }
+    ]
+    // Nothing past what was ever used, and nothing at all when nothing is.
+    assert gulps(pieces, 40 * 65536, 1024, [], 1_073_741_824).fold(0u64, { n, g => n + g.bytes }) == 40 * 65536
+    assert gulps(pieces, 64 * 65536, 1024, map_with(4096, []), 16 * 65536).len() == 0
+}
+
+test "every record in use is read once, whatever the pattern" {
+    let pieces = [0u64, 1_000_000_000, 100 * 65536, 100 * 65536, 0, 156 * 65536]
+    for seed in 1..40 {
+        let used: Vec<u64> = []
+        let x: u64 = seed
+        for _i in 0..(seed * 3) { x = (x * 48271) % 2147483647; used.push(x % 16384) }
+        let todo = gulps(pieces, 256 * 65536, 1024, map_with(16384, used), 1_048_576)
+        for r in used { assert todo.filter({ g => g.record.to_u64() <= r && r < g.record.to_u64() + g.bytes / 1024 }).len() == 1 }
+        for g in todo { assert g.bytes <= 1_048_576 && g.bytes % 65536 == 0 }
+    }
+}

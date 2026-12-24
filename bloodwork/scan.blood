@@ -1,8 +1,10 @@
 /// Turns queued folders into index updates: four lanes read from disk, then one thread merges.
 namespace bloodwork
 
-/// Past four lanes, APFS spends the extra threads waiting on its own locks.
-pub const LANES: u64 = 4
+/// How many threads list folders. Past four, APFS has the others wait for its own locks. NTFS doesn't.
+pub fn list_lanes() -> u64 { if on_windows() { 8 } else { 4 } }
+/// For the table of a drive, which is one long read.
+pub const TABLE_LANES: u64 = 8
 /// How much longer than a reading takes the rest after it is, and the least it is.
 priv const REST_TIMES: u64 = 10
 priv const REST_MS: u64 = 60_000
@@ -25,6 +27,8 @@ pub struct Index {
     pub again: Vec<u32> = []
     /// Leaves out what macOS would ask about.
     pub shy: bool = false
+    /// Reads the whole drive, so there's no time to look at each file on its own.
+    pub hasty: bool = false
     /// When the last such reading began, 0 when it's over, and when the next may.
     again_began: u64 = 0
     pub again_from: u64 = 0
@@ -84,7 +88,7 @@ pub fn Index.busy(ix: Index) -> bool { ix.deep.len() > 0 || ix.shallow.len() > 0
 priv fn take_job(ix: Index, id: u32, deep: bool) -> Job {
     let path = std.bytes.Bytes.with_capacity(256)
     ix.tree.path(id, mut path)
-    Job { id, path: std.bytes.Bytes.into_vec(move path), deep, shy: ix.shy }
+    Job { id, path: std.bytes.Bytes.into_vec(move path), deep, shy: ix.shy, close: if deep { !ix.hasty } else { (ix.tree.dirs[id.to_u64()].flags & ODD) != 0u8 } }
 }
 
 /// Takes the next round of work off the queues.
@@ -110,7 +114,7 @@ pub fn Index.deal(mut ix: Index) -> Vec<Job> {
 /// Reads one round from disk. Doesn't touch the index, so it can run without holding its lock.
 /// Lanes take the next job when they finish one, so a big folder holds up only its own lane.
 pub fn read_round(jobs: Vec<Job>, dev: u32, lanes: u64) -> Vec<Vec<Piece>> needs { DiskSys, std.tasks.Tasks } {
-    let budget = if jobs.len() < LANES * 4 { FIRST_BUDGET } else { JOB_BUDGET }
+    let budget = if jobs.len() < list_lanes() * 4 { FIRST_BUDGET } else { JOB_BUDGET }
     let next = std.sync.Atomic.new(0u64)
     std.tasks.run_workers<Vec<Piece>>(if jobs.len() < lanes { jobs.len() } else { lanes }, { _lane =>
         let buf = std.bytes.Bytes.zeroed(131072)
@@ -136,11 +140,25 @@ pub fn Index.settle(mut ix: Index, pieces: Vec<Vec<Piece>>) -> i64 {
     delta
 }
 
+/// The letter of the drive whose table can answer what's queued: all of it is to be read.
+pub fn Index.drive(ix: Index) -> Option<u8> {
+    let r = ix.tree.root
+    if std.os.target() is .Windows && r.len() == 2 && r[1] == ':' && ix.deep.len() == 1 && ix.deep[0] == 0u32 { .Some(r[0]) } else { .None }
+}
+
+/// Takes in what a drive's table said, or goes on without it.
+pub fn Index.take_drive(mut ix: Index, move read: Option<Piece>) {
+    let .Some(p) = move read else { ix.hasty = true; return }
+    ix.deep.clear()
+    let _ = ix.settle([[move p]])
+}
+
 /// Reads until nothing is queued.
 pub fn Index.drain(mut ix: Index) needs { DiskSys, std.tasks.Tasks } {
+    if ix.drive() is .Some(letter) { ix.take_drive(read_drive(letter, 0u32, TABLE_LANES)) }
     while ix.busy() {
         let jobs = ix.deal()
-        let pieces = read_round(jobs, ix.dev, LANES)
+        let pieces = read_round(jobs, ix.dev, list_lanes())
         let _ = ix.settle(pieces)
     }
 }

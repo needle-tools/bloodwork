@@ -1139,7 +1139,7 @@ pub fn App.menu_line(s: App) -> str {
 }
 
 pub fn folder_text(path: str, home: str) -> str {
-    if path == "/" { "Whole disk" } else if path == home { "~" } else if home != "" && path.starts_with("$home/") { "~${std.text.from_utf8_lossy(std.bytes.of_str(path)[home.len()..path.len()])}" } else { path.clone() }
+    if path == "/" { "Whole disk" } else if on_drive(path) && path.len() == 2 { "Drive $path" } else if path == home { "~" } else if home != "" && path.starts_with("$home/") { "~${std.text.from_utf8_lossy(std.bytes.of_str(path)[home.len()..path.len()])}" } else { path.clone() }
 }
 
 /// Works out everything on screen again.
@@ -1645,7 +1645,7 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     }
     // Rarely needed, so each says what it's for.
     orders.push(Goal { name: "Look at another folder", about: "Now: ${s.folder}", icon: "file", go: .ChooseFolder })
-    if s.folder != "Whole disk" { orders.push(Goal { name: "Look at the whole disk", about: "Now: ${s.folder}", icon: "disk", go: .WholeDisk }) }
+    if s.folder != folder_text(whole_disk(), "") { orders.push(Goal { name: "Look at the whole disk", about: "Now: ${s.folder}", icon: "disk", go: .WholeDisk }) }
     if s.version != "" { orders.push(s.update_goal()) }
     orders.push(Goal { name: "Scan again", about: "Only if sizes look wrong", icon: "disk", go: .Rescan })
     orders.push(Goal { name: "Reset growth to zero", about: "Folders show what grows from now on", icon: "disk", go: .Baseline })
@@ -2013,7 +2013,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             let n = DesktopSys.choose_folder(mut raw.slice_mut(0, 4096))
             if n > 0 { s.next_root = std.text.from_utf8_lossy(raw.view_of()[0..n]) }
         }
-        .WholeDisk => { s.jump = false; if s.folder != "Whole disk" { s.next_root = "/" } }
+        .WholeDisk => { s.jump = false; if s.folder != folder_text(whole_disk(), "") { s.next_root = whole_disk() } }
         .Login => { s.jump = false; DesktopSys.toggle_login(); s.login = DesktopSys.opens_at_login() == 1 }
         .Update => { s.jump = false; DesktopSys.update() }
         .AutoUpdate => { DesktopSys.toggle_updates(); s.updates = DesktopSys.looks_for_updates() == 1; s.installs = DesktopSys.installs_updates() == 1 }
@@ -2164,7 +2164,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             else if s.has_file() { let full = s.panel.path.clone(); s.read_full(full, study) }
             else if s.whole_of(s.selected) is .Some(i) { s.read_in(i, "", study) }
         }
-        .CopyPath => { if s.panel.path.starts_with("/") { DesktopSys.copy_text(std.bytes.of_str(s.panel.path)); s.say("Path copied.") } }
+        .CopyPath => { if from_top(s.panel.path) { DesktopSys.copy_text(std.bytes.of_str(s.panel.path)); s.say("Path copied.") } }
         .Pace => s.reel.faster()
         .Trail => s.reel.longer()
         .Reads => s.reel.reads = !s.reel.reads

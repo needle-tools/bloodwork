@@ -1,0 +1,90 @@
+/// Reading a whole NTFS drive at once, which takes administrator rights. Several threads read the table and take it apart, piece by piece.
+namespace bloodwork
+
+priv const MOST_PIECES: u64 = 65_536
+/// What one read asks for. A drive with a head that moves gets fewer and bigger ones.
+priv const GULP: u64 = 2_097_152
+
+/// Unused records are skipped in steps of this many bytes, once there are a few in a row: a read more costs
+/// about as much as reading that far.
+priv const STEP: u64 = 65_536
+priv const IDLE: u64 = 4
+
+/// A read: where on the drive, the number of its first record, and how many bytes.
+@derive(Copy, Eq)
+pub struct Gulp { pub on_drive: u64, pub record: u32, pub bytes: u64 }
+
+/// Whether any of the records in `from..to` of the table, in bytes, is in use. Without a map all are.
+priv fn in_use(map: [u8], size: u64, from: u64, to: u64) -> bool {
+    let (a, b) = (from / size / 8, (to / size + 7) / 8)
+    if b > map.len() { return true }
+    for i in a..b { if map[i] != 0u8 { return true } }
+    false
+}
+
+/// What to read of a table that's in `pieces`, of which `used` bytes were ever used.
+pub fn gulps(pieces: [u64], used: u64, size: u64, map: [u8], most: u64) -> Vec<Gulp> {
+    let out: Vec<Gulp> = []
+    for i in 0..(pieces.len() / 3) {
+        let (in_table, on_drive) = (pieces[i * 3], pieces[i * 3 + 1])
+        let end = std.num.min(in_table + pieces[i * 3 + 2], used)
+        let (at, from, idle) = (in_table, in_table, 0u64)
+        // `from..at` waits to be read, and its last `idle` steps needn't be.
+        loop {
+            let full = at - from >= most
+            if at >= end || full || idle >= IDLE {
+                let to = std.num.min(at, end) - std.num.min(idle * STEP, std.num.min(at, end) - from)
+                if to > from { out.push(Gulp { on_drive: on_drive + (from - in_table), record: (from / size).to_u32(), bytes: to - from }) }
+                if at >= end { break }
+                from = at
+                idle = 0
+            }
+            let next = std.num.min(at + STEP, end)
+            if in_use(map, size, at, next) { idle = 0 } else if from == at { from = next } else { idle += 1 }
+            at = next
+        }
+    }
+    out
+}
+
+/// Reads all of what's in `pieces`, for the map of records in use. Empty when that doesn't work.
+priv fn read_map(drive: u64, pieces: [u64]) -> Vec<u8> needs { DiskSys } {
+    let bytes: u64 = 0
+    for i in 0..(pieces.len() / 3) { bytes += pieces[i * 3 + 2] }
+    let out: Vec<u8> = Vec.filled(bytes, 0u8)
+    for i in 0..(pieces.len() / 3) {
+        let from = pieces[i * 3]
+        if DiskSys.read_table(drive, pieces[i * 3 + 1], mut out[from..(from + pieces[i * 3 + 2])]) == 0 { return [] }
+    }
+    out
+}
+
+/// Everything on drive `letter`, for folder `top` of an index, or nothing when its table can't be read.
+pub fn read_drive(letter: u8, top: u32, lanes: u64) -> Option<Piece> needs { DiskSys, std.tasks.Tasks } {
+    let about: [u64; 5] = [0u64; 5]
+    let pieces: Vec<u64> = Vec.filled(MOST_PIECES * 3, 0u64)
+    let drive = DiskSys.open_table(letter.to_u32(), mut about, mut pieces)
+    if drive == 0 { return .None }
+    defer { DiskSys.close_table(drive) }
+    let (size, used, spins) = (about[0], about[1], about[2] != 0)
+    let most = if spins { GULP * 4 } else { GULP }
+    let map = read_map(drive, pieces.view_of()[(about[3] * 3)..((about[3] + about[4]) * 3)])
+    let todo = gulps(pieces.view_of()[0..(about[3] * 3)], used, size, map, most)
+    let next = std.sync.Atomic.new(0u64)
+    let failed = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.run_workers<TablePart>(if spins { 2 } else { lanes }, { _lane =>
+        let raw: Vec<u8> = Vec.filled(most, 0u8)
+        let part = TablePart {}
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= todo.len() { break }
+            let g = todo[i]
+            if DiskSys.read_table(drive, g.on_drive, mut raw[0..g.bytes]) == 0 { let _ = failed.fetch_add(1u64, std.sync.Ordering.Relaxed); break }
+            part.read(mut raw[0..g.bytes], size, g.record)
+        }
+        DiskSys.table_done()
+        part
+    })
+    if failed.load(std.sync.Ordering.Acquire) > 0 { return .None }
+    .Some(join_table(move parts, used / size, top))
+}

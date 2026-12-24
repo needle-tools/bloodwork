@@ -22,30 +22,40 @@ priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
             let i = r.now()
             let b = r.beats[i]
             let c = r.touches[if b.end > b.first { b.first.to_u64() } else { 0 }]
-            v.text_box("title", r.title, .Fixed(std.f32.min(v.measure_text(r.title, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 2.0, wide * 0.32)), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+            let when = if r.live != 0 { clock_time(b.at, s.zone_s) } else { past_time(b.at) }
+            let past = r.what is .Past(_)
+            // The buttons and words come first, and the title and what's happening share what's left.
+            let mono = ui.Font.sized(10.0, ui.FACE_MONO)
+            let roomy = wide > 780.0
+            let rest = TOOL_W * (if r.chapters.len() > 0 { 6.0 } else { 3.0 }) + 100.0 + v.measure_text(when, mono) + v.measure_text("follow", mono)
+                + (if r.live != 0 { TOOL_W + 30.0 } else { 0.0 }) + (if past { v.measure_text(r.part(), mono) + 14.0 } else { 0.0 })
+                + (if roomy { 78.0 + (if past { 0.0 } else { v.measure_text("readswrites", mono) + 28.0 }) } else { 0.0 })
+            let named = std.f32.min(v.measure_text(r.title, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 2.0, std.f32.max(60.0, std.f32.min(wide * 0.32, wide - rest)))
+            v.text_box("title", r.title, .Fixed(named), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
             v.spacer("gap", .Fixed(10.0), .Fixed(1.0))
             // What's happening right now, with a dot in the colour it has on the map.
             let doing = if r.what is .Past(_) { r.commits[b.source].title.clone() } else {
                 let raw = std.bytes.of_str(r.places[c.place.to_u64()])
                 "${kind_verb(c.kind)} ${std.text.from_utf8_lossy(raw[((std.bytes.rfind_byte(raw, '/') ?? 0) + 1)..raw.len()])}"
             }
-            if wide > 520.0 {
+            if wide - rest - named > 90.0 {
                 v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(ink(kind_tint(c.kind))), radius: 2.5 }) })
                 v.spacer("gap2", .Fixed(6.0), .Fixed(1.0))
                 v.text_box("doing", doing, .Fill, .Fixed(14.0), words(mut v, 10.0, ui.FACE_MONO, MUTED))
+                v.spacer("apart", .Fixed(12.0), .Fixed(1.0))
             } else { v.spacer("push", .Fill, .Fixed(1.0)) }
-            caption(mut v, "when", if r.live != 0 { clock_time(b.at, s.zone_s) } else { past_time(b.at) })
+            caption(mut v, "when", when)
             v.spacer("gap3", .Fixed(8.0), .Fixed(1.0))
             if r.what is .Past(_) { setting(mut v, "part", r.part(), s.past_open, .Hug, .PastOpen) }
             setting(mut v, "pace", "${count_text(r.pace.to_u64())}/s", false, .Fixed(56.0), .Pace)
-            if wide > 640.0 {
+            if roomy {
                 setting(mut v, "trail", if r.trail > 1.0e8 { "all of it" } else { "last ${count_text(r.trail.to_u64())}" }, false, .Fixed(76.0), .Trail)
                 if r.what is .Past(_) {} else {
                     setting(mut v, "reads", "reads", r.reads, .Hug, .Reads)
                     setting(mut v, "writes", "writes", r.writes, .Hug, .Writes)
                 }
-                setting(mut v, "follow", "follow", r.follow, .Hug, .Follow)
             }
+            if wide > 520.0 { setting(mut v, "follow", "follow", r.follow, .Hug, .Follow) }
             tool(mut v, "why", "file", "", false, TEXT, .Evidence)
             tool(mut v, "close", "close", "", false, TEXT, .Untell)
         }

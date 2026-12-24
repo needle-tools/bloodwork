@@ -108,6 +108,7 @@ pub fn Live.take_events(mut l: Live, raw: [u8], heard_to: u64, now_event: u64) -
 /// Everything heard about has been measured, so the log up to `heard_to` is accounted for.
 pub fn Live.settled(mut l: Live, heard_to: u64, now_s: i64) {
     if l.phase == .Scanning {
+        l.index.hasty = false
         // The first complete scan is what growth is measured from.
         if l.expect == 0 { l.index.tree.rebase(); l.place.based = now_s }
         l.phase = .Live
@@ -235,9 +236,16 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model) needs {
         if n == EVENTS_LOST { live.with { mut l => l.start_scan(EventSys.now()) } }
         else if n > 0 { heard_to = live.with { mut l => l.take_events(raw.view_of()[0..n], heard_to, EventSys.now()) } }
 
+        // On Windows, a whole drive is read at once if that's allowed.
+        let drive = live.with { mut l => if !l.index.hasty && !orders.stop { l.index.drive() } else { Option<u8>.None } }
+        if drive is .Some(letter) {
+            let read = read_drive(letter, 0u32, TABLE_LANES)
+            live.with { mut l => l.index.take_drive(move read); l.version += 1; l.changed.clear(); l.all_changed = true }
+        }
+
         let (jobs, lanes) = live.with { mut l =>
             l.index.start_again(std.perf.now_ns() / 1_000_000)
-            let lanes: u64 = if l.index.rereading() && l.phase == .Live { 1 } else { LANES }
+            let lanes: u64 = if l.index.rereading() && l.phase == .Live { 1 } else { list_lanes() }
             let out: Vec<Job> = if l.index.busy() { l.index.deal() } else { [] }
             if l.phase == .Scanning || l.changed.len() + out.len() > 5000 { l.changed.clear(); l.all_changed = true }
             else { for j in out { l.changed.push(j.id) } }

@@ -13,12 +13,13 @@ priv fn from_hex(s: str) -> Vec<u8> {
 
 test "a packed transcript is read like any other" {
     provide { std.sys.Host, UnpackSys } {
-        std.r#test.with_temp_dir("bloodwork-packed", |dir: str| {
+        std.r#test.with_temp_dir("bloodwork-packed", |given: str| {
+            let dir = tidy_path(given)
             let file = "$dir/rollout-one.jsonl.zst"
             std.sys.Fs.write(file, from_hex(PACKED))?
             let s = Session { file: file.clone() }
             assert s.read_packed(file, .Codex)
-            assert s.asks == ["Why is the kiln cold?"] && s.id == "00000000-0000-4000-8000-00000000000a" && s.cwd == "/w/kiln"
+            assert s.asks == ["Why is the kiln cold?"] && s.id == "00000000-0000-4000-8000-00000000000a" && s.cwd == tidy_path("/w/kiln")
             let ask = s.steps[s.steps.find_index({ t => t.kind == PROMPT }) ?? 0].line
             let lines = lines_at(file, [ask, ask + 1, 99_999], 1_000_000)
             assert line_text(lines[0].view_of(), .Codex).contains("Why is the kiln cold?") && lines[1].len() == 0 && lines[2].len() == 0
@@ -32,7 +33,8 @@ test "a packed transcript is read like any other" {
 
 test "a transcript that's there twice is read once" {
     provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bloodwork-twice", |dir: str| {
+        std.r#test.with_temp_dir("bloodwork-twice", |given: str| {
+            let dir = tidy_path(given)
             for n in ["a.jsonl", "a.jsonl.zst", "b.jsonl.zst", "c.zst"] { std.sys.Fs.write("$dir/$n", std.bytes.of_str("x"))? }
             let all: Vec<Transcript> = []
             assert transcripts_in(dir, .Codex, mut all)

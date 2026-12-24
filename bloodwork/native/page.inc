@@ -100,8 +100,8 @@ static void pages_prepare(WGPUDevice device, WGPUQueue queue, WGPUShaderModule m
     WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pd.bindGroupLayoutCount = 2; pd.bindGroupLayouts = both;
     WGPUPipelineLayout layout = wgpuDeviceCreatePipelineLayout(device, &pd);
-    P.stroke = pipeline(module, layout, "stroke_v", "stroke_f", WGPUPrimitiveTopology_TriangleList, WGPUTextureFormat_RGBA16Float, false);
-    P.plate = pipeline(module, layout, "plate_v", "plate_f", WGPUPrimitiveTopology_TriangleList, WGPUTextureFormat_RGBA16Float, false);
+    pipeline(&P.stroke, module, layout, "stroke_v", "stroke_f", WGPUPrimitiveTopology_TriangleList, WGPUTextureFormat_RGBA16Float, false);
+    pipeline(&P.plate, module, layout, "plate_v", "plate_f", WGPUPrimitiveTopology_TriangleList, WGPUTextureFormat_RGBA16Float, false);
     wgpuPipelineLayoutRelease(layout);
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.size = NUMS; bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;

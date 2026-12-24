@@ -1,9 +1,25 @@
 // The instrument's sounds. Every cue is made once from
 // noise, a damped housing and a small room, then played at slightly different rates and weights.
-// CoreAudio only runs while something sounds, so a silent app costs nothing.
-#include <AudioToolbox/AudioToolbox.h>
+// The device only runs while something sounds, so a silent app costs nothing.
 #include <math.h>
+#ifdef _WIN32
+#include "../win/win.h"
+#include <initguid.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+// The headers name these but no library has them.
+DEFINE_GUID(CLSID_MMDeviceEnumerator, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
+DEFINE_GUID(IID_IMMDeviceEnumerator, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
+DEFINE_GUID(IID_IAudioClient, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
+DEFINE_GUID(IID_IAudioRenderClient, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
+#define clock_gettime_nsec_np(which) win_clock()
+#define arc4random() ((uint32_t)rand() << 17 ^ (uint32_t)rand())
+#define beside(what) win_beside(what, NULL)
+#else
+#include <AudioToolbox/AudioToolbox.h>
 #include <pthread.h>
+#define beside(what) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), NULL, what)
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +38,9 @@ static struct {
     Cue cue[CUES];
     Voice voice[VOICES];
     float *grain;
+#ifndef _WIN32
     AudioComponentInstance unit;
+#endif
     pthread_mutex_t lock;       // guards the voices and the bed; held for microseconds
     bool failed, running;
     double volume, wanted;
@@ -154,6 +172,52 @@ static void mix(float *left, float *right, uint32_t frames) {
     S.silent = any ? 0 : S.silent + (double)frames / RATE;
 }
 
+#ifdef _WIN32
+static SRWLOCK g_switch = SRWLOCK_INIT;
+// Plays until it's been quiet for a while. A device that's gone or in use by one program alone is tried again next time.
+static void begin(void *none) {
+    (void)none;
+    AcquireSRWLockExclusive(&g_switch);
+    const bool com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
+    IMMDeviceEnumerator *all = NULL;
+    IMMDevice *device = NULL;
+    IAudioClient *client = NULL;
+    IAudioRenderClient *out = NULL;
+    HANDLE more = CreateEventW(NULL, FALSE, FALSE, NULL);
+    WAVEFORMATEX form = { .wFormatTag = WAVE_FORMAT_IEEE_FLOAT, .nChannels = 2, .nSamplesPerSec = RATE, .nAvgBytesPerSec = RATE * 8, .nBlockAlign = 8, .wBitsPerSample = 32 };
+    UINT32 room = 0;
+    bool fine = more && SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&all))
+        && SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(all, eRender, eConsole, &device))
+        && SUCCEEDED(IMMDevice_Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client))
+        && SUCCEEDED(IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 200000, 0, &form, NULL))
+        && SUCCEEDED(IAudioClient_SetEventHandle(client, more)) && SUCCEEDED(IAudioClient_GetBufferSize(client, &room))
+        && SUCCEEDED(IAudioClient_GetService(client, &IID_IAudioRenderClient, (void **)&out));
+    float *left = fine ? malloc(room * 2 * sizeof *left) : NULL;
+    fine = left && SUCCEEDED(IAudioClient_Start(client));
+    for (bool on = true; on;) {
+        UINT32 full = 0;
+        BYTE *to = NULL;
+        if (!fine || WaitForSingleObject(more, 1000) != WAIT_OBJECT_0 || FAILED(IAudioClient_GetCurrentPadding(client, &full))
+            || (room > full && FAILED(IAudioRenderClient_GetBuffer(out, room - full, &to)))) fine = false;
+        const UINT32 n = fine ? room - full : 0;
+        pthread_mutex_lock(&S.lock);
+        if (n) mix(left, left + n, n);
+        on = fine && S.silent <= .8;
+        if (!on) { S.running = false; S.silent = 0; if (!fine) memset(S.voice, 0, sizeof S.voice); }
+        pthread_mutex_unlock(&S.lock);
+        if (n) { for (UINT32 i = 0; i < n; i++) { ((float *)to)[i * 2] = left[i]; ((float *)to)[i * 2 + 1] = left[n + i]; } IAudioRenderClient_ReleaseBuffer(out, n, 0); }
+    }
+    if (client) IAudioClient_Stop(client);
+    free(left);
+    if (out) IAudioRenderClient_Release(out);
+    if (client) IAudioClient_Release(client);
+    if (device) IMMDevice_Release(device);
+    if (all) IMMDeviceEnumerator_Release(all);
+    if (more) CloseHandle(more);
+    if (com) CoUninitialize();
+    ReleaseSRWLockExclusive(&g_switch);
+}
+#else
 static void sleep_when_silent(void *none);
 static OSStatus render(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time, UInt32 bus, UInt32 frames, AudioBufferList *out) {
     (void)ctx; (void)flags; (void)time; (void)bus;
@@ -195,6 +259,8 @@ static void begin(void *none) {
     pthread_mutex_unlock(&g_switch);
 }
 
+#endif
+
 // Making all cues takes a moment, so it happens once, away from the window.
 static _Atomic bool g_ready;
 static void make_all(void *none) {
@@ -216,7 +282,7 @@ static void make_all(void *none) {
 // How loud, from 0 to 1.
 void bloodwork_sound_volume(double level) {
     static bool asked;
-    if (level > 0 && !asked) { asked = true; dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, make_all); }
+    if (level > 0 && !asked) { asked = true; beside(make_all); }
     pthread_mutex_lock(&S.lock);
     S.wanted = level;
     pthread_mutex_unlock(&S.lock);
@@ -228,7 +294,7 @@ static void wake(void) {
     if (S.running) return;
     S.running = true;
     S.silent = 0;
-    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), NULL, begin);
+    beside(begin);
 }
 
 static void strike(int cue, double rate, double strength, double pan, double delay) {

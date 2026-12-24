@@ -3,7 +3,13 @@
 // It has a device of its own, so a long file never holds up the map.
 #include "../../pkg/ui/mac/wgpu_mac.h"
 #include "../../pkg/ui/wgpu/include/webgpu/wgpu.h"
+#ifdef _WIN32
+#include "../win/win.h"
+#undef OUT
+#define strdup _strdup
+#else
 #include <pthread.h>
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,15 +126,20 @@ done:
     pthread_mutex_unlock(&g_lock);
 }
 
+#ifdef _WIN32
+static void open_beside(void *none) { (void)none; bloodwork_lexer_open(); bloodwork_ui_send('l'); }
+static void begin_beside(void) { win_beside(open_beside, NULL); }
+#else
 static void *open_beside(void *none) { (void)none; bloodwork_lexer_open(); bloodwork_ui_send('l'); return NULL; }
+static void begin_beside(void) { pthread_t t; if (pthread_create(&t, NULL, open_beside, NULL) == 0) pthread_detach(t); }
+#endif
 
 // The first question gets it ready in the background, since many never open a file. The window hears
 // when it's there.
 uint64_t bloodwork_lexer_ready(void) {
     static atomic_flag asked = ATOMIC_FLAG_INIT;
     if (atomic_load(&L.state) == 0 && !atomic_flag_test_and_set(&asked)) {
-        pthread_t t;
-        if (pthread_create(&t, NULL, open_beside, NULL) == 0) pthread_detach(t);
+        begin_beside();
     }
     return atomic_load(&L.state) == 1;
 }

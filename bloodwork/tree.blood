@@ -8,6 +8,8 @@ priv const SEEN: u8 = 2u8
 pub const FREE: u8 = 4u8
 /// Already waiting to be listed.
 pub const QUEUED: u8 = 8u8
+/// Has files that a plain listing gets wrong, because of second names or streams. Only on Windows.
+pub const ODD: u8 = 16u8
 
 @derive(Copy)
 @repr(C)
@@ -20,9 +22,9 @@ pub struct Dir {
     pub next: u32 = NONE
     pub name_at: u32 = 0u32
     pub files: u32 = 0u32
-    pub name_len: u8 = 0u8
+    pub name_len: u16 = 0u16
     pub flags: u8 = 0u8
-    pad: u16 = 0u16
+    pad: u8 = 0u8
 }
 
 pub struct Tree {
@@ -53,6 +55,13 @@ pub fn Tree.own(t: Tree, id: u32) -> i64 {
     let kid = t.dirs[id.to_u64()].first
     while kid != NONE { sum -= t.dirs[kid.to_u64()].total; kid = t.dirs[kid.to_u64()].next }
     sum
+}
+
+/// What the files right in each folder take.
+pub fn Tree.owns(t: Tree) -> Vec<i64> {
+    let out = t.dirs.map { d => d.total }
+    for d in t.dirs { if d.up != NONE { out[d.up.to_u64()] -= d.total } }
+    out
 }
 
 /// Appends the folder's absolute path.
@@ -128,7 +137,7 @@ pub fn Tree.is_free(t: Tree, id: u32) -> bool {
 }
 
 priv fn add_dir(mut t: Tree, up: u32, name: [u8]) -> u32 {
-    let d = Dir { up, name_at: t.names.len().to_u32(), name_len: name.len().to_u8() }
+    let d = Dir { up, name_at: t.names.len().to_u32(), name_len: name.len().to_u16() }
     for b in name { t.names.push(b) }
     t.live += 1
     if t.free.len() > 0 {
@@ -163,6 +172,7 @@ pub fn Tree.merge(mut t: Tree, p: Piece, mut more: Vec<u32>) -> i64 {
         }
         // An unreadable folder isn't an empty one. Keep what was known.
         if row.blocked { continue }
+        t.dirs[at].flags = if row.odd { t.dirs[at].flags | ODD } else { t.dirs[at].flags & ~ODD }
         let shallow = r < p.deep.len() && !p.deep[r]
         t.files = t.files + row.files.to_u64() - t.dirs[at].files.to_u64()
         t.dirs[at].files = row.files

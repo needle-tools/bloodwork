@@ -9,6 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+uint64_t win_clock(void);
+void win_together(void (*one)(void *none, size_t i), size_t count);
+#define clock_gettime_nsec_np(which) win_clock()
+#else
+#include <dispatch/dispatch.h>
+#endif
 
 // These match the structs in map.blood and `Quad` in projects.blood.
 typedef struct { float x, y, r, open, phase, turn, base, alpha; uint32_t fill, flags, port, ports, blob, blobs; float heat; uint32_t git; } Cell;
@@ -175,31 +182,51 @@ static void make_pictures(WGPUQueue queue) {
 
 // ---- The pipelines
 
-static WGPURenderPipeline pipeline(WGPUShaderModule module, WGPUPipelineLayout layout, const char *vs, const char *fs,
-                                   WGPUPrimitiveTopology shape, WGPUTextureFormat format, bool ready) {
+// Each pipeline takes a while, so all of them are made at the same time.
+typedef struct { WGPURenderPipeline *out; WGPUShaderModule module; WGPUPipelineLayout layout; const char *vs, *fs; WGPUPrimitiveTopology shape; WGPUTextureFormat format; bool ready; } Making;
+static struct { Making of[16]; uint32_t count; } K;
+static void pipeline(WGPURenderPipeline *out, WGPUShaderModule module, WGPUPipelineLayout layout, const char *vs, const char *fs,
+                     WGPUPrimitiveTopology shape, WGPUTextureFormat format, bool ready) {
+    wgpuShaderModuleAddRef(module);
+    wgpuPipelineLayoutAddRef(layout);
+    K.of[K.count++] = (Making){ out, module, layout, vs, fs, shape, format, ready };
+}
+
+static void make_pipeline(const Making *k) {
     WGPUBlendState blend = {
-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = ready ? WGPUBlendFactor_One : WGPUBlendFactor_SrcAlpha, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = k->ready ? WGPUBlendFactor_One : WGPUBlendFactor_SrcAlpha, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
         .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
     };
     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    target.format = format;
+    target.format = k->format;
     target.blend = &blend;
     target.writeMask = WGPUColorWriteMask_All;
     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = module;
-    frag.entryPoint = sv(fs);
+    frag.module = k->module;
+    frag.entryPoint = sv(k->fs);
     frag.targetCount = 1;
     frag.targets = &target;
     WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    desc.layout = layout;
-    desc.vertex.module = module;
-    desc.vertex.entryPoint = sv(vs);
-    desc.primitive.topology = shape;
+    desc.layout = k->layout;
+    desc.vertex.module = k->module;
+    desc.vertex.entryPoint = sv(k->vs);
+    desc.primitive.topology = k->shape;
     desc.primitive.cullMode = WGPUCullMode_None;
     desc.multisample.count = 1;
     desc.multisample.mask = 0xFFFFFFFFu;
     desc.fragment = &frag;
-    return wgpuDeviceCreateRenderPipeline(M.device, &desc);
+    *k->out = wgpuDeviceCreateRenderPipeline(M.device, &desc);
+    wgpuShaderModuleRelease(k->module);
+    wgpuPipelineLayoutRelease(k->layout);
+}
+static void make_one(void *none, size_t i) { (void)none; make_pipeline(&K.of[i]); }
+static void make_pipelines(void) {
+#ifdef _WIN32
+    win_together(make_one, K.count);
+#else
+    dispatch_apply_f(K.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), NULL, make_one);
+#endif
+    K.count = 0;
 }
 
 static WGPUSampler sampler(WGPUAddressMode mode) {
@@ -287,22 +314,23 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     both[1] = M.show_layout;
     WGPUPipelineLayout show = wgpuDeviceCreatePipelineLayout(device, &pd);
     const WGPUTextureFormat deep = WGPUTextureFormat_RGBA16Float;
-    M.ground = pipeline(module, layout, "full_v", "ground_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    M.tile = pipeline(module, layout, "tile_v", "tile_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    M.cell = pipeline(module, layout, "cell_v", "cell_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    M.wire = pipeline(module, layout, "wire_v", "wire_f", WGPUPrimitiveTopology_TriangleStrip, deep, false);
-    M.mark = pipeline(module, layout, "mark_v", "mark_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    M.show = pipeline(module, show, "full_v", "show_f", WGPUPrimitiveTopology_TriangleList, format, false);
-    M.print = pipeline(module, show, "full_v", "show_f", WGPUPrimitiveTopology_TriangleList, WGPUTextureFormat_BGRA8Unorm, false);
-    M.down = pipeline(module, blur, "full_v", "down_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    M.across = pipeline(module, blur, "full_v", "across_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    M.along = pipeline(module, blur, "full_v", "along_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    M.bokeh = pipeline(module, blur, "full_v", "bokeh_f", WGPUPrimitiveTopology_TriangleList, deep, true);
-    M.compose = pipeline(module, blur, "full_v", "below_f", WGPUPrimitiveTopology_TriangleList, deep, true);
+    pipeline(&M.ground, module, layout, "full_v", "ground_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline(&M.tile, module, layout, "tile_v", "tile_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline(&M.cell, module, layout, "cell_v", "cell_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline(&M.wire, module, layout, "wire_v", "wire_f", WGPUPrimitiveTopology_TriangleStrip, deep, false);
+    pipeline(&M.mark, module, layout, "mark_v", "mark_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline(&M.show, module, show, "full_v", "show_f", WGPUPrimitiveTopology_TriangleList, format, false);
+    pipeline(&M.print, module, show, "full_v", "show_f", WGPUPrimitiveTopology_TriangleList, WGPUTextureFormat_BGRA8Unorm, false);
+    pipeline(&M.down, module, blur, "full_v", "down_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline(&M.across, module, blur, "full_v", "across_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline(&M.along, module, blur, "full_v", "along_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline(&M.bokeh, module, blur, "full_v", "bokeh_f", WGPUPrimitiveTopology_TriangleList, deep, true);
+    pipeline(&M.compose, module, blur, "full_v", "below_f", WGPUPrimitiveTopology_TriangleList, deep, true);
     wgpuPipelineLayoutRelease(blur);
     wgpuPipelineLayoutRelease(layout);
     wgpuPipelineLayoutRelease(show);
     pages_prepare(device, queue, module);
+    make_pipelines();
     wgpuShaderModuleRelease(module);
 
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;

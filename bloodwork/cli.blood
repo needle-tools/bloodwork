@@ -108,7 +108,7 @@ priv fn sessions_now(dir: str, home: str, model: Model, wanted: bool) -> Told_ n
     let fresh = news_in(old, now)
     if fresh == 0 { return Told_ { all: old, words } }
     if fresh > 2_000_000_000 { grumble("Reading ${size_text(fresh.to_i64())} of sessions. While Bloodwork runs, it keeps them read.") }
-    let temp = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bloodwork-${std.time.wall_ns()}.words"
+    let temp = "${if temp_path() == "" { "/tmp" } else { temp_path() }}/bloodwork-${std.time.wall_ns()}.words"
     let (all, _read) = read_transcripts(move old, now, 6, if wanted { temp } else { "" })
     if wanted {
         try { for b in std.sys.Fs.read(temp)? { words.push(b) }; std.sys.Fs.remove(temp)? } catch { std.sys.IoError { .. } => {} }
@@ -481,21 +481,29 @@ priv fn folders_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
 pub fn scratch_of(path: str) -> str {
     let parts = path.split("/")
     // /private/tmp/claude-501/s/1234/… or /private/tmp/claude-501/-home-shop/ID/…
+    for i in 1..parts.len() {
+        // C:/Users/jordan/AppData/Local/Temp/claude/C--shop/ID/…
+        if parts[i] == "claude" && parts[i - 1] == "Temp" && i + 2 < parts.len() && parts[i + 2].len() == 36 { return path_of_parts(parts[0..(i + 3)]) }
+    }
     if parts.len() < 6 || parts[1] != "private" || parts[2] != "tmp" || !parts[3].starts_with("claude-") { return "" }
     if parts[4] == "s" || parts[5].len() == 36 { "/private/tmp/${parts[3]}/${parts[4]}/${parts[5]}" } else { "" }
 }
 
 /// Folders agents get for what's temporary: the session's ID, and where. A short one is told by who
 /// wrote to it.
-priv fn scratch_folders(all: Vec<Session>) -> Vec<(str, str)> needs { std.sys.Fs } {
+priv fn scratch_folders(all: Vec<Session>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<(str, str)> = []
     let writer: Map<str, u64> = Map.new<str, u64>()
     for i in 0..all.len() { for t in all[i].steps { if t.kind == EDIT {
         let path = all[i].places[t.place.to_u64()]
-        if !path.starts_with("/private/tmp/claude-") { continue }
         let f = scratch_of(path)
         if f != "" && !writer.contains(f) { writer.insert(f, i) }
     } } }
+    if on_windows() {
+        let base = "${temp_path()}/claude"
+        for place in folders_in(base) { for id in folders_in("$base/$place") { if id.len() == 36 { out.push((id.clone(), "$base/$place/$id")) } } }
+        return out
+    }
     for user in folders_in("/private/tmp") {
         if !user.starts_with("claude-") { continue }
         for place in folders_in("/private/tmp/$user") { for id in folders_in("/private/tmp/$user/$place") {
@@ -607,7 +615,7 @@ priv fn show_left(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 n
     // Outside of projects: the folder around what it wrote if that's new too, or else what's new beside it.
     let beside: Vec<str> = []
     for p in loose {
-        if own.any({ o => p.starts_with("$o/") }) || !p.starts_with("/") { continue }
+        if own.any({ o => p.starts_with("$o/") }) || !from_top(p) { continue }
         let up = parent_path(p)
         let new = ""
         while up.split("/").len() > 3 && up != home { let made = EventSys.made(std.bytes.of_str(up)); if made < from || made > until { break }; new = up.clone(); up = parent_path(up) }
@@ -662,7 +670,7 @@ priv fn show_left(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 n
     0u8
 }
 
-priv fn show_scratch(a: Asked, all: Vec<Session>, open: Map<str, bool>, now: i64) -> u8 needs { DiskSys, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs } {
+priv fn show_scratch(a: Asked, all: Vec<Session>, open: Map<str, bool>, now: i64) -> u8 needs { DiskSys, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
     let rows: Vec<(i64, str, Option<u64>)> = []
     for f in scratch_folders(all) { let b = weigh_now(f.1); if b > 0 { rows.push((b, f.1.clone(), session_named(all, f.0))) } }
     rows.sort_by_key({ r => -r.0 })
@@ -883,7 +891,7 @@ priv fn show_project(a: Asked, dir: str, home: str, model: Model, now: i64) -> u
     let .Some((t, _at, path)) = index_now(dir, home) else { return no_index(a) }
     let all = projects_now(t, path)
     let name = std.text.join(a.words, " ")
-    if name.starts_with(".") || name.starts_with("/") { name = full_folder(name) }
+    if name.starts_with(".") || from_top(tidy_path(name)) { name = full_folder(tidy_path(name)) }
     let hits = projects_named(all, name)
     if hits.len() == 0 { return refuse(a, "No project called $name. To look for what one is about: bloodwork find $name") }
     let i = hits[0]
@@ -951,10 +959,11 @@ priv fn find_places(a: Asked, dir: str, home: str, model: Model, mut json: Vec<(
 }
 
 pub fn run_command(a: Asked) -> u8 needs { UnpackSys, DiskSys, EventSys, DesktopSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
-    if a.what == "help" && a.wrong == "" { put(if a.json { object([("help", jtext(HELP))]) } else { HELP }); return 0u8 }
+    let help = HELP.replace("this Mac", this_machine())
+    if a.what == "help" && a.wrong == "" { put(if a.json { object([("help", jtext(help))]) } else { help }); return 0u8 }
     if a.wrong != "" { let _ = refuse(a, "${a.wrong}\nFor all commands: bloodwork help"); return 2u8 }
     if a.what == "version" { let raw: Vec<u8> = Vec.filled(64, 0u8); let n = DesktopSys.version(mut raw); let v = if n == 0 { "unknown" } else { std.text.from_utf8_lossy(raw[0..std.num.min(64, n)]) }; put(if a.json { object([("version", jtext(v))]) } else { "Bloodwork $v" }); return 0u8 }
-    let home = std.sys.Env.var("HOME") ?? "/"
+    let home = home_path()
     let dir = saving_folder(std.sys.Env.var("BLOODWORK_DATA") ?? "", home)
     let now = std.time.wall_ns() / 1_000_000_000
     if a.what == "disk" { return show_disk(a, dir, home, now) }

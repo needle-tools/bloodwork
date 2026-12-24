@@ -197,10 +197,14 @@ pub fn Places.unpack(raw: [u8]) -> Places {
 }
 
 /// Places with a lot in them that rarely changes. Once a day is enough.
-pub fn slow_parents(home: str) -> Vec<str> { ["$home/Library/Application Support", "$home/Library/Developer/Xcode", "/Library/Developer", "/opt/homebrew", "/Applications"] }
+pub fn slow_parents(home: str) -> Vec<str> {
+    if on_windows() { return ["$home/AppData/Roaming", "C:/ProgramData", "C:/Program Files", "C:/Program Files (x86)", "C:/Windows/SoftwareDistribution"] }
+    ["$home/Library/Application Support", "$home/Library/Developer/Xcode", "/Library/Developer", "/opt/homebrew", "/Applications"]
+}
 
 /// Folders whose insides tend to grow. Nothing in here makes macOS ask for permission.
 pub fn growing_parents(home: str, temp: str) -> Vec<str> {
+    if on_windows() { return ["$home/AppData/Local", if temp == "" { "$home/AppData/Local/Temp" } else { temp.clone() }, "$home/.cache", "C:/Windows/Temp", "C:/Windows/Logs"] }
     let out: Vec<str> = ["$home/Library/Caches", "$home/Library/Logs", "$home/.cache", "/private/tmp", "/private/var/log", "/Library/Caches"]
     // macOS gives everyone a hidden folder for temporary files, and one beside it for caches.
     let raw = std.bytes.of_str(temp)
@@ -223,6 +227,8 @@ priv fn hidden_ones(home: str) -> Vec<str> needs { std.sys.Fs } {
 priv fn weigh(path: str, study: Mutex<Study>) -> Option<Index> needs { DiskSys, std.tasks.Tasks, std.sys.Clock } {
     let .Some(ix) = Index.open(std.bytes.of_str(path)) else { return .None }
     ix.shy = true
+    // What grew shows without opening every file, which on Windows takes a core for minutes.
+    ix.hasty = true
     while ix.busy() {
         if study.with({ mut s => s.stop }) { return .None }
         let jobs = ix.deal()
@@ -281,9 +287,12 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, study: 
         parents.push(if single { home.clone() } else { path.clone() })
     }
     let swap: i64 = 0
-    for f in list_files(std.bytes.of_str(SWAP)) { swap += f.bytes }
-    parents.push(parent_path(SWAP))
-    sizes.push((SWAP, swap))
+    // On Windows it's in files right on the drive, which count there.
+    if !on_windows() {
+        for f in list_files(std.bytes.of_str(SWAP)) { swap += f.bytes }
+        parents.push(parent_path(SWAP))
+        sizes.push((SWAP, swap))
+    }
     .Some(Found_ { parents, sizes, skipped })
 }
 
@@ -348,6 +357,7 @@ pub fn place_text(path: str, home: str) -> str {
     if path == SWAP { return "Swap files, made when memory runs out" }
     let up = parent_path(path)
     if up.starts_with("/private/var/folders/") { return if up.ends_with("/C") { "Cache" } else { "Temporary files" } }
+    if up.ends_with("/AppData/Local/Temp") || up == "C:/Windows/Temp" { return "Temporary files" }
     if up == "/private/tmp" { return "Temporary files in /tmp" }
     let where_ = if up == home { "your home folder" } else if up.starts_with("$home/") { "~${std.text.from_utf8_lossy(std.bytes.of_str(up)[home.len()..up.len()])}" } else { up.clone() }
     if up.ends_with("/Caches") || up.ends_with("/.cache") { "Cache in $where_" } else { "In $where_" }

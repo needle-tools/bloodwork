@@ -1,0 +1,181 @@
+namespace bloodwork
+
+/// Builds records the way NTFS writes them.
+priv struct Maker { raw: Vec<u8> = [], at: u64 = 0 }
+
+priv fn Maker.put(mut m: Maker, at: u64, value: u64, bytes: u64) { for i in 0..bytes { m.raw[at + i] = ((value >> (i * 8).to_u32()) & 255).to_u8() } }
+
+priv fn record(flags: u64, base: u64) -> Maker {
+    let m = Maker { raw: Vec.filled(1024, 0u8), at: 56 }
+    m.put(0, 0x454C_4946, 4)
+    m.put(4, 48, 2); m.put(6, 3, 2)
+    m.put(20, 56, 2); m.put(22, flags, 2)
+    m.put(32, base, 4)
+    m.put(48, 0x7777, 2)
+    m
+}
+priv fn Maker.name(move m: Maker, up: u64, name: str, kind: u64) -> Maker {
+    let letters: Vec<u64> = []
+    for c in name.chars() {
+        let v = c.to_u64()
+        if v < 0x10000 { letters.push(v) } else { letters.push(0xD800 + ((v - 0x10000) >> 10u32)); letters.push(0xDC00 + ((v - 0x10000) & 0x3FF)) }
+    }
+    let len = (24 + 66 + letters.len() * 2 + 7) / 8 * 8
+    let at = m.at
+    m.put(at, 0x30, 4); m.put(at + 4, len, 4); m.put(at + 16, 66 + letters.len() * 2, 4); m.put(at + 20, 24, 2)
+    // A sequence number sits above the record number.
+    m.put(at + 24, up | (3u64 << 48u32), 8)
+    m.put(at + 88, letters.len(), 1); m.put(at + 89, kind, 1)
+    for i in 0..letters.len() { m.put(at + 90 + i * 2, letters[i], 2) }
+    m.at += len
+    m
+}
+/// `from` is the cluster a piece starts at.
+priv fn Maker.data(move m: Maker, bytes: u64, from: u64, thin: Option<u64>, stream: bool) -> Maker {
+    let at = m.at
+    m.put(at, 0x80, 4); m.put(at + 4, 80, 4); m.put(at + 8, 1, 1); m.put(at + 9, if stream { 1 } else { 0 }, 1)
+    m.put(at + 16, from, 8); m.put(at + 40, bytes, 8)
+    if thin is .Some(real) { m.put(at + 12, 0x8000, 2); m.put(at + 64, real, 8) }
+    m.at += 80
+    m
+}
+/// A file so small that it's in its record.
+priv fn Maker.small(move m: Maker, bytes: u64) -> Maker { m.put(m.at, 0x80, 4); m.put(m.at + 4, 24 + (bytes + 7) / 8 * 8, 4); m.put(m.at + 16, bytes, 4); m.put(m.at + 20, 24, 2); m.at += 24 + (bytes + 7) / 8 * 8; m }
+priv fn Maker.link(move m: Maker, tag: u64) -> Maker { m.put(m.at, 0xC0, 4); m.put(m.at + 4, 32, 4); m.put(m.at + 16, 8, 4); m.put(m.at + 20, 24, 2); m.put(m.at + 24, tag, 4); m.at += 32; m }
+priv fn Maker.list(move m: Maker) -> Maker { m.put(m.at, 0x20, 4); m.put(m.at + 4, 24, 4); m.at += 24; m }
+priv fn Maker.done(move m: Maker) -> Vec<u8> {
+    m.put(m.at, 0xFFFF_FFFF, 4)
+    m.put(24, m.at + 8, 4)
+    // The ends of the sectors move to the front.
+    for s in 1..3 { let end = s * 512 - 2; let was = std.bytes.load_u16_le(m.raw, end).to_u64(); m.put(48 + s * 2, was, 2); m.put(end, 0x7777, 2) }
+    m.raw.clone()
+}
+priv fn table(rows: Vec<(u64, Vec<u8>)>, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(count * 1024, 0u8)
+    for r in rows { for i in 0..1024 { out[r.0 * 1024 + i] = r.1[i] } }
+    out
+}
+/// Read in two parts, as two threads would.
+priv fn tree_of(raw: Vec<u8>, cut: u64) -> Tree {
+    let (a, b) = (TablePart {}, TablePart {})
+    let all = raw.clone()
+    let n = all.len() / 1024
+    a.read(mut all.slice_mut(0, cut * 1024), 1024, 0u32)
+    b.read(mut all.slice_mut(cut * 1024, n * 1024), 1024, cut.to_u32())
+    let t = Tree.new(std.bytes.of_str("C:"))
+    let more: Vec<u32> = []
+    let _ = t.merge(join_table([move a, move b], n, 0u32), mut more)
+    assert more.len() == 0
+    t
+}
+priv fn at(t: Tree, path: str) -> Dir { let (id, exact) = t.locate(std.bytes.of_str(path)); assert exact; t.dirs[id.to_u64()] }
+
+test "a drive's table becomes folders with what their files take" {
+    let rows: Vec<(u64, Vec<u8>)> = [
+        (5, record(3, 0).name(5, ".", 3).done())
+        // Listed before the folder it's in.
+        (20, record(3, 0).name(22, "Ofen", 1).done())
+        (22, record(3, 0).name(5, "Bäckerei 🍞", 1).name(5, "BCKERE~1", 2).done())
+        (23, record(1, 0).name(20, "brot.txt", 3).data(8192, 0, .None, false).done())
+        (24, record(1, 0).name(22, "Teig", 3).data(4096, 0, .None, false).data(0, 9, .None, false).done())
+        // Deleted, and torn.
+        (25, record(0, 0).name(20, "weg", 3).data(1_000_000, 0, .None, false).done())
+        (26, { let r = record(1, 0).name(20, "torn", 3).data(1_000_000, 0, .None, false).done(); r[510] = 1u8; r })
+    ]
+    for cut in [1u64, 21, 24] {
+        let t = tree_of(table(rows, 32), cut)
+        assert t.live == 3 && t.files == 2 && t.dirs[0].total == 12288
+        assert at(t, "C:/Bäckerei 🍞").total == 12288 && at(t, "C:/Bäckerei 🍞").files == 1u32
+        assert at(t, "C:/Bäckerei 🍞/Ofen").total == 8192
+        assert Tree.load(t.save(Place {}).view_of()) is .Some
+    }
+}
+
+test "names of one file share it, and sparse ones count what's there" {
+    let rows: Vec<(u64, Vec<u8>)> = [
+        (5, record(3, 0).name(5, ".", 3).done())
+        (16, record(3, 0).name(5, "a", 3).done())
+        (17, record(3, 0).name(5, "b", 3).done())
+        (18, record(1, 0).name(16, "one", 3).name(17, "two", 1).name(17, "TWO~1", 2).data(8000, 0, .None, false).done())
+        (19, record(1, 0).name(16, "sparse", 3).data(1_000_000, 0, .Some(4096), false).data(512, 0, .None, true).done())
+        (8, record(1, 0).name(5, "$$BadClus", 3).data(1_000_000_000, 0, .None, true).done())
+    ]
+    let t = tree_of(table(rows, 24), 18)
+    assert at(t, "C:/a").total == 4000 + 4096 + 512 && at(t, "C:/a").files == 2u32 && at(t, "C:/b").total == 4000
+    assert t.dirs[0].total == 12608 && (at(t, "C:/a").flags & ODD) != 0u8 && (t.dirs[0].flags & ODD) == 0u8
+}
+
+test "a file described by several records is one file" {
+    let rows: Vec<(u64, Vec<u8>)> = [
+        (5, record(3, 0).name(5, ".", 3).done())
+        (16, record(1, 0).list().name(5, "big", 3).done())
+        (17, record(1, 16).data(5_000_000, 0, .None, false).done())
+        (18, record(1, 16).data(0, 700, .None, false).name(20, "again", 3).done())
+        // A folder that keeps its name somewhere else.
+        (20, record(3, 0).list().done())
+        (21, record(1, 20).name(5, "far", 3).done())
+    ]
+    for cut in [2u64, 17, 21] {
+        let t = tree_of(table(rows, 24), cut)
+        assert t.live == 2 && t.files == 2 && at(t, "C:/far").total == 2_500_000 && t.dirs[0].total == 5_000_000
+    }
+}
+
+test "folders that hang nowhere are let go" {
+    let rows: Vec<(u64, Vec<u8>)> = [
+        (5, record(3, 0).name(5, ".", 3).done())
+        (16, record(3, 0).name(30, "lost", 3).done())
+        (17, record(3, 0).name(16, "below", 3).done())
+        (18, record(3, 0).name(19, "round", 3).done())
+        (19, record(3, 0).name(18, "and round", 3).done())
+        (20, record(3, 0).name(900, "outside", 3).done())
+        (21, record(1, 0).name(17, "x", 3).data(4096, 0, .None, false).done())
+        (22, record(3, 0).name(5, "kept", 3).done())
+    ]
+    let t = tree_of(table(rows, 31), 16)
+    assert t.live == 2 && t.files == 0 && t.dirs[0].total == 0
+    assert Tree.load(t.save(Place {}).view_of()) is .Some
+}
+
+test "links to folders aren't folders, and small files count" {
+    let rows: Vec<(u64, Vec<u8>)> = [
+        (5, record(3, 0).name(5, ".", 3).done())
+        (16, record(3, 0).name(5, "junction", 3).link(0xA000_0003).done())
+        // Kept in a cloud: it looks like a link, and has its files all the same.
+        (17, record(3, 0).name(5, "cloud", 3).link(0x9000_601A).done())
+        (18, record(1, 0).name(17, "note", 3).small(21).done())
+    ]
+    let t = tree_of(table(rows, 24), 17)
+    assert t.live == 2 && at(t, "C:/cloud").total == 24
+}
+
+test "reading a drive again keeps where growth is counted from" {
+    let rows: Vec<(u64, Vec<u8>)> = [
+        (5, record(3, 0).name(5, ".", 3).done())
+        (16, record(3, 0).name(5, "a", 3).done())
+        (17, record(3, 0).name(16, "b", 3).done())
+        (18, record(1, 0).name(17, "x", 3).data(4096, 0, .None, false).done())
+    ]
+    let t = tree_of(table(rows, 24), 17)
+    t.rebase()
+    let id = t.locate(std.bytes.of_str("C:/a/b")).0
+    rows[3] = (18, record(1, 0).name(17, "x", 3).data(12288, 0, .None, false).done())
+    rows.push((19, record(3, 0).name(5, "new", 3).done()))
+    let p = TablePart {}
+    let raw = table(rows, 24)
+    p.read(mut raw, 1024, 0u32)
+    let more: Vec<u32> = []
+    assert t.merge(join_table([move p], 24, 0u32), mut more) == 8192
+    assert t.locate(std.bytes.of_str("C:/a/b")) == (id, true) && t.dirs[id.to_u64()].base == 4096 && t.live == 4
+}
+
+test "what NTFS keeps for itself is in one folder" {
+    let rows: Vec<(u64, Vec<u8>)> = [
+        (0, record(1, 0).name(5, "$$MFT", 3).data(1 << 20, 0, .None, false).done())
+        (5, record(3, 0).name(5, ".", 3).done())
+        (11, record(3, 0).name(5, "$$Extend", 3).done())
+        (17, record(1, 0).name(5, "mine", 3).data(4096, 0, .None, false).done())
+    ]
+    let t = tree_of(table(rows, 24), 17)
+    assert at(t, "C:/$$Extend").total == 1 << 20 && t.dirs[0].files == 1u32
+}

@@ -1,0 +1,62 @@
+/// Where things are on a Mac and on Windows. Paths have forward slashes everywhere; on Windows they
+/// start with a drive, such as `C:/Users`, and a drive on its own is `C:`.
+namespace bloodwork
+
+/// What each system calls the program that shows files, and itself.
+pub fn files_app() -> str { if on_windows() { "Explorer" } else { "Finder" } }
+pub fn this_machine() -> str { if on_windows() { "this PC" } else { "this Mac" } }
+
+pub fn on_windows() -> bool { std.os.target() is .Windows }
+
+priv fn drive_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Whether a path starts at a drive.
+pub fn on_drive(path: str) -> bool {
+    let raw = std.bytes.of_str(path)
+    raw.len() >= 2 && raw[1] == ':' && drive_letter(raw[0]) && (raw.len() == 2 || raw[2] == '/')
+}
+
+/// Whether a path starts at the top, and not at some folder.
+pub fn from_top(path: str) -> bool { path.starts_with("/") || on_drive(path) }
+
+/// A path of Windows as it is here. Others stay as they are.
+pub fn tidy_path(path: str) -> str { tidy_from(path, on_windows()) }
+
+/// With `bash`, `/c/Users` is a path of Windows too, as Git's shell writes it.
+pub fn tidy_from(path: str, bash: bool) -> str {
+    let raw = std.bytes.of_str(path)
+    let at: u64 = if path.starts_with("\\\\?\\") { 4 } else { 0 }
+    let out = std.slice.to_vec(raw[at..raw.len()])
+    if out.len() >= 2 && out[1] == ':' && drive_letter(out[0]) && (out.len() == 2 || out[2] == '\\' || out[2] == '/') {
+        for b in mut out { if b == '\\' { b = '/' } }
+    } else if bash && out.len() >= 2 && out[0] == '/' && drive_letter(out[1]) && (out.len() == 2 || out[2] == '/') {
+        out[0] = out[1]
+        out[1] = ':'
+    } else { return path.clone() }
+    if out[0] >= 'a' { out[0] -= 32 }
+    while out.len() > 2 && out[out.len() - 1] == '/' { out.truncate(out.len() - 1) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A path from its parts, the first of which may be a drive.
+pub fn path_of_parts(parts: [str]) -> str {
+    let out: str = ""
+    for i in 0..parts.len() { out = if i == 0 && on_drive(parts[0]) { parts[0].clone() } else { "$out/${parts[i]}" } }
+    out
+}
+
+pub fn home_path() -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var("HOME") ?? ""
+    if on_windows() { tidy_path(std.sys.Env.var("USERPROFILE") ?? "C:") } else if given == "" { "/" } else { given }
+}
+
+/// Where programs keep what they need for a while.
+pub fn temp_path() -> str needs { std.sys.Env } {
+    if on_windows() { tidy_path(std.sys.Env.var("TEMP") ?? "") } else { std.sys.Env.var("TMPDIR") ?? "" }
+}
+
+/// The disk that the system is on.
+pub fn whole_disk() -> str { if on_windows() { "C:" } else { "/" } }
+
+/// Where the app keeps its things, below the home folder.
+pub fn data_parts() -> Vec<str> { if on_windows() { ["AppData", "Local", "Bloodwork"] } else { ["Library", "Application Support", "Bloodwork"] } }

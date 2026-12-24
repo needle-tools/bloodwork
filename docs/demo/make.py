@@ -196,7 +196,7 @@ for teller, ago, home, asked, reads, edits, commit, said in SESSIONS:
         ran(f'git commit -am "{commit}"', f'{ROOT}/{n}', f'[main {git(f"{ROOT}/{n}", "rev-parse", "--short", "HEAD")}] {commit}\n 2 files changed')
     if teller == 'claude':
         claude('assistant', [{'type': 'text', 'text': said}])
-        path = f'{HOME}/.claude/projects/{cwd.replace("/", "-")}/{sid}.jsonl'
+        path = f'{HOME}/.claude/projects/{cwd.replace("/", "-").replace(":", "-")}/{sid}.jsonl'
     else:
         codex({'type': 'AgentMessage', 'content': [{'type': 'text', 'text': said}]})
         path = f'{HOME}/.codex/sessions/{at:%Y/%m/%d}/rollout-{at:%Y-%m-%dT%H-%M-%S}-{sid}.jsonl'

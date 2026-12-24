@@ -1,10 +1,17 @@
 // Finds keys, tokens and passwords in transcripts. Only what a service's own pattern allows, or what's
 // put into something called a secret and looks random. It says where, never what.
+#ifdef __aarch64__
 #include <arm_neon.h>
+#else
+#include <immintrin.h>
+#endif
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef _WIN32
+#include "../win/win.h"
+#endif
 
 typedef struct { const char *start; uint8_t kind; uint16_t least, most; uint8_t set; } Rule;
 // What the rest is made of: 1 letters and digits, 2 also _ and -, 3 capitals and digits, 4 hex.
@@ -80,6 +87,7 @@ static bool named_secret(const uint8_t *s, uint64_t at) {
     return false;
 }
 
+#ifdef __aarch64__
 /// The next place at or after `i` where something could begin.
 static uint64_t next_place(const uint8_t *s, uint64_t i, uint64_t n) {
     static _Thread_local uint8x16x4_t low, high;
@@ -97,6 +105,32 @@ static uint64_t next_place(const uint8_t *s, uint64_t i, uint64_t n) {
     }
     return i;
 }
+
+#else
+/// The marks of thirty-two characters: one lookup for each row of sixteen in the table.
+__attribute__((target("avx2"))) static __m256i marks_of(__m256i c, const __m256i rows[8]) {
+    __m256i out = _mm256_setzero_si256();
+    // In any other row, the high bit gets set, and then the lookup gives 0.
+    for (int i = 0; i < 8; i++) out = _mm256_or_si256(out, _mm256_shuffle_epi8(rows[i], _mm256_adds_epu8(_mm256_xor_si256(c, _mm256_set1_epi8((char)(i << 4))), _mm256_set1_epi8(0x70))));
+    return out;
+}
+__attribute__((target("avx2"))) static uint64_t next_place(const uint8_t *s, uint64_t i, uint64_t n) {
+    if (i == 0) return 0;
+    __m256i rows[8];
+    for (int k = 0; k < 8; k++) rows[k] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(marks + k * 16)));
+    const __m256i one = _mm256_set1_epi8(1), four = _mm256_set1_epi8(4), dashes = _mm256_set1_epi8('-');
+    for (; i + 33 <= n; i += 32) {
+        __m256i c = _mm256_loadu_si256((const __m256i *)(s + i)), b = _mm256_loadu_si256((const __m256i *)(s + i - 1)), a = _mm256_loadu_si256((const __m256i *)(s + i + 1));
+        __m256i m = marks_of(c, rows), p = marks_of(b, rows);
+        __m256i after = _mm256_and_si256(_mm256_and_si256(m, _mm256_srli_epi16(p, 1)), one);
+        __m256i dash = _mm256_and_si256(_mm256_cmpeq_epi8(c, dashes), _mm256_cmpeq_epi8(a, dashes));
+        __m256i hit = _mm256_or_si256(_mm256_or_si256(after, _mm256_and_si256(m, four)), dash);
+        uint32_t bits = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(hit, _mm256_setzero_si256()));
+        if (bits) return i + (uint64_t)__builtin_ctz(bits);
+    }
+    return i;
+}
+#endif
 
 /// Writes three numbers for each: which kind, where it starts and how long it is. Gives how many there are.
 uint64_t bloodwork_keys(const uint8_t *s, uint64_t n, uint64_t *out, uint64_t cap) {

@@ -19,7 +19,7 @@ pub fn teller_of_file(file: str) -> Teller {
 }
 
 /// Where they keep them. `copies` is where ours of opencode's go.
-pub struct Homes { pub claude: str = "", pub codex: str = "", pub pi: str = "", pub opencode: str = "", pub copies: str = "" }
+pub struct Homes { pub claude: str = "", pub codex: str = "", pub pi: str = "", pub opencode: str = "", pub copies: str = "", pub reader: str = SQLITE }
 
 pub fn agent_homes(home: str, data: str) -> Homes needs { std.sys.Env } {
     let shared = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
@@ -29,6 +29,7 @@ pub fn agent_homes(home: str, data: str) -> Homes needs { std.sys.Env } {
         pi: std.sys.Env.var("PI_CODING_AGENT_DIR") ?? "$home/.pi/agent",
         opencode: "$shared/opencode/opencode.db",
         copies: "$data/opencode",
+        reader: db_reader(),
     }
 }
 
@@ -54,7 +55,7 @@ pub fn Session.tool(mut s: Session, tool: str, path: str, command: str, at: i64,
 pub fn Session.pi_line(mut s: Session, line: [u8], from: u64) {
     if line.len() < 2 || line[0] != '{' { return }
     let .Some(kind) = field(line, 0, b"type") else { return }
-    if says(line, kind, b"session") { s.id = string_in(line, 0, b"id", 200); s.cwd = string_in(line, 0, b"cwd", 4000); return }
+    if says(line, kind, b"session") { s.id = string_in(line, 0, b"id", 200); s.cwd = tidy_path(string_in(line, 0, b"cwd", 4000)); return }
     if says(line, kind, b"session_info") { let t = string_in(line, 0, b"name", 200); if t != "" { s.title = first_line(t); s.named = true }; return }
     if !says(line, kind, b"message") { return }
     let .Some(m) = field(line, 0, b"message") else { return }
@@ -94,7 +95,7 @@ pub fn Session.open_line(mut s: Session, line: [u8], from: u64) {
     if line.len() < 2 || line[0] != '{' { return }
     let .Some(kind) = field(line, 0, b"type") else { return }
     if says(line, kind, b"session") {
-        s.id = string_in(line, 0, b"id", 200); s.parent = string_in(line, 0, b"parent", 200); s.cwd = string_in(line, 0, b"cwd", 4000)
+        s.id = string_in(line, 0, b"id", 200); s.parent = string_in(line, 0, b"parent", 200); s.cwd = tidy_path(string_in(line, 0, b"cwd", 4000))
         let t = string_in(line, 0, b"title", 200)
         // Until it has thought of one.
         if !t.starts_with("New session - ") && !t.starts_with("Child session - ") { s.title = first_line(t) }
@@ -148,9 +149,13 @@ priv fn open_text(line: [u8]) -> str {
 
 priv const SQLITE: str = "/usr/bin/sqlite3"
 
-priv fn ask_db(db: str, question: str) -> Option<Vec<u8>> needs { std.sys.Process } {
-    let c = std.sys.command(SQLITE)
-    for a in ["-readonly", "-batch", "-init", "/dev/null", db.clone(), ".timeout 2000", question.clone()] { std.sys.arg(mut c, a) }
+/// The program that reads databases. On Windows it's this one, with the library that's there.
+pub fn db_reader() -> str needs { std.sys.Env } { if on_windows() { std.sys.Env.var("BLOODWORK_SELF") ?? "" } else { SQLITE } }
+
+priv fn ask_db(reader: str, db: str, question: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let c = std.sys.command(reader)
+    let words: Vec<str> = if on_windows() { ["--ask-database", db.clone(), question.clone()] } else { ["-readonly", "-batch", "-init", "/dev/null", db.clone(), ".timeout 2000", question.clone()] }
+    for a in words { std.sys.arg(mut c, a) }
     std.sys.timeout(mut c, 60_000_000_000)
     try {
         let out = std.sys.run_bytes(c, 536_870_912)?
@@ -172,7 +177,7 @@ pub fn copy_opencode(homes: Homes, mut seen: i64) needs { std.sys.Fs, std.sys.Pr
     let looks: i64 = 0
     for end in ["", "-wal"] { try { let s = std.sys.Fs.stat("${homes.opencode}$end")?; looks = std.num.max(looks, s.modified.ns) } catch { std.sys.IoError { .. } => {} } }
     if looks == 0 || looks == seen { return }
-    let .Some(raw) = ask_db(homes.opencode, "select s.id||' '||max(s.time_updated,coalesce((select max(p.time_updated) from part p where p.session_id=s.id),0)) from session s") else { return }
+    let .Some(raw) = ask_db(homes.reader, homes.opencode, "select s.id||' '||max(s.time_updated,coalesce((select max(p.time_updated) from part p where p.session_id=s.id),0)) from session s") else { return }
     let there: Map<str, bool> = Map.new<str, bool>()
     // It may be there already.
     try { std.sys.Fs.create_dir(homes.copies)? } catch { std.sys.IoError { .. } => {} }
@@ -188,7 +193,7 @@ pub fn copy_opencode(homes: Homes, mut seen: i64) needs { std.sys.Fs, std.sys.Pr
         let same = std.bytes.starts_with(head, std.bytes.of_str("{\"type\":\"session\",\"stamp\":$stamp,"))
         unmap(move m)
         if same { continue }
-        let .Some(lines) = ask_db(homes.opencode, "select json_object('type','session','stamp',$stamp,'id',id,'parent',coalesce(parent_id,''),'title',title,'cwd',directory) from session where id='$id'; select json_object('type',json_extract(p.data,'$.type'),'role',json_extract(m.data,'$.role'),'at',p.time_created,'text',json_extract(p.data,'$.text'),'tool',json_extract(p.data,'$.tool'),'status',json_extract(p.data,'$.state.status'),'child',json_extract(p.data,'$.state.metadata.sessionId'),'input',json_extract(p.data,'$.state.input'),'output',substr(json_extract(p.data,'$.state.output'),1,20000)) from part p join message m on m.id=p.message_id where p.session_id='$id' and (json_extract(p.data,'$.type')='text' or json_extract(p.data,'$.state.status') in ('running','completed','error')) and coalesce(json_extract(p.data,'$.synthetic'),0)=0 order by p.time_created,p.id;") else { fine = false; continue }
+        let .Some(lines) = ask_db(homes.reader, homes.opencode, "select json_object('type','session','stamp',$stamp,'id',id,'parent',coalesce(parent_id,''),'title',title,'cwd',directory) from session where id='$id'; select json_object('type',json_extract(p.data,'$.type'),'role',json_extract(m.data,'$.role'),'at',p.time_created,'text',json_extract(p.data,'$.text'),'tool',json_extract(p.data,'$.tool'),'status',json_extract(p.data,'$.state.status'),'child',json_extract(p.data,'$.state.metadata.sessionId'),'input',json_extract(p.data,'$.state.input'),'output',substr(json_extract(p.data,'$.state.output'),1,20000)) from part p join message m on m.id=p.message_id where p.session_id='$id' and (json_extract(p.data,'$.type')='text' or json_extract(p.data,'$.state.status') in ('running','completed','error')) and coalesce(json_extract(p.data,'$.synthetic'),0)=0 order by p.time_created,p.id;") else { fine = false; continue }
         if Saver.open(path) is .Some(f) { f.b.push_bytes(lines); f.pass(); if !f.finish() { fine = false } } else { fine = false }
     }
     // What was deleted there shouldn't stay here.

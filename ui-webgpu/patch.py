@@ -1,4 +1,4 @@
-"""Points Blood's ui package at the WebGPU renderer on macOS. Every edit must match exactly once."""
+"""Points Blood's ui package at the WebGPU renderer on macOS and Windows. Every edit must match exactly once."""
 import pathlib
 import sys
 
@@ -17,6 +17,9 @@ def edit(name, *pairs):
 
 edit("package.blood",
      ('"mac/metal_mac.m"', '"mac/wgpu_mac.m", "mac/text_mac.m", "linux/wgpu_linux.c"'),
+     ('"win/d3d12_win.c"', '"win/wgpu_win.c"'),
+     ('include_dirs: ["win", "mac"]', 'include_dirs: ["win", "mac", "linux", "wgpu/include"]'),
+     ('"dxguid", "user32", "gdi32"]\n', '"dxguid", "user32", "gdi32", "wgpu_native", "d3dcompiler", "opengl32", "ws2_32", "userenv", "bcrypt", "ntdll", "propsys", "runtimeobject"]\n            lib_dirs: ["wgpu/lib"]\n'),
      ('include_dirs: ["mac"]\n            c_flags: ["-std=c23", "-fobjc-arc"]',
       'include_dirs: ["mac", "linux", "wgpu/include"]\n            c_flags: ["-std=c23", "-fobjc-arc"]\n'
       '            libs: ["wgpu_native"]\n            lib_dirs: ["wgpu/lib"]'))
@@ -46,9 +49,9 @@ edit("mac/shell_mac.m",
       "                            .b = (int32_t)lround(e.magnification * 1600.0), .t_ns = ts });\n"
       "                    } else if (t == NSEventTypeScrollWheel) {"))
 edit("linux/ui_linux.h",
-     ("UI_SURFACE_XCB = 2 }", "UI_SURFACE_XCB = 2, UI_SURFACE_METAL = 3 }"),
+     ("UI_SURFACE_XCB = 2 }", "UI_SURFACE_XCB = 2, UI_SURFACE_METAL = 3, UI_SURFACE_HWND = 4, UI_SURFACE_CLEAR_HWND = 5 }"),
      ("void         *display;    // struct wl_display * or xcb_connection_t *",
-      "void         *display;    // struct wl_display *, xcb_connection_t * or CAMetalLayer *"))
+      "void         *display;    // struct wl_display *, xcb_connection_t *, CAMetalLayer * or HWND"))
 edit("linux/wgpu_linux.c",
      ("#define _POSIX_C_SOURCE 200809L\n", ""),
      ('#include "../ui_clips.h"\n', '#include "../ui_clips.h"\n#include "wgpu_mac.h"\n\n'
@@ -58,11 +61,29 @@ edit("linux/wgpu_linux.c",
       '#define ui_text_measure ui_text_measure_unused\n'),
      ("            sd.nextInChain = &xcb.chain;\n        } else {",
       "            sd.nextInChain = &xcb.chain;\n        } else if (surf->kind == UI_SURFACE_METAL && surf->display) {\n"
-      "            metal.layer = surf->display;\n            sd.nextInChain = &metal.chain;\n        } else {"),
+      "            metal.layer = surf->display;\n            sd.nextInChain = &metal.chain;\n"
+      "        } else if ((surf->kind == UI_SURFACE_HWND || surf->kind == UI_SURFACE_CLEAR_HWND) && surf->display) {\n"
+      "            win.hwnd = surf->display;\n            \n#ifdef _WIN32\n            win.hinstance = ui_win_module();\n#endif\n            sd.nextInChain = &win.chain;\n        } else {"),
      ("        WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;\n",
       "        WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;\n"
-      "        WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;\n"),
-     ("WGPUBackendType_Vulkan", "WGPUBackendType_Metal"),
+      "        WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;\n"
+      "        WGPUSurfaceSourceWindowsHWND win = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;\n"),
+     ("    g->instance = wgpuCreateInstance(&idesc);\n",
+      "#ifdef _WIN32\n"
+      "    // Through DirectComposition when the window's own material shows through where nothing is drawn.\n"
+      "    WGPUInstanceExtras how = { .chain.sType = (WGPUSType)WGPUSType_InstanceExtras, .backends = WGPUInstanceBackend_DX12, .dx12ShaderCompiler = WGPUDx12Compiler_Fxc,\n"
+      "        .dx12PresentationSystem = surf && surf->kind == UI_SURFACE_CLEAR_HWND ? WGPUDx12SwapchainKind_DxgiFromVisual : WGPUDx12SwapchainKind_DxgiFromHwnd };\n"
+      "    // The compiler that Windows has takes half a minute for the map. The one beside the program is quick.\n"
+      "    extern const char *ui_win_compiler(void);\n"
+      "    const char *quick = ui_win_compiler();\n"
+      "    if (quick) { how.dx12ShaderCompiler = WGPUDx12Compiler_Dxc; how.dxcPath = (WGPUStringView){ quick, strlen(quick) }; how.dxcMaxShaderModel = WGPUDxcMaxShaderModel_V6_5; }\n"
+      "    if (ui_win_vulkan) how.backends = WGPUInstanceBackend_Vulkan;\n"
+      "    idesc.nextInChain = &how.chain;\n"
+      "#endif\n"
+      "    g->instance = wgpuCreateInstance(&idesc);\n"),
+     ("WGPUBackendType_Vulkan;", "\n#ifdef _WIN32\n        ui_win_vulkan ? WGPUBackendType_Vulkan : WGPUBackendType_D3D12;\n#else\n        WGPUBackendType_Metal;\n#endif"),
+     # Of two graphics cards, the one that draws the map without a delay.
+     ("    aopts.compatibleSurface = g->surface;\n", "    aopts.compatibleSurface = g->surface;\n#ifdef _WIN32\n    aopts.powerPreference = ui_win_saves_power() ? WGPUPowerPreference_LowPower : WGPUPowerPreference_HighPerformance;\n#endif\n"),
      # The window's sidebar material shows through where nothing is drawn. Core Animation blends
      # premultiplied pixels either way; "unpremultiplied" is only wgpu's name for a layer that isn't opaque.
      ("        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }",
@@ -72,3 +93,54 @@ edit("linux/wgpu_linux.c",
      ("    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n    const StrokeInst *s_src",
       "    if (g_scene_hook) g_scene_hook(g_scene_ctx, g->device, g->queue, rp, g->view_fmt, g->px_w, g->px_h, g->scale);\n"
       "    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n    const StrokeInst *s_src"))
+# wgpu makes its own DirectComposition target for the window, so the shell leaves that to it. And a file
+# descriptor to wait for is on Windows a call of ui_win_ready from any thread.
+edit("win/shell_win.c",
+     ("            BloodDCompTarget *target = NULL;\n            BloodDCompVisual *visual = NULL;\n",
+      "            UiWinSurface clear = { .kind = UI_WIN_SURFACE_DCOMP, .hwnd = hwnd, .prefer_warp = s->prefer_warp };\n"
+      "            s->gpu = ui_gpu_create(&clear, s->w_pt, s->h_pt, effective_scale(s));\n"
+      "            if (s->gpu) { (void)dcomp_dev->lpVtbl->Release(dcomp_dev); return true; }\n"
+      "            BloodDCompTarget *target = NULL;\n            BloodDCompVisual *visual = NULL;\n"),
+     ("// 44. blood_ui_watch_fd (unsupported on Windows; returns 0 cleanly)\n"
+      "uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {\n"
+      "    (void)host; (void)fd; (void)event_kind;\n    return 0uLL;\n",
+      "// One watch: what the app waits for besides its windows.\n"
+      "static struct { SRWLOCK mu; uint64_t host, id; uint32_t kind; int32_t fd; bool armed, ready; } g_watch = { .mu = SRWLOCK_INIT };\n"
+      "static void tell_watch(void) {\n"
+      "    AcquireSRWLockExclusive(&g_watch.mu);\n"
+      "    uint64_t host = g_watch.host;\n"
+      "    bool now = host && g_watch.armed && g_watch.ready;\n"
+      "    HostEvent ev = { .kind = g_watch.kind, .a = g_watch.fd, .t_ns = mono_ns() };\n"
+      "    if (now) g_watch.armed = g_watch.ready = false;\n"
+      "    ReleaseSRWLockExclusive(&g_watch.mu);\n"
+      "    if (!now) return;\n"
+      "    BORROW_SHELL(s, host);\n"
+      "    if (s && push_event_shell(s, ev)) signal_wake(s);\n"
+      "}\n"
+      "void ui_win_ready(void) {\n"
+      "    AcquireSRWLockExclusive(&g_watch.mu);\n    g_watch.ready = true;\n    ReleaseSRWLockExclusive(&g_watch.mu);\n    tell_watch();\n"
+      "}\n"
+      "uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {\n"
+      "    AcquireSRWLockExclusive(&g_watch.mu);\n"
+      "    g_watch.host = host; g_watch.fd = fd; g_watch.kind = event_kind; g_watch.armed = g_watch.ready = true;\n"
+      "    uint64_t id = ++g_watch.id;\n"
+      "    ReleaseSRWLockExclusive(&g_watch.mu);\n"
+      "    tell_watch();\n    return id;\n"),
+     ("// 45. blood_ui_rearm_fd (unsupported on Windows; returns 0 cleanly)\nuint64_t blood_ui_rearm_fd(uint64_t watch) {\n    (void)watch;\n    return 0uLL;\n",
+      "uint64_t blood_ui_rearm_fd(uint64_t watch) {\n"
+      "    AcquireSRWLockExclusive(&g_watch.mu);\n    bool ok = watch == g_watch.id && g_watch.host;\n    if (ok) g_watch.armed = true;\n    ReleaseSRWLockExclusive(&g_watch.mu);\n"
+      "    if (ok) tell_watch();\n    return ok;\n"),
+     ("// 46. blood_ui_unwatch_fd (unsupported on Windows; returns 0 cleanly)\nuint64_t blood_ui_unwatch_fd(uint64_t watch) {\n    (void)watch;\n    return 0uLL;\n",
+      "uint64_t blood_ui_unwatch_fd(uint64_t watch) {\n"
+      "    AcquireSRWLockExclusive(&g_watch.mu);\n    bool ok = watch == g_watch.id && g_watch.host;\n    if (ok) g_watch.host = 0;\n    ReleaseSRWLockExclusive(&g_watch.mu);\n    return ok;\n"))
+# Symbols with names of the app come from a font of the app.
+edit("win/shell_win.c",
+     ("static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, bool has_icon_face, uint8_t *out_face) {\n",
+      "extern const char *ui_win_named_icon(const uint8_t *name, uint32_t len);\n"
+      "static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, bool has_icon_face, uint8_t *out_face) {\n"
+      "    const char *ours = ui_win_named_icon(name, len);\n"
+      "    if (ours) { *out_face = UI_FACE_SLOTS - 1u; return ours; }\n"))
+# An image shows the app as it was asked for. The keys that the test script presses would change that.
+edit("win/shell_win.c",
+     ("    int step = s->script_step++;\n    switch (step) {\n", "    int step = s->script_step++ + 7;\n    switch (step) {\n"),
+     ("default: ev.kind = step < s->script_len ?", "default: ev.kind = step - 7 < s->script_len ?"))

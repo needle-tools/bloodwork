@@ -12,6 +12,35 @@ priv fn scan_command(root: str) -> u8 needs { DiskSys, std.tasks.Tasks, std.sys.
     0u8
 }
 
+/// `bloodwork scan PATH again` lists every folder once more, one by one, and says where that differs. On
+/// Windows, the first reading is of the drive's table, so this checks one way of reading with the other.
+priv fn compare_command(root: str) -> u8 needs { DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let .Some(ix) = Index.open(std.bytes.of_str(root)) else { std.sys.Stdio.eprintln("Can't read $root"); return 1u8 }
+    ix.drain()
+    let (kept, had) = (ix.tree.owns(), ix.tree.dirs.map({ d => (d.files, d.flags) }))
+    let (blocked, total) = (ix.tree.blocked, ix.tree.dirs[0].total)
+    let timer = std.time.Timer.start()
+    for i in 0..had.len() { ix.queue(i.to_u32(), false) }
+    ix.drain()
+    let took = timer.elapsed_ms()
+    let now = ix.tree.owns()
+    let (off, odd, more, less) = (0u64, 0u64, 0i64, 0i64)
+    let worst: Vec<(i64, str)> = []
+    for i in 0..had.len() {
+        if (had[i].1 & ODD) != 0u8 { odd += 1 }
+        let d = ix.tree.dirs[i]
+        let by = now[i] - kept[i]
+        if by == 0 && d.files == had[i].0 { continue }
+        off += 1
+        if by > 0 { more += by } else { less -= by }
+        worst.push((if by < 0 { -by } else { by }, "$by bytes, ${d.files.to_i64() - had[i].0.to_i64()} files, flags ${had[i].1}"))
+    }
+    worst.sort_by({ a, b => b.0.cmp(a.0) })
+    std.sys.Stdio.eprintln("${had.len()} folders listed again in $took ms, $off differ: +$more -$less bytes of $total; $odd have odd files, ${ix.tree.blocked - blocked} refused, ${ix.tree.dirs.len() - had.len()} new")
+    for i in 0..std.num.min(8u64, worst.len()) { std.sys.Stdio.eprintln("  ${worst[i].1}") }
+    0u8
+}
+
 /// `bloodwork watch PATH SNAPSHOT SECONDS` runs the engine without a window and prints every change.
 priv fn watch_command(root: str, path: str, seconds: u64) -> u8
     needs { DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
@@ -170,7 +199,7 @@ priv fn menu_command(out: str, used: i64, daily: i64, days: i64, saved: str, loo
         let own = Moved { since: place.based }
         for m in t.grown(5, LEAST_MOVE) { own.rows.push((path_str(t, m.0), m.1)) }
         let all = [own, Places.unpack(seen).moved(SPANS[0], 5)].to_vec()
-        for m in mut all { m.explain(t, std.sys.Env.var("HOME") ?? "/") }
+        for m in mut all { m.explain(t, home_path()) }
         DesktopSys.set_movers(std.bytes.of_str(moved_text(all)))
     }
     if DesktopSys.preview(std.bytes.of_str(out)) == 1 { 0u8 } else { 1u8 }
@@ -184,7 +213,7 @@ priv fn places_command(saved: str, slow: bool) -> u8 needs { DiskSys, EventSys, 
     let live = Mutex.new(Live { index: Index { tree, dev: 0u32 }, place, phase: .Live })
     let study = Mutex.new(Study {})
     let timer = std.time.Timer.start()
-    let looked = look_around(live, std.sys.Env.var("HOME") ?? "/", std.sys.Env.var("TMPDIR") ?? "", slow, study)
+    let looked = look_around(live, home_path(), temp_path(), slow, study)
     let _ = Mutex.into_inner(move study)
     let _ = Mutex.into_inner(move live)
     let .Some(found) = looked else { return 1u8 }
@@ -279,9 +308,11 @@ priv fn ties_command(root: str, file: str) -> u8 needs { std.sys.Fs, std.sys.Pro
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, UnpackSys, DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost } {
-        let args = std.os.args()
+        // On Windows people type C:\Users, and here it's C:/Users.
+        let args = std.os.args().map({ a => tidy_path(a) })
         if command_in(args) is .Some(a) { return run_command(a) }
         if args.len() == 2 && args[0] == "scan" { return scan_command(args[1]) }
+        if args.len() == 3 && args[0] == "scan" && args[2] == "again" { return compare_command(args[1]) }
         if args.len() == 4 && args[0] == "watch" {
             return watch_command(args[1], args[2], args[3].parse_u64() ?? 10)
         }
@@ -303,7 +334,7 @@ pub fn main() -> u8 {
 
 /// `bloodwork read-sessions [KEPT]` reads every transcript of coding agents and says how long it takes.
 priv fn sessions_command(keep: str) -> u8 needs { UnpackSys, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? "/"
+    let home = home_path()
     let timer = std.time.Timer.start()
     let old: Vec<Session> = if keep == "" { [] } else { try { unpack_sessions(std.sys.Fs.read(keep)?) } catch { std.sys.IoError { .. } => [] } }
     let opened = timer.elapsed_ns()

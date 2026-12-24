@@ -1,7 +1,7 @@
 namespace bloodwork
 
 priv fn claude_line(kind: str, second: u64, content: str, more: str) -> str {
-    "{\"type\":\"$kind\",\"sessionId\":\"c1\",\"cwd\":\"/w/app\",\"timestamp\":\"2026-01-01T00:00:${if second < 10 { "0" } else { "" }}$second.000Z\",\"message\":{\"role\":\"$kind\",\"content\":$content$more}}"
+    "{\"type\":\"$kind\",\"sessionId\":\"c1\",\"cwd\":\"/work/app\",\"timestamp\":\"2026-01-01T00:00:${if second < 10 { "0" } else { "" }}$second.000Z\",\"message\":{\"role\":\"$kind\",\"content\":$content$more}}"
 }
 priv fn uses(id: str, name: str, input: str) -> str { "[{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":$input}]" }
 priv fn answers(id: str) -> str { "[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"ok\"}]" }
@@ -13,22 +13,22 @@ test "a tail says what Claude does, and where it has been since the last look" {
     let lines: Vec<str> = [claude_line("user", 1, "\"Make it quick\"", "")]
     assert a.take(told_lines(lines)).len() == 0
     assert a.doing == .Thinking && a.what == "" && a.s.title == "Make it quick"
-    lines.push(claude_line("assistant", 2, uses("t1", "Read", "{\"file_path\":\"/w/app/src/a.ts\"}"), ""))
+    lines.push(claude_line("assistant", 2, uses("t1", "Read", "{\"file_path\":\"/work/app/src/a.ts\"}"), ""))
     let hops = a.take(told_lines(lines))
-    assert hops.len() == 1 && hops[0].path == "/w/app/src/a.ts" && hops[0].kind == READ
+    assert hops.len() == 1 && hops[0].path == "/work/app/src/a.ts" && hops[0].kind == READ
     assert a.doing == .Reading && a.what == "Reading a.ts" && a.since == START + 2000
     // What it did last stays readable while it thinks about it.
     lines.push(claude_line("user", 3, answers("t1"), ""))
     assert a.take(told_lines(lines)).len() == 0
     assert a.doing == .Thinking && a.what == "Reading a.ts"
-    lines.push(claude_line("assistant", 4, uses("t2", "Edit", "{\"file_path\":\"/w/app/src/b.ts\"}"), ""))
+    lines.push(claude_line("assistant", 4, uses("t2", "Edit", "{\"file_path\":\"/work/app/src/b.ts\"}"), ""))
     let more = a.take(told_lines(lines))
     assert more.len() == 1 && more[0].kind == EDIT && a.what == "Changing b.ts"
 }
 
 test "a line that's still being written waits for its end" {
     let a = Tail { s: Session { file: "/t.jsonl" } }
-    let whole = told_lines([claude_line("assistant", 2, uses("t1", "Read", "{\"file_path\":\"/w/a.ts\"}"), "")])
+    let whole = told_lines([claude_line("assistant", 2, uses("t1", "Read", "{\"file_path\":\"/work/a.ts\"}"), "")])
     assert a.take(whole[0..(whole.len() - 20)]).len() == 0 && a.what == ""
     assert a.take(whole).len() == 1 && a.what == "Reading a.ts"
 }
@@ -53,10 +53,10 @@ test "a question with choices waits for someone until it's answered" {
 
 test "a change that isn't made at once is waiting for someone to allow it, a long command isn't" {
     let a = Tail { s: Session { file: "/t.jsonl" } }
-    let _ = a.take(told_lines([claude_line("assistant", 1, uses("t1", "Edit", "{\"file_path\":\"/w/a.ts\"}"), "")]))
+    let _ = a.take(told_lines([claude_line("assistant", 1, uses("t1", "Edit", "{\"file_path\":\"/work/a.ts\"}"), "")]))
     assert a.state(START + 2000) == .Changing && a.state(START + 30_000) == .Asking
     let b = Tail { s: Session { file: "/t.jsonl" } }
-    let _ = b.take(told_lines([claude_line("assistant", 1, uses("t1", "Bash", "{\"command\":\"cd /w/app && bun test\"}"), "")]))
+    let _ = b.take(told_lines([claude_line("assistant", 1, uses("t1", "Bash", "{\"command\":\"cd /work/app && bun test\"}"), "")]))
     assert b.what == "Running bun test" && b.state(START + 300_000) == .Running
 }
 
@@ -71,13 +71,13 @@ test "a Codex session tells the same" {
     let lines: Vec<str> = [codex_line(1, "{\"type\":\"task_started\"}")]
     let _ = a.take(told_lines(lines))
     assert a.doing == .Thinking
-    lines.push(codex_line(2, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"cat src/a.ts\"],\"cwd\":\"/w/app\",\"parsed_cmd\":[{\"type\":\"read\",\"path\":\"src/a.ts\"}],\"exit_code\":0}}"))
+    lines.push(codex_line(2, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"cat src/a.ts\"],\"cwd\":\"/work/app\",\"parsed_cmd\":[{\"type\":\"read\",\"path\":\"src/a.ts\"}],\"exit_code\":0}}"))
     let hops = a.take(told_lines(lines))
-    assert hops.len() == 1 && hops[0].path == "/w/app/src/a.ts" && a.what == "Reading a.ts"
-    lines.push(codex_line(3, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"make all\"],\"cwd\":\"/w/app\",\"exit_code\":0}}"))
+    assert hops.len() == 1 && hops[0].path == "/work/app/src/a.ts" && a.what == "Reading a.ts"
+    lines.push(codex_line(3, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"make all\"],\"cwd\":\"/work/app\",\"exit_code\":0}}"))
     let _ = a.take(told_lines(lines))
     assert a.what == "Running make all"
-    lines.push(codex_line(4, "{\"type\":\"item_completed\",\"item\":{\"type\":\"FileChange\",\"status\":\"completed\",\"changes\":{\"/w/app/b.ts\":{\"type\":\"add\"}}}}"))
+    lines.push(codex_line(4, "{\"type\":\"item_completed\",\"item\":{\"type\":\"FileChange\",\"status\":\"completed\",\"changes\":{\"/work/app/b.ts\":{\"type\":\"add\"}}}}"))
     let _ = a.take(told_lines(lines))
     assert a.doing == .Changing && a.what == "Changing b.ts"
     lines.push(codex_line(5, "{\"type\":\"task_complete\",\"last_agent_message\":\"Which one do you want?\"}"))
@@ -86,9 +86,9 @@ test "a Codex session tells the same" {
 }
 
 test "commands are shortened to what they're about" {
-    assert short_command("cd /w/app && bun test") == "bun test"
-    assert short_command("cd /w; cd app; make") == "make"
-    assert short_command("cd /w/app") == "cd /w/app"
+    assert short_command("cd /work/app && bun test") == "bun test"
+    assert short_command("cd /work; cd app; make") == "make"
+    assert short_command("cd /work/app") == "cd /work/app"
     assert short_command("python3 - <<'E'\nprint(1)\nE") == "python3 - <<'E'"
 }
 
@@ -121,11 +121,11 @@ test "nothing is told twice when nothing changed" {
 }
 
 test "long transcripts are read from near their end, with what's known of their start" {
-    let line = claude_line("assistant", 2, uses("t1", "Read", "{\"file_path\":\"/w/app/a.ts\"}"), "")
+    let line = claude_line("assistant", 2, uses("t1", "Read", "{\"file_path\":\"/work/app/a.ts\"}"), "")
     let lines: Vec<str> = []
     for _i in 0..3000 { lines.push(line.clone()) }
     let raw = told_lines(lines)
-    let a = Tail.open(.Some(Session { id: "c1", title: "Long", cwd: "/w/app" }), "/t.jsonl", raw)
+    let a = Tail.open(.Some(Session { id: "c1", title: "Long", cwd: "/work/app" }), "/t.jsonl", raw)
     assert a.s.done > raw.len() / 5 && a.s.title == "Long"
     let hops = a.take(raw)
     assert hops.len() > 100 && hops.len() < 3000 && a.s.done == raw.len()
@@ -135,7 +135,8 @@ test "long transcripts are read from near their end, with what's known of their 
 
 test "a session that starts while others are followed is found by its folder alone" {
     provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bloodwork-follow", |dir: str| {
+        std.r#test.with_temp_dir("bloodwork-follow", |given: str| {
+            let dir = tidy_path(given)
             let homes = Homes { claude: "$dir/claude", codex: "$dir/codex" }
             for d in ["claude", "claude/projects", "claude/projects/-w-app", "codex", "codex/sessions", "codex/sessions/2026", "codex/sessions/2026/01", "codex/sessions/2026/01/01"] { std.sys.Fs.create_dir("$dir/$d")? }
             std.sys.Fs.write("$dir/claude/projects/-w-app/one.jsonl", std.bytes.of_str("{}\n"))?
@@ -155,11 +156,11 @@ test "a session that starts while others are followed is found by its folder alo
 
 test "pi says when it works, and when its turn is over" {
     let a = Tail { s: Session { file: "/p.jsonl" }, teller: .Pi }
-    let lines: Vec<str> = ["{\"type\":\"session\",\"id\":\"p1\",\"cwd\":\"/w/app\"}",
+    let lines: Vec<str> = ["{\"type\":\"session\",\"id\":\"p1\",\"cwd\":\"/work/app\"}",
         "{\"type\":\"message\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Make it quick\"}}",
         "{\"type\":\"message\",\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"t1\",\"name\":\"edit\",\"arguments\":{\"path\":\"src/a.ts\"}}]}}"]
     let hops = a.take(told_lines(lines))
-    assert hops.len() == 1 && hops[0].path == "/w/app/src/a.ts" && hops[0].kind == EDIT
+    assert hops.len() == 1 && hops[0].path == "/work/app/src/a.ts" && hops[0].kind == EDIT
     assert a.state(START + 2000) == .Changing && a.what == "Changing a.ts"
     lines.push("{\"type\":\"message\",\"timestamp\":\"2026-01-01T00:00:04.000Z\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}}")
     assert a.take(told_lines(lines)).len() == 0 && a.state(START + 4000) == .Finished
@@ -167,9 +168,9 @@ test "pi says when it works, and when its turn is over" {
 
 test "an opencode session is read again as a whole, and nothing in it is told twice" {
     let a = Tail { s: Session { file: "/o.jsonl" }, teller: .OpenCode }
-    let head = "{\"type\":\"session\",\"stamp\":1,\"id\":\"ses_1\",\"parent\":\"\",\"title\":\"Quick\",\"cwd\":\"/w/app\"}"
-    let read = "{\"type\":\"tool\",\"role\":\"assistant\",\"at\":1767225602000,\"tool\":\"read\",\"status\":\"completed\",\"input\":{\"filePath\":\"/w/app/a.ts\"}}"
-    let edit = "{\"type\":\"tool\",\"role\":\"assistant\",\"at\":1767225603000,\"tool\":\"edit\",\"status\":\"running\",\"input\":{\"filePath\":\"/w/app/b.ts\"}}"
+    let head = "{\"type\":\"session\",\"stamp\":1,\"id\":\"ses_1\",\"parent\":\"\",\"title\":\"Quick\",\"cwd\":\"/work/app\"}"
+    let read = "{\"type\":\"tool\",\"role\":\"assistant\",\"at\":1767225602000,\"tool\":\"read\",\"status\":\"completed\",\"input\":{\"filePath\":\"/work/app/a.ts\"}}"
+    let edit = "{\"type\":\"tool\",\"role\":\"assistant\",\"at\":1767225603000,\"tool\":\"edit\",\"status\":\"running\",\"input\":{\"filePath\":\"/work/app/b.ts\"}}"
     assert a.take(told_lines([head.clone(), read.clone(), edit.clone()])).len() == 2
     assert a.state(START + 3000) == .Changing && a.what == "Changing b.ts" && a.s.title == "Quick"
     let last = "{\"type\":\"text\",\"role\":\"assistant\",\"at\":1767225604000,\"text\":\"Shall I push it?\"}"

@@ -4,7 +4,28 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "../win/win.h"
+#include <io.h>
+#define read(file, to, n) _read(file, to, (unsigned)(n))
+#define close _close
+typedef ptrdiff_t ssize_t;
+static int open_file(const uint8_t *path, uint64_t len) {
+    wchar_t *at = win_path(path, len);
+    int file = at ? _wopen(at, _O_RDONLY | _O_BINARY | _O_NOINHERIT) : -1;
+    free(at);
+    return file;
+}
+#else
 #include <unistd.h>
+static int open_file(const uint8_t *path, uint64_t len) {
+    char at[4096];
+    if (len == 0 || len >= sizeof at) return -1;
+    memcpy(at, path, len);
+    at[len] = 0;
+    return open(at, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+}
+#endif
 
 typedef struct {
     int file;
@@ -15,11 +36,7 @@ typedef struct {
 } Unpack;
 
 uint64_t bloodwork_unpack_open(const uint8_t *path, uint64_t len) {
-    char at[4096];
-    if (len == 0 || len >= sizeof at) return 0;
-    memcpy(at, path, len);
-    at[len] = 0;
-    int file = open(at, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int file = open_file(path, len);
     if (file < 0) return 0;
     Unpack *u = calloc(1, sizeof *u);
     if (u) {

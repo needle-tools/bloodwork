@@ -1,4 +1,4 @@
-/// The macOS calls that list a folder: `getattrlistbulk(2)` returns names, kinds, allocated sizes,
+/// Listing folders. On macOS `getattrlistbulk(2)` returns names, kinds, allocated sizes,
 /// link counts and APFS clone data for a whole folder at once.
 namespace bloodwork
 
@@ -15,15 +15,18 @@ priv struct AttrList {
 }
 
 pub shareable extern service DiskSys {
-    @target(os: "macos")
+    fn open_folder(path: [u8], close: u64) -> u64 = "bloodwork_folder_open";
+    fn next_files(folder: u64, mut out: [u8]) -> i64 = "bloodwork_folder_next";
+    fn close_folder(folder: u64) = "bloodwork_folder_close";
+    fn volume_of(path: [u8]) -> u64 = "bloodwork_volume_of";
+    fn open_table(letter: u32, mut about: [u64], mut pieces: [u64]) -> u64 = "bloodwork_table_open";
+    fn read_table(drive: u64, at: u64, mut out: [u8]) -> u64 = "bloodwork_table_read";
+    fn table_done() = "bloodwork_table_done";
+    fn close_table(drive: u64) = "bloodwork_table_close";
     fn open_dir(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open";
-    @target(os: "macos")
     fn close_dir(fd: i32) -> i32 = "close";
-    @target(os: "macos")
     fn list_bulk(fd: i32, attrs: AttrList, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk";
-    @target(os: "macos")
     fn attrs_at(fd: i32, @ptr name: [u8], attrs: AttrList, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistat";
-    @target(os: "macos")
     fn attrs_of(@ptr path: [u8], attrs: AttrList, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlist";
 }
 
@@ -55,6 +58,8 @@ pub struct Found {
     pub own: i64 = 0
     pub listed: bool = false
     pub blocked: bool = false
+    /// Has files with several names or streams, which a plain listing gets wrong.
+    pub odd: bool = false
 }
 
 /// A folder to list. `deep` also lists everything below it, even where the index has it already.
@@ -64,6 +69,8 @@ pub struct Job {
     pub deep: bool
     /// Leaves out what macOS would ask about, since nobody asked to see it.
     pub shy: bool = false
+    /// Looks at every file itself, for its names and streams. Only on Windows, where listing doesn't tell.
+    pub close: bool = false
 }
 
 /// What one lane read. The first `jobs.len()` rows are the jobs themselves, in order.
@@ -121,6 +128,10 @@ priv fn private_size(fd: i32, name: [u8], allocated: i64) -> i64 needs { DiskSys
 
 /// The volume a path is on. `path` ends in a zero byte.
 pub fn device(path: [u8]) -> Option<u32> needs { DiskSys } {
+    if std.os.target() is .Windows {
+        let n = DiskSys.volume_of(path[0..(path.len() - 1)])
+        return if n == 0 { .None } else { .Some((n & 0xFFFF_FFFF).to_u32()) }
+    }
     try { .Some(device_of(path)?) } catch { std.os.Errno { .. } => .None }
 }
 
@@ -142,8 +153,48 @@ priv fn row_path(p: Piece, jobs: [Job], at: u64, mut out: std.bytes.Bytes) {
     out.push_byte(0u8)
 }
 
-/// Lists one folder into row `at`. Returns false when macOS refused to read it.
-priv fn list_row(mut p: Piece, at: u64, path: [u8], dev: u32, mut buf: std.bytes.Bytes) -> bool needs { DiskSys } {
+/// The same on Windows. `path` ends in a zero byte here, too.
+priv fn list_folder(mut p: Piece, at: u64, path: [u8], close: bool, mut buf: std.bytes.Bytes) -> bool needs { DiskSys } {
+    let folder = DiskSys.open_folder(path[0..(path.len() - 1)], if close { 1 } else { 0 })
+    if folder == 0 { return false }
+    defer { DiskSys.close_folder(folder) }
+    let (own, files, odd) = (0i64, 0u32, false)
+    let from = p.rows.len()
+    loop {
+        let n = DiskSys.next_files(folder, mut buf.slice_mut(0, BULK_BYTES))
+        if n < 0 { p.rows.truncate(from); return false }
+        if n == 0 { break }
+        let raw = buf.view_of()
+        let rec: u64 = 0
+        while rec < n.to_u64() {
+            let start = rec
+            rec += std.bytes.load_u32_le(raw, start).to_u64()
+            let links = std.bytes.load_u32_le(raw, start + 8)
+            let name = raw[(start + 24)..(start + 24 + std.bytes.load_u32_le(raw, start + 12).to_u64())]
+            if std.bytes.load_u32_le(raw, start + 4) == 2u32 {
+                let at_name = p.names.len().to_u32()
+                for b in name { p.names.push(b) }
+                p.rows.push(Found { up: at.to_u32(), name_at: at_name, name_len: name.len().to_u32() })
+                continue
+            }
+            let bytes = std.bytes.load_u64_le(raw, start + 16).to_i64()
+            let size = charge(bytes, bytes, links, 1u32)
+            if links > 1u32 { odd = true }
+            if p.leaves is .Some(_) { p.leaves = add_leaf(std.mem.take(mut p.leaves), name, size) }
+            own += size
+            files += 1
+        }
+    }
+    let r = p.rows[at]
+    r.own = own; r.files = files; r.odd = odd || (at < p.deep.len() && close && !p.deep[at])
+    r.kids_from = from.to_u32(); r.kids_to = p.rows.len().to_u32()
+    p.rows[at] = r
+    true
+}
+
+/// Lists one folder into row `at`. Returns false when it can't be read.
+priv fn list_row(mut p: Piece, at: u64, path: [u8], dev: u32, close: bool, mut buf: std.bytes.Bytes) -> bool needs { DiskSys } {
+    if std.os.target() is .Windows { return list_folder(mut p, at, path, close, mut buf) }
     let fd = try { DiskSys.open_dir(path, OPEN_FLAGS)? } catch { std.os.Errno { .. } => return false }
     defer { let _ = DiskSys.close_dir(fd) }
     let own: i64 = 0
@@ -222,7 +273,7 @@ pub fn list_files(path: [u8]) -> Vec<Leaf> needs { DiskSys } {
     let p = Piece { leaves: .Some([]) }
     p.rows.push(Found { up: 0u32, name_at: 0u32, name_len: 0u32 })
     let buf = std.bytes.Bytes.zeroed(BULK_BYTES)
-    if !list_row(mut p, 0, z, dev, mut buf) { return [] }
+    if !list_row(mut p, 0, z, dev, true, mut buf) { return [] }
     Option.unwrap_or(std.mem.take(mut p.leaves), [])
 }
 
@@ -246,7 +297,7 @@ pub fn read_lane(jobs: [Job], dev: u32, budget: u64, mut buf: std.bytes.Bytes) -
         p.rows[at].listed = true
         if jobs[0].shy && asks_first(path.view_of()[0..(path.len() - 1)]) { p.rows[at].blocked = true; continue }
         p.listed += 1
-        if !list_row(mut p, at, path.view_of(), dev, mut buf) {
+        if !list_row(mut p, at, path.view_of(), dev, jobs[0].close, mut buf) {
             p.rows[at].blocked = true
             continue
         }

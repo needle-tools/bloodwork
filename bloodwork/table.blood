@@ -1,0 +1,284 @@
+/// NTFS keeps a record for every file and folder of a drive in one table, the MFT. Reading it from
+/// end to end is one long read, where listing every folder is a small one for each. This turns its
+/// records into the index: folders with their names, and what the files in each one take.
+namespace bloodwork
+
+/// The record of a drive's top folder.
+pub const TOP_RECORD: u32 = 5u32
+/// `$Extend`, where NTFS keeps most of what it writes for itself, and how many records it has for itself.
+priv const OWN_RECORD: u32 = 11u32
+priv const OWN_RECORDS: u32 = 16u32
+/// A list of a drive's broken clusters. It claims to be as big as the drive.
+priv const BAD_CLUSTERS: u32 = 8u32
+priv const MAGIC_FILE: u32 = 0x454C_4946u32
+priv const NAME: u32 = 0x30u32
+priv const LIST: u32 = 0x20u32
+priv const DATA: u32 = 0x80u32
+priv const LINK: u32 = 0xC0u32
+priv const LAST: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy)
+pub struct TableDir { pub record: u32, pub up: u32, pub name_at: u32, pub name_len: u32 }
+
+/// What files of one folder take. `odd` when a plain listing would say something else, because of
+/// second names or streams.
+@derive(Copy)
+pub struct TableSum { pub up: u32, pub files: u32, pub own: i64, pub odd: bool }
+
+/// A part of a file whose description takes more than one record. `up` is set on names only.
+@derive(Copy)
+priv struct Loose { record: u32, up: u32, name_at: u32, name_len: u32, bytes: i64, head: bool, dir: bool }
+
+/// What one part of the table says.
+pub struct TablePart {
+    pub dirs: Vec<TableDir> = []
+    pub sums: Vec<TableSum> = []
+    pub names: Vec<u8> = []
+    pub loose: Vec<Loose> = []
+}
+
+/// Puts back the last two bytes of each sector, which NTFS swaps for a counter to notice torn writes.
+/// False when the record is one of those.
+priv fn mend(mut r: [u8]) -> bool {
+    let at = std.bytes.load_u16_le(r, 4).to_u64()
+    let count = std.bytes.load_u16_le(r, 6).to_u64()
+    if count == 0 || at + count * 2 > r.len() || (count - 1) * 512 > r.len() { return false }
+    for i in 1..count {
+        let end = i * 512 - 2
+        if r[end] != r[at] || r[end + 1] != r[at + 1] { return false }
+        r[end] = r[at + i * 2]
+        r[end + 1] = r[at + i * 2 + 1]
+    }
+    true
+}
+
+/// Appends UTF-16 as UTF-8. Half a surrogate pair is kept as it is, since Windows allows it in names.
+priv fn add_name(mut out: Vec<u8>, raw: [u8]) {
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let c = std.bytes.load_u16_le(raw, i).to_u32()
+        i += 2
+        if c < 0x80u32 { out.push(c.to_u8()); continue }
+        if c < 0x800u32 { out.push((0xC0u32 | (c >> 6)).to_u8()); out.push((0x80u32 | (c & 0x3Fu32)).to_u8()); continue }
+        if c >= 0xD800u32 && c < 0xDC00u32 && i + 1 < raw.len() {
+            let d = std.bytes.load_u16_le(raw, i).to_u32()
+            if d >= 0xDC00u32 && d < 0xE000u32 {
+                i += 2
+                let p = 0x10000u32 + ((c - 0xD800u32) << 10) + (d - 0xDC00u32)
+                for b in [0xF0u32 | (p >> 18), 0x80u32 | ((p >> 12) & 0x3Fu32), 0x80u32 | ((p >> 6) & 0x3Fu32), 0x80u32 | (p & 0x3Fu32)] { out.push(b.to_u8()) }
+                continue
+            }
+        }
+        for b in [0xE0u32 | (c >> 12), 0x80u32 | ((c >> 6) & 0x3Fu32), 0x80u32 | (c & 0x3Fu32)] { out.push(b.to_u8()) }
+    }
+}
+
+priv fn TablePart.add(mut p: TablePart, up: u32, files: u32, own: i64, odd: bool) {
+    // Files of one folder are often next to each other.
+    let n = p.sums.len()
+    if n > 0 && p.sums[n - 1].up == up {
+        let s = p.sums[n - 1]
+        p.sums[n - 1] = TableSum { up, files: s.files + files, own: s.own + own, odd: s.odd || odd }
+        return
+    }
+    p.sums.push(TableSum { up, files, own, odd })
+}
+
+/// Reads whole records of `size` bytes. The first one is number `first`.
+pub fn TablePart.read(mut p: TablePart, mut raw: [u8], size: u64, first: u32) {
+    let at: u64 = 0
+    let record = first
+    while at + size <= raw.len() {
+        p.read_one(mut raw[at..(at + size)], record)
+        at += size
+        record += 1u32
+    }
+}
+
+/// The folder a file is shown in. No listing names what NTFS keeps right on the drive, such as this table,
+/// so it goes with the rest of its kind and not with what a listing of the drive counts again.
+priv fn home_of(record: u32, up: u32) -> u32 { if record < OWN_RECORDS && record != OWN_RECORD && up == TOP_RECORD { OWN_RECORD } else { up } }
+
+priv fn TablePart.read_one(mut p: TablePart, mut r: [u8], record: u32) {
+    if std.bytes.load_u32_le(r, 0) != MAGIC_FILE { return }
+    let flags = std.bytes.load_u16_le(r, 22)
+    if (flags & 1u16) == 0u16 || record == BAD_CLUSTERS || !mend(mut r) { return }
+    let dir = (flags & 2u16) != 0u16
+    let base = std.bytes.load_u32_le(r, 32)
+    let whole = base == 0u32 && std.bytes.load_u16_le(r, 36) == 0u16
+    let owner = if whole { record } else { base }
+    let used = std.num.min(std.bytes.load_u32_le(r, 24).to_u64(), r.len())
+    // Up to eight names are kept at hand. A file with more goes the long way.
+    let ups: [u32; 8] = [0u32; 8]
+    let names: u64 = 0
+    let streams: u64 = 0
+    let bytes: i64 = 0
+    let loose = !whole
+    let name: (u64, u64) = (0, 0)
+    // The first pass only looks whether everything about the file is in this record.
+    let at = std.bytes.load_u16_le(r, 20).to_u64()
+    if whole {
+        let q = at
+        while q + 16 <= used {
+            let kind = std.bytes.load_u32_le(r, q)
+            let len = std.bytes.load_u32_le(r, q + 4).to_u64()
+            if kind == LAST || len < 16 || q + len > used { break }
+            if kind == LIST { loose = true }
+            if kind == NAME { names += 1 }
+            q += len
+        }
+        if names > 8 { loose = true }
+        names = 0
+        if loose { p.loose.push(Loose { record, up: 0u32, name_at: 0u32, name_len: 0u32, bytes: 0, head: true, dir }) }
+    }
+    while at + 16 <= used {
+        let kind = std.bytes.load_u32_le(r, at)
+        let len = std.bytes.load_u32_le(r, at + 4).to_u64()
+        if kind == LAST || len < 16 || at + len > used { break }
+        if kind == NAME && r[at + 8] == 0u8 && len >= 24 {
+            let q = at + std.bytes.load_u16_le(r, at + 20).to_u64()
+            // A name of kind 2 is the short one for DOS, next to the real one.
+            if q + 66 <= at + len && r[q + 65] != 2u8 {
+                let up = home_of(owner, std.bytes.load_u32_le(r, q))
+                let n = r[q + 64].to_u64() * 2
+                if q + 66 + n <= at + len {
+                    if loose {
+                        let from = p.names.len()
+                        add_name(mut p.names, r[(q + 66)..(q + 66 + n)])
+                        p.loose.push(Loose { record: owner, up, name_at: from.to_u32(), name_len: (p.names.len() - from).to_u32(), bytes: 0, head: false, dir: false })
+                    } else {
+                        ups[names] = up
+                        names += 1
+                        name = (q + 66, q + 66 + n)
+                    }
+                }
+            }
+        } else if kind == DATA && r[at + 8] != 0u8 && len >= 64 && std.bytes.load_u64_le(r, at + 16) == 0 {
+            // Only the first piece of a stream says how much it takes. A sparse or compressed one says it elsewhere.
+            let thin = (std.bytes.load_u16_le(r, at + 12) & 0x80FFu16) != 0u16
+            let took = if thin && len >= 72 { std.bytes.load_u64_le(r, at + 64) } else { std.bytes.load_u64_le(r, at + 40) }
+            bytes += took.to_i64()
+            if r[at + 9] != 0u8 { streams += 1 }
+        } else if kind == DATA && r[at + 8] == 0u8 && r[at + 9] == 0u8 && len >= 24 {
+            // A small file is in its record. A listing rounds it like this, so this does too.
+            bytes += (std.bytes.load_u32_le(r, at + 16).to_u64() + 7).to_i64() / 8 * 8
+        } else if kind == LINK && r[at + 8] == 0u8 && dir && len >= 28 {
+            // A folder that only points somewhere else.
+            let q = at + std.bytes.load_u16_le(r, at + 20).to_u64()
+            if q + 4 <= at + len && (std.bytes.load_u32_le(r, q) & 0x2000_0000u32) != 0u32 { return }
+        }
+        at += len
+    }
+    if loose {
+        if bytes != 0 { p.loose.push(Loose { record: owner, up: NONE, name_at: 0u32, name_len: 0u32, bytes, head: false, dir: false }) }
+        return
+    }
+    if names == 0 { return }
+    if dir {
+        if record == TOP_RECORD { return }
+        let from = p.names.len()
+        add_name(mut p.names, r[name.0..name.1])
+        p.dirs.push(TableDir { record, up: ups[0], name_at: from.to_u32(), name_len: (p.names.len() - from).to_u32() })
+        return
+    }
+    let odd = names > 1 || streams > 0
+    for i in 0..names { p.add(ups[i], 1u32, bytes / names.to_i64(), odd) }
+}
+
+/// The parts of files with several records find each other here.
+priv fn join_loose(parts: Vec<TablePart>, mut out: TablePart) {
+    let all: Vec<(Loose, u64)> = []
+    for i in 0..parts.len() { for l in parts[i].loose { all.push((l, i)) } }
+    all.sort_by_key({ l => l.0.record })
+    let from: u64 = 0
+    while from < all.len() {
+        let to = from
+        let (dir, head, names, bytes) = (false, false, 0i64, 0i64)
+        while to < all.len() && all[to].0.record == all[from].0.record {
+            let l = all[to].0
+            if l.head { head = true; dir = l.dir } else if l.up == NONE { bytes += l.bytes } else { names += 1 }
+            to += 1
+        }
+        if head && names > 0 && all[from].0.record != TOP_RECORD {
+            for i in from..to {
+                let (l, part) = all[i]
+                if l.head || l.up == NONE { continue }
+                if !dir { out.add(l.up, 1u32, bytes / names, true); continue }
+                let at = out.names.len()
+                for b in parts[part].names.view_of()[l.name_at.to_u64()..(l.name_at + l.name_len).to_u64()] { out.names.push(b) }
+                out.dirs.push(TableDir { record: l.record, up: l.up, name_at: at.to_u32(), name_len: l.name_len })
+                break
+            }
+        }
+        from = to
+    }
+}
+
+/// What all parts of a drive's table say together, as if folder `top` had been listed with everything
+/// below it. `records` is how many the table has. Folders that hang nowhere are left out.
+pub fn join_table(move parts: Vec<TablePart>, records: u64, top: u32) -> Piece {
+    let rest = TablePart {}
+    join_loose(parts, mut rest)
+    parts.push(move rest)
+    let (count, letters) = (1u64, 0u64)
+    for p in parts { count += p.dirs.len(); letters += p.names.len() }
+    // By folder: its record's one above, its first folder and the next one beside it. The top is folder 0.
+    let found: Vec<TableDir> = Vec.with_capacity(count)
+    let first: Vec<u32> = Vec.filled(count, NONE)
+    let next: Vec<u32> = Vec.filled(count, NONE)
+    let sums: Vec<TableSum> = Vec.filled(count, TableSum { up: 0u32, files: 0u32, own: 0, odd: false })
+    let row_of: Vec<u32> = Vec.filled(records, NONE)
+    if records > TOP_RECORD.to_u64() { row_of[TOP_RECORD.to_u64()] = 0u32 }
+    found.push(TableDir { record: TOP_RECORD, up: NONE, name_at: 0u32, name_len: 0u32 })
+    let out = Piece { ids: [top], deep: [true], names: Vec.with_capacity(letters), listed: 0 }
+    for p in parts {
+        let shift = out.names.len().to_u32()
+        Vec.append_copy(mut out.names, p.names)
+        for d in p.dirs {
+            if d.record.to_u64() >= records { continue }
+            row_of[d.record.to_u64()] = found.len().to_u32()
+            found.push(TableDir { record: d.record, up: d.up, name_at: d.name_at + shift, name_len: d.name_len })
+        }
+    }
+    for i in 1..found.len() {
+        let up = found[i].up.to_u64()
+        let row = if up < records { row_of[up] } else { NONE }
+        if row == NONE || row.to_u64() == i { continue }
+        next[i] = first[row.to_u64()]
+        first[row.to_u64()] = i.to_u32()
+    }
+    for p in parts { for s in p.sums {
+        let row = if s.up.to_u64() < records { row_of[s.up.to_u64()] } else { NONE }
+        if row == NONE { continue }
+        let had = sums[row.to_u64()]
+        sums[row.to_u64()] = TableSum { up: 0u32, files: had.files + s.files, own: had.own + s.own, odd: had.odd || s.odd }
+    } }
+    // From the top down, so what's in one folder ends up side by side.
+    out.rows.reserve(found.len())
+    let order: Vec<u32> = Vec.with_capacity(found.len())
+    order.push(0u32)
+    out.rows.push(Found { up: 0u32, name_at: 0u32, name_len: 0u32 })
+    let i: u64 = 0
+    while i < order.len() {
+        let at = order[i].to_u64()
+        let from = order.len().to_u32()
+        let kid = first[at]
+        while kid != NONE {
+            let d = found[kid.to_u64()]
+            order.push(kid)
+            out.rows.push(Found { up: i.to_u32(), name_at: d.name_at, name_len: d.name_len })
+            kid = next[kid.to_u64()]
+        }
+        let r = out.rows[i]
+        r.kids_from = from
+        r.kids_to = order.len().to_u32()
+        r.files = sums[at].files
+        r.own = sums[at].own
+        r.odd = sums[at].odd
+        r.listed = true
+        out.rows[i] = r
+        i += 1
+    }
+    out.listed = order.len()
+    out
+}
