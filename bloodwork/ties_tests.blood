@@ -1,0 +1,96 @@
+namespace bloodwork
+
+priv fn words_of(path: str, text: str) -> str {
+    let out: str = ""
+    for m in mentions(path, std.bytes.of_str(text)) { out = "$out${m.word}@${m.line} " }
+    out
+}
+
+test "a script's imports are found, and texts that look like one aren't" {
+    let t = "// import './no'\nimport a from './a'\nimport {\n  b\n} from \"../b.js\"\nexport * from './c'\nconst d = await import('./d')\nconst e = require(\"e/f\")\nconst say = 'from'; const s = \"./not\"\n/* from './x' */\nimport './style.css'\n"
+    assert words_of("x.ts", t) == "./a@2 ../b.js@5 ./c@6 ./d@7 e/f@8 ./style.css@11 "
+    assert words_of("x.svelte", "<script>\nimport A from './A.svelte'\n</script>\n<img src=\"./a.png\">") == "./A.svelte@2 ./a.png@4 "
+}
+
+test "other languages say it their own way" {
+    assert words_of("x.py", "import os, a.b as c\nfrom .near import one, two\n") == "os@1 a.b@1 .near@2 .near.one@2 .near.two@2 "
+    assert words_of("x.rs", "pub mod map;\nuse crate::a::{b, c::D};\nuse super::e as f;\n") == "map@1 crate::a::b@2 crate::a::c::D@2 super::e@3 "
+    assert words_of("x.go", "import (\n\t\"fmt\"\n\tx \"me.dev/app/x\"\n)\n") == "fmt@2 me.dev/app/x@3 "
+    assert words_of("x.c", "#include \"a.h\"\n#  include <b/c.h>\n") == "a.h@1 b/c.h@2 "
+    assert words_of("x.scss", "@use 'parts/a';\n.b { background: url(\"./i.png\") }\n") == "./i.png@2 parts/a@1 " || words_of("x.scss", "@use 'parts/a';\n.b { background: url(\"./i.png\") }\n") == "parts/a@1 ./i.png@2 "
+    assert words_of("x.md", "See [it](docs/a.md#top).\n```\n[no](b.md)\n```\n") == "docs/a.md@1 "
+}
+
+priv fn lay_files(dir: str, project: u64, files: Vec<(str, str)>, mut l: Library) needs { std.sys.Fs } {
+    let list = FileList {}
+    try {
+        for f in files {
+            let at = dir.clone()
+            for part in dir_part("/${f.0}").split("/") {
+                if part != "" { at = "$at/$part" }
+                try { std.sys.Fs.create_dir(at)? } catch { std.sys.IoError { .. } => {} }
+            }
+            std.sys.Fs.write("$dir/${f.0}", std.bytes.of_str(f.1))?
+            list.add(std.bytes.of_str(f.0))
+        }
+    } catch { std.sys.IoError { .. } => {} }
+    l.add(project, dir, list)
+}
+
+priv fn ties_told(l: Library, path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(i) = l.find(path) else { return "missing" }
+    let rows: Vec<str> = []
+    for t in l.ties(i) { rows.push("${if t.uses { ">" } else { "<" }}${t.project}:${t.path}:${t.line}") }
+    rows.sort()
+    let out: str = ""
+    for r in rows { out = "$out$r " }
+    out
+}
+
+priv fn match_glob(p: str, g: str) -> bool { fits_glob(std.bytes.of_str(p), std.bytes.of_str(g)) }
+
+test "what a package exports, and paths with stars" {
+    let e = exports_of(std.bytes.of_str("{\"exports\": { \".\": { \"types\": \"./d.ts\", \"default\": \"./src/index.ts\" }, \"./price\": \"./src/price.ts\" }, \"x\": \"./no\"}"))
+    assert e.len() == 3 && e[1].1 == "./src/index.ts" && e[2].0 == "./price" && e[2].1 == "./src/price.ts"
+    assert match_glob("/a/b/c.png", "/a/*/c.png") && !match_glob("/a/b/d/c.png", "/a/*/c.png") && match_glob("/a/b/d/c.png", "/a/**/*.png") && match_glob("/a/c.png", "/a/**/*.{jpg,png}") && !match_glob("/a/c.gif", "/a/*.{jpg,png}")
+    assert words_of("x.ts", "const a = import.meta.glob(['./i/*.png', './j/*.png'], { eager: true })") == "./i/*.png@1 ./j/*.png@1 "
+}
+
+test "files are found across folders, short paths and projects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-ties", |dir: str| {
+            let l = Library {}
+            lay_files("$dir/app", 4, [
+                ("package.json", "{\"name\":\"app\"}"), ("tsconfig.json", "{ // here\n\"compilerOptions\": { \"paths\": { \"@/*\": [\"src/*\"] } } }")
+                ("src/main.ts", "import { a } from '@/a'\nimport { l } from '@x/lib'\nimport './b.js'\n"), ("src/a.ts", "export const a = 1"), ("src/b.ts", "import { a } from './a'")
+            ], mut l)
+            lay_files("$dir/lib", 7, [("package.json", "{\"name\":\"@x/lib\",\"main\":\"dist/index.js\"}"), ("src/index.ts", "export const l = 1")], mut l)
+            l.study()
+            assert ties_told(l, "$dir/app/src/main.ts") == ">4:src/a.ts:1 >4:src/b.ts:3 >7:src/index.ts:2 "
+            assert ties_told(l, "$dir/app/src/a.ts") == "<4:src/b.ts:1 <4:src/main.ts:1 "
+            assert ties_told(l, "$dir/lib/src/index.ts") == "<4:src/main.ts:2 "
+        })?
+    }
+}
+
+test "Rust, Python, Go, C and languages without imports are followed too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-ties2", |dir: str| {
+            let l = Library {}
+            lay_files("$dir/p", 0, [
+                ("Cargo.toml", "[package]\nname = \"p\"\n"), ("src/main.rs", "mod map;\nuse crate::map::cell::Cell;\n"), ("src/map.rs", "mod cell;"), ("src/map/cell.rs", "use super::Map;")
+                ("py/a.py", "from .b import x"), ("py/b.py", "x = 1")
+                ("go.mod", "module me.dev/p\n"), ("main.go", "import \"me.dev/p/sub\"\n"), ("sub/s.go", "package sub")
+                ("c/a.c", "#include \"deep.h\"\n"), ("c/in/deep.h", "")
+                ("cs/One.cs", "class One { Two t; }"), ("cs/Two.cs", "public class Two {}")
+            ], mut l)
+            l.study()
+            assert ties_told(l, "$dir/p/src/main.rs") == ">0:src/map.rs:1 >0:src/map/cell.rs:2 "
+            assert ties_told(l, "$dir/p/src/map/cell.rs") == "<0:src/main.rs:2 <0:src/map.rs:1 "
+            assert ties_told(l, "$dir/p/py/b.py") == "<0:py/a.py:1 "
+            assert ties_told(l, "$dir/p/sub/s.go") == "<0:main.go:1 "
+            assert ties_told(l, "$dir/p/c/in/deep.h") == "<0:c/a.c:1 "
+            assert ties_told(l, "$dir/p/cs/Two.cs") == "<0:cs/One.cs:1 " && ties_told(l, "$dir/p/cs/One.cs") == ">0:cs/Two.cs:1 "
+        })?
+    }
+}

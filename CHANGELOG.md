@@ -10,6 +10,7 @@
 - Pictures, SVGs, videos, PDFs and fonts show in their cells.
 - Double-click a file to see all of it, and again to read the place you clicked.
 - Search results and changed files open on the map.
+- Select a file to see lines to every file it uses, and to every file that uses it, across projects too. Works for TypeScript, JavaScript, Svelte, Vue, HTML, CSS, Markdown, Python, Rust, Go, C, C++, C#, Swift, Java, Kotlin, shaders and Blood.
 - Point at a line between two projects to see which version is used and where it's written down. Click it to open that file at the right line, double-click to go to its other end.
 
 ### Improved

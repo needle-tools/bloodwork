@@ -348,6 +348,14 @@ pub struct App {
     wire: Option<u64> = .None
     tied: Option<(u64, u64)> = .None
     wire_glow: Fader = Fader {}
+    /// The selected file's connections, whose they are, and their lines with how much of them is there.
+    ties: Vec<FileTie> = []
+    tied_to: str = ""
+    ties_known: bool = false
+    strands: Vec<Strand> = []
+    strung: f64 = 0.0
+    strung_from: Spot = Spot {}
+    strand: Option<u64> = .None
     link_tint: Vec<u32> = []
     /// Per link: how far its middle dips under the plane in focus.
     link_dip: Vec<f64> = []
@@ -566,6 +574,8 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     let under: u64 = 0
     let whose: Vec<u64> = []
     if s.mode == .Projects { under = s.wires(m, mut wires, mut whose) }
+    let _ends: Vec<u64> = []
+    s.strand_wires(m, mut wires, mut _ends)
     for w in play.wires { wires.push(w) }
     s.skin(m)
     DesktopSys.set_look((s.settings.optics / 100.0).to_f32(), if s.settings.rims { 1.0 } else { 0.0 }, s.grown.to_f32())
@@ -902,6 +912,7 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         p.size = ""
         let m = s.map()
         if m.leaves_of(id) is .Some(k) { for f in m.shelf[k].files { if f.name == s.file { p.size = size_text(f.bytes) } } }
+        s.tell_ties(mut p)
         return p
     }
     if project is .Some(k) {
@@ -1069,6 +1080,8 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         let home = s.graph.at_home() || !s.framed
         s.full = Option.unwrap_or(std.mem.replace(mut l.projects, .None), Projects {})
         s.by_id = Map.new<u32, u64>()
+        // Connections go by place in the list.
+        s.tied_to = ""; s.ties = []; s.strands = []; s.strand = .None; s.tied = .None
         for i in 0..s.full.list.len() { s.by_id.insert(s.full.list[i].id, i) }
         study.with { mut t => t.set_roots(s.full) }
         // Places in the list may have moved, so a narrower map starts over from all of them.
@@ -1103,6 +1116,8 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         else if s.grown_at != 0 { s.grown = std.f64.min(1.0, s.grown + std.f64.min(42.0, (now - s.grown_at).to_f64() / 1_000_000.0) / s.settings.growth_ms) }
         s.grown_at = now
     }
+    s.ask_ties(l.index.tree, study)
+    if s.string_up(l.index.tree, l.version, ms) { s.fading = true }
     s.fetch_files(l.index.tree, study)
     s.open_pages(l.index.tree, l.version, study)
     let far = s.aim.path.clone()
@@ -1163,6 +1178,12 @@ priv fn App.fetch_files(mut s: App, t: Tree, study: Mutex<Study>) needs { EventS
 priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
     let m = s.map()
     if s.pressed || s.flying || s.jump || s.reader.open { return Card {} }
+    if s.strand is .Some(n) {
+        let e = s.ties[s.strands[n].tie].clone()
+        let signs: Vec<Sign> = [Sign { text: if e.uses { "used on line ${e.line}" } else { "uses it on line ${e.line}" }, color: 0xb4c6d8u32 }]
+        if e.project != (s.project_at(s.tied_to) ?? NOWHERE) { signs.push(Sign { text: s.full.list[e.project].name.clone(), color: 0xb4c6d8u32 }) }
+        return s.set_down(Card { title: name_part(e.path), icon: if e.uses { "uses" } else { "used-by" }, tint: if e.uses { USES } else { USED_BY }, signs })
+    }
     if s.hover == NONE {
         let .Some(k) = s.wire else { return Card {} }
         let (title, signs) = wire_words(s.full, s.ends_of(k))
@@ -1710,7 +1731,8 @@ pub fn App.point(mut s: App, x: f32, y: f32) {
     let m = s.map()
     let hit = m.hit(x.to_f64(), y.to_f64())
     if hit is .Some(i) { let d = m.cells[i]; s.hover = d.id; s.hover_up = d.up; s.hover_leaf = d.leaf }
-    s.wire = if s.hover == NONE { s.wire_at(x.to_f64(), y.to_f64()) } else { .None }
+    s.strand = s.strand_at(x.to_f64(), y.to_f64())
+    s.wire = if s.hover == NONE && s.strand is .None { s.wire_at(x.to_f64(), y.to_f64()) } else { .None }
 }
 
 /// The name of the file at a point, or nothing.
@@ -1786,16 +1808,17 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 }
                 s.px = x; s.py = y
             } else {
-                let (a, b, c, wire) = (s.hover, s.hover_up, s.hover_leaf, s.wire)
-                if s.on_map(x, y) { s.point(x, y) } else { s.hover = NONE; s.hover_up = NONE; s.wire = .None }
+                let (a, b, c, wire, strand) = (s.hover, s.hover_up, s.hover_leaf, s.wire, s.strand)
+                if s.on_map(x, y) { s.point(x, y) } else { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None }
                 s.px = x; s.py = y
-                if a == s.hover && b == s.hover_up && c == s.hover_leaf && wire == s.wire && s.card.title == "" { return }
+                if a == s.hover && b == s.hover_up && c == s.hover_leaf && wire == s.wire && strand == s.strand && s.card.title == "" { return }
             }
         }
         .Up { x, y } => {
             if !s.pressed { return }
             s.pressed = false
             if s.moved <= 4.0 && !s.flying && s.follow_tag(x.to_f64(), y.to_f64()) { return }
+            if s.moved <= 4.0 && !s.flying { if s.strand is .Some(n) { s.on(s.ties[s.strands[n].tie].go(), live, study, model); return } }
             if s.moved <= 4.0 && !s.flying && s.hover == NONE { if s.wire is .Some(k) { s.tied = .Some(s.ends_of(k)); s.selected = 0u32; s.listed += 1; s.make_room(); return } }
             if s.moved <= 4.0 && !s.flying { s.tied = .None; s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
         }

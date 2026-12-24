@@ -239,6 +239,22 @@ priv fn lex_command(folder: str, out: str) -> u8 needs { LexSys, std.sys.Clock, 
     } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Can't read or write $path"); 1u8 } }
 }
 
+/// Prints what a file of the project at `root` has to do with the others.
+priv fn ties_command(root: str, file: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let .Some(raw) = git_in(find_git(), root, LIST_ARGS) else { return 1u8 }
+    let a = std.perf.now_ns()
+    let l = Library {}
+    l.add(0, root, FileList.read(raw))
+    let b = std.perf.now_ns()
+    l.study()
+    let c = std.perf.now_ns()
+    let .Some(i) = l.find("$root/$file") else { return 1u8 }
+    let all = l.ties(i)
+    for t in all { std.sys.Stdio.eprintln("${if t.uses { ">" } else { "<" }} ${t.path}:${t.line}") }
+    std.sys.Stdio.eprintln("names ${(b - a) / 1000} us, manifests ${(c - b) / 1000} us, ${all.len()} connections in ${(std.perf.now_ns() - c) / 1000} us")
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost } {
         let args = std.os.args()
@@ -250,6 +266,7 @@ pub fn main() -> u8 {
         if (args.len() == 1 || args.len() == 2) && args[0] == "sessions" { return sessions_command(if args.len() == 2 { args[1] } else { "" }) }
         if args.len() == 3 && args[0] == "said" { return said_command(args[1], args[2]) }
         if (args.len() == 2 || args.len() == 3) && args[0] == "places" { return places_command(args[1], args.len() == 3) }
+        if args.len() == 3 && args[0] == "ties" { return ties_command(args[1], args[2]) }
         if args.len() == 3 && args[0] == "lex" { return lex_command(args[1], args[2]) }
         if (args.len() == 5 || args.len() == 7) && args[0] == "menu" { return menu_command(args[1], (args[2].parse_u64() ?? 0).to_i64(), (args[3].parse_u64() ?? 0).to_i64(), (args[4].parse_u64() ?? 1).to_i64(), if args.len() == 7 { args[5] } else { "" }, if args.len() == 7 { args[6] } else { "" }) }
         if args.len() == 3 && args[0] == "embed" { return embed_command(args[1], args[2]) }

@@ -1,0 +1,721 @@
+/// What files have to do with each other: which ones a file uses, and which ones use it. Read from the
+/// sources when somebody asks, so there's nothing to keep up to date.
+namespace bloodwork
+
+/// Something a source mentions that's written in another file.
+pub struct Mention { pub word: str, pub line: u64, pub sort: MentionSort = .File }
+
+@derive(Copy, Eq)
+pub enum MentionSort {
+    /// A path or a package.
+    File
+    /// Paths with stars.
+    Glob
+    /// `a.b.c` in Python, with dots in front when it's relative.
+    Dotted
+    /// `a::b::c` in Rust.
+    Crate
+    /// `mod x;` in Rust.
+    Mod
+    /// A folder of Go files.
+    GoFolder
+    /// `#include`, found anywhere by the end of its path.
+    Include
+}
+
+/// One end of a connection, seen from the file that was asked about.
+pub struct FileTie {
+    /// The project of the full list, and the file below its folder.
+    pub project: u64
+    pub path: str
+    /// In the file that mentions the other one.
+    pub line: u64
+    /// Whether the file that was asked about does the mentioning.
+    pub uses: bool
+}
+
+priv const MOST_SOURCE: u64 = 1_048_576
+pub const MOST_TIES: u64 = 400
+
+priv fn file_end(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let i = std.bytes.rfind_byte(raw, '.') ?? raw.len()
+    let k: u64 = if std.bytes.rfind_byte(raw, '/') is .Some(n) { n + 1 } else { 0 }
+    if i <= k || i >= raw.len() { "" } else { lower(std.text.from_utf8_lossy(raw[(i + 1)..raw.len()])) }
+}
+priv fn dir_part(path: str) -> str { let raw = std.bytes.of_str(path); std.text.from_utf8_lossy(raw[0..(std.bytes.rfind_byte(raw, '/') ?? 0)]) }
+pub fn name_part(path: str) -> str { let raw = std.bytes.of_str(path); std.text.from_utf8_lossy(raw[(if std.bytes.rfind_byte(raw, '/') is .Some(k) { k + 1 } else { 0 })..raw.len()]) }
+priv fn one_of(end: str, list: str) -> bool { end != "" && list.contains(" $end ") }
+
+priv const SCRIPTS: str = " ts tsx mts cts js jsx mjs cjs svelte vue astro "
+priv const PAGES: str = " html htm svelte vue astro "
+priv const STYLES: str = " css scss sass less svelte vue html "
+priv const NATIVES: str = " c h cc cpp cxx hpp hh m mm inc wgsl glsl hlsl vert frag cginc shader metal ino "
+/// Files of these see each other's types without saying which file they're in.
+priv const NAMED: str = " cs swift java kt blood "
+
+pub fn can_tie(path: str) -> bool {
+    let e = file_end(path)
+    one_of(e, SCRIPTS) || one_of(e, PAGES) || one_of(e, STYLES) || one_of(e, NATIVES) || one_of(e, NAMED) || one_of(e, " py rs go md mdx ")
+}
+
+priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' }
+priv fn piece(raw: [u8], a: u64, b: u64) -> str { std.text.from_utf8_lossy(raw[a..b]) }
+
+/// Imports of scripts: a text after `from`, `import`, `require(`, `import(`, `new URL(` and the like.
+priv fn in_script(raw: [u8], mut out: Vec<Mention>) {
+    let (i, line, n) = (0u64, 1u64, raw.len())
+    // The last word, and whether only an open bracket came after it.
+    let (from, to, near) = (0u64, 0u64, false)
+    let globs = false
+    while i < n {
+        let c = raw[i]
+        if c == '\n' { line += 1; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '/' && i + 1 < n && raw[i + 1] == '/' {
+            // `/// <reference path="…" />`
+            let end = std.bytes.find_byte(raw, i, n, '\n')
+            if std.bytes.find(raw, i, end, std.bytes.of_str("<reference path=")) < end {
+                let q = quoted(raw[i..end], 0)
+                if q != "" { out.push(Mention { word: q, line }) }
+            }
+            i = end; continue
+        }
+        if c == '/' && i + 1 < n && raw[i + 1] == '*' {
+            let end = std.bytes.find(raw, i + 2, n, std.bytes.of_str("*/"))
+            for k in i..end { if raw[k] == '\n' { line += 1 } }
+            i = end + 2; continue
+        }
+        if c == '`' {
+            i += 1
+            while i < n && raw[i] != '`' { if raw[i] == '\\' { i += 1 } else if raw[i] == '\n' { line += 1 }; i += 1 }
+            i += 1; near = false; continue
+        }
+        if c == '"' || c == '\'' {
+            let a = i + 1
+            i = a
+            while i < n && raw[i] != c && raw[i] != '\n' { if raw[i] == '\\' { i += 1 }; i += 1 }
+            let end = std.num.min(i, n)
+            if globs { if end > a && raw[a] == '.' || raw[a] == '/' { out.push(Mention { word: piece(raw, a, end), line, sort: .Glob }) } }
+            else if near && end > a && end < n && raw[end] == c {
+                let w = piece(raw, from, to)
+                if w == "from" || w == "import" || w == "require" || w == "URL" || w == "importScripts" || w == "Worker" || w == "mock" { out.push(Mention { word: piece(raw, a, end), line }) }
+            }
+            if i < n && raw[i] == c { i += 1 }
+            near = false; continue
+        }
+        if letter(c) { from = i; while i < n && letter(raw[i]) { i += 1 }; to = i; near = true; continue }
+        if c == '(' && near && piece(raw, from, to) == "glob" { globs = true }
+        if c == ')' { globs = false }
+        if c != '(' { near = false }
+        i += 1
+    }
+}
+
+/// `src="…"` and `href="…"`, and the targets of Markdown links.
+priv fn in_page(raw: [u8], marks: Vec<str>, mut out: Vec<Mention>) {
+    let (line, start) = (1u64, 0u64)
+    let fenced = false
+    for i in 0..(raw.len() + 1) {
+        if i < raw.len() && raw[i] != '\n' { continue }
+        let l = raw[start..i]
+        if l.len() >= 3 && l[0] == '`' && l[1] == '`' && l[2] == '`' { fenced = !fenced }
+        if !fenced { for m in marks {
+            let w = std.bytes.of_str(m)
+            let at = std.bytes.find(l, 0, l.len(), w)
+            while at < l.len() {
+                let a = at + w.len()
+                let close: u8 = if m.ends_with("(") { ')' } else if m.ends_with("'") { '\'' } else { '"' }
+                let b = a
+                while b < l.len() && l[b] != close && l[b] != '#' && l[b] != '?' && l[b] != ' ' { b += 1 }
+                let (x, y) = (a, b)
+                if y > x + 1 && (l[x] == '"' || l[x] == '\'') { x += 1; y -= 1 }
+                if y > x { out.push(Mention { word: piece(l, x, y), line }) }
+                at = std.bytes.find(l, a, l.len(), w)
+            }
+        } }
+        line += 1; start = i + 1
+    }
+}
+
+/// Languages that say it at the start of a line.
+priv fn in_lines(raw: [u8], end: str, mut out: Vec<Mention>) {
+    let (line, start, block) = (0u64, 0u64, false)
+    for i in 0..(raw.len() + 1) {
+        if i < raw.len() && raw[i] != '\n' { continue }
+        let (a, b) = trimmed(raw[start..i])
+        let l = raw[(start + a)..(start + b)]
+        start = i + 1; line += 1
+        if l.len() < 4 { if l.len() > 0 && l[0] == ')' { block = false }; continue }
+        let s = std.text.from_utf8_lossy(l)
+        if end == "py" {
+            if s.starts_with("from ") {
+                let base = word(l[5..l.len()])
+                let at = std.bytes.find(l, 0, l.len(), std.bytes.of_str(" import "))
+                if base == "" || at >= l.len() { continue }
+                out.push(Mention { word: base.clone(), line, sort: .Dotted })
+                for p in piece(l, at + 8, l.len()).split(",") { let n = word(std.bytes.of_str(std.text.trim(p.replace("(", "")))); if n != "" { out.push(Mention { word: if base.ends_with(".") { "$base$n" } else { "$base.$n" }, line, sort: .Dotted }) } }
+            } else if s.starts_with("import ") { for p in piece(l, 7, l.len()).split(",") { let n = word(std.bytes.of_str(std.text.trim(p))); if n != "" { out.push(Mention { word: n, line, sort: .Dotted }) } } }
+        } else if end == "go" {
+            if s.starts_with("import (") { block = true } else if block || s.starts_with("import ") { let q = quoted(l, 0); if q != "" { out.push(Mention { word: q, line, sort: .GoFolder }) } }
+        } else if end == "rs" {
+            let k: u64 = 0
+            for p in ["pub(crate) ", "pub(super) ", "pub "] { if s.starts_with(p) { k = p.len(); break } }
+            let r = piece(l, k, l.len())
+            if r.starts_with("mod ") && r.ends_with(";") { out.push(Mention { word: std.text.trim(piece(std.bytes.of_str(r), 4, r.len() - 1)), line, sort: .Mod }) }
+            else if r.starts_with("use ") { rust_paths(piece(std.bytes.of_str(r), 4, r.len()), "", line, mut out) }
+        } else if l[0] == '#' {
+            let at = std.bytes.find(l, 0, l.len(), std.bytes.of_str("include"))
+            if at < 6 {
+                let q = quoted(l, at)
+                if q == "" { let x = std.bytes.find_byte(l, at, l.len(), '<'); let y = std.bytes.find_byte(l, x, l.len(), '>'); if y < l.len() { q = piece(l, x + 1, y) } }
+                if q != "" { out.push(Mention { word: q, line, sort: .Include }) }
+            }
+        }
+    }
+}
+
+/// `a::{b, c::d}` as `a::b` and `a::c::d`.
+priv fn rust_paths(text: str, before: str, line: u64, mut out: Vec<Mention>) {
+    let raw = std.bytes.of_str(text)
+    let open = std.bytes.find_byte(raw, 0, raw.len(), '{')
+    if open >= raw.len() {
+        for p in text.split(",") {
+            let n: u64 = 0
+            let t = std.bytes.of_str(std.text.trim(p))
+            while n < t.len() && (letter(t[n]) || t[n] == ':') { n += 1 }
+            if n > 0 { out.push(Mention { word: "$before${piece(t, 0, n)}", line, sort: .Crate }) }
+        }
+        return
+    }
+    let head = std.text.trim(piece(raw, 0, open))
+    let (depth, from) = (0u64, open + 1)
+    for i in (open + 1)..raw.len() {
+        if raw[i] == '{' { depth += 1 }
+        if (raw[i] == ',' && depth == 0) || (raw[i] == '}' && depth == 0) { if i > from { rust_paths(std.text.trim(piece(raw, from, i)), "$before$head", line, mut out) }; from = i + 1; if raw[i] == '}' { return } }
+        else if raw[i] == '}' { depth -= 1 }
+    }
+}
+
+/// Everything a source says it uses.
+pub fn mentions(path: str, raw: [u8]) -> Vec<Mention> {
+    let out: Vec<Mention> = []
+    let e = file_end(path)
+    if one_of(e, SCRIPTS) { in_script(raw, mut out) }
+    if one_of(e, PAGES) { in_page(raw, ["src=\"", "src='", "href=\"", "href='"], mut out) }
+    if one_of(e, STYLES) { in_page(raw, ["@import \"", "@import '", "@use \"", "@use '", "@forward \"", "@forward '", "url("], mut out) }
+    if e == "md" || e == "mdx" { in_page(raw, ["](", "src=\""], mut out) }
+    if one_of(e, NATIVES) || one_of(e, " py rs go ") { in_lines(raw, e, mut out) }
+    out
+}
+
+/// The types a source of a `NAMED` language declares, and what they're called.
+pub fn declared(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let before: str = ""
+    while i < raw.len() {
+        if raw[i] == '/' && i + 1 < raw.len() && raw[i + 1] == '/' { i = std.bytes.find_byte(raw, i, raw.len(), '\n'); continue }
+        if !letter(raw[i]) { if raw[i] != ' ' { before = "" }; i += 1; continue }
+        let a = i
+        while i < raw.len() && letter(raw[i]) { i += 1 }
+        let w = piece(raw, a, i)
+        if one_of(before, " class struct interface enum record protocol trait type object typealias ") && raw[a] >= 'A' && raw[a] <= 'Z' && !out.contains(w) { out.push(w.clone()) }
+        before = w
+    }
+    out
+}
+
+/// A package's name, where it is, and the files that may stand for it.
+priv struct Pack { name: str, dir: str, entry: Vec<str>, eco: Eco, exports: Vec<(str, str)> = [] }
+
+/// The files of some projects, and what helps to find one from another.
+pub struct Library {
+    /// The place of each project in the full list, and its folder.
+    pub roots: Vec<(u64, str)> = []
+    paths: Vec<str> = []
+    whose: Vec<u64> = []
+    at: Map<str, u64> = Map.new<str, u64>()
+    /// The last file with a name, and the one before it with the same name. The same for folders.
+    named: Map<str, u64> = Map.new<str, u64>()
+    name_next: Vec<u64> = []
+    held_in: Map<str, u64> = Map.new<str, u64>()
+    in_next: Vec<u64> = []
+    packs: Vec<Pack> = []
+    /// Short forms of paths, from `tsconfig.json`: the folder they count for, what they start with, and
+    /// the path that stands for.
+    short: Vec<(str, str, str)> = []
+}
+
+pub fn Library.add(mut l: Library, project: u64, root: str, files: FileList) {
+    let k = l.roots.len()
+    l.roots.push((project, root.clone()))
+    for i in 0..files.len() {
+        let p = "$root/${files.path(i)}"
+        if held(l.at, p) is .Some(_) { continue }
+        let n = l.paths.len()
+        let (name, dir) = (name_part(p), dir_part(p))
+        l.name_next.push(held(l.named, name) ?? NOWHERE); l.named.insert(name, n)
+        l.in_next.push(held(l.held_in, dir) ?? NOWHERE); l.held_in.insert(dir, n)
+        l.at.insert(p.clone(), n)
+        l.paths.push(p); l.whose.push(k)
+    }
+}
+
+priv fn npm_entry(raw: [u8]) -> (str, Vec<str>) {
+    let (name, entry): (str, Vec<str>) = ("", [])
+    try {
+        let top = std.json.Cursor.new(raw)
+        if top.opt_str("name")? is .Some(n) { name = n }
+        for k in ["source", "svelte", "module", "main", "types"] { if top.opt_str(k)? is .Some(v) { entry.push(v) } }
+    } catch { std.json.Bad { .. } => {} }
+    for e in ["src/index.ts", "src/index.tsx", "src/index.js", "index.ts", "index.js", "src/main.ts", "src/lib/index.ts"] { entry.push(e.clone()) }
+    (name, entry)
+}
+
+/// The `paths` of a `tsconfig.json`, which may have comments, as (start, what it stands for).
+pub fn short_paths(raw: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = raw.len()
+    let base = "."
+    let b = std.bytes.find(raw, 0, n, std.bytes.of_str("\"baseUrl\""))
+    if b < n { base = quoted(raw, b + 9) }
+    let i = std.bytes.find(raw, 0, n, std.bytes.of_str("\"paths\""))
+    if i >= n { return out }
+    i = std.bytes.find_byte(raw, i, n, '{')
+    let (key, inside): (str, bool) = ("", false)
+    while i < n && raw[i] != '}' {
+        if raw[i] == '/' && i + 1 < n && raw[i + 1] == '/' { i = std.bytes.find_byte(raw, i, n, '\n'); continue }
+        if raw[i] == '[' { inside = true }
+        if raw[i] == ']' { inside = false }
+        if raw[i] != '"' { i += 1; continue }
+        let q = quoted(raw, i)
+        i += q.len() + 2
+        if inside { out.push((key.clone(), "$base/$q")) } else { key = q }
+    }
+    out
+}
+
+/// What a package lets others import, as (what they write, the file). One name can have several files.
+pub fn exports_of(raw: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i = std.bytes.find(raw, 0, raw.len(), std.bytes.of_str("\"exports\""))
+    if i >= raw.len() { return out }
+    i += 9
+    let (depth, key, after): (u64, str, bool) = (0, ".", false)
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '{' { depth += 1; after = false }
+        else if c == '}' { depth -= 1; if depth == 0 { break } }
+        else if c == ':' { after = true }
+        else if c == ',' { after = false; if depth == 0 { break } }
+        else if c == '"' {
+            let q = quoted(raw, i)
+            i += q.len() + 1
+            if after { if q.starts_with("./") { out.push((key.clone(), q)) } } else if depth == 1 && q.starts_with(".") { key = q }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether a path fits one with stars: `*` stays in its folder, `**` doesn't.
+pub fn fits_glob(path: [u8], glob: [u8]) -> bool {
+    if glob.len() == 0 { return path.len() == 0 }
+    if glob[0] == '*' {
+        let deep = glob.len() > 1 && glob[1] == '*'
+        let rest = glob[(if deep { if glob.len() > 2 && glob[2] == '/' { 3u64 } else { 2u64 } } else { 1u64 })..glob.len()]
+        for i in 0..(path.len() + 1) {
+            if fits_glob(path[i..path.len()], rest) { return true }
+            if i < path.len() && path[i] == '/' && !deep { return false }
+        }
+        return false
+    }
+    if glob[0] == '{' {
+        let end = std.bytes.find_byte(glob, 0, glob.len(), '}')
+        for p in piece(glob, 1, end).split(",") { if std.bytes.starts_with(path, std.bytes.of_str(p)) { if fits_glob(path[p.len()..path.len()], glob[std.num.min(end + 1, glob.len())..glob.len()]) { return true } } }
+        return false
+    }
+    path.len() > 0 && path[0] == glob[0] && fits_glob(path[1..path.len()], glob[1..glob.len()])
+}
+
+/// Reads what the projects' manifests and settings say.
+pub fn Library.study(mut l: Library) needs { std.sys.Fs } {
+    for i in 0..l.paths.len() {
+        let p = l.paths[i].clone()
+        let name = name_part(p)
+        let known = name == "package.json" || name == "Cargo.toml" || name == "go.mod" || name == "tsconfig.json" || name == "jsconfig.json"
+        if !known { continue }
+        let .Some(raw) = read_start(p, MOST_SOURCE, false) else { continue }
+        let dir = dir_part(p)
+        if name == "package.json" { let (n, entry) = npm_entry(raw); if n != "" { l.packs.push(Pack { name: n, dir, entry, eco: .Npm, exports: exports_of(raw) }) } }
+        else if name == "Cargo.toml" { let m = read_cargo(raw); if m.name != "" { l.packs.push(Pack { name: m.name.replace("-", "_"), dir, entry: ["src/lib.rs", "src/main.rs"], eco: .Cargo }) } }
+        else if name == "go.mod" { let m = read_go(raw); if m.name != "" { l.packs.push(Pack { name: m.name.clone(), dir, entry: [], eco: .Go }) } }
+        else { for s in short_paths(raw) { l.short.push((dir.clone(), s.0.clone(), s.1.clone())) } }
+    }
+    for r in l.roots { l.short.push((r.1.clone(), "$$lib", "src/lib")); l.short.push((r.1.clone(), "$$lib/*", "src/lib/*")) }
+}
+
+priv fn Library.exact(l: Library, path: str) -> Option<u64> { held(l.at, path) }
+
+/// A file by a path that may leave out its ending, or name its folder.
+priv fn Library.guess(l: Library, path: str) -> Option<u64> {
+    if l.exact(path) is .Some(i) { return .Some(i) }
+    for e in [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".svelte", ".vue", ".json", ".scss", ".css", ".less", ".md", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs", "/index.svelte", "/index.html", "/README.md"] {
+        if l.exact("$path$e") is .Some(i) { return .Some(i) }
+    }
+    // What's written as `.js` is `.ts` before it's built, and Sass leaves out an underscore.
+    let raw = std.bytes.of_str(path)
+    for (a, b) in [(".js", ".ts"), (".js", ".tsx"), (".jsx", ".tsx"), (".mjs", ".mts"), (".cjs", ".cts")] { if path.ends_with(a) { if l.exact("${piece(raw, 0, raw.len() - a.len())}$b") is .Some(i) { return .Some(i) } } }
+    let sass = "${dir_part(path)}/_${name_part(path)}"
+    for e in ["", ".scss", ".sass"] { if l.exact("$sass$e") is .Some(i) { return .Some(i) } }
+    .None
+}
+
+/// Files a package's name stands for, with what follows the name.
+priv fn Library.package(l: Library, word: str, eco: Eco) -> Vec<u64> {
+    for p in l.packs {
+        if p.eco != eco || !(word == p.name || word.starts_with("${p.name}/")) { continue }
+        let rest = piece(std.bytes.of_str(word), std.num.min(word.len(), p.name.len() + 1), word.len())
+        if eco == .Go { return l.go_folder(if rest == "" { p.dir.clone() } else { "${p.dir}/$rest" }) }
+        for x in p.exports { if x.0 == (if rest == "" { "." } else { "./$rest" }) { if l.guess(joined(p.dir, x.1)) is .Some(i) { return [i] } } }
+        if rest == "" { for e in p.entry { if l.guess(joined(p.dir, e)) is .Some(i) { return [i] } } }
+        else { for d in ["", "src/", "lib/", "dist/"] { if l.guess("${p.dir}/$d$rest") is .Some(i) { return [i] } } }
+        return []
+    }
+    []
+}
+
+priv fn Library.go_folder(l: Library, dir: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = held(l.held_in, dir) ?? NOWHERE
+    while i != NOWHERE { if l.paths[i].ends_with(".go") && !l.paths[i].ends_with("_test.go") { out.push(i) }; i = l.in_next[i] }
+    out
+}
+
+/// The nearest folder above a file that has one of these files, and that's still in its project.
+priv fn Library.above(l: Library, from: u64, names: Vec<str>) -> str {
+    let root = l.roots[l.whose[from]].1.clone()
+    let dir = dir_part(l.paths[from])
+    while dir.len() >= root.len() {
+        for n in names { if l.exact("$dir/$n") is .Some(_) { return dir } }
+        dir = dir_part(dir)
+    }
+    root
+}
+
+/// Follows `a::b::Thing` from a folder: the last part that's a file of its own.
+priv fn Library.rust_file(l: Library, dir: str, parts: [str]) -> Option<u64> {
+    let (at, best): (str, Option<u64>) = (dir.clone(), .None)
+    for p in parts {
+        at = "$at/$p"
+        let there = l.exact("$at.rs")
+        if there is .None { there = l.exact("$at/mod.rs") }
+        if there is .Some(i) { best = .Some(i) }
+    }
+    best
+}
+
+/// The files that something mentioned in file `from` means.
+pub fn Library.resolve(l: Library, from: u64, m: Mention) -> Vec<u64> {
+    let (path, w) = (l.paths[from].clone(), m.word.clone())
+    let dir = dir_part(path)
+    let root = l.roots[l.whose[from]].1.clone()
+    let one: Option<u64> = .None
+    match m.sort {
+        .File => {
+            if w.contains("://") || w.starts_with("data:") || w.starts_with("mailto:") || w.starts_with("#") || w == "" { return [] }
+            if w.starts_with(".") { one = l.guess(joined(dir, w)) }
+            else if w.starts_with("/") { for d in [root.clone(), "$root/public", "$root/static", "$root/src"] { if one is .None { one = l.guess(joined(d, piece(std.bytes.of_str(w), 1, w.len()))) } } }
+            else {
+                // The settings of the nearest folder count.
+                let near: u64 = 0
+                for s in l.short {
+                    if s.0.len() < near || !path.starts_with("${s.0}/") { continue }
+                    let key = std.bytes.of_str(s.1)
+                    let star = std.bytes.find_byte(key, 0, key.len(), '*')
+                    let to: str = ""
+                    if star >= key.len() { if w == s.1 { to = s.2.clone() } }
+                    else if w.len() >= star && w.starts_with(piece(key, 0, star)) { to = s.2.replace("*", piece(std.bytes.of_str(w), star, w.len())) }
+                    if to == "" { continue }
+                    if l.guess(joined(s.0, to)) is .Some(i) { one = .Some(i); near = s.0.len() }
+                }
+                if one is .None { let p = l.package(w, .Npm); if p.len() > 0 { return p } }
+                let e = file_end(path)
+                if one is .None && !one_of(e, " ts tsx mts cts js jsx mjs cjs ") { one = l.guess(joined(dir, w)) }
+            }
+        }
+        .Dotted => {
+            let raw = std.bytes.of_str(w)
+            let n: u64 = 0
+            while n < raw.len() && raw[n] == '.' { n += 1 }
+            let rest = piece(raw, n, raw.len()).replace(".", "/")
+            let bases: Vec<str> = []
+            if n > 0 { let d = dir.clone(); for _i in 1..n { d = dir_part(d) }; bases.push(d) } else { bases.push(dir.clone()); bases.push(root.clone()); bases.push("$root/src") }
+            for b in bases {
+                let p = if rest == "" { b.clone() } else { "$b/$rest" }
+                for e in [".py", "/__init__.py", ".pyi"] { if one is .None { one = l.exact("$p$e") } }
+            }
+        }
+        .Glob => {
+            let want = if w.starts_with("/") { "$root$w" } else { joined(dir, w) }
+            let out: Vec<u64> = []
+            for i in 0..l.paths.len() { if i != from && l.whose[i] == l.whose[from] && fits_glob(std.bytes.of_str(l.paths[i]), std.bytes.of_str(want)) { out.push(i) } }
+            return out
+        }
+        .GoFolder => return l.package(w, .Go)
+        .Mod => {
+            let name = name_part(path)
+            let own = if name == "mod.rs" || name == "lib.rs" || name == "main.rs" { dir.clone() } else { piece(std.bytes.of_str(path), 0, path.len() - 3) }
+            for p in ["$own/$w.rs", "$own/$w/mod.rs"] { if one is .None { one = l.exact(p) } }
+        }
+        .Crate => {
+            let parts: Vec<str> = []
+            for p in w.split("::") { if p != "" { parts.push(p.clone()) } }
+            if parts.len() == 0 { return [] }
+            let name = name_part(path)
+            let head = name == "mod.rs" || name == "lib.rs" || name == "main.rs"
+            let own = if head { dir.clone() } else { piece(std.bytes.of_str(path), 0, path.len() - 3) }
+            let k: u64 = 1
+            if parts[0] == "crate" { own = "${l.above(from, ["Cargo.toml"])}/src" }
+            else if parts[0] == "self" {}
+            else if parts[0] == "super" { own = dir_part(own); while k < parts.len() && parts[k] == "super" { own = dir_part(own); k += 1 } }
+            else {
+                for p in l.packs { if p.eco == .Cargo && p.name == parts[0] {
+                    one = l.rust_file("${p.dir}/src", parts.view_of()[1..parts.len()])
+                    if one is .None { for e in p.entry { if one is .None { one = l.exact("${p.dir}/$e") } } }
+                    if one is .Some(i) { return [i] }
+                } }
+                k = 0
+            }
+            one = l.rust_file(own, parts.view_of()[k..parts.len()])
+        }
+        .Include => {
+            one = l.exact(joined(dir, w))
+            if one is .None {
+                // Only when there's one file it can be. The project's own files come first.
+                let (i, many, mine) = (held(l.named, name_part(w)) ?? NOWHERE, 0u64, false)
+                while i != NOWHERE {
+                    if l.paths[i].ends_with("/$w") {
+                        let own = l.whose[i] == l.whose[from]
+                        if own && !mine { mine = true; many = 0 }
+                        if own || !mine { many += 1; one = .Some(i) }
+                    }
+                    i = l.name_next[i]
+                }
+                if many != 1 { one = .None }
+            }
+        }
+    }
+    if one is .Some(i) { if i != from { return [i] } }
+    []
+}
+
+/// Whether `word` is in a source as a word of its own, and on which line.
+priv fn said_on(raw: [u8], word: [u8]) -> u64 {
+    let i = std.bytes.find(raw, 0, raw.len(), word)
+    while i < raw.len() {
+        let end = i + word.len()
+        if (i == 0 || !letter(raw[i - 1])) && (end >= raw.len() || !letter(raw[end])) { let line: u64 = 1; for k in 0..i { if raw[k] == '\n' { line += 1 } }; return line }
+        i = std.bytes.find(raw, end, raw.len(), word)
+    }
+    0
+}
+
+/// What of a path others have to mention: its name without the ending, or its folder's.
+pub fn hints(l: Library, i: u64) -> Vec<str> {
+    let p = l.paths[i]
+    let stem = name_part(p)
+    let raw = std.bytes.of_str(stem)
+    let dot = std.bytes.find_byte(raw, 0, raw.len(), '.')
+    let out: Vec<str> = ["glob("]
+    if dot > 0 { out.push(piece(raw, 0, dot)) }
+    if stem.starts_with("_") { out.push(piece(raw, 1, std.num.max(1u64, dot))) }
+    out.push(name_part(dir_part(p)))
+    for k in l.packs { if p.starts_with("${k.dir}/") { out.push(k.name.clone()) } }
+    out
+}
+
+/// Everything file `me` of the library has to do with.
+pub fn Library.ties(l: Library, me: u64) -> Vec<FileTie> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<FileTie> = []
+    let mine = read_start(l.paths[me], MOST_SOURCE, false) ?? []
+    for m in mentions(l.paths[me], mine) { for i in l.resolve(me, m) { l.note(mut out, i, m.line, true) } }
+    let end = file_end(l.paths[me])
+    let types = if one_of(end, NAMED) { declared(mine) } else { [] }
+    let words = hints(l, me)
+    let next = std.sync.Atomic.new(0u64)
+    let own_root = l.whose[me]
+    // Everything else in parts of 64 files. Most don't have the word, and are done after one look.
+    let found = std.tasks.run_workers<Vec<(u64, u64, u64, u64)>>(6, { _lane =>
+        let got: Vec<(u64, u64, u64, u64)> = []
+        loop {
+            let from = next.fetch_add(64u64, std.sync.Ordering.Relaxed)
+            if from >= l.paths.len() { break }
+            for i in from..std.num.min(from + 64, l.paths.len()) {
+                if i == me || !can_tie(l.paths[i]) { continue }
+                let e = file_end(l.paths[i])
+                let kin = types.len() + mine.len() > 0 && one_of(end, NAMED) && e == end && l.whose[i] == own_root
+                let .Some(raw) = read_start(l.paths[i], MOST_SOURCE, false) else { continue }
+                if kin {
+                    let line: u64 = 0
+                    for t in types { line = said_on(raw, std.bytes.of_str(t)); if line > 0 { break } }
+                    let theirs: u64 = 0
+                    for t in declared(raw) { if !types.contains(t) { theirs = said_on(mine, std.bytes.of_str(t)); if theirs > 0 { break } } }
+                    if line + theirs > 0 { got.push((i, line, theirs, 0)) }
+                }
+                let any = false
+                for w in words { if w != "" && std.bytes.find(raw, 0, raw.len(), std.bytes.of_str(w)) < raw.len() { any = true; break } }
+                if !any { continue }
+                for m in mentions(l.paths[i], raw) { if l.resolve(i, m).contains(me) { got.push((i, m.line, 0, 0)); break } }
+            }
+        }
+        got
+    })
+    for g in found { for f in g { if f.1 > 0 { l.note(mut out, f.0, f.1, false) }; if f.2 > 0 { l.note(mut out, f.0, f.2, true) } } }
+    // The order of the helpers doesn't matter.
+    out.sort_by_key({ t => (if t.uses { 0i64 } else { 1_000_000_000i64 }) + (if t.uses { t.line.to_i64() } else { 0i64 }) })
+    out
+}
+
+priv fn Library.note(l: Library, mut out: Vec<FileTie>, i: u64, line: u64, uses: bool) {
+    let r = l.roots[l.whose[i]]
+    let path = piece(std.bytes.of_str(l.paths[i]), r.1.len() + 1, l.paths[i].len())
+    if out.len() >= MOST_TIES || out.any({ t => t.project == r.0 && t.uses == uses && t.path == path }) { return }
+    out.push(FileTie { project: r.0, path, line, uses })
+}
+
+pub fn Library.find(l: Library, path: str) -> Option<u64> { held(l.at, path) }
+
+/// Answers what a file has to do with the ones in its project and in the projects around it.
+pub fn ties_of(study: Mutex<Study>, path: str, around: Vec<u64>, ask: Ask, git: str) -> Answer needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let l = Library {}
+    for i in around {
+        let got: Option<(str, FileList)> = study.with { mut s => s.listed_in(i) }
+        let .Some(f) = got else { continue }
+        // Right after the start nobody has listed them yet.
+        if f.1.len() > 0 { l.add(i, f.0, f.1) } else if git_in(git, f.0, LIST_ARGS) is .Some(raw) { l.add(i, f.0, FileList.read(raw)) }
+    }
+    let ties: Vec<FileTie> = []
+    if l.find(path) is .Some(i) { l.study(); ties = l.ties(i) }
+    Answer { to: ask.clone(), ties }
+}
+
+/// A connected file on the map, from the file that's selected.
+pub struct Strand { folder: u32, name: str, tie: u64, spot: Spot = Spot {}, seen: bool = false }
+
+/// The most lines from one file. The list in the details has all of them.
+priv const MOST_STRANDS: u64 = 80
+
+/// Asks for the connections of the selected file, once.
+pub fn App.ask_ties(mut s: App, t: Tree, study: Mutex<Study>) needs { EventSys } {
+    let path = if s.has_file() { "${path_str(t, s.selected)}/${s.file}" } else { "" }
+    if path == s.tied_to || (path != "" && s.full.list.len() == 0) { return }
+    s.tied_to = path.clone(); s.ties = []; s.strands = []; s.strand = .None; s.strung = 0.0; s.ties_known = false; s.listed += 1
+    if path == "" || !can_tie(path) { return }
+    let .Some(me) = s.project_at(path) else { return }
+    let around: Vec<u64> = [me]
+    for l in s.full.links {
+        let other = if l.user.to_u64() == me { l.used.to_u64() } else if l.used.to_u64() == me { l.user.to_u64() } else { continue }
+        if !around.contains(other) && around.len() < 24 { around.push(other) }
+    }
+    study.with { mut u => u.ask.push(.Ties { path: path.clone(), around: around.clone() }) }
+    EventSys.nudge()
+}
+
+pub fn App.take_ties(mut s: App, path: str, move ties: Vec<FileTie>) { if path == s.tied_to { s.ties = move ties; s.ties_known = true; s.strands = []; s.strung = 0.0; s.listed += 1 } }
+
+/// Finds where the connected files are right now. True while their lines are still coming in.
+pub fn App.string_up(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
+    if s.ties.len() == 0 || !s.has_file() || s.reel.what != .Nothing { return false }
+    if s.strands.len() == 0 {
+        for i in 0..s.ties.len() {
+            if s.strands.len() >= MOST_STRANDS { break }
+            let e = s.ties[i]
+            let full = "${s.full.list[e.project].path}/${e.path}"
+            let (folder, whole) = t.locate(std.bytes.of_str(dir_part(full)))
+            if whole { s.strands.push(Strand { folder, name: name_part(full), tie: i }) }
+        }
+    }
+    let all = std.mem.take(mut s.strands)
+    let (here, file) = (s.selected, s.file.clone())
+    s.strung_from = if s.mode == .Disk { place_strands(mut s.disk, t, version, here, file, mut all) } else { place_strands(mut s.graph, t, version, here, file, mut all) }
+    s.strands = move all
+    s.strung = glide(s.strung, 1.0, ms, 140.0)
+    s.strung != 1.0
+}
+
+priv fn place_strands(mut m: DiskMap, t: Tree, version: u64, here: u32, file: str, mut all: Vec<Strand>) -> Spot {
+    let own = m.where_is(t, here, file)
+    for n in mut all {
+        n.seen = false
+        if own is .None { continue }
+        let at = m.where_is(t, n.folder, n.name)
+        // Its files aren't known yet, or it's too small for a cell of its own.
+        if at is .None {
+            if m.where_is(t, n.folder, "") is .None { m.prepare(t, n.folder, version) }
+            let _asked = m.want_leaves(t, n.folder)
+            at = m.where_is(t, n.folder, "")
+        }
+        if at is .Some(p) { n.spot = p; n.seen = true }
+    }
+    own ?? Spot {}
+}
+
+/// The lines to the connected files, each from edge to edge.
+pub fn App.strand_wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) {
+    let a = s.strung_from
+    let k = m.cam.zoom
+    let (ax, ay, ar) = (m.cx() + (a.x - m.cam.x) * k, m.cy() + (a.y - m.cam.y) * k, a.r * k)
+    for i in 0..s.strands.len() {
+        let n = s.strands[i]
+        if !n.seen { continue }
+        let (bx, by, br) = (m.cx() + (n.spot.x - m.cam.x) * k, m.cy() + (n.spot.y - m.cam.y) * k, n.spot.r * k)
+        let far = std.f64.hypot(bx - ax, by - ay)
+        // It's in the same small cell, or around it.
+        if far < 1.0 || far + ar < br { continue }
+        let (ux, uy) = ((bx - ax) / far, (by - ay) / far)
+        let gap = std.f64.max(0.0, far - ar - br)
+        let (x0, y0) = (ax + ux * ar, ay + uy * ar)
+        let to = ar + gap * s.strung
+        let (x3, y3) = (ax + ux * to, ay + uy * to)
+        if (x0 < 0.0 && x3 < 0.0) || (y0 < 0.0 && y3 < 0.0) || (x0 > m.w && x3 > m.w) || (y0 > m.h && y3 > m.h) { continue }
+        let bend = std.f64.min(42.0, gap * 0.12) * (if i % 2 == 0 { 1.0 } else { -1.0 })
+        let hot: f64 = if s.strand == .Some(i) { 1.0 } else { 0.0 }
+        let tint = if s.ties[n.tie].uses { USES } else { USED_BY }
+        out.push(Wire {
+            x0: x0.to_f32(), y0: y0.to_f32(), x1: (x0 + (x3 - x0) / 3.0).to_f32(), y1: (y0 + (y3 - y0) / 3.0).to_f32()
+            x2: (x0 + (x3 - x0) / 1.5).to_f32(), y2: (y0 + (y3 - y0) / 1.5).to_f32(), x3: x3.to_f32(), y3: y3.to_f32()
+            bow_x: (-uy * bend).to_f32(), bow_y: (ux * bend).to_f32(), width: (1.3 + hot * 0.7).to_f32(), alpha: (0.72 + hot * 0.28).to_f32(), from: tint, to: tint, glow: (0.2 + hot * 0.4).to_f32()
+        })
+        whose.push(i)
+    }
+}
+
+/// The line to a connected file under a point.
+pub fn App.strand_at(s: App, x: f64, y: f64) -> Option<u64> {
+    if s.strands.len() == 0 || s.reader.open || s.jump { return .None }
+    let (wires, whose): (Vec<Wire>, Vec<u64>) = ([], [])
+    s.strand_wires(s.map(), mut wires, mut whose)
+    let .Some(i) = wire_near(wires, x, y) else { return .None }
+    .Some(whose[i])
+}
+
+/// What a click on a connection opens: the file that's used, or the line that uses this one.
+pub fn FileTie.go(t: FileTie) -> Msg { .ReadLine(t.project, t.path.clone(), if t.uses { 0 } else { t.line }) }
+
+/// The connections in the details, the ones to other projects with that project's name.
+pub fn App.tell_ties(s: App, mut p: Panel) {
+    let me = s.project_at(s.tied_to) ?? NOWHERE
+    for (title, uses) in [("Uses", true), ("Used by", false)] {
+        let (first, many) = (p.rows.len(), 0u64)
+        for t in s.ties {
+            if t.uses != uses { continue }
+            many += 1
+            if p.rows.len() - first >= 40 { continue }
+            p.rows.push(Row { name: if t.project != me { "${s.full.list[t.project].name}/${t.path}" } else { t.path.clone() }, value: ":${t.line}", color: if uses { USES } else { USED_BY }, go: .Some(t.go()) })
+        }
+        if many > 0 { p.heads.push((first, "$title $many ${if many == 1 { "file" } else { "files" }}")) }
+    }
+    if s.ties_known && s.ties.len() == 0 { p.heads.push((p.rows.len(), "No connections found")) }
+}
