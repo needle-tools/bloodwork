@@ -1,0 +1,299 @@
+/// Finding a session again by whatever one remembers of it.
+namespace bloodwork
+
+/// What someone is looking for, without the words that only make it a sentence.
+pub struct Want {
+    pub words: Vec<str> = []
+    /// How much more a new session counts than an old one.
+    pub soon: f64 = 0.25
+    /// Days ago it may have been, when that was said.
+    pub days: Option<(f64, f64)> = .None
+}
+
+priv const FILLER: str = " a an and any are as at be been but by can chat conversation could did do does doing done find for from give gave go got had has have he her him his how i if in into is it its just know like made make me my need of on one or our please remember said saw say see session sessions she show showed shown so some something talk talked talking discussion discussed tell that the their them then there these they thing this those time to told up us use used using want wanted was we were what when where which while who why will with work worked working would you your about again all back also earlier last before previous recent recently today yesterday latest week month ago der die das den dem ein eine einen und oder wo wir ich du mir mich hast hat haben war waren mit von zu im am auf für was wie wann nochmal letzte letzten letztes mal gestern heute woche monat die sitzung "
+
+pub fn want_of(query: str) -> Want {
+    let all: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(lower(query))
+    for i in 0..(raw.len() + 1) {
+        if i < raw.len() && raw_word(raw[i]) { word.push_byte(raw[i]); continue }
+        if word.len() > 0 { all.push(std.text.from_utf8_lossy(word.view_of())); word.clear() }
+    }
+    let out = Want {}
+    let said = " ${std.text.join(all, " ")} "
+    let whens: Vec<(str, f64, f64)> = [(" today ", 0.0, 1.0), (" heute ", 0.0, 1.0), (" yesterday ", 0.6, 2.0), (" gestern ", 0.6, 2.0), (" this week ", 0.0, 7.0), (" last week ", 3.0, 14.0), (" letzte woche ", 3.0, 14.0), (" last month ", 14.0, 62.0), (" letzten monat ", 14.0, 62.0)]
+    for (when, from, to) in whens {
+        if said.contains(when) { out.days = .Some((from, to)) }
+    }
+    for w in [" last time ", " recently ", " recent ", " latest ", " just ", " letztes mal ", " the last "] { if said.contains(w) { out.soon = 1.2 } }
+    let some: Vec<str> = []
+    for w in all {
+        let one = root_of_word(w)
+        if w.len() < 2 || FILLER.contains(" $w ") { some.push(one.clone()) } else if !out.words.contains(one) && out.words.len() < 24 { out.words.push(one.clone()) }
+    }
+    // Nothing but such words: then they're what's looked for.
+    if out.words.len() == 0 { for w in some { if w.len() > 2 && !out.words.contains(w) { out.words.push(w.clone()) } } }
+    out
+}
+
+/// Letters, digits, and anything that isn't plain English.
+priv fn raw_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128 || c == '_' }
+
+/// `trailers` finds `trailer`, and what's found may go on after the word.
+priv fn root_of_word(w: str) -> str {
+    let raw = std.bytes.of_str(w)
+    let n = raw.len()
+    if n > 4 && raw[n - 1] == 's' && raw[n - 2] != 's' && raw[n - 2] != 'u' && raw[n - 2] != 'i' { std.text.from_utf8_lossy(raw[0..(n - 1)]) } else { w.clone() }
+}
+
+/// What one transcript says about the words.
+pub struct Tally {
+    pub key: u64
+    /// How often each is in there. What people write counts more than what agents do, and that more
+    /// than a command.
+    pub counts: Vec<f64>
+    /// How much is said at all.
+    pub size: f64 = 0.0
+    /// The place with the most of them: how good it is, which words, its line, and who said it.
+    pub best: f64 = 0.0
+    pub has: u32 = 0
+    pub line: u64 = 0
+    pub who: u32 = 0
+    pub text: str = ""
+}
+
+/// Whether a word begins at `at`: after something that isn't one, or as in `readGltf`.
+priv fn begins(raw: [u8], at: u64) -> bool {
+    if at == 0 || !raw_word(raw[at - 1]) || raw[at - 1] == '_' { return true }
+    let (a, b) = (raw[at - 1], raw[at])
+    (b >= 'A' && b <= 'Z' && a >= 'a' && a <= 'z') || (b >= '0' && b <= '9') != (a >= '0' && a <= '9')
+}
+
+priv fn tally_page(page: Vec<u8>, key: u64, words_: Vec<str>) -> Option<Tally> {
+    if page.len() == 0 || words_.len() == 0 { return .None }
+    let n = std.bytes.load_u32_le(page, 0).to_u64()
+    let text: [u8] = page[(4 + n * 16)..page.len()]
+    let t = Tally { key, counts: Vec.filled(words_.len(), 0.0), size: n.to_f64() }
+    let bits: Vec<u32> = Vec.filled(n, 0u32)
+    let first: Vec<u64> = Vec.filled(n, 0)
+    for w in 0..words_.len() {
+        let one = std.bytes.of_str(words_[w])
+        let rare = rarest(one)
+        let (i, at): (u64, u64) = (0, 0)
+        loop {
+            at = next_at(text, one, rare, at)
+            if at >= text.len() { break }
+            // One or two letters have to be a word of their own.
+            while i < n && said_end(page, i, text.len()) <= at { i += 1 }
+            if i >= n { break }
+            let from: u64 = if i == 0 { 0 } else { said_end(page, i - 1, text.len()) }
+            if at + one.len() > said_end(page, i, text.len()) || (at > from && !begins(text, at)) || (one.len() < 3 && at + one.len() < said_end(page, i, text.len()) && raw_word(text[at + one.len()])) { at += 1; continue }
+            let who = std.bytes.load_u32_le(page, 4 + i * 16 + 12)
+            t.counts[w] += if who == BY_USER { 4.0 } else if who == BY_AGENT { 1.0 } else { 0.4 }
+            // In the middle of a path nobody's talking about it.
+            if at > from && text[at - 1] == '/' { t.counts[w] -= if who == BY_USER { 3.0 } else if who == BY_AGENT { 0.8 } else { 0.3 }; at += one.len(); continue }
+            if bits[i] == 0 { first[i] = at }
+            bits[i] = bits[i] | (1u32 << w.to_u32())
+            at = said_end(page, i, text.len())
+        }
+    }
+    let found = NOWHERE
+    for i in 0..n {
+        if bits[i] == 0 { continue }
+        let who = std.bytes.load_u32_le(page, 4 + i * 16 + 12)
+        let much: f64 = if who == BY_USER { 0.6 } else if who == BY_AGENT { 0.4 } else { 0.0 }
+        for w in 0..words_.len() { if (bits[i] >> w.to_u32()) & 1u32 == 1u32 { much += 1.0 } }
+        if much >= t.best { t.best = much; found = i }
+    }
+    if found == NOWHERE { return .Some(move t) }
+    let from: u64 = if found == 0 { 0 } else { said_end(page, found - 1, text.len()) }
+    t.has = bits[found]
+    t.line = std.bytes.load_u64_le(page, 4 + found * 16)
+    t.who = std.bytes.load_u32_le(page, 4 + found * 16 + 12)
+    t.text = words_around(text[from..said_end(page, found, text.len())], first[found] - from)
+    .Some(move t)
+}
+
+/// Counts `words_` in everything that was said in the transcripts of `there`.
+pub fn tally(raw: [u8], words_: Vec<str>, there: Map<u64, u64>) -> Vec<Tally> needs { std.tasks.Tasks } {
+    if words_.len() == 0 { return [] }
+    let pages: Vec<Page> = []
+    for p in pages_in(raw) { if there.contains(p.key) { pages.push(p) } }
+    let next = std.sync.Atomic.new(0u64)
+    let lanes = std.tasks.run_workers<Vec<Tally>>(6, { _lane =>
+        let out: Vec<Tally> = []
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= pages.len() { break }
+            if tally_page(unpack_page(raw, pages[i]), pages[i].key, words_) is .Some(t) { out.push(t.clone()) }
+        }
+        out
+    })
+    let all: Vec<Tally> = []
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for lane in lanes { for t in lane {
+        let k = at.get(t.key) ?? NOWHERE
+        if k == NOWHERE { at.insert(t.key, all.len()); all.push(t.clone()); continue }
+        for w in 0..words_.len() { all[k].counts[w] += t.counts[w] }
+        all[k].size += t.size
+        if t.best > all[k].best || (t.best == all[k].best && t.line > all[k].line) { all[k].best = t.best; all[k].has = t.has; all[k].line = t.line; all[k].who = t.who; all[k].text = t.text.clone() }
+    } }
+    all
+}
+
+/// Where to go for a session that was looked for.
+pub struct Recalled {
+    /// By place in the list: the session, and the transcript of it or of one it started that says it.
+    pub session: u64
+    pub inside: u64
+    pub line: u64
+    /// Nobody, when it's only about the same thing.
+    pub who: Option<u32> = .None
+    pub text: str = ""
+    pub score: f64 = 0.0
+}
+
+/// The sessions that fit best. `ask` is what the whole question means, `titles` what the titles do, and
+/// `now` is in seconds.
+pub fn recall(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, raw: [u8], now: i64, most: u64) -> Vec<Recalled> needs { std.tasks.Tasks } {
+    let n = all.len()
+    let (by_id, by_key): (Map<str, u64>, Map<u64, u64>) = (Map.new<str, u64>(), Map.new<u64, u64>())
+    for i in 0..n { if all[i].id != "" { by_id.insert(all[i].id.clone(), i) }; by_key.insert(mark_of(std.bytes.of_str(all[i].file)), i) }
+    // What a session handed to others belongs to it.
+    let top: Vec<u64> = []
+    for i in 0..n {
+        let (k, steps): (u64, u64) = (i, 0)
+        while all[k].parent != "" && steps < 8 { let up = by_id.get(all[k].parent) ?? NOWHERE; if up == NOWHERE || up == k { break }; k = up; steps += 1 }
+        top.push(k)
+    }
+    let m = want.words.len()
+    let counts: Vec<f64> = Vec.filled(n * m, 0.0)
+    let size: Vec<f64> = Vec.filled(n, 0.0)
+    let best: Vec<Option<Tally>> = []
+    let inside: Vec<u64> = []
+    for i in 0..n { best.push(.None); inside.push(i) }
+    for t in tally(raw, want.words, by_key) {
+        let i = by_key.get(t.key) ?? 0
+        let k = top[i]
+        // It says less about a session than what was said to its face.
+        let share = if i == k { 1.0 } else { 0.5 }
+        for w in 0..m { counts[k * m + w] += t.counts[w] * share }
+        size[k] += t.size * share
+        if t.has == 0u32 { continue }
+        let mine = t.best * share
+        let better = if best[k] is .Some(b) { mine > b.best } else { true }
+        if better { let b = t.clone(); b.best = mine; best[k] = .Some(move b); inside[k] = i }
+    }
+    let (many, total): (f64, f64) = (0.0, 0.0)
+    for i in 0..n { if top[i] == i { many += 1.0; total += size[i] } }
+    let usual = std.f64.max(1.0, total / std.f64.max(1.0, many))
+    // A word that's in few sessions says more about the one it's in.
+    let rare: Vec<f64> = []
+    let sum: f64 = 0.0
+    for w in 0..m {
+        let have: f64 = 0.0
+        for i in 0..n { if counts[i * m + w] > 0.0 { have += 1.0 } }
+        let r = std.f64.ln(1.0 + (many - have + 0.5) / (have + 0.5))
+        rare.push(r); sum += r
+    }
+    let out: Vec<Recalled> = []
+    for i in 0..n {
+        if top[i] != i { continue }
+        let q = all[i]
+        let f = Recalled { session: i, inside: i, line: 0 }
+        let (words_, close, named): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        let title = std.bytes.of_str(q.title)
+        for w in 0..m {
+            let c = counts[i * m + w]
+            words_ += rare[w] * c / (c + 5.0 * (0.3 + 0.7 * std.f64.min(3.0, std.f64.sqrt(size[i] / usual))))
+            if best[i] is .Some(b) { if (b.has >> w.to_u32()) & 1u32 == 1u32 { close += rare[w] } }
+            let at = at_of_word(title, std.bytes.of_str(want.words[w]), 0)
+            if at is .Some(a) { if begins(title, a) { named += rare[w] } } else if lower(q.teller.name()) == want.words[w] { named += rare[w] }
+        }
+        if sum > 0.0 { words_ = words_ / sum; close = close / sum; named = named / sum }
+        // What it's about, in other words.
+        let near: f64 = 0.0
+        let line: u64 = 0
+        if ask.scale > 0.0 {
+            if i < titles.scales.len() { if titles.scales[i] > 0.0 { near = titles.near(ask, i) } }
+            let k: u64 = 0
+            for t in q.steps { if t.kind == PROMPT { if k < q.about.scales.len() { if q.about.scales[k] > 0.0 { let x = q.about.near(ask, k); if x > near { near = x; line = t.line } } }; k += 1 } }
+            for e in 0..q.ends.scales.len() { if q.ends.scales[e] > 0.0 { let x = q.ends.near(ask, e); if x > near { near = x; line = q.end_lines[e] } } }
+        }
+        let alike = std.f64.min(1.0, std.f64.max(0.0, near - 0.32) / 0.4)
+        f.score = words_ + 0.9 * close + 0.8 * named + 0.9 * alike
+        if f.score < 0.3 { continue }
+        let age = std.f64.max(0.0, (now - q.ended / 1000).to_f64()) / 86_400.0
+        f.score *= 1.0 + want.soon / (1.0 + age / 14.0)
+        if want.days is .Some(d) { let began = std.f64.max(0.0, (now - q.began / 1000).to_f64()) / 86_400.0; if began >= d.0 && age <= d.1 { f.score *= 1.6 } }
+        f.line = line
+        if best[i] is .Some(b) { f.inside = inside[i]; f.line = b.line; f.who = .Some(b.who); f.text = b.text.clone() }
+        out.push(move f)
+    }
+    out.sort_by_key({ f => (-f.score * 1_000_000.0).to_i64() })
+    // Far behind the best one it's only noise.
+    let least = if out.len() > 0 { out[0].score * 0.35 } else { 0.0 }
+    out = out.filter({ f => f.score >= least })
+    out.truncate(std.num.min(most, out.len()))
+    out
+}
+
+/// Notes the answers a question ended with, from what was just read. The last one may turn out not to
+/// have been the last.
+pub fn Session.close_up(mut s: Session) {
+    let text = s.said.text.view_of()
+    let last = NOWHERE
+    let fresh = true
+    for i in 0..s.said.who.len() {
+        if s.said.who[i] == BY_SHELL { continue }
+        if s.said.who[i] == BY_AGENT {
+            // The one before went on.
+            if fresh && s.loose { let n = s.end_lines.len() - 1; s.end_lines.truncate(n); if s.ends.scales.len() > n { s.ends.drop_last() } }
+            s.loose = false; fresh = false; last = i
+            continue
+        }
+        fresh = false; s.loose = false
+        if last != NOWHERE { s.end_at(text, last); last = NOWHERE }
+    }
+    if last != NOWHERE { s.end_at(text, last); s.loose = true }
+}
+
+priv fn Session.end_at(mut s: Session, text: [u8], i: u64) {
+    let from: u64 = if i == 0 { 0 } else { s.said.ends[i - 1].to_u64() }
+    let end = std.num.min(s.said.ends[i].to_u64(), from + 900)
+    s.end_lines.push(s.said.lines[i])
+    s.closes.push(std.text.from_utf8_lossy(text[from..end]))
+}
+
+/// Works out what's new in a session is about.
+pub fn Session.understand(mut s: Session, model: Model) {
+    while s.about.scales.len() < s.asks.len() { s.about.add(model.encode(s.asks[s.about.scales.len()])) }
+    let missing = s.end_lines.len() - s.ends.scales.len()
+    for i in (s.closes.len() - std.num.min(missing, s.closes.len()))..s.closes.len() { s.ends.add(model.encode(s.closes[i])) }
+    s.closes = []
+}
+
+pub fn title_meanings(all: Vec<Session>, model: Model) -> Vectors {
+    let out = Vectors {}
+    for s in all { out.add(model.encode(s.title)) }
+    out
+}
+
+/// What Jump to shows for a question about sessions.
+pub fn recall_goals(study: Mutex<Study>, model: Model, words: str, query: str) -> Vec<Goal> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    let want = want_of(query)
+    let ask = model.encode(if want.words.len() > 0 { spaced(std.text.join(want.words, " ")) } else { query })
+    let all = study.with { mut u => u.sessions.clone() }
+    let m = map_file(words)
+    let found = recall(all, want, ask, title_meanings(all, model), m.view_of(), now, 6)
+    unmap(move m)
+    let out: Vec<Goal> = []
+    for f in found {
+        let q = all[f.session]
+        let what = if f.who is .Some(w) { "${if w == BY_USER && f.inside == f.session { "You: " } else { "" }}${shorter(f.text.replace("…", ""), 38)}, " } else { "" }
+        out.push(Goal { name: shorter(first_line(q.title), 40), about: "$what${ago(q.ended / 1000, now)}, ${q.teller.name()}", icon: "clock", go: .Quote(f.inside, f.line) })
+    }
+    out
+}

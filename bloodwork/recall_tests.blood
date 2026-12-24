@@ -1,0 +1,110 @@
+namespace bloodwork
+
+priv const THEN: i64 = 1_800_000_000
+
+/// A session that ended `days` ago, and what was said in it.
+priv fn one(name: str, title: str, days: i64, all: Vec<(u64, u32, str)>, mut into: std.bytes.Bytes) -> Session {
+    let w = Words {}
+    for a in all { w.say(a.0, a.1, a.2) }
+    into.push_bytes(w.pages("/$name", 0, 10_000).view_of())
+    let at = (THEN - days * DAY) * 1000
+    Session { file: "/$name", id: name.clone(), title: title.clone(), began: at, ended: at }
+}
+
+priv fn names(all: Vec<Session>, query: str, raw: std.bytes.Bytes) -> Vec<str> needs { std.tasks.Tasks } {
+    recall(all, want_of(query), Vector {}, Vectors {}, raw.view_of(), THEN, 6).map({ f => all[f.session].id.clone() })
+}
+
+test "a question keeps only the words that say something" {
+    assert want_of("that session where we worked with glTF/USD interop").words == ["gltf", "usd", "interop"]
+    let w = want_of("the trailers you showed me last time")
+    assert w.words == ["trailer"] && w.soon > 1.0
+    assert want_of("glass css").words == ["glass", "css"]
+    assert want_of("what did we do yesterday with the parser").days is .Some(_)
+    // Nothing else to go by.
+    assert want_of("remember it").words == ["remember"]
+    assert want_of("").words.len() == 0
+}
+
+test "the session that's about it comes before one that mentions it" {
+    provide { std.tasks.PoolTasks } {
+        let raw = std.bytes.Bytes.new()
+        let all: Vec<Session> = [
+            one("mention", "Tidy the shop", 0, [(0, BY_USER, "tidy up the shop please"), (10, BY_AGENT, "There's also a gltf file here.")], mut raw),
+            one("about", "Convert models", 90, [(0, BY_USER, "Can the gltf exporter read these?"), (10, BY_AGENT, "It writes them as usdz."), (20, BY_USER, "and what about interop with others"), (30, BY_AGENT, "gltf and usd differ in units.")], mut raw),
+            one("other", "Bake bread", 1, [(0, BY_USER, "bake bread")], mut raw),
+        ]
+        // Its words are spread over what was said.
+        assert names(all, "that session where we worked with gltf usd interop", raw)[0] == "about"
+        assert !names(all, "that session where we worked with gltf usd interop", raw).contains("other")
+        assert names(all, "nonsenseword", raw).len() == 0
+        let f = recall(all, want_of("interop"), Vector {}, Vectors {}, raw.view_of(), THEN, 6)
+        assert f.len() == 1 && f[0].line == 20 && f[0].text.contains("interop")
+    }
+}
+
+test "of two alike, the last one is the one from last time" {
+    provide { std.tasks.PoolTasks } {
+        let raw = std.bytes.Bytes.new()
+        let all: Vec<Session> = [
+            one("old", "Trailer", 200, [(0, BY_USER, "make a trailer"), (5, BY_USER, "the trailer again")], mut raw),
+            one("new", "Film", 1, [(0, BY_USER, "make a trailer")], mut raw),
+        ]
+        assert names(all, "the trailer you showed me last time", raw)[0] == "new"
+        assert names(all, "trailer", raw)[0] == "old"
+    }
+}
+
+test "what a helper said is found under the session that started it" {
+    provide { std.tasks.PoolTasks } {
+        let raw = std.bytes.Bytes.new()
+        let all: Vec<Session> = [
+            one("main", "Garden plan", 3, [(0, BY_USER, "plan the garden")], mut raw),
+            one("helper", "Look things up", 3, [(0, BY_USER, "look up rhubarb"), (40, BY_AGENT, "Rhubarb likes shade.")], mut raw),
+        ]
+        all[1].parent = "main"
+        let f = recall(all, want_of("rhubarb"), Vector {}, Vectors {}, raw.view_of(), THEN, 6)
+        assert f.len() == 1 && f[0].session == 0 && f[0].inside == 1
+    }
+}
+
+test "the answer that ended each question is kept, also when reading goes on later" {
+    let s = Session {}
+    s.said.say(0, BY_USER, "one"); s.said.say(1, BY_AGENT, "looking"); s.said.say(2, BY_SHELL, "ls"); s.said.say(3, BY_AGENT, "first answer")
+    s.said.say(4, BY_USER, "two"); s.said.say(5, BY_AGENT, "so far")
+    s.close_up()
+    assert s.end_lines == [3u64, 5] && s.closes == ["first answer", "so far"] && s.loose
+    let small = small_model()
+    s.understand(small)
+    assert s.ends.scales.len() == 2 && s.closes.len() == 0
+    // It went on, so that wasn't the last.
+    s.said = Words {}
+    s.said.say(6, BY_SHELL, "ls"); s.said.say(7, BY_AGENT, "second answer"); s.said.say(8, BY_USER, "three")
+    s.close_up(); s.understand(small)
+    assert s.end_lines == [3u64, 7] && s.ends.scales.len() == 2 && !s.loose
+}
+
+test "sessions come first for a sentence, last for a name, and what was chosen stays chosen" {
+    let s = App { jump: true }
+    let plain = Goal { name: "shop", about: "", icon: "", go: .ShowAll, head: "Projects" }
+    let hit = Goal { name: "Bake bread", about: "", icon: "", go: .Quote(3, 9) }
+    s.query = "shop"; s.found = [plain.clone()]
+    s.take_said("shop", [hit.clone()])
+    assert s.found.map({ g => g.name.clone() }) == ["shop", "Bake bread"] && s.found[1].head == "Sessions"
+    s.query = "where we baked bread"; s.found = [plain.clone()]
+    s.take_said("where we baked bread", [hit.clone()])
+    assert s.found.map({ g => g.name.clone() }) == ["Bake bread", "shop"] && s.chosen == 0
+    s.chosen = 1
+    s.take_said("where we baked bread", [hit.clone(), Goal { name: "Bake cake", about: "", icon: "", go: .Quote(4, 9) }])
+    assert s.found.len() == 3 && s.found[s.chosen].name == "shop"
+    // An answer for words that aren't there anymore.
+    s.take_said("where", [])
+    assert s.found.len() == 3
+}
+
+test "Claude's notes to itself aren't something someone asked" {
+    let raw = std.bytes.of_str("{\"type\":\"user\",\"isCompactSummary\":true,\"timestamp\":\"2026-03-01T10:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"This session is being continued. Bread.\"}}\n{\"type\":\"user\",\"timestamp\":\"2026-03-01T10:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Go on\"}}\n")
+    let s = Session {}
+    s.read_more(raw, .Claude)
+    assert s.asks == ["Go on"] && s.title == "Go on" && s.said.who == [BY_AGENT, BY_USER]
+}

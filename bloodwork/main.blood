@@ -197,19 +197,18 @@ priv fn places_command(saved: str, slow: bool) -> u8 needs { DiskSys, EventSys, 
 }
 
 /// `bloodwork said KEPT WORDS` looks for words in everything that was said, and says how long that takes.
-priv fn said_command(keep: str, query: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
-    let list: Vec<Session> = try { unpack_sessions(std.sys.Fs.read(keep)?) } catch { std.sys.IoError { .. } => [] }
-    let recent: Map<u64, f64> = Map.new<u64, f64>()
-    for s in list { recent.insert(mark_of(std.bytes.of_str(s.file)), 0.5) }
-    for _i in 0..3 {
+priv fn said_command(keep: str, query: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let model = read_model(std.sys.Env.var("BLOODWORK_MODEL") ?? ".deps/model.bin")
+    let study = Mutex.new(Study {})
+    study.with { mut u => u.sessions = try { unpack_sessions(std.sys.Fs.read(keep)?) } catch { std.sys.IoError { .. } => [] } }
+    for i in 0..3 {
         let timer = std.time.Timer.start()
-        let m = map_file("$keep.words")
-        let found = find_said(m.view_of(), query, recent, 6)
-        let times: u64 = 0
-        for f in found { times += f.times }
-        std.sys.Stdio.eprintln("${timer.elapsed_ns() / 1000} us, packed ${m.len() / 1_000_000} MB, ${found.len()} sessions, $times places")
-        unmap(move m)
+        let found = recall_goals(study, model, "$keep.words", query)
+        if i < 2 { continue }
+        std.sys.Stdio.eprintln("${timer.elapsed_ns() / 1000} us, looks for: ${std.text.join(want_of(query).words, ", ")}")
+        for f in found { std.sys.Stdio.eprintln("  ${f.name}  |  ${f.about}") }
     }
+    let _ = Mutex.into_inner(move study)
     0u8
 }
 
@@ -278,12 +277,15 @@ pub fn main() -> u8 {
 }
 
 /// `bloodwork sessions [KEPT]` reads every transcript of coding agents and says how long it takes.
-priv fn sessions_command(keep: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+priv fn sessions_command(keep: str) -> u8 needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/"
     let timer = std.time.Timer.start()
     let old: Vec<Session> = if keep == "" { [] } else { try { unpack_sessions(std.sys.Fs.read(keep)?) } catch { std.sys.IoError { .. } => [] } }
     let opened = timer.elapsed_ns()
-    let all = find_transcripts(agent_homes(home)) ?? []
+    let homes = agent_homes(home, if keep == "" { "/nowhere" } else { std.text.from_utf8_lossy(std.bytes.of_str(keep)[0..(std.bytes.rfind_byte(std.bytes.of_str(keep), '/') ?? 0)]) })
+    let database: i64 = 0
+    if keep != "" { copy_opencode(homes, mut database) }
+    let all = find_transcripts(homes) ?? []
     let found = timer.elapsed_ns()
     let (list, read) = read_transcripts(move old, all, 10, if keep == "" { "" } else { "$keep.words" })
     let done = timer.elapsed_ns()
@@ -293,6 +295,11 @@ priv fn sessions_command(keep: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock
     for s in list { steps += s.steps.len(); places += s.places.len(); for t in s.steps { kinds[t.kind.to_u64()] += 1; if t.kind == COMMIT || t.kind == PUSH { ends[t.outcome.to_u64()] += 1 } } }
     std.sys.Stdio.eprintln("open_us=${opened / 1000} find_us=${(found - opened) / 1000} read_ms=${(done - found) / 1_000_000} read_mb=${read / 1_000_000} sessions=${list.len()} steps=$steps places=$places")
     std.sys.Stdio.eprintln("prompts=${kinds[0]} reads=${kinds[1]} edits=${kinds[2]} commits=${kinds[3]} pushes=${kinds[4]} handoffs=${kinds[5]} git: unknown=${ends[0]} done=${ends[1]} failed=${ends[2]} unchanged=${ends[3]}")
+    for t in [Teller.Claude, Teller.Codex, Teller.OpenCode, Teller.Pi] { std.sys.Stdio.eprintln("${t.name()}: ${list.filter({ s => s.teller == t }).len()}") }
+    let model = read_model(std.sys.Env.var("BLOODWORK_MODEL") ?? ".deps/model.bin")
+    let before = timer.elapsed_ns()
+    for s in mut list { s.understand(model) }
+    std.sys.Stdio.eprintln("understand_ms=${(timer.elapsed_ns() - before) / 1_000_000} answers=${list.fold(0u64, { n, s => n + s.end_lines.len() })}")
     if keep != "" { let raw = pack_sessions(list); std.sys.Stdio.eprintln("kept_bytes=${raw.len()}"); try { std.sys.Fs.write_atomic(keep, raw.view_of())? } catch { std.sys.IoError { .. } => return 1u8 } }
     0u8
 }

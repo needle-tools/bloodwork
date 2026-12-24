@@ -47,7 +47,7 @@ Pick a package to group projects by the version they use. Here: three.js.
 
 ### What your coding agents did
 
-Replay Claude Code and Codex sessions on the map, all at once or one at a time.
+Replay sessions of Claude Code, Codex, opencode and pi on the map, all at once or one at a time. To find an old one, press ⌘K and write what you remember of it: "the session where we converted the models".
 
 ![Seven agent sessions replayed together, with the projects they worked in lit up](docs/sessions.webp)
 

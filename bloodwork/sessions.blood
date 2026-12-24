@@ -16,9 +16,6 @@ pub const DONE: u8 = 1
 pub const FAILED: u8 = 2
 pub const UNCHANGED: u8 = 3
 
-@derive(Copy, Eq)
-pub enum Teller { Codex, Claude }
-
 /// One thing that happened.
 @derive(Copy)
 pub struct Step {
@@ -49,6 +46,13 @@ pub struct Session {
     /// The start of everything that was asked, one for each `PROMPT` step, and what each is about.
     pub asks: Vec<str> = []
     pub about: Vectors = Vectors {}
+    /// The answers that ended a question: what each is about, and its line.
+    pub ends: Vectors = Vectors {}
+    pub end_lines: Vec<u64> = []
+    /// More may follow the last one.
+    pub loose: bool = false
+    /// Their words, until it's known what they're about.
+    pub closes: Vec<str> = []
     /// Files and folders, each once.
     pub places: Vec<str> = []
     /// How much of the file has been read, and when it had last changed.
@@ -347,7 +351,7 @@ priv fn Session.place_of(mut s: Session, path: str) -> u32 {
     k
 }
 
-priv fn Session.add(mut s: Session, at: i64, line: u64, kind: u8, path: str, outcome: u8) {
+pub fn Session.add(mut s: Session, at: i64, line: u64, kind: u8, path: str, outcome: u8) {
     let place = s.place_of(path)
     s.steps.push(Step { at, line, place, kind, outcome })
 }
@@ -361,7 +365,8 @@ pub fn Session.read_more(mut s: Session, raw: [u8], teller: Teller) {
         let end = std.bytes.find_byte(raw, at, raw.len(), 10)
         // The last line may still be on its way.
         if end >= raw.len() { break }
-        if teller == .Codex { s.codex_line(raw[at..end], at) } else { s.claude_line(raw[at..end], at) }
+        let line: [u8] = raw[at..end]
+        match teller { .Codex => s.codex_line(line, at), .Claude => s.claude_line(line, at), .OpenCode => s.open_line(line, at), .Pi => s.pi_line(line, at) }
         at = end + 1
         s.done = at
     }
@@ -394,7 +399,7 @@ priv fn first_line(text: str) -> str {
     ""
 }
 
-priv fn Session.prompt(mut s: Session, at: i64, line: u64, text: str) {
+pub fn Session.prompt(mut s: Session, at: i64, line: u64, text: str) {
     let t = asked(text)
     if t == "" { return }
     if s.title == "" { s.title = first_line(t) }
@@ -479,7 +484,7 @@ priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
 }
 
 /// Adds a step for each commit and push in a command.
-priv fn Session.git_steps(mut s: Session, at: i64, line: u64, command: str, cwd: str) -> bool {
+pub fn Session.git_steps(mut s: Session, at: i64, line: u64, command: str, cwd: str) -> bool {
     if !command.contains("git ") { return false }
     let raw = std.bytes.of_str(command)
     let (commit, push) = (runs_git(raw, b"commit"), runs_git(raw, b"push"))
@@ -519,7 +524,7 @@ priv fn mark_of(raw: [u8]) -> u64 { let h: u64 = 0xcbf29ce484222325; for b in ra
 priv fn Session.claude_line(mut s: Session, line: [u8], from: u64) {
     if line.len() < 2 || line[0] != '{' { return }
     let (message, time, cwd, id): (u64, u64, u64, u64) = (0, 0, 0, 0)
-    let (mine, theirs, inner) = (false, false, false)
+    let (mine, theirs, inner, sum) = (false, false, false, false)
     let i: u64 = 1
     loop {
         let .Some((a, b)) = next_field(line, mut i) else { break }
@@ -529,6 +534,8 @@ priv fn Session.claude_line(mut s: Session, line: [u8], from: u64) {
         else if std.bytes.eq(name, b"cwd") { cwd = i }
         else if std.bytes.eq(name, b"sessionId") { id = i }
         else if std.bytes.eq(name, b"isMeta") { inner = line[i] == 't' }
+        // Its own notes on what came before, which it's then given as if someone had written them.
+        else if std.bytes.eq(name, b"isCompactSummary") { sum = line[i] == 't' }
         else if std.bytes.eq(name, b"type") {
             mine = says(line, i, b"user"); theirs = says(line, i, b"assistant")
             if says(line, i, b"custom-title") { let t = string_in(line, 0, b"customTitle", 200); if t != "" { s.title = first_line(t); s.named = true }; return }
@@ -542,6 +549,7 @@ priv fn Session.claude_line(mut s: Session, line: [u8], from: u64) {
     if s.id == "" && id != 0 { s.id = text_at(line, id, 200) }
     let at = if time != 0 { let e = string_end(line, time); if e > time + 1 { time_of(line[(time + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
     let .Some(c) = field(line, message, b"content") else { return }
+    if sum { s.said.say(from, BY_AGENT, if line[c] == '"' { text_at(line, c, LONGEST_SAID) } else { "" }); return }
     if line[c] == '"' { if mine && !inner { let t = text_at(line, c, LONGEST_SAID); if asked(t) != "" { s.said.say(from, BY_USER, t) }; s.prompt(at, from, text_at(line, c, LONGEST_TITLE)) }; return }
     for v in values(line, c) {
         let .Some(t) = field(line, v, b"type") else { continue }
@@ -578,24 +586,32 @@ priv fn Session.used(mut s: Session, line: [u8], v: u64, at: i64, from: u64) {
     } else if says(line, name, b"Task") || says(line, name, b"Agent") {
         s.add(at, from, HANDOFF, string_in(line, input, b"description", 200), DONE)
     }
-    if s.steps.len() == first { return }
     let .Some(id) = field(line, v, b"id") else { return }
+    s.await_(mark_of(line[id..string_end(line, id)]), first)
+}
+
+/// Remembers which steps a tool's answer will be about.
+pub fn Session.await_(mut s: Session, id: u64, first: u64) {
+    if s.steps.len() == first { return }
     if s.waiting.len() >= MOST_WAITING { let oldest = s.waiting[0].id; s.waiting = s.waiting.filter({ o => o.id != oldest }) }
-    s.waiting.push(Awaited { id: mark_of(line[id..string_end(line, id)]), first, end: s.steps.len() })
+    s.waiting.push(Awaited { id, first, end: s.steps.len() })
 }
 
 /// What a tool said when it was done.
 priv fn Session.answered(mut s: Session, line: [u8], v: u64) {
     if s.waiting.len() == 0 { return }
     let .Some(id) = field(line, v, b"tool_use_id") else { return }
-    let mark = mark_of(line[id..string_end(line, id)])
+    let bad = if field(line, v, b"is_error") is .Some(e) { line[e] == 't' } else { false }
+    s.ended_as(mark_of(line[id..string_end(line, id)]), if field(line, v, b"content") is .Some(c) { line[c..value_end(line, c)] } else { line[0..0] }, bad)
+}
+
+pub fn Session.ended_as(mut s: Session, mark: u64, out: [u8], bad: bool) {
     let .Some(k) = s.waiting.find_index({ w => w.id == mark }) else { return }
     let w = s.waiting[k]
     s.waiting = s.waiting.filter({ o => o.id != mark })
-    let bad = if field(line, v, b"is_error") is .Some(e) { line[e] == 't' } else { false }
     for i in w.first..w.end {
         let kind = s.steps[i].kind
-        if kind == COMMIT || kind == PUSH { if field(line, v, b"content") is .Some(c) { s.steps[i].outcome = git_outcome(line[c..value_end(line, c)], kind, bad) } }
+        if kind == COMMIT || kind == PUSH { if out.len() > 0 { s.steps[i].outcome = git_outcome(out, kind, bad) } }
         else if bad { s.steps[i].outcome = FAILED }
     }
 }
@@ -604,6 +620,7 @@ priv fn Session.answered(mut s: Session, line: [u8], v: u64) {
 /// the changes.
 pub fn line_text(line: [u8], teller: Teller) -> str {
     let out: str = ""
+    if teller == .OpenCode { return open_text(line) }
     if teller == .Codex {
         let .Some(p) = field(line, 0, b"payload") else { return "" }
         let .Some(i) = field(line, p, b"item") else { return "" }
@@ -628,12 +645,12 @@ pub fn line_text(line: [u8], teller: Teller) -> str {
     for v in values(line, c) {
         let t = string_in(line, v, b"text", 60_000)
         if t != "" { out = "$out$t\n\n" }
-        let .Some(i) = field(line, v, b"input") else { continue }
-        let path = string_in(line, i, b"file_path", 4000)
+        let .Some(i) = field(line, v, std.bytes.of_str(if teller == .Pi { "arguments" } else { "input" })) else { continue }
+        let path = string_in(line, i, std.bytes.of_str(if teller == .Pi { "path" } else { "file_path" }), 4000)
         if path != "" { out = "${out}diff $path\n" }
         let command = string_in(line, i, b"command", 20_000)
         if command != "" { out = "$out$ $command\n" }
-        for (name, sign) in [("old_string", "-"), ("new_string", "+"), ("content", "+")] {
+        for (name, sign) in [("old_string", "-"), ("oldText", "-"), ("new_string", "+"), ("newText", "+"), ("content", "+")] {
             let said = string_in(line, i, std.bytes.of_str(name), 60_000)
             if said != "" { for l in said.split("\n") { out = "$out$sign$l\n" } }
         }

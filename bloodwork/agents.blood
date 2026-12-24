@@ -1,0 +1,197 @@
+/// The coding agents whose sessions are read, and what's particular about each one's files.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Teller { Codex, Claude, OpenCode, Pi }
+
+pub fn Teller.name(t: Teller) -> str { match t { .Codex => "Codex", .Claude => "Claude", .OpenCode => "opencode", .Pi => "pi" } }
+
+pub fn Teller.number(t: Teller) -> u64 { match t { .Codex => 0, .Claude => 1, .OpenCode => 2, .Pi => 3 } }
+priv fn teller_of(n: u64) -> Teller { if n == 1 { .Claude } else if n == 2 { .OpenCode } else if n == 3 { .Pi } else { .Codex } }
+
+/// Whose transcript a file is, by where it is and what it's called.
+pub fn teller_of_file(file: str) -> Teller {
+    if file.contains("/rollout-") { return .Codex }
+    let name = name_part(file)
+    if name.starts_with("ses_") { return .OpenCode }
+    // pi's start with the time.
+    if name.starts_with("20") && name.contains("T") && name.contains("Z_") { .Pi } else { .Claude }
+}
+
+/// Where they keep them. `copies` is where ours of opencode's go.
+pub struct Homes { pub claude: str = "", pub codex: str = "", pub pi: str = "", pub opencode: str = "", pub copies: str = "" }
+
+pub fn agent_homes(home: str, data: str) -> Homes needs { std.sys.Env } {
+    let shared = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
+    Homes {
+        claude: std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude",
+        codex: std.sys.Env.var("CODEX_HOME") ?? "$home/.codex",
+        pi: std.sys.Env.var("PI_CODING_AGENT_DIR") ?? "$home/.pi/agent",
+        opencode: "$shared/opencode/opencode.db",
+        copies: "$data/opencode",
+    }
+}
+
+priv fn whole_at(raw: [u8], at: u64) -> i64 {
+    let (i, n) = (at, 0i64)
+    while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' && i < at + 18 { n = n * 10 + (raw[i] - 48).to_i64(); i += 1 }
+    n
+}
+
+/// A tool of any agent that names its tools in lower case.
+pub fn Session.tool(mut s: Session, tool: str, path: str, command: str, at: i64, from: u64, outcome: u8) {
+    if tool == "bash" {
+        s.said.say(from, BY_SHELL, shorter(command, LONGEST_RUN))
+        let cwd = s.cwd.clone()
+        if !s.git_steps(at, from, command, cwd) { for p in paths_in(command, cwd) { s.add(at, from, p.1, p.0, outcome) } }
+        return
+    }
+    if path == "" { return }
+    let kind = if tool == "edit" || tool == "write" || tool == "multiedit" { EDIT } else if tool == "read" || tool == "grep" || tool == "glob" || tool == "find" || tool == "list" || tool == "ls" { READ } else { return }
+    s.add(at, from, kind, full_path(path, s.cwd), outcome)
+}
+
+pub fn Session.pi_line(mut s: Session, line: [u8], from: u64) {
+    if line.len() < 2 || line[0] != '{' { return }
+    let .Some(kind) = field(line, 0, b"type") else { return }
+    if says(line, kind, b"session") { s.id = string_in(line, 0, b"id", 200); s.cwd = string_in(line, 0, b"cwd", 4000); return }
+    if says(line, kind, b"session_info") { let t = string_in(line, 0, b"name", 200); if t != "" { s.title = first_line(t); s.named = true }; return }
+    if !says(line, kind, b"message") { return }
+    let .Some(m) = field(line, 0, b"message") else { return }
+    let .Some(role) = field(line, m, b"role") else { return }
+    let at = if field(line, 0, b"timestamp") is .Some(t) { let e = string_end(line, t); if e > t + 1 { time_of(line[(t + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
+    let .Some(c) = field(line, m, b"content") else { return }
+    if says(line, role, b"toolResult") {
+        if s.waiting.len() == 0 { return }
+        let .Some(id) = field(line, m, b"toolCallId") else { return }
+        let bad = if field(line, m, b"isError") is .Some(e) { line[e] == 't' } else { false }
+        s.ended_as(mark_of(line[id..string_end(line, id)]), line[c..value_end(line, c)], bad)
+        return
+    }
+    let mine = says(line, role, b"user")
+    if !mine && !says(line, role, b"assistant") { return }
+    if line[c] == '"' { s.spoke(mine, at, from, text_at(line, c, LONGEST_SAID)); return }
+    for v in values(line, c) {
+        let .Some(t) = field(line, v, b"type") else { continue }
+        if says(line, t, b"text") { s.spoke(mine, at, from, string_in(line, v, b"text", LONGEST_SAID)) }
+        if !says(line, t, b"toolCall") { continue }
+        let .Some(i) = field(line, v, b"arguments") else { continue }
+        let first = s.steps.len()
+        s.tool(string_in(line, v, b"name", 40), string_in(line, i, b"path", 4000), string_in(line, i, b"command", 20_000), at, from, DONE)
+        if field(line, v, b"id") is .Some(id) { s.await_(mark_of(line[id..string_end(line, id)]), first) }
+    }
+}
+
+pub fn Session.spoke(mut s: Session, mine: bool, at: i64, from: u64, text: str) {
+    if !mine { s.said.say(from, BY_AGENT, text); return }
+    if asked(text) == "" { return }
+    s.said.say(from, BY_USER, text)
+    s.prompt(at, from, shorter(text, LONGEST_TITLE))
+}
+
+/// A line of our copy of an opencode session.
+pub fn Session.open_line(mut s: Session, line: [u8], from: u64) {
+    if line.len() < 2 || line[0] != '{' { return }
+    let .Some(kind) = field(line, 0, b"type") else { return }
+    if says(line, kind, b"session") {
+        s.id = string_in(line, 0, b"id", 200); s.parent = string_in(line, 0, b"parent", 200); s.cwd = string_in(line, 0, b"cwd", 4000)
+        let t = string_in(line, 0, b"title", 200)
+        // Until it has thought of one.
+        if !t.starts_with("New session - ") && !t.starts_with("Child session - ") { s.title = first_line(t) }
+        return
+    }
+    let at = if field(line, 0, b"at") is .Some(t) { whole_at(line, t) } else { 0i64 }
+    if says(line, kind, b"text") {
+        let mine = if field(line, 0, b"role") is .Some(r) { says(line, r, b"user") } else { false }
+        s.spoke(mine, at, from, string_in(line, 0, b"text", LONGEST_SAID))
+        return
+    }
+    let bad = if field(line, 0, b"status") is .Some(v) { says(line, v, b"error") } else { false }
+    let outcome = if bad { FAILED } else { DONE }
+    let tool = string_in(line, 0, b"tool", 60)
+    let child = string_in(line, 0, b"child", 200)
+    if tool == "task" { if child != "" { s.add(at, from, HANDOFF, child, outcome) }; return }
+    let .Some(i) = field(line, 0, b"input") else { return }
+    if tool == "apply_patch" || tool == "patch" {
+        for l in string_in(line, i, b"patchText", 1_000_000).split("\n") {
+            for head in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
+                if l.starts_with(head) { s.add(at, from, EDIT, full_path(std.text.trim(l.replace(head, "")), s.cwd), outcome) }
+            }
+        }
+        return
+    }
+    let path = string_in(line, i, b"filePath", 4000)
+    if path == "" { path = string_in(line, i, b"path", 4000) }
+    let first = s.steps.len()
+    s.tool(tool, path, string_in(line, i, b"command", 20_000), at, from, outcome)
+    let out: [u8] = if field(line, 0, b"output") is .Some(v) { line[v..value_end(line, v)] } else { line[0..0] }
+    for k in first..s.steps.len() { let what = s.steps[k].kind; if what == COMMIT || what == PUSH { s.steps[k].outcome = git_outcome(out, what, bad) } }
+}
+
+/// What such a line says, for reading.
+priv fn open_text(line: [u8]) -> str {
+    let out = string_in(line, 0, b"text", 60_000)
+    let .Some(i) = field(line, 0, b"input") else { return out }
+    let path = string_in(line, i, b"filePath", 4000)
+    if path != "" { out = "diff $path\n" }
+    let command = string_in(line, i, b"command", 20_000)
+    if command != "" { out = "$ $command\n\n" }
+    let patch = string_in(line, i, b"patchText", 60_000)
+    if patch != "" { return "diff $patch\n" }
+    let changed = false
+    for (name, sign) in [("oldString", "-"), ("newString", "+"), ("content", "+")] {
+        let said = string_in(line, i, std.bytes.of_str(name), 60_000)
+        if said != "" { changed = true; for l in said.split("\n") { out = "$out$sign$l\n" } }
+    }
+    if changed { out } else { "${if command != "" { out } else { "" }}${string_in(line, 0, b"output", 60_000)}" }
+}
+
+priv const SQLITE: str = "/usr/bin/sqlite3"
+
+priv fn ask_db(db: str, question: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let c = std.sys.command(SQLITE)
+    for a in ["-readonly", "-batch", "-init", "/dev/null", db.clone(), ".timeout 2000", question.clone()] { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, 60_000_000_000)
+    try {
+        let out = std.sys.run_bytes(c, 536_870_912)?
+        let fine = match out.status { .Code { code } => code == 0u8, _ => false }
+        if fine { .Some(out.stdout) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// It goes into a question and a file name, so nothing else may be in it.
+priv fn plain_id(id: str) -> bool {
+    for c in std.bytes.of_str(id) { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-') { return false } }
+    id.len() > 0 && id.len() < 100
+}
+
+/// opencode keeps its sessions in a database. Each gets a file of lines like the other agents', without
+/// what isn't needed, and it's written anew when the session has changed. `seen` is what the database
+/// looked like last time.
+pub fn copy_opencode(homes: Homes, mut seen: i64) needs { std.sys.Fs, std.sys.Process } {
+    let looks: i64 = 0
+    for end in ["", "-wal"] { try { let s = std.sys.Fs.stat("${homes.opencode}$end")?; looks = std.num.max(looks, s.modified.ns) } catch { std.sys.IoError { .. } => {} } }
+    if looks == 0 || looks == seen { return }
+    let .Some(raw) = ask_db(homes.opencode, "select s.id||' '||max(s.time_updated,coalesce((select max(p.time_updated) from part p where p.session_id=s.id),0)) from session s") else { return }
+    let there: Map<str, bool> = Map.new<str, bool>()
+    // It may be there already.
+    try { std.sys.Fs.create_dir(homes.copies)? } catch { std.sys.IoError { .. } => {} }
+    let fine = true
+    for l in std.text.from_utf8_lossy(raw).split("\n") {
+        let two = l.split(" ")
+        if two.len() != 2 || !plain_id(two[0]) || (two[1].parse_u64() ?? 0) == 0 { continue }
+        let (id, stamp) = (two[0].clone(), two[1].clone())
+        let path = "${homes.copies}/$id.jsonl"
+        there.insert("$id.jsonl", true)
+        let m = map_file(path)
+        let head = m.view_of()
+        let same = std.bytes.starts_with(head, std.bytes.of_str("{\"type\":\"session\",\"stamp\":$stamp,"))
+        unmap(move m)
+        if same { continue }
+        let .Some(lines) = ask_db(homes.opencode, "select json_object('type','session','stamp',$stamp,'id',id,'parent',coalesce(parent_id,''),'title',title,'cwd',directory) from session where id='$id'; select json_object('type',json_extract(p.data,'$.type'),'role',json_extract(m.data,'$.role'),'at',p.time_created,'text',json_extract(p.data,'$.text'),'tool',json_extract(p.data,'$.tool'),'status',json_extract(p.data,'$.state.status'),'child',json_extract(p.data,'$.state.metadata.sessionId'),'input',json_extract(p.data,'$.state.input'),'output',substr(json_extract(p.data,'$.state.output'),1,20000)) from part p join message m on m.id=p.message_id where p.session_id='$id' and (json_extract(p.data,'$.type')='text' or json_extract(p.data,'$.state.status') in ('completed','error')) and coalesce(json_extract(p.data,'$.synthetic'),0)=0 order by p.time_created,p.id;") else { fine = false; continue }
+        if Saver.open(path) is .Some(f) { f.b.push_bytes(lines); f.pass(); if !f.finish() { fine = false } } else { fine = false }
+    }
+    // What was deleted there shouldn't stay here.
+    try { for e in std.sys.Fs.list(homes.copies)? { if e.name.ends_with(".jsonl") && !there.contains(e.name) { std.sys.Fs.remove("${homes.copies}/${e.name}")? } } } catch { std.sys.IoError { .. } => {} }
+    if fine { seen = looks }
+}

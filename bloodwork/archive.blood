@@ -4,19 +4,15 @@ namespace bloodwork
 
 pub struct Transcript { pub file: str, pub teller: Teller, pub size: u64, pub changed: i64 }
 
-/// Where Claude and Codex keep theirs.
-pub fn agent_homes(home: str) -> (str, str) needs { std.sys.Env } {
-    (std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude", std.sys.Env.var("CODEX_HOME") ?? "$home/.codex")
-}
-
 /// Finds every transcript in the places of `homes`. Nothing when a folder can't be listed right now: what
 /// was in it would seem to be gone, and all of it would be read again.
-pub fn find_transcripts(homes: (str, str)) -> Option<Vec<Transcript>> needs { std.sys.Fs } {
-    let (claude, codex) = (homes.0.clone(), homes.1.clone())
+pub fn find_transcripts(homes: Homes) -> Option<Vec<Transcript>> needs { std.sys.Fs } {
     let out: Vec<Transcript> = []
-    if !transcripts_in("$claude/projects", .Claude, mut out) { return .None }
-    if !transcripts_in("$codex/sessions", .Codex, mut out) { return .None }
-    if !transcripts_in("$codex/archived_sessions", .Codex, mut out) { return .None }
+    if !transcripts_in("${homes.claude}/projects", .Claude, mut out) { return .None }
+    if !transcripts_in("${homes.codex}/sessions", .Codex, mut out) { return .None }
+    if !transcripts_in("${homes.codex}/archived_sessions", .Codex, mut out) { return .None }
+    if homes.pi != "" && !transcripts_in("${homes.pi}/sessions", .Pi, mut out) { return .None }
+    if homes.copies != "" && !transcripts_in(homes.copies, .OpenCode, mut out) { return .None }
     .Some(out)
 }
 
@@ -50,7 +46,7 @@ pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u
     for t in now {
         let k = at.get(t.file) ?? NOWHERE
         if k != NOWHERE { if known[k].changed == t.changed && t.size >= known[k].done { kept.push(std.mem.replace(mut known[k], Session {})); continue } }
-        let from = if k == NOWHERE || t.size < known[k].done { 0 } else { known[k].done }
+        let from = if k == NOWHERE || t.size < known[k].done || t.teller == .OpenCode { 0 } else { known[k].done }
         read += t.size - from
         work_.push((Transcript { file: t.file.clone(), teller: t.teller, size: t.size, changed: t.changed }, k))
     }
@@ -66,6 +62,8 @@ pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u
                 let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
                 if i >= work_.len() { break }
                 let s = if work_[i].1 == NOWHERE { Session {} } else { known[work_[i].1].clone() }
+                // Ours of opencode's are written anew each time.
+                if work_[i].0.teller == .OpenCode { s = Session {} }
                 let before = if work_[i].0.size < s.done { Session {} } else { s.clone() }
                 read_one(mut s, work_[i].0)
                 let pages = s.said.pages(s.file, before.done, s.done)
@@ -93,6 +91,7 @@ priv fn read_one(mut s: Session, t: Transcript) needs { std.sys.Fs } {
         let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(t.file))?
         try { map.advise(.Sequential)? } catch { _ => {} }
         s.read_more(map.view_of(), t.teller)
+        s.close_up()
         try { map.close()? } catch { _ => {} }
     } catch { std.sys.IoError { .. } => {} }
     s.settle()
@@ -184,7 +183,7 @@ pub enum Ask {
     /// What a file has to do with others: its path, its project of the full list, and the ones around that.
     Ties { path: str, around: Vec<u64> }
     /// A line of a transcript.
-    Line { file: str, at: u64, codex: bool }
+    Line { file: str, at: u64, teller: Teller }
 }
 
 pub struct Answer { pub to: Ask, pub history: History = History {}, pub text: str = "", pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [] }
@@ -231,14 +230,14 @@ pub fn answer_to(a: Ask, git: str) -> Answer needs { std.sys.Fs, std.sys.Process
             if git_in(git, root, ["show", "--no-ext-diff", "--no-textconv", "--first-parent", "--stat=100", "--patch", "--format=%B", id.clone()]) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) }
             else { out.text = "Git can't show this commit, or it's too big to show here." }
         }
-        .Line { file, at, codex } => {
+        .Line { file, at, teller } => {
             try {
                 let f = std.sys.Fs.open(file, .ReadNonBlock)?
                 let into = std.bytes.Bytes.new()
                 try { let _ = std.sys.Fs.read_at(f, at, MOST_LINE, mut into)? } catch { std.sys.IoError { .. } => {} }
                 std.sys.Fs.close(move f)?
                 let raw = into.view_of()
-                out.text = line_text(raw[0..std.bytes.find_byte(raw, 0, raw.len(), 10)], if codex { .Codex } else { .Claude })
+                out.text = line_text(raw[0..std.bytes.find_byte(raw, 0, raw.len(), 10)], teller)
             } catch { std.sys.IoError { .. } => out.text = "The transcript can't be read." }
         }
     }
@@ -289,7 +288,7 @@ priv const LOOK_EVERY_NS: u64 = 12_000_000_000
 priv const LOOK_AWAY_NS: u64 = 1_200_000_000_000
 
 /// Keeps the sessions up to date until told to stop. `keep` holds them between launches.
-pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: str) needs { std.sys.Stdio, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) needs { std.sys.Stdio, std.sys.Process, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let kept = map_file(keep)
     let list = unpack_sessions(kept.view_of())
     unmap(move kept)
@@ -303,6 +302,7 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: 
     if list.len() == 0 || !(try { std.sys.Fs.exists(words)? } catch { _ => false }) { list = []; try { std.sys.Fs.remove(words)? } catch { _ => {} } }
     let (looked, saved, round): (u64, u64, u64) = (0, std.perf.now_ns(), 0)
     let unsaved = false
+    let database: i64 = 0
     let checkouts: Map<str, str> = Map.new<str, str>()
     if list.len() > 0 { study.with { mut s => s.briefs = brief(list, s.roots); s.sessions = move list }; tell_menu(study) }
     loop {
@@ -322,6 +322,7 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: 
         // Whoever opens the menu wants to know what's going on now.
         let hurry = DesktopSys.menu_opened() == 1
         if hurry || (round != 0 && (looked == 0 || std.perf.now_ns() - looked > pause)) {
+            copy_opencode(homes, mut database)
             let found = find_transcripts(homes)
             looked = std.perf.now_ns()
             let .Some(now) = found else { std.sys.Stdio.eprintln("Can't list the transcripts right now"); continue }
@@ -335,8 +336,8 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: 
                 for s in mut all { if news.contains(s.file) { for p in mut s.places { p = main_checkout(p, mut checkouts) } } }
                 // Tens of thousands of folders, and next time there are only a few.
                 checkouts = Map.new<str, str>()
-                for s in mut all { while s.about.scales.len() < s.asks.len() { s.about.add(model.encode(s.asks[s.about.scales.len()])) } }
-                let names = try { codex_names(std.sys.Fs.read("${homes.1}/session_index.jsonl")?) } catch { std.sys.IoError { .. } => Map.new<str, str>() }
+                for s in mut all { s.understand(model) }
+                let names = try { codex_names(std.sys.Fs.read("${homes.codex}/session_index.jsonl")?) } catch { std.sys.IoError { .. } => Map.new<str, str>() }
                 for s in mut all { if s.teller == .Codex { let n = names.get(s.id) ?? ""; if n != "" { s.title = n.clone() } } }
                 study.with { mut s => s.briefs = brief(all, s.roots); s.sessions = move all; s.told_of += 1; s.version += 1 }
                 if fresh > 2_000_000_000 { note(study, "") }

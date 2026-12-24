@@ -4,7 +4,7 @@
 namespace bloodwork
 
 priv const PROJECTS_MAGIC: u64 = 0x3230_4A50_534E_454Cu64
-priv const SESSIONS_MAGIC: u64 = 0x3330_5345_534E_454Cu64
+priv const SESSIONS_MAGIC: u64 = 0x3430_5345_534E_454Cu64
 priv const STUDY_MAGIC: u64 = 0x3230_5453_534E_454Cu64
 
 priv fn put_text(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len().to_u32()); b.push_bytes(std.bytes.of_str(s)) }
@@ -207,14 +207,17 @@ pub fn pack_sessions(all: Vec<Session>) -> std.bytes.Bytes {
 pub fn put_sessions_head(mut b: std.bytes.Bytes, many: u64) { b.push_u64_le(SESSIONS_MAGIC); b.push_u64_le(many) }
 
 pub fn put_session(mut b: std.bytes.Bytes, s: Session) {
-    put_flag(mut b, s.teller == .Claude); put_flag(mut b, s.named)
+    b.push_u64_le(s.teller.number()); put_flag(mut b, s.named)
     put_text(mut b, s.file); put_text(mut b, s.id); put_text(mut b, s.parent); put_text(mut b, s.title); put_text(mut b, s.cwd)
     b.push_u64_le(s.done); b.push_u64_le(s.changed.to_u64())
     b.push_u64_le(s.places.len())
     for p in s.places { put_text(mut b, p) }
     b.push_u64_le(s.asks.len())
     for a in s.asks { put_text(mut b, a) }
-    put_vectors(mut b, s.about)
+    put_vectors(mut b, s.about); put_vectors(mut b, s.ends)
+    b.push_u64_le(s.end_lines.len())
+    for l in s.end_lines { b.push_u64_le(l) }
+    put_flag(mut b, s.loose)
     b.push_u64_le(s.steps.len())
     for t in s.steps { b.push_u64_le(t.at.to_u64()); b.push_u64_le(t.line); b.push_u32_le(t.place); b.push_u32_le(t.kind.to_u32() | (t.outcome.to_u32() << 8u32)) }
 }
@@ -225,13 +228,16 @@ pub fn unpack_sessions(raw: [u8]) -> Vec<Session> {
     if e.whole(raw) != SESSIONS_MAGIC { return [] }
     let out: Vec<Session> = []
     for _i in 0..e.count(raw) {
-        let s = Session { teller: if e.flag(raw) { .Claude } else { .Codex } }
+        let s = Session { teller: teller_of(e.whole(raw)) }
         s.named = e.flag(raw)
         s.file = e.text(raw); s.id = e.text(raw); s.parent = e.text(raw); s.title = e.text(raw); s.cwd = e.text(raw)
         s.done = e.whole(raw); s.changed = e.whole(raw).to_i64()
         for _k in 0..e.count(raw) { s.places.push(e.text(raw)) }
         for _k in 0..e.count(raw) { s.asks.push(e.text(raw)) }
-        s.about = e.vectors(raw)
+        s.about = e.vectors(raw); s.ends = e.vectors(raw)
+        for _k in 0..e.count(raw) { s.end_lines.push(e.whole(raw)) }
+        s.loose = e.flag(raw)
+        if s.end_lines.len() != s.ends.scales.len() { return [] }
         let n = e.count(raw)
         s.steps = Vec.with_capacity(n)
         for _k in 0..n {

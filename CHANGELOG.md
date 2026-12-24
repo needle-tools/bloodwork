@@ -5,10 +5,12 @@
 ### Added
 
 - The menu lists the last three agent sessions, with the projects they worked in. Click one to see on the map where it is now.
+- Find a session by what you remember of it: press ⌘K and write "the session where we converted the models". It looks at everything that was said, and at what questions and answers were about.
+- Sessions of opencode and pi, next to those of Claude Code and Codex.
 
 ### Improved
 
-- Sessions are listed by the title Claude or Codex gave them, or by yours, instead of their first question. All of them are read once more for that after the update.
+- Sessions are listed by the title their agent gave them, or by yours, instead of their first question. All of them are read once more for that after the update.
 
 ## 1.2.0 – 2026-12-24 – At your fingertips
 

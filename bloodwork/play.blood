@@ -355,7 +355,7 @@ pub fn App.evidence(mut s: App, study: Mutex<Study>) needs { EventSys } {
     if s.reel.what == .Nothing { return }
     let b = s.reel.beats[s.reel.now()]
     s.reel.playing = false; s.reel.aim = s.reel.cursor
-    let ask: Ask = if s.reel.what is .Past(i) { .Patch { root: s.full.list[i].path.clone(), id: s.compared().1, base: s.compared().0, path: "" } } else { .Line { file: s.reel.files[b.lane.to_u64()].clone(), at: b.source, codex: s.reel.files[b.lane.to_u64()].contains("/rollout-") } }
+    let ask: Ask = if s.reel.what is .Past(i) { .Patch { root: s.full.list[i].path.clone(), id: s.compared().1, base: s.compared().0, path: "" } } else { .Line { file: s.reel.files[b.lane.to_u64()].clone(), at: b.source, teller: teller_of_file(s.reel.files[b.lane.to_u64()]) } }
     study.with { mut u => u.ask.push(ask.clone()) }
     EventSys.nudge()
 }
@@ -388,7 +388,7 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
             .Work { root, files: _ } => { s.show_text("work.diff", a.text); s.reader.title = name_part(root) }
             .CommitAt { root: _, at: _ } => s.show_text("commit.diff", a.text)
             .Changes { root: _, base, head } => { if s.churn_for == "$base..$head" { s.churn = a.churn.clone(); s.churn_known = true; s.listed += 1 } }
-            .Line { file: _, at: _, codex: _ } => s.show_text(if a.text.starts_with("diff ") || a.text.contains("\ndiff ") { "step.diff" } else { "step.md" }, if a.text == "" { "There's nothing more to read about this step." } else { a.text.clone() })
+            .Line { file: _, at: _, teller: _ } => s.show_text(if a.text.starts_with("diff ") || a.text.contains("\ndiff ") { "step.diff" } else { "step.md" }, if a.text == "" { "There's nothing more to read about this step." } else { a.text.clone() })
         }
     }
 }
@@ -472,7 +472,7 @@ pub fn App.describe_reel(s: App) -> Panel {
     if r.what is .One(k) { if k < s.briefs.len() {
         let a = s.briefs[k]
         p.size = "${count_text(a.edits)} changes"
-        p.facts = "${if a.teller == .Claude { "Claude" } else { "Codex" }}, ${long(a.ended - a.began)}, ${count_text(a.commits)} commits"
+        p.facts = "${a.teller.name()}, ${long(a.ended - a.began)}, ${count_text(a.commits)} commits"
     } } else { p.size = "${count_text(r.files.len())} sessions"; p.facts = r.names[b.lane.to_u64()].clone() }
     p.heads.push((0, kind_verb(r.touches[b.first.to_u64()].kind)))
     for q in b.first..b.end {
@@ -541,59 +541,10 @@ pub fn App.commit_goals(s: App) -> Vec<Goal> {
     out
 }
 
-/// Sessions in which someone asked about something: by its words, then by its meaning.
-pub fn session_goals(u: Study, query: str, ask: Vector, now: i64) -> Vec<Goal> {
-    let words_ = words_in(query)
-    let found: Vec<(u64, u64, f64)> = []
-    for i in 0..u.sessions.len() {
-        if i >= u.briefs.len() || u.briefs[i].inner { continue }
-        let q = u.sessions[i]
-        let best: (u64, f64) = (0, 0.0)
-        for k in 0..q.asks.len() {
-            let score: f64 = 0.0
-            let low_ = lower(q.asks[k])
-            if !words_.any({ w => !low_.contains(w) }) { score = 1.0 }
-            if ask.scale > 0.0 && k < q.about.scales.len() { if q.about.scales[k] > 0.0 { let near = q.about.near(ask, k); if near > 0.34 || score > 0.0 { score += near } } }
-            if score > best.1 { best = (k, score) }
-        }
-        if best.1 > 0.0 { found.push((i, best.0, best.1)) }
-    }
-    found.sort_by_key({ f => (-f.2 * 10_000.0).to_i64() })
-    let out: Vec<Goal> = []
-    for f in found {
-        if out.len() >= 5 { break }
-        let q = u.sessions[f.0]
-        // The line of that question, to start there.
-        let (line, k) = (0u64, 0u64)
-        for t in q.steps { if t.kind == PROMPT { if k == f.1 { line = t.line; break }; k += 1 } }
-        out.push(Goal { name: shorter(first_line(q.asks[f.1]), 74), about: "${if q.teller == .Claude { "Claude" } else { "Codex" }}, ${ago(q.ended / 1000, now)}", icon: "clock", go: .TellFrom(f.0, line) })
-    }
-    out
-}
+priv const SAID_HEAD: str = "Sessions"
 
-/// Sessions in which someone said or ran something.
-pub fn said_goals(study: Mutex<Study>, words: str, query: str) -> Vec<Goal> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
-    let now = std.time.wall_ns() / 1_000_000_000
-    let recent: Map<u64, f64> = Map.new<u64, f64>()
-    study.with { mut u => for s in u.sessions { recent.insert(mark_of(std.bytes.of_str(s.file)), 1.0 / (1.0 + std.f64.max(0.0, (now - s.ended / 1000).to_f64()) / 1_209_600.0)) } }
-    let m = map_file(words)
-    let found = find_said(m.view_of(), query, recent, 6)
-    unmap(move m)
-    study.with { mut u =>
-        let out: Vec<Goal> = []
-        for f in found {
-            let .Some(i) = u.sessions.find_index({ s => mark_of(std.bytes.of_str(s.file)) == f.key }) else { continue }
-            let q = u.sessions[i]
-            let who = if f.who == BY_USER { "You" } else if f.who == BY_SHELL { "Ran" } else if q.teller == .Claude { "Claude" } else { "Codex" }
-            out.push(Goal { name: shorter(f.text, 74), about: "$who, ${ago(q.ended / 1000, now)}${if f.times > 1 { ", ${f.times}×" } else { "" }}", icon: "clock", go: .Quote(i, f.line) })
-        }
-        out
-    }
-}
-
-priv const SAID_HEAD: str = "Said in sessions"
-
-/// Puts what was found below everything else, where nothing has to move for it.
+/// Puts what was found below everything else, where nothing has to move for it, or above when someone
+/// wrote more than a name.
 pub fn App.take_said(mut s: App, query: str, goals: Vec<Goal>) {
     if !s.jump || std.text.trim(s.query) != query { return }
     s.quotes = goals.clone()
@@ -602,9 +553,15 @@ pub fn App.take_said(mut s: App, query: str, goals: Vec<Goal>) {
 
 /// Until there's an answer for the new words, the one for the last ones stays.
 pub fn App.show_quotes(mut s: App) {
-    if s.found.find_index({ g => g.head == SAID_HEAD }) is .Some(i) { s.found.truncate(i) }
+    let at: Option<Msg> = if s.chosen > 0 && s.chosen < s.found.len() { .Some(s.found[s.chosen].go.clone()) } else { .None }
+    let rest: Vec<Goal> = []
+    let ours = false
+    for g in s.found { if g.head != "" { ours = g.head == SAID_HEAD }; if !ours { rest.push(g.clone()) } }
+    let first = words_in(s.query).len() > 2
+    s.found = if first { [] } else { rest.clone() }
     s.append(SAID_HEAD, s.quotes)
-    if s.chosen >= s.found.len() { s.chosen = 0 }
+    if first { for g in rest { s.found.push(g.clone()) } }
+    s.chosen = if at is .Some(go) { s.found.find_index({ g => g.go == go }) ?? 0 } else { 0 }
 }
 
 /// Asks for a snapshot to open.

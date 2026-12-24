@@ -2,31 +2,45 @@ namespace bloodwork
 
 priv fn told(all: Vec<(u64, u32, str)>) -> Words { let w = Words {}; for a in all { w.say(a.0, a.1, a.2) }; w }
 priv fn both(a: std.bytes.Bytes, b: std.bytes.Bytes) -> std.bytes.Bytes { let out = std.bytes.Bytes.new(); out.push_bytes(a.view_of()); out.push_bytes(b.view_of()); out }
-priv fn known(files: Vec<str>) -> Map<u64, f64> { let m: Map<u64, f64> = Map.new<u64, f64>(); for f in files { m.insert(mark_of(std.bytes.of_str(f)), 0.0) }; m }
+priv fn known(files: Vec<str>) -> Map<u64, u64> { let m: Map<u64, u64> = Map.new<u64, u64>(); for i in 0..files.len() { m.insert(mark_of(std.bytes.of_str(files[i])), i) }; m }
 
 test "what was said is found in any case, with where it was and the words around it" {
     provide { std.tasks.PoolTasks } {
         let a = told([(0, BY_USER, "Please make the Depth of Field\n  softer near the edge"), (700, BY_AGENT, "The depth is fine."), (900, BY_SHELL, "git status")])
         let b = told([(40, BY_AGENT, "field notes on something with depth of another kind")])
         let raw = both(a.pages("/a", 0, 1000), b.pages("/b", 0, 90))
-        let hits = find_said(raw.view_of(), "depth of FIELD", known(["/a", "/b"]), 6)
-        assert hits.len() == 2 && hits[0].line == 0 && hits[0].who == BY_USER && hits[0].times == 1
-        assert hits[0].text == "Please make the Depth of Field softer near the edge"
-        assert hits[1].line == 40
-        // Every word has to be there, in one thing that was said.
-        assert find_said(raw.view_of(), "status softer", known(["/a", "/b"]), 6).len() == 0
-        assert find_said(raw.view_of(), "status", known(["/a", "/b"]), 6)[0].line == 900
-        // Only transcripts that are still there count, and two letters are too few.
-        assert find_said(raw.view_of(), "depth", known(["/b"]), 6).len() == 1
-        assert find_said(raw.view_of(), "of", known(["/a"]), 6).len() == 0
+        let all = tally(raw.view_of(), ["depth", "field"], known(["/a", "/b"]))
+        assert all.len() == 2
+        let hit = all[all.find_index({ t => t.key == mark_of(std.bytes.of_str("/a")) }) ?? 9]
+        assert hit.line == 0 && hit.who == BY_USER && hit.has == 3u32 && hit.size == 3.0
+        assert hit.text == "Please make the Depth of Field softer near the edge"
+        // What someone wrote counts more than what an agent did.
+        assert hit.counts[0] == 5.0 && hit.counts[1] == 4.0
+        // Only transcripts that are still there count.
+        assert tally(raw.view_of(), ["depth"], known(["/b"])).len() == 1
+    }
+}
+
+test "a word is found where one begins, also inside a name" {
+    provide { std.tasks.PoolTasks } {
+        let w = told([(0, BY_AGENT, "thrust and adjusting"), (10, BY_AGENT, "readUsdFile and usdz"), (20, BY_AGENT, "a ui, not a fruit or uint")])
+        let raw = w.pages("/a", 0, 50)
+        assert tally(raw.view_of(), ["usd"], known(["/a"]))[0].counts[0] == 1.0
+        assert tally(raw.view_of(), ["rust"], known(["/a"]))[0].has == 0u32
+        // A folder's name says little.
+        let paths = told([(0, BY_AGENT, "/opt/kiln/bin"), (9, BY_AGENT, "the kiln is hot")]).pages("/a", 0, 50)
+        let k = tally(paths.view_of(), ["kiln"], known(["/a"]))[0]
+        assert k.line == 9 && k.counts[0] > 1.0 && k.counts[0] < 1.5
+        // Two letters have to be all of it.
+        assert tally(raw.view_of(), ["ui"], known(["/a"]))[0].counts[0] == 1.0
     }
 }
 
 test "words don't match across two things that were said" {
     provide { std.tasks.PoolTasks } {
         let w = told([(0, BY_USER, "alpha"), (9, BY_USER, "beta"), (20, BY_AGENT, "alphabeta alpha")])
-        let hits = find_said(w.pages("/a", 0, 50).view_of(), "alphabeta", known(["/a"]), 6)
-        assert hits.len() == 1 && hits[0].line == 20
+        let hits = tally(w.pages("/a", 0, 50).view_of(), ["alphabeta"], known(["/a"]))
+        assert hits.len() == 1 && hits[0].line == 20 && hits[0].counts[0] == 1.0
     }
 }
 
@@ -51,7 +65,7 @@ test "a long session is cut into pages that lose nothing" {
         let pages = pages_in(raw.view_of())
         assert pages.len() > 1 && pages[0].from == 0 && pages[pages.len() - 1].to == 30_000
         for i in 1..pages.len() { assert pages[i].from == pages[i - 1].to }
-        assert find_said(raw.view_of(), "line 2999", known(["/a"]), 6)[0].line == 29_990
+        assert tally(raw.view_of(), ["line", "2999"], known(["/a"]))[0].line == 29_990
     }
 }
 
@@ -68,7 +82,7 @@ test "tidying drops what's gone and joins small pieces" {
             let m = map_file(path)
             let pages = pages_in(m.view_of())
             assert pages.len() == 1 && pages[0].from == 0 && pages[0].to == 90
-            let hits = find_said(m.view_of(), "general", known(["/a"]), 6)
+            let hits = tally(m.view_of(), ["general"], known(["/a"]))
             assert hits.len() == 1 && hits[0].line == 50
             unmap(move m)
         })?

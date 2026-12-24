@@ -1,0 +1,72 @@
+namespace bloodwork
+
+test "a pi session tells what was asked, read, changed and committed" {
+    let raw = std.bytes.of_str("""
+{"type":"session","version":3,"id":"p1","timestamp":"2026-03-01T10:00:00.000Z","cwd":"/home/ada/shop"}
+{"type":"message","id":"a","timestamp":"2026-03-01T10:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Fix the price"}]}}
+{"type":"message","id":"b","timestamp":"2026-03-01T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Looking."},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"src/price.ts"}},{"type":"toolCall","id":"c2","name":"edit","arguments":{"path":"src/price.ts","edits":[]}}]}}
+{"type":"message","id":"c","timestamp":"2026-03-01T10:00:03.000Z","message":{"role":"toolResult","toolCallId":"c2","toolName":"edit","content":[{"type":"text","text":"no match"}],"isError":true}}
+{"type":"message","id":"d","timestamp":"2026-03-01T10:00:04.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"bash","arguments":{"command":"git commit -m price"}}]}}
+
+""".trim_start())
+    let s = Session {}
+    s.read_more(raw, .Pi)
+    assert s.id == "p1" && s.title == "Fix the price" && s.asks == ["Fix the price"]
+    assert s.steps.map({ t => t.kind }) == [PROMPT, READ, EDIT, COMMIT]
+    assert s.steps[1].outcome == DONE && s.steps[2].outcome == FAILED
+    assert s.places[s.steps[1].place.to_u64()] == "/home/ada/shop/src/price.ts" && s.places[s.steps[3].place.to_u64()] == "/home/ada/shop"
+    assert s.said.who == [BY_USER, BY_AGENT, BY_SHELL]
+}
+
+test "files say whose they are" {
+    assert teller_of_file("/a/sessions/2026/rollout-2026-01-01.jsonl") == .Codex
+    assert teller_of_file("/a/projects/x/0a1b.jsonl") == .Claude
+    assert teller_of_file("/a/opencode/ses_12ab.jsonl") == .OpenCode
+    assert teller_of_file("/a/sessions/--home--/2026-03-18T12-05-39-378Z_0a1b.jsonl") == .Pi
+    for t in [Teller.Codex, Teller.Claude, Teller.OpenCode, Teller.Pi] { assert teller_of(t.number()) == t }
+}
+
+priv fn sql(db: str, what: str) needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/sqlite3")
+    std.sys.arg(mut c, db); std.sys.arg(mut c, what)
+    let fine = try { let out = std.sys.run_bytes(c, 1_000_000)?; match out.status { .Code { code } => code == 0u8, _ => false } } catch { std.sys.IoError { .. } => false }
+    assert fine
+}
+
+test "opencode's database becomes files that are read like the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-opencode", |dir: str| {
+            let db = "$dir/opencode.db"
+            let homes = Homes { claude: "$dir/none", codex: "$dir/none", opencode: db.clone(), copies: "$dir/copies" }
+            sql(db, "create table session(id text,parent_id text,title text,directory text,time_updated int); create table message(id text,session_id text,data text); create table part(id text,message_id text,session_id text,time_created int,time_updated int,data text); insert into session values('ses_a',null,'Price of bread','/home/ada/shop',5),('ses_b','ses_a','Child session - 1','/home/ada/shop',5); insert into message values('m1','ses_a','{\"role\":\"user\"}'),('m2','ses_a','{\"role\":\"assistant\"}'); insert into part values('p1','m1','ses_a',1000,1000,'{\"type\":\"text\",\"text\":\"What does bread cost?\"}'),('p2','m2','ses_a',2000,2000,'{\"type\":\"tool\",\"tool\":\"edit\",\"state\":{\"status\":\"completed\",\"input\":{\"filePath\":\"/home/ada/shop/price.ts\",\"oldString\":\"1\",\"newString\":\"2\"},\"output\":\"ok\"}}'),('p3','m2','ses_a',3000,3000,'{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"ls\"}}}');")
+            let seen: i64 = 0
+            copy_opencode(homes, mut seen)
+            assert seen != 0
+            let words = "$dir/words"
+            let (all, _n) = read_transcripts([], find_transcripts(homes) ?? [], 2, words)
+            assert all.len() == 2
+            let a = all[all.find_index({ s => s.id == "ses_a" }) ?? 9]
+            assert a.teller == .OpenCode && a.title == "Price of bread" && a.asks == ["What does bread cost?"]
+            // What's still running comes later.
+            assert a.steps.map({ t => t.kind }) == [PROMPT, EDIT] && a.ended == 2000
+            assert all[all.find_index({ s => s.id == "ses_b" }) ?? 9].parent == "ses_a"
+            let m = map_file(a.file)
+            let raw = m.view_of()
+            let at = a.steps[1].line
+            assert line_text(raw[at..std.bytes.find_byte(raw, at, raw.len(), 10)], .OpenCode).contains("+2")
+            unmap(move m)
+            // It goes on, and the other one's deleted.
+            std.time.sleep(std.time.millis(20))
+            sql(db, "update part set time_updated=9000, data='{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"git commit -m bread\"},\"output\":\"[main 1a2b3c4] bread\"}}' where id='p3'; delete from session where id='ses_b'")
+            copy_opencode(homes, mut seen)
+            let (later, _m) = read_transcripts(move all, find_transcripts(homes) ?? [], 2, words)
+            assert later.len() == 1 && later[0].steps.map({ t => t.kind }) == [PROMPT, EDIT, COMMIT] && later[0].asks.len() == 1
+            // What it said before isn't there twice.
+            let w = map_file(words)
+            let there: Map<u64, u64> = Map.new<u64, u64>()
+            there.insert(mark_of(std.bytes.of_str(later[0].file)), 0)
+            assert tally(w.view_of(), ["bread"], there)[0].counts[0] == 4.4
+            unmap(move w)
+        })?
+    }
+}
