@@ -195,6 +195,12 @@ Requires [Blood](https://github.com/anomalyco/blood) 0.0.19, Xcode's command lin
 blood test bloodwork
 ```
 
+On Windows it requires Blood 0.0.22, LLVM, Visual Studio's C++ tools, CMake, Git and Python 3.
+
+```powershell
+.\app.ps1         # builds, installs and adds it to the Start menu
+```
+
 ## License
 
 [MIT](LICENSE). Made by [Needle](https://needle.tools).

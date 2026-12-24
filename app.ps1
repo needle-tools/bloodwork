@@ -12,7 +12,13 @@ cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && set" | ForEach-Obje
 $llvm = if (Get-Command clang -ErrorAction SilentlyContinue) { Split-Path (Get-Command clang).Source } else { "$env:ProgramFiles\LLVM\bin" }
 $env:PATH = "$env:USERPROFILE\.blood\bin;$llvm;$env:PATH"
 $env:BLOOD_CC = "$llvm\clang.exe"
-$env:INCLUDE = "$(& $env:BLOOD_CC -print-resource-dir)\include;$env:INCLUDE"
+# LLVM's own headers have to come first, and Blood takes no folder with a space in its path.
+New-Item -ItemType Directory -Force .deps | Out-Null
+Remove-Item .deps\clang-include -Recurse -Force -ErrorAction SilentlyContinue
+$headers = if ($env:CLANG_HEADERS) { $env:CLANG_HEADERS } else { "$(& $env:BLOOD_CC -print-resource-dir)\include" }
+if (!(Test-Path "$headers\immintrin.h")) { throw "LLVM's headers are missing in $headers. Install LLVM again, or set CLANG_HEADERS to where they are." }
+Copy-Item $headers .deps\clang-include -Recurse
+$env:INCLUDE = "$PWD\.deps\clang-include;$env:INCLUDE"
 
 $git = (Get-Command git).Source | Split-Path | Split-Path
 & "$git\bin\bash.exe" ./setup.sh; Must 'setup.sh'

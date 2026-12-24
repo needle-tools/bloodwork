@@ -99,7 +99,7 @@ static uint64_t put_text(NSString *s, uint8_t *out, uint64_t room) {
 }
 
 uint64_t bloodwork_newest(uint8_t *out, uint64_t room) { @autoreleasepool { return put_text(g_newest, out, room); } }
-// Nothing without Sparkle, since there's nothing to compare it with then.
+uint64_t bloodwork_updates(void) { return g_updates != nil; }
 uint64_t bloodwork_version(uint8_t *out, uint64_t room) {
-    @autoreleasepool { return g_updates ? put_text([NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"], out, room) : 0; }
+    @autoreleasepool { return put_text([NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"], out, room); }
 }

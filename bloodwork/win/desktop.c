@@ -252,6 +252,7 @@ int64_t bloodwork_zone(void) {
 void bloodwork_trim(void) { _heapmin(); }
 
 // Nothing here can fetch a newer version yet, so there's no version to compare.
+uint64_t bloodwork_updates(void) { return 0; }
 void bloodwork_update(void) {}
 uint64_t bloodwork_update_on(void) { return 0; }
 void bloodwork_update_toggle(void) {}

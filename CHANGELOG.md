@@ -13,6 +13,7 @@
 - See which sessions contain keys, tokens or passwords: they have a key symbol in the Sessions list, and Keys shows only those. Click it to go to the place. Bloodwork knows the keys of 23 services, and finds random values in anything called a password, token or secret. It doesn't store or send them. In the terminal, use `bloodwork keys`.
 - Sessions of opencode and pi, next to those of Claude Code and Codex.
 - Bloodwork in the terminal, for you and your agents: find sessions, projects and files, see where the space went, which sessions changed a file, what a session left on the disk, and what can be made again. Every command has `--json`, and none changes anything. See the README.
+- Bloodwork runs on Windows 11, on NTFS drives. Started as administrator it reads a drive with 1.4 million files in about a second, otherwise in about two. There's no download yet: see "Build it yourself" in the README.
 
 ### Improved
 

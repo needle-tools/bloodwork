@@ -10,6 +10,7 @@ BLOOD_COMMIT=2d107f137191b2c89b36998034017627a48fbf34
 case "$(uname -s)" in MINGW* | MSYS*) windows=1 ;; *) windows= ;; esac
 python=python3
 [ "$windows" ] && python=python
+export PYTHONUTF8=1
 WGPU_URL=https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-macos-aarch64-release.zip
 WGPU_SHA=a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e
 wgpu=libwgpu_native.a
@@ -37,6 +38,8 @@ ZSTD_SHA=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
 LLAMA_URL=https://github.com/ggml-org/llama.cpp/archive/7b923e60af99239b876f33c192b736623ab573cf.tar.gz
 LLAMA_SHA=f9de435f3b356d0be32198a3db551c100dcf2f6a4c85afb9c0f69a986a422fc0
 
+# Git for Windows has it under another name.
+command -v shasum >/dev/null || shasum() { shift 2; sha256sum "$@"; }
 stamp=$(cat setup.sh ui-webgpu/* meaning/* | shasum -a 256 | cut -d' ' -f1)
 [ "$(cat .deps/stamp 2>/dev/null || true)" = "$stamp" ] && exit 0
 
@@ -89,7 +92,7 @@ if [ ! -f .deps/zstd/zstddeclib.c ]; then
     mkdir -p .deps/zstd.new
     curl -fsSL "$ZSTD_URL" -o .deps/zstd.tar.gz
     echo "$ZSTD_SHA  .deps/zstd.tar.gz" | shasum -a 256 -c - >/dev/null
-    tar xzf .deps/zstd.tar.gz -C .deps/zstd.new --strip-components 1
+    tar xzf .deps/zstd.tar.gz -C .deps/zstd.new --strip-components 1 --exclude "zstd-*/tests"
     (cd .deps/zstd.new/build/single_file_libs && ./create_single_file_decoder.sh >/dev/null 2>&1)
     mkdir .deps/zstd
     mv .deps/zstd.new/build/single_file_libs/zstddeclib.c .deps/zstd.new/LICENSE .deps/zstd/
@@ -110,7 +113,8 @@ if [ "$windows" ] && [ ! -f .deps/dxc/dxcompiler.dll ]; then
     mkdir -p .deps/dxc
     curl -fsSL "$DXC_URL" -o .deps/dxc.zip
     echo "$DXC_SHA  .deps/dxc.zip" | shasum -a 256 -c - >/dev/null
-    unzip -qojd .deps/dxc .deps/dxc.zip 'bin/x64/dxcompiler.dll' LICENSE-LLVM.txt
+    # It has backslashes in its paths, and unzip warns about those with a 1.
+    unzip -qojd .deps/dxc .deps/dxc.zip '*x64?dxcompiler.dll' LICENSE-LLVM.txt || [ $? = 1 ]
     rm .deps/dxc.zip
 fi
 # What runs the language model for finding sessions: only the parts of llama.cpp that it needs, for this kind of Mac.
