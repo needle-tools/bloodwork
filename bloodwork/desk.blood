@@ -8,7 +8,7 @@ namespace bloodwork
 pub struct Go { pub slot: u32, pub plate: u32, pub index: u32, pub first: u32, pub count: u32, pub pad: u32 = 0 }
 
 /// A file to read, and what's known of it: when it last changed.
-pub struct PageAsk { pub path: str, pub stamp: i64 }
+pub struct PageAsk { pub path: str, pub stamp: i64, pub most: u64 = PAGE_WRAP }
 /// A file that was read. `fresh` are letters the atlas doesn't have yet, from place `from` on.
 pub struct PageRead { pub path: str, pub paper: Paper, pub stamp: i64, pub fresh: Vec<u32> = [], pub from: u32 = 0 }
 
@@ -50,7 +50,7 @@ pub fn sort_for(name: str) -> Sort_ {
 }
 
 /// Reads one file and lays it out.
-pub fn read_page(path: str, stamp: i64, size: u64, mut letters: Letters) -> PageRead needs { LexSys, DesktopSys, std.sys.Fs } {
+pub fn read_page(path: str, stamp: i64, size: u64, mut letters: Letters, most: u64) -> PageRead needs { LexSys, DesktopSys, std.sys.Fs } {
     let sort = sort_for(path)
     if sort != .Text {
         let room: [f32; 2] = [0.0; 2]
@@ -64,7 +64,7 @@ pub fn read_page(path: str, stamp: i64, size: u64, mut letters: Letters) -> Page
     if r.note != "" { return PageRead { path: path.clone(), stamp, paper: Paper { size, note: if raw.len() == 0 { "Empty" } else { "Not a text file" } } } }
     if !r.learn_colours() { r.colour() }
     let from = letters.used
-    let paper = paper_of(r, mut letters)
+    let paper = paper_of(r, mut letters, most)
     paper.cut = paper.cut || size > MOST_FILE
     PageRead { path: path.clone(), stamp, paper, fresh: letters.take_new(), from }
 }
@@ -81,8 +81,8 @@ pub fn run_pages(study: Mutex<Study>) needs { LexSys, DesktopSys, EventSys, std.
         for a in ask {
             let (stamp, size) = try { let f = std.sys.Fs.stat(a.path)?; (f.modified.ns, f.len) } catch { std.sys.IoError { .. } => (0i64, 0u64) }
             if stamp == a.stamp { continue }
-            if first && sort_for(a.path) == .Text { again.push(PageAsk { path: a.path.clone(), stamp: 0i64 }) }
-            let got = read_page(a.path, stamp, size, mut letters)
+            if first && sort_for(a.path) == .Text { again.push(PageAsk { path: a.path.clone(), stamp: 0i64, most: a.most }) }
+            let got = read_page(a.path, stamp, size, mut letters, a.most)
             study.with { mut s => s.read.push(got.clone()) }
             DesktopSys.send('l')
         }
@@ -110,7 +110,7 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) ne
     let span = s.span()
     let view = view_of(s.map())
     // The map of an old commit has the folders of that day, but what's in the files is from today.
-    if s.reel.what is .Past(_) { s.open.clear(); s.tags.clear(); s.heading_ = Heading_ {}; s.held = Held {}; s.send_pages(); return }
+    if s.reel.what is .Past(_) || !s.settings.contents { s.open.clear(); s.tags.clear(); s.heading_ = Heading_ {}; s.held = Held {}; s.send_pages(); return }
     let near: Vec<(u64, f64)> = []
     for i in 0..s.map().cells.len() {
         let d = s.map().cells[i]
@@ -136,7 +136,7 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) ne
         s.desk[at].used = s.clock
         if DesktopSys.page_lost(at.to_u32()) == 1 { s.desk[at].asked = 0; s.desk[at].stamp = 0; s.desk[at].born = 0 }
         // When something changed on the disk, it may have been this file.
-        if s.desk[at].asked != version + 1 { s.desk[at].asked = version + 1; ask.push(PageAsk { path, stamp: s.desk[at].stamp }) }
+        if s.desk[at].asked != version + 1 { s.desk[at].asked = version + 1; ask.push(PageAsk { path, stamp: s.desk[at].stamp, most: if s.settings.wrap { PAGE_WRAP } else { PAGE_WIDE } }) }
         let p = s.desk[at]
         if p.born == 0 { continue }
         let part = if p.paper.note != "" { 0.0 } else { page_part(d.r, span) * d.alpha * (if s.headless { 1.0 } else { smooth((s.clock - p.born).to_f64() / FOCUS_NS.to_f64()) }) }

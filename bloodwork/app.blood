@@ -49,6 +49,10 @@ pub enum Msg {
     ReadLine(u64, str, u64)
     /// Compares with this commit from now on, or no longer.
     Baseline_
+    /// The folders of one kind, or all kinds again.
+    Heap_(str)
+    Contents
+    Wrap
     SortChurn
     PatchOf(str)
     /// Only one kind of a session's steps, or all again.
@@ -384,6 +388,11 @@ pub struct App {
     churn_for: str = ""
     churn_known: bool = false
     churn_sort: ChurnSort = .Most
+    /// What takes up room in projects, by kind, the kind that's looked at, and when that was added up.
+    heaps: Vec<Heap> = []
+    heap: str = ""
+    heaped: [u64; 2] = [0, 0]
+    heap_due: u64 = 0
     /// The list of sessions: only those of the last days, or what's left to review.
     since_days: i64 = 0
     reviewing: bool = false
@@ -910,6 +919,7 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         }
         return p
     }
+    if s.mode == .Projects && project is .None && s.selected == 0u32 && s.heap != "" { for h in s.heaps { if h.kind == s.heap { return s.describe_heap(t, h) } } }
     if s.mode == .Projects && project is .None && s.selected == 0u32 {
         p.title = if s.scope_ is .Around(k) { "Around ${s.full.list[k].name}" } else { "Projects" }
         p.size = count_text(s.projects.list.len())
@@ -917,9 +927,11 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         let big: Vec<(u64, i64)> = []
         for i in 0..s.projects.list.len() { big.push((i, s.projects.list[i].bytes)) }
         big.sort_by_key({ k => -k.1 })
-        if big.len() > 0 { p.heads.push((0, "Largest")) }
+        if s.scope_ == .All { s.tell_heaps(mut p) }
+        let from = p.rows.len()
+        if big.len() > 0 { p.heads.push((from, "Largest")) }
         for k in big {
-            if p.rows.len() >= 16 { break }
+            if p.rows.len() >= from + 16 { break }
             let q = s.projects.list[k.0]
             p.rows.push(Row { name: q.name.clone(), value: size_text(q.bytes), share: share(k.1, big[0].1), color: list_color(q), go: .Some(.GoTo(q.id)) })
         }
@@ -1180,6 +1192,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.glaze(ms)
     s.still = !s.fading && !s.flying && s.grown >= 1.0 && s.turn >= 1.0
     s.hum()
+    s.pile_up(l.index.tree, l.version)
     // The words beside the map don't change while it moves.
     let now: [u64; 5] = [s.selected.to_u64() + 1, l.version, s.listed, s.now_s.to_u64() / 60, if s.reel.what == .Nothing { 0 } else { s.reel.now() + 1 }]
     let same = true
@@ -1904,6 +1917,14 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Peek => { if s.tied is .Some(_) { s.tied = .None; s.peek = false; s.selected = 0u32 } else if s.selected != 0u32 { s.peek = false; s.selected = 0u32 } else { s.peek = !s.peek }; s.theme = false; s.rearrange() }
         .Theme => { s.theme = !s.theme; s.login = DesktopSys.opens_at_login() == 1; s.updates = DesktopSys.looks_for_updates() == 1; s.filters_open = false; s.jump = false }
         .Optics(v) => { s.settings.optics = v.to_f64(); s.changed() }
+        .Heap_(kind) => { s.heap = kind.clone(); s.listed += 1 }
+        .Contents => { s.settings.contents = !s.settings.contents; s.changed() }
+        .Wrap => {
+            s.settings.wrap = !s.settings.wrap
+            // What's open is laid out again.
+            for i in 0..s.desk.len() { s.desk[i].asked = 0; s.desk[i].stamp = 0 }
+            s.changed()
+        }
         .Rims => { s.settings.rims = !s.settings.rims; s.changed() }
         .Growth(v) => { s.settings.growth_ms = v.to_f64(); s.changed() }
         .Size(v) => { s.settings.size = v.to_f64() / 100.0; s.changed() }

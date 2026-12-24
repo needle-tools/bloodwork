@@ -19,7 +19,9 @@ pub const BAR: u32 = 0xFFFF_FFFF
 /// Line numbers are left of the first column.
 priv const LEFT: i64 = 16
 /// Rows end here.
-priv const PAGE_WRAP: u64 = 88
+pub const PAGE_WRAP: u64 = 88
+/// Without wrapping. Whatever is wider than this isn't written by hand.
+pub const PAGE_WIDE: u64 = 400
 priv const LEAST_CHARS: u64 = 32
 priv const MOST_LETTERS: u64 = 2_400_000
 
@@ -100,7 +102,7 @@ priv fn letter_at(raw: [u8], at: u64) -> (u32, u64) {
 }
 
 /// Lays a file out in rows. Words that don't fit go on below, at the indent of their line.
-pub fn paper_of(r: Reader, mut atlas: Letters) -> Paper {
+pub fn paper_of(r: Reader, mut atlas: Letters, most: u64) -> Paper {
     let p = Paper { size: r.size, note: r.note.clone(), lines: r.lines.len(), chars: LEAST_CHARS }
     let bars: Vec<Stroke> = []
     let letters: Vec<Stroke> = []
@@ -120,11 +122,11 @@ pub fn paper_of(r: Reader, mut atlas: Letters) -> Paper {
             if raw[at] == 32 { at += 1; col += 1; continue }
             if at >= end {
                 // A new word. How much room it takes decides whether it goes on this row.
-                if first { indent = if col < PAGE_WRAP / 4 { col } else { PAGE_WRAP / 4 }; first = false }
+                if first { indent = if col < most / 4 { col } else { most / 4 }; first = false }
                 let cells: u64 = 0
                 end = at
                 while end < raw.len() && raw[end] != 32 { let (c, next) = letter_at(raw, end); if !is_joined(c) { cells += if is_wide(c) { 2 } else { 1 } }; end = next }
-                if col + cells > PAGE_WRAP {
+                if col + cells > most {
                     if bars.len() > row_bar { p.new_row(i, bars.len(), letters.len()); row_bar = bars.len(); col = indent } else if col > indent { col = indent }
                 }
             }
@@ -134,7 +136,7 @@ pub fn paper_of(r: Reader, mut atlas: Letters) -> Paper {
             at = next
             if is_joined(c) { continue }
             let wide: u64 = if is_wide(c) { 2 } else { 1 }
-            if col + wide > PAGE_WRAP { p.new_row(i, bars.len(), letters.len()); row_bar = bars.len(); col = indent }
+            if col + wide > most { p.new_row(i, bars.len(), letters.len()); row_bar = bars.len(); col = indent }
             letters.push(stroke(p.rows, col.to_i64(), wide, atlas.slot_of(c), tint))
             let last = bars.len()
             if last > row_bar && bars[last - 1].tint == tint && bars[last - 1].col() + bars[last - 1].wide().to_i64() == col.to_i64() { bars[last - 1].at += wide.to_u32() << 16u32 }

@@ -1,0 +1,119 @@
+/// What sort of thing takes up the room in projects: packages, build files, caches, git history and so
+/// on, and which folders that is.
+namespace bloodwork
+
+/// A folder that a program filled, and the project it's in, as its place in the full list.
+@derive(Copy)
+pub struct Pile { pub id: u32, pub project: u64, pub bytes: i64 }
+
+pub struct Heap { pub kind: str, pub bytes: i64 = 0, pub grew: i64 = 0, pub piles: Vec<Pile> = [] }
+
+/// What programs make again when it's gone.
+pub const REMAKE: [str; 5] = ["Unity's import cache", "packages", "build files", "Python packages", "caches"]
+/// Days without a commit after which a project counts as quiet.
+pub const QUIET_DAYS: i64 = 90
+/// The name of the heap of all that quiet projects could do without.
+pub const QUIET: str = "quiet"
+
+priv const MOST_PILES: u64 = 60
+
+/// What fills the folder called `name`, if its name tells.
+pub fn filled_with(name: str) -> str { for f in FILLED { if f.0 == name { return f.1.clone() } }; "" }
+
+/// Adds up what's in the projects at `ids`. `quiet` says for each whether nobody works on it now. A
+/// folder inside of one that counts already isn't counted again, and neither is a project in a project.
+pub fn heaps_of(t: Tree, ids: Vec<u32>, quiet: Vec<bool>) -> Vec<Heap> {
+    let out: Vec<Heap> = []
+    let is_project: Map<u32, u64> = Map.new<u32, u64>()
+    for i in 0..ids.len() { is_project.insert(ids[i], i) }
+    out.push(Heap { kind: QUIET.clone() })
+    for i in 0..ids.len() {
+        if t.is_free(ids[i]) { continue }
+        let todo: Vec<u32> = [ids[i]]
+        while todo.len() > 0 {
+            let id = todo.pop() ?? break
+            let at = t.dirs[id.to_u64()].first
+            while at != NONE {
+                let d = t.dirs[at.to_u64()]
+                let kind = filled_with(std.text.from_utf8_lossy(t.name(at)))
+                // Only Unity's folder of that name is one that Unity fills.
+                if kind != "" && std.bytes.eq(t.name(at), std.bytes.of_str("Library")) && t.child(id, std.bytes.of_str("Assets")) == NONE { kind = "" }
+                if kind == "worktrees" { kind = "" }
+                if kind == "" { if (is_project.get(at) ?? NOWHERE) == NOWHERE { todo.push(at) } } else {
+                    let k = out.find_index({ h => h.kind == kind }) ?? NOWHERE
+                    if k == NOWHERE { k = out.len(); out.push(Heap { kind: kind.clone() }) }
+                    out[k].add(at, i, d)
+                    if i < quiet.len() { if quiet[i] && REMAKE.any({ r => r == kind }) { out[0].add(at, i, d) } }
+                }
+                at = d.next
+            }
+        }
+    }
+    for h in mut out { h.piles.sort_by_key({ p => -p.bytes }); h.piles.truncate(MOST_PILES) }
+    let rest: Vec<Heap> = out.filter({ h => h.bytes > 0 })
+    rest.sort_by_key({ h => -h.bytes })
+    rest
+}
+
+priv fn Heap.add(mut h: Heap, id: u32, project: u64, d: Dir) {
+    h.bytes += d.total
+    if d.base > 0 { h.grew += d.total - d.base }
+    if d.total > 1_000_000 { h.piles.push(Pile { id, project, bytes: d.total }) }
+}
+
+pub fn heap_name(kind: str) -> str {
+    if kind == QUIET { return "Untouched for ${QUIET_DAYS} days" }
+    let raw: Vec<u8> = std.bytes.of_str(kind)
+    if raw.len() > 0 && raw[0] >= 'a' && raw[0] <= 'z' { raw[0] -= 32u8 }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Adds the heaps up again when something changed, at most every few seconds.
+pub fn App.pile_up(mut s: App, t: Tree, version: u64) {
+    if s.mode != .Projects || s.selected != 0u32 || s.full.list.len() == 0 { return }
+    let now = std.perf.now_ns()
+    if s.heaped == [version, s.learned] || (s.heaps.len() > 0 && now < s.heap_due) { return }
+    s.heaped = [version, s.learned]
+    s.heap_due = now + 10_000_000_000
+    let (ids, quiet): (Vec<u32>, Vec<bool>) = ([], [])
+    for i in 0..s.full.list.len() {
+        ids.push(s.full.list[i].id)
+        let g = (if i < s.git.len() { s.git[i] } else { s.no_git })
+        quiet.push(g.known && g.local() == 0 && g.last() > 0 && s.now_s - g.last() > QUIET_DAYS * 86_400)
+    }
+    s.heaps = heaps_of(t, ids, quiet)
+    s.listed += 1
+}
+
+/// What takes up the room in all projects, by kind.
+pub fn App.tell_heaps(s: App, mut p: Panel) {
+    if s.heaps.len() == 0 { return }
+    p.heads.push((p.rows.len(), "What's in them"))
+    for h in s.heaps {
+        if h.kind == QUIET { continue }
+        p.rows.push(Row { name: heap_name(h.kind), value: grown_text(h.grew, h.bytes), share: share(h.bytes, s.heaps[0].bytes), color: if REMAKE.any({ r => r == h.kind }) { GREW } else { 0x7dd7edu32 }, go: .Some(.Heap_(h.kind.clone())) })
+    }
+    for h in s.heaps { if h.kind == QUIET {
+        p.heads.push((p.rows.len(), "Packages, build files and caches"))
+        p.rows.push(Row { name: heap_name(h.kind), value: size_text(h.bytes), share: share(h.bytes, s.heaps[0].bytes), color: GREW, go: .Some(.Heap_(h.kind.clone())) })
+    } }
+}
+
+/// The folders of one kind, the biggest first.
+pub fn App.describe_heap(s: App, t: Tree, h: Heap) -> Panel {
+    let p = Panel { title: heap_name(h.kind), size: size_text(h.bytes) }
+    p.facts = if h.kind == QUIET { "Packages, build files and caches of projects without commits or changes since then" } else { "In all projects" }
+    p.rows.push(Row { name: "All kinds", value: "", go: .Some(.Heap_("")) })
+    p.heads.push((1, "Largest"))
+    for q in h.piles {
+        if q.id.to_u64() >= t.dirs.len() || t.is_free(q.id) || q.project >= s.full.list.len() { continue }
+        let o = s.full.list[q.project]
+        let whole = path_str(t, q.id)
+        let raw = std.bytes.of_str(whole)
+        let short = if raw.len() > o.path.len() + 1 { std.text.from_utf8_lossy(raw[(o.path.len() + 1)..raw.len()]) } else { "" }
+        p.rows.push(Row { name: "${o.name}/$short", value: grown_text(growth_of(t, q.id), q.bytes), share: share(q.bytes, h.piles[0].bytes), color: list_color(o), go: .Some(.GoTo(q.id)) })
+    }
+    p
+}
+
+priv fn grown_text(grew: i64, bytes: i64) -> str { if grew > 1_000_000 && grew < bytes { "${growth_text(grew)}  ${size_text(bytes)}" } else { size_text(bytes) } }
