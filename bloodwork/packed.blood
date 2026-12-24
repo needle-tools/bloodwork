@@ -1,0 +1,113 @@
+/// Transcripts that are packed, and secrets that don't belong into an excerpt of one.
+namespace bloodwork
+
+pub shareable extern service UnpackSys {
+    @target(os: "macos")
+    fn open(path: [u8]) -> u64 = "bloodwork_unpack_open";
+    @target(os: "macos")
+    fn next(handle: u64, mut out: [u8]) -> i64 = "bloodwork_unpack_next";
+    @target(os: "macos")
+    fn close(handle: u64) = "bloodwork_unpack_close";
+}
+
+priv const UNPACKED: u64 = 4_194_304
+
+pub fn is_packed(file: str) -> bool { file.ends_with(".zst") }
+
+/// The name of a transcript without what says that it's packed.
+pub fn bare_name(file: str) -> str { if is_packed(file) { std.text.from_utf8_lossy(std.bytes.of_str(file)[0..(file.len() - 4)]) } else { file.clone() } }
+
+/// Reads all of a packed transcript, a piece at a time, since some are gigabytes. False when it's damaged.
+pub fn Session.read_packed(mut s: Session, file: str, teller: Teller) -> bool needs { UnpackSys } {
+    let h = UnpackSys.open(std.bytes.of_str(file))
+    if h == 0 { return false }
+    let hold = std.bytes.Bytes.new()
+    let piece: Vec<u8> = Vec.filled(UNPACKED, 0u8)
+    let (base, seen): (u64, u64) = (0, 0)
+    let got: i64 = 0
+    loop {
+        got = UnpackSys.next(h, mut piece)
+        if got <= 0 { break }
+        hold.push_bytes(piece[0..got.to_u64()])
+        // A line can be longer than many pieces, and its beginning needn't be looked at again.
+        let end = std.bytes.rfind_byte(hold.view_of()[seen..hold.len()], 10) ?? NOWHERE
+        if end == NOWHERE { seen = hold.len(); continue }
+        let cut = seen + end + 1
+        s.read_lines(hold.view_of()[0..cut], base, teller)
+        base += cut
+        let left = std.bytes.Bytes.new()
+        left.push_bytes(hold.view_of()[cut..hold.len()])
+        hold = move left
+        seen = hold.len()
+    }
+    UnpackSys.close(h)
+    s.done_reading()
+    got == 0
+}
+
+/// Lines of a transcript, by where they start. Those that don't start there or can't be read are nothing.
+pub fn lines_at(file: str, at: Vec<u64>, most: u64) -> Vec<std.bytes.Bytes> needs { UnpackSys, std.sys.Fs } {
+    let out: Vec<std.bytes.Bytes> = []
+    for _i in 0..at.len() { out.push(std.bytes.Bytes.new()) }
+    if !is_packed(file) {
+        let m = map_file(file)
+        let raw = m.view_of()
+        for i in 0..at.len() { if at[i] < raw.len() && (at[i] == 0 || raw[at[i] - 1] == 10) { out[i].push_bytes(raw[at[i]..std.num.min(at[i] + most, std.bytes.find_byte(raw, at[i], raw.len(), 10))]) } }
+        unmap(move m)
+        return out
+    }
+    let h = UnpackSys.open(std.bytes.of_str(file))
+    if h == 0 { return out }
+    let piece: Vec<u8> = Vec.filled(UNPACKED, 0u8)
+    let base: u64 = 0
+    let open: Vec<bool> = Vec.filled(at.len(), true)
+    let before: u8 = 10
+    while open.any({ o => o }) {
+        let got = UnpackSys.next(h, mut piece)
+        if got <= 0 { break }
+        let n = got.to_u64()
+        for i in 0..at.len() {
+            if !open[i] || at[i] >= base + n { continue }
+            let from = if at[i] > base { at[i] - base } else { 0 }
+            if at[i] >= base && (if from == 0 { before } else { piece[from - 1] }) != 10 { open[i] = false; continue }
+            let end = std.bytes.find_byte(piece, from, n, 10)
+            out[i].push_bytes(piece[from..end])
+            if end < n || out[i].len() >= most { open[i] = false }
+        }
+        before = piece[n - 1]
+        base += n
+    }
+    UnpackSys.close(h)
+    out
+}
+
+/// What keys of well-known services start with.
+priv const KEY_STARTS: Vec<str> = ["sk-", "sk_", "pk_live", "rk_live", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xapp-", "AKIA", "ASIA", "AIza", "hf_", "npm_", "tvly-", "eyJ", "ntn_", "secret_", "dop_v1_", "BSA", "figd_", "shpat_", "whsec_", "pypi-"]
+
+/// Without anything that looks like a key or a token.
+pub fn without_keys(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let e = i
+        while e < raw.len() && is_key_char(raw[e]) { e += 1 }
+        if e == i { out.push_bytes(raw[i..(i + 1)]); i += 1; continue }
+        if e - i >= 16 && looks_secret(raw[i..e]) { out.push_bytes(raw[i..(i + 4)]); out.push_bytes(std.bytes.of_str("…")) } else { out.push_bytes(raw[i..e]) }
+        i = e
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_key_char(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
+
+priv fn looks_secret(raw: [u8]) -> bool {
+    let (small, big, digits, turns): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c >= 'a' && c <= 'z' { small += 1 } else if c >= 'A' && c <= 'Z' { big += 1 } else if c >= '0' && c <= '9' { digits += 1; if i > 0 { if raw[i - 1] < '0' || raw[i - 1] > '9' { turns += 1 } } }
+    }
+    for k in KEY_STARTS { if std.bytes.starts_with(raw, std.bytes.of_str(k)) && (digits > 1 || (big > 3 && small > 3)) { return true } }
+    // A long word where small and big letters and digits alternate isn't a name.
+    raw.len() >= 28 && small > 3 && big > 3 && digits > 2 && turns > 2
+}

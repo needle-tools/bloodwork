@@ -17,6 +17,9 @@ SPARKLE_SHA=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
 LEXER_URL=https://registry.npmjs.org/gpu-lexer/-/gpu-lexer-0.0.7.tgz
 LEXER_SHA=818a9ff6fbf40c8ed4aea552cb0f0e327f396066139e484c5386191d50f855ce
 
+ZSTD_URL=https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+ZSTD_SHA=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+
 stamp=$(cat setup.sh ui-webgpu/* | shasum -a 256 | cut -d' ' -f1)
 [ "$(cat .deps/stamp 2>/dev/null || true)" = "$stamp" ] && exit 0
 
@@ -56,6 +59,18 @@ if [ ! -f .deps/lexer/weights.bin ]; then
     python3 -I pack-lexer.py .deps/lexer/dist/index.js .deps/lexer/lexer.wgsl .deps/lexer/weights.new
     mv .deps/lexer/weights.new .deps/lexer/weights.bin
     rm -r .deps/lexer/package.tgz .deps/lexer/dist
+fi
+# Unpacks the transcripts that Codex has packed. Only the decoder, as one file.
+if [ ! -f .deps/zstd/zstddeclib.c ]; then
+    rm -rf .deps/zstd .deps/zstd.new
+    mkdir -p .deps/zstd.new
+    curl -fsSL "$ZSTD_URL" -o .deps/zstd.tar.gz
+    echo "$ZSTD_SHA  .deps/zstd.tar.gz" | shasum -a 256 -c - >/dev/null
+    tar xzf .deps/zstd.tar.gz -C .deps/zstd.new --strip-components 1
+    (cd .deps/zstd.new/build/single_file_libs && ./create_single_file_decoder.sh >/dev/null 2>&1)
+    mkdir .deps/zstd
+    mv .deps/zstd.new/build/single_file_libs/zstddeclib.c .deps/zstd.new/LICENSE .deps/zstd/
+    rm -r .deps/zstd.new .deps/zstd.tar.gz
 fi
 # What updates the app, and the tools that sign an update. The parts for sandboxed apps aren't needed.
 if [ ! -d .deps/sparkle/Sparkle.framework ]; then

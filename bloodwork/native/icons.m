@@ -52,6 +52,7 @@ static const struct { NSString *__unsafe_unretained name; int box; NSString *__u
     { @"rescan", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M19.500 12a7.500 7.500 0 1 1-2.300-5.400M19.500 4v4.500H15'/></g>" },
     { @"play", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M8 5.500l10 6.500-10 6.500z'/></g>" },
     { @"pause", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M8.500 5.500v13M15.500 5.500v13'/></g>" },
+    { @"live", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M8.300 15.700a5.200 5.200 0 0 1 0-7.400M15.700 8.300a5.200 5.200 0 0 1 0 7.400M5.300 18.700a9.500 9.500 0 0 1 0-13.400M18.700 5.300a9.500 9.500 0 0 1 0 13.400'/><circle cx='12' cy='12' r='1.300' fill='white'/></g>" },
     { @"clock", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='8'/><path d='M12 7.500V12l3.200 2'/></g>" },
     { @"close", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M6 6l12 12M18 6L6 18'/></g>" },
     { @"check", 16, @"<g fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 8.5l3.2 3.2L13 4.8'/></g>" },

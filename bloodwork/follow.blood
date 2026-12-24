@@ -1,0 +1,517 @@
+/// What coding agents are doing right now. While someone follows them, the few transcripts that are being
+/// written are looked at several times a second, and only their new end is read.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Doing { Thinking, Reading, Changing, Running, Asking, Finished }
+
+/// A tool that hasn't answered yet.
+priv struct Pending { id: u64, doing: Doing, what: str, at: i64, quick: bool }
+
+/// The end of a transcript, and what it says about now.
+pub struct Tail {
+    /// Reads the steps. It only holds what it needs for reading on.
+    pub s: Session = Session {}
+    pub doing: Doing = .Thinking
+    /// In a few words, or nothing when there's nothing more to say.
+    pub what: str = ""
+    /// Since when it's doing that, and when it last did anything, in milliseconds.
+    pub since: i64 = 0
+    pub heard: i64 = 0
+    tools: Vec<Pending> = []
+    /// Whose transcript it is, and how it was when it was last read.
+    pub teller: Teller = .Claude
+    /// What it said last, when nothing else tells that its turn is over: that's so when it says no more.
+    last: Option<Doing> = .None
+    size: u64 = 0
+    changed: i64 = 0
+    /// How many places have been told, where all of it is read again each time.
+    told: u64 = 0
+}
+
+/// Somewhere a session has been.
+pub struct Hop { pub path: str, pub kind: u8, pub at: i64 }
+
+/// A session that's going on, as the window gets to know it.
+pub struct Runner {
+    /// Tells it apart from the others, and the one that started it, which is itself for most.
+    pub key: u64 = 0
+    pub root: u64 = 0
+    pub file: str = ""
+    pub title: str = ""
+    pub doing: Doing = .Thinking
+    pub what: str = ""
+    pub since: i64 = 0
+    /// Where it has been since the last time.
+    pub hops: Vec<Hop> = []
+}
+
+/// What the window and whoever looks at the transcripts tell each other. It's in the study.
+pub struct Watched {
+    pub on: bool = false
+    /// Goes up with every change.
+    pub version: u64 = 0
+    pub all: Vec<Runner> = []
+}
+
+/// A tool that only looks at a file or changes one takes no time. When it does, someone is asked first.
+priv const QUICK_MS: i64 = 8_000
+/// How long after its last words a turn is over, where nothing says so.
+priv const SAID_MS: i64 = 8_000
+/// How long a session stays after it finished, after it went quiet, and while a tool runs.
+pub const OVER_MS: i64 = 300_000
+priv const QUIET_MS: i64 = 600_000
+priv const LONG_MS: i64 = 3_600_000
+
+priv fn Tail.now(mut a: Tail, doing: Doing, what: str, at: i64) {
+    if a.doing != doing || a.what != what { a.since = at }
+    a.doing = doing; a.what = what.clone()
+    a.heard = std.num.max(a.heard, at)
+}
+
+/// Its turn is over with these words.
+priv fn Tail.ends(mut a: Tail, said: str, at: i64) { if asks_back(said) { a.now(.Asking, question_in(said), at) } else { a.now(.Finished, "", at) } }
+
+/// Whether some words end by asking something.
+pub fn asks_back(text: str) -> bool {
+    let t = std.text.trim(text)
+    for end in ["?", "?**", "?)", "?_", "？"] { if t.ends_with(end) { return true } }
+    false
+}
+
+/// A question with its answers to choose from.
+pub fn asked_in(line: [u8], input: u64) -> str {
+    let at = input
+    if field(line, input, b"questions") is .Some(q) { let all = values(line, q); if all.len() > 0 { at = all[0] } }
+    let names: Vec<str> = []
+    if field(line, at, b"options") is .Some(o) { for x in values(line, o) { let n = string_in(line, x, b"label", 60); if n != "" { names.push(n) } } }
+    let q = shorter(string_in(line, at, b"question", 400), 120)
+    if names.len() > 0 { "$q ${std.text.join(names, " / ")}" } else { q }
+}
+
+/// What it asks: its last question.
+pub fn question_in(text: str) -> str {
+    let t = std.text.trim(text)
+    let raw = std.bytes.of_str(t)
+    if raw.len() == 0 { return "" }
+    let at = std.bytes.rfind_byte(raw, '?') ?? (raw.len() - 1)
+    let from = at
+    while from > 0 {
+        let c = raw[from - 1]
+        if c == 10 || ((c == '.' || c == '!' || c == '?') && from < at && raw[from] == 32) { break }
+        from -= 1
+    }
+    shorter(std.text.trim(std.text.from_utf8_lossy(raw[from..(at + 1)]).replace("**", "").replace("`", "")), 120)
+}
+
+/// A command in a few words: without going to a folder first, and only its first line.
+pub fn short_command(command: str) -> str {
+    let c = std.text.trim(command).clone()
+    loop {
+        if !c.starts_with("cd ") { break }
+        let raw = std.bytes.of_str(c)
+        let cut = std.bytes.find(raw, 0, raw.len(), b"&&")
+        let line = std.num.min(std.bytes.find_byte(raw, 0, raw.len(), 10), std.bytes.find_byte(raw, 0, raw.len(), ';'))
+        let end = std.num.min(cut + 2, line + 1)
+        if end >= raw.len() { break }
+        c = std.text.trim(std.text.from_utf8_lossy(raw[end..raw.len()])).clone()
+    }
+    for l in c.split("\n") { return shorter(std.text.trim(l), 40) }
+    c
+}
+
+/// What someone sees of a tool that Claude uses.
+priv fn tool_words(line: [u8], name: str, input: u64) -> (Doing, str, bool) {
+    let path = string_in(line, input, b"file_path", 4000)
+    if path == "" { path = string_in(line, input, b"notebook_path", 4000) }
+    if name == "Read" { return (.Reading, "Reading ${name_part(path)}", true) }
+    if name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit" { return (.Changing, "Changing ${name_part(path)}", true) }
+    if name == "Grep" || name == "Glob" { return (.Reading, "Looking for ${shorter(string_in(line, input, b"pattern", 200), 30)}", true) }
+    if name == "AskUserQuestion" { return (.Asking, asked_in(line, input), false) }
+    if name == "ExitPlanMode" { return (.Asking, "Is this plan right?", false) }
+    if name == "WebSearch" || name == "WebFetch" { return (.Reading, "Looking on the web", false) }
+    if name == "Task" || name == "Agent" { return (.Running, "Handing over: ${shorter(string_in(line, input, b"description", 200), 40)}", false) }
+    if name == "Bash" {
+        let command = string_in(line, input, b"command", 4000)
+        let about = string_in(line, input, b"description", 200)
+        let short = short_command(command)
+        // Its own words say more than the start of a long command.
+        return (.Running, if about != "" && (short.ends_with("…") || std.text.trim(command).contains("\n")) { shorter(about, 60) } else { "Running $short" }, false)
+    }
+    (.Running, "Working", false)
+}
+
+/// Takes in one line of a Claude transcript.
+priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
+    let .Some(t) = field(line, 0, b"type") else { return }
+    let (mine, theirs) = (says(line, t, b"user"), says(line, t, b"assistant"))
+    let at = time_in(line)
+    if says(line, t, b"system") {
+        if field(line, 0, b"subtype") is .Some(k) { if says(line, k, b"turn_duration") && a.doing != .Asking { a.tools.clear(); a.now(.Finished, "", at) } }
+        return
+    }
+    if !mine && !theirs { return }
+    let .Some(m) = field(line, 0, b"message") else { return }
+    let .Some(c) = field(line, m, b"content") else { return }
+    if mine {
+        if line[c] == '"' {
+            if field(line, 0, b"isMeta") is .Some(k) { if line[k] == 't' { return } }
+            a.told_to(text_at(line, c, 400), at)
+            return
+        }
+        for v in values(line, c) {
+            let .Some(k) = field(line, v, b"type") else { continue }
+            if says(line, k, b"text") { a.told_to(string_in(line, v, b"text", 400), at); continue }
+            if !says(line, k, b"tool_result") { continue }
+            let .Some(id) = field(line, v, b"tool_use_id") else { continue }
+            let mark = mark_of(line[id..string_end(line, id)])
+            a.tools = a.tools.filter({ p => p.id != mark })
+            // What it did last stays readable while it thinks about the answer.
+            if a.tools.len() > 0 { let p = a.tools[a.tools.len() - 1].clone(); a.now(p.doing, p.what, p.at) } else if a.doing != .Finished { a.doing = .Thinking; a.since = at }
+            a.heard = std.num.max(a.heard, at)
+        }
+        return
+    }
+    let said: str = ""
+    for v in values(line, c) {
+        let .Some(k) = field(line, v, b"type") else { continue }
+        if says(line, k, b"text") { said = string_in(line, v, b"text", 60_000) }
+        if !says(line, k, b"tool_use") { continue }
+        let .Some(input) = field(line, v, b"input") else { continue }
+        let .Some(id) = field(line, v, b"id") else { continue }
+        let (doing, what, quick) = tool_words(line, string_in(line, v, b"name", 100), input)
+        a.now(doing, what, at)
+        if a.tools.len() < 64 { a.tools.push(Pending { id: mark_of(line[id..string_end(line, id)]), doing, what, at, quick }) }
+    }
+    if string_in(line, m, b"stop_reason", 40) == "end_turn" && a.tools.len() == 0 && (said != "" || a.doing != .Asking) { a.ends(said, at) }
+    a.heard = std.num.max(a.heard, at)
+}
+
+/// Someone wrote something, or stopped it.
+priv fn Tail.told_to(mut a: Tail, text: str, at: i64) {
+    a.tools.clear()
+    // Commands of the tool itself, which no agent answers.
+    if text.starts_with("[Request interrupted") || text.starts_with("<local-command") { a.now(.Finished, "", at) } else { a.now(.Thinking, "", at) }
+}
+
+/// Takes in one line of a Codex transcript. Its commands are written down once they're done.
+priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
+    let .Some(p) = field(line, 0, b"payload") else { return }
+    let .Some(t) = field(line, p, b"type") else { return }
+    let at = time_in(line)
+    if says(line, t, b"task_started") { a.now(.Thinking, "", at); return }
+    if says(line, t, b"turn_aborted") { a.now(.Finished, "", at); return }
+    if says(line, t, b"task_complete") { a.ends(string_in(line, p, b"last_agent_message", 60_000), at); return }
+    if says(line, t, b"function_call") || says(line, t, b"custom_tool_call") {
+        let name = string_in(line, p, b"name", 100)
+        if name.starts_with("request_user_input") { a.now(.Asking, "", at) } else { a.doing = .Running; a.heard = std.num.max(a.heard, at) }
+        return
+    }
+    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
+    if !says(line, t, b"item_completed") { return }
+    let .Some(i) = field(line, p, b"item") else { return }
+    let .Some(k) = field(line, i, b"type") else { return }
+    if says(line, k, b"UserMessage") { a.now(.Thinking, "", at); return }
+    if says(line, k, b"CommandExecution") { if field(line, i, b"command") is .Some(c) { let all = values(line, c); if all.len() > 0 { a.now(.Running, "Running ${short_command(text_at(line, all[all.len() - 1], 4000))}", at) } } }
+}
+
+/// What someone sees of a tool of the agents that name their tools in lower case.
+priv fn small_words(line: [u8], tool: str, input: u64) -> (Doing, str) {
+    let path = string_in(line, input, b"filePath", 4000)
+    if path == "" { path = string_in(line, input, b"path", 4000) }
+    if tool == "read" || tool == "list" || tool == "ls" { return (.Reading, "Reading ${name_part(path)}") }
+    if tool == "edit" || tool == "write" || tool == "multiedit" { return (.Changing, "Changing ${name_part(path)}") }
+    if tool == "apply_patch" || tool == "patch" { return (.Changing, "Changing files") }
+    if tool == "grep" || tool == "glob" || tool == "find" { return (.Reading, "Looking for ${shorter(string_in(line, input, b"pattern", 200), 30)}") }
+    if tool == "webfetch" || tool == "websearch" { return (.Reading, "Looking on the web") }
+    if tool == "question" { return (.Asking, "") }
+    if tool == "task" { return (.Running, "Handing over: ${shorter(string_in(line, input, b"description", 200), 40)}") }
+    if tool == "bash" { return (.Running, "Running ${short_command(string_in(line, input, b"command", 4000))}") }
+    (.Running, "Working")
+}
+
+/// Takes in one line of a pi transcript.
+priv fn Tail.hear_pi(mut a: Tail, line: [u8]) {
+    let .Some(m) = field(line, 0, b"message") else { return }
+    let .Some(role) = field(line, m, b"role") else { return }
+    let at = time_in(line)
+    if says(line, role, b"user") { a.now(.Thinking, "", at); return }
+    if says(line, role, b"toolResult") { a.doing = .Thinking; a.since = at; a.heard = std.num.max(a.heard, at); return }
+    if !says(line, role, b"assistant") { return }
+    let said: str = ""
+    if field(line, m, b"content") is .Some(c) { for v in values(line, c) {
+        let .Some(t) = field(line, v, b"type") else { continue }
+        if says(line, t, b"text") { said = string_in(line, v, b"text", 60_000) }
+        if !says(line, t, b"toolCall") { continue }
+        if field(line, v, b"arguments") is .Some(i) { let w = small_words(line, string_in(line, v, b"name", 40), i); a.now(w.0, w.1, at) }
+    } }
+    if string_in(line, m, b"stopReason", 40) != "toolUse" { a.ends(said, at) }
+}
+
+/// Takes in one line of our copy of an opencode session.
+priv fn Tail.hear_open(mut a: Tail, line: [u8]) {
+    let .Some(k) = field(line, 0, b"type") else { return }
+    if says(line, k, b"session") { return }
+    let at = if field(line, 0, b"at") is .Some(t) { whole_at(line, t) } else { 0i64 }
+    a.last = .None
+    if says(line, k, b"text") {
+        let mine = if field(line, 0, b"role") is .Some(r) { says(line, r, b"user") } else { false }
+        let said = string_in(line, 0, b"text", 60_000)
+        if !mine { a.last = .Some(if asks_back(said) { .Asking } else { .Finished }) }
+        a.now(.Thinking, if !mine && asks_back(said) { question_in(said) } else { "" }, at)
+        return
+    }
+    let .Some(i) = field(line, 0, b"input") else { return }
+    let w = small_words(line, string_in(line, 0, b"tool", 60), i)
+    let going = if field(line, 0, b"status") is .Some(v) { says(line, v, b"running") || says(line, v, b"pending") } else { false }
+    a.now(w.0, w.1, at)
+    // What it did last stays readable while it thinks about the answer.
+    if !going { a.doing = .Thinking }
+}
+
+priv fn time_in(line: [u8]) -> i64 {
+    let .Some(t) = field(line, 0, b"timestamp") else { return 0 }
+    let e = string_end(line, t)
+    if e > t + 1 { time_of(line[(t + 1)..(e - 1)]) } else { 0 }
+}
+
+/// Reads what was added. `raw` is the whole file. Gives where it has been since.
+pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
+    let teller = a.teller
+    if raw.len() < a.s.done { a.s = Session { file: a.s.file.clone(), title: a.s.title.clone() }; a.tools.clear() }
+    // This one is written anew each time, and what's in it already may have changed.
+    let known: u64 = 0
+    if teller == .OpenCode { known = a.told; a.s = Session { file: a.s.file.clone() } }
+    let (at, first) = (a.s.done, a.s.steps.len())
+    a.s.read_more(raw, teller)
+    a.s.said = Words {}
+    let steps: Vec<Hop> = []
+    for i in first..a.s.steps.len() {
+        let t = a.s.steps[i]
+        // A question is asked where the session was started, and a hand-over isn't a place.
+        if t.kind != PROMPT && t.kind != HANDOFF { steps.push(Hop { path: a.s.place(t), kind: t.kind, at: t.at }) }
+    }
+    if teller == .OpenCode { a.told = steps.len(); if known > 0 { let fresh: Vec<Hop> = []; for i in std.num.min(known, steps.len())..steps.len() { fresh.push(steps[i].clone()) }; steps = move fresh } }
+    let n = first
+    while at < a.s.done {
+        let end = std.bytes.find_byte(raw, at, a.s.done, 10)
+        let line = raw[at..end]
+        if line.len() > 2 && line[0] == '{' {
+            match teller { .Claude => a.hear_claude(line), .Codex => a.hear_codex(line), .Pi => a.hear_pi(line), .OpenCode => a.hear_open(line) }
+            // Codex says which files a command read, which is better to know than the command.
+            while n < a.s.steps.len() && a.s.steps[n].line < end {
+                let t = a.s.steps[n]
+                if teller == .Codex && t.line >= at && (t.kind == READ || t.kind == EDIT) { let edit = t.kind == EDIT; let name = name_part(a.s.place(t)); a.now(if edit { .Changing } else { .Reading }, "${if edit { "Changing" } else { "Reading" }} $name", t.at) }
+                n += 1
+            }
+        }
+        at = end + 1
+    }
+    // They're handed over. Only an answer that's still to come asks for them again.
+    if a.s.waiting.len() == 0 { a.s.steps.clear() }
+    steps
+}
+
+/// What it's doing at `now`, with what only the time tells.
+pub fn Tail.state(a: Tail, now: i64) -> Doing {
+    if a.tools.any({ p => p.doing == .Asking || (p.quick && now - p.at > QUICK_MS) }) { return .Asking }
+    if a.last is .Some(d) { if now - a.heard > SAID_MS { return d } }
+    a.doing
+}
+
+/// Nothing happens in it any more.
+pub fn Tail.over(a: Tail, now: i64) -> bool {
+    now - a.heard > (match a.state(now) { .Finished => OVER_MS, .Asking => LONG_MS, .Running => LONG_MS, _ => QUIET_MS })
+}
+
+/// Where the end of a transcript starts that says enough about now.
+priv const ENOUGH: u64 = 400_000
+
+/// Starts with the last part of a transcript whose beginning is known, or with all of it.
+pub fn Tail.open(known: Option<Session>, file: str, raw: [u8]) -> Tail {
+    let a = Tail { s: Session { file: file.clone() } }
+    let .Some(k) = known else { return a }
+    if raw.len() <= ENOUGH { return a }
+    let from = std.bytes.find_byte(raw, raw.len() - ENOUGH, raw.len(), 10)
+    if from + 1 >= raw.len() { return a }
+    a.s = Session { file: file.clone(), id: k.id.clone(), parent: k.parent.clone(), title: k.title.clone(), named: k.named, cwd: k.cwd.clone(), began: k.began, done: from + 1 }
+    a
+}
+
+/// The runners as the window sees them. Those a session started are part of it, and as long as they
+/// work, it isn't finished either.
+pub fn runners(all: Vec<Tail>, now: i64) -> Vec<Runner> {
+    let by_id: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..all.len() { if all[i].s.id != "" { by_id.insert(all[i].s.id.clone(), i) } }
+    let out: Vec<Runner> = []
+    let helpers: Vec<u64> = Vec.filled(all.len(), 0)
+    let tops: Vec<u64> = []
+    for i in 0..all.len() {
+        let top = i
+        for _n in 0..6 {
+            if all[top].s.parent == "" { break }
+            let k = by_id.get(all[top].s.parent) ?? NOWHERE
+            if k == NOWHERE || k == top { break }
+            top = k
+        }
+        tops.push(top)
+        if top != i && all[i].state(now) != .Finished { helpers[top] += 1 }
+    }
+    for i in 0..all.len() {
+        let a = all[i]
+        let r = Runner { key: mark_of(std.bytes.of_str(a.s.file)), root: mark_of(std.bytes.of_str(all[tops[i]].s.file)), file: a.s.file.clone(), title: a.s.title.clone(), doing: a.state(now), what: a.what.clone(), since: a.since }
+        if helpers[i] > 0 && (r.doing == .Finished || r.what.starts_with("Handing over")) { r.doing = .Running; r.what = if helpers[i] == 1 { "1 helper at work" } else { "${helpers[i]} helpers at work" } }
+        out.push(move r)
+    }
+    out
+}
+
+/// Whether the window would show anything else.
+pub fn same_runners(a: Vec<Runner>, b: Vec<Runner>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].key != b[i].key || a[i].root != b[i].root || a[i].title != b[i].title || a[i].doing != b[i].doing || a[i].what != b[i].what || a[i].since != b[i].since { return false } }
+    true
+}
+
+/// How often the transcripts that are being written are looked at, folders where a new one can appear, and
+/// all of them, since an old one can be carried on.
+priv const GLANCE_MS: i64 = 200
+priv const NEW_NS: u64 = 2_000_000_000
+priv const ALL_NS: u64 = 20_000_000_000
+
+/// Transcripts in folders where something was added or removed since `seen`, which holds when each folder last changed.
+pub fn new_transcripts(homes: Homes, open: Vec<str>, mut seen: Map<str, i64>) -> Vec<Transcript> needs { std.sys.Fs } {
+    let dirs: Vec<(str, Teller)> = []
+    for name in folders_in("${homes.claude}/projects") { dirs.push(("${homes.claude}/projects/$name", .Claude)) }
+    // What a session started is in a folder with the session's name.
+    for f in open { if f.ends_with(".jsonl") && !f.contains("/subagents/") { dirs.push(("${std.text.from_utf8_lossy(std.bytes.of_str(f)[0..(f.len() - 6)])}/subagents", .Claude)) } }
+    // Codex has a folder for each day. Around midnight two of them are in use.
+    for y in last_of(folders_in("${homes.codex}/sessions"), 1) { for m in last_of(folders_in("${homes.codex}/sessions/$y"), 1) { for d in last_of(folders_in("${homes.codex}/sessions/$y/$m"), 2) { dirs.push(("${homes.codex}/sessions/$y/$m/$d", .Codex)) } } }
+    if homes.pi != "" { for name in folders_in("${homes.pi}/sessions") { dirs.push(("${homes.pi}/sessions/$name", .Pi)) } }
+    if homes.copies != "" { dirs.push((homes.copies.clone(), .OpenCode)) }
+    let out: Vec<Transcript> = []
+    for d in dirs {
+        let at = stamp_of(d.0)
+        if at == 0 || (seen.get(d.0) ?? 0) == at { continue }
+        seen.insert(d.0.clone(), at)
+        let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(d.0)? } catch { std.sys.IoError { .. } => [] }
+        for e in all {
+            if e.kind != .File || !e.name.ends_with(".jsonl") || e.name == "journal.jsonl" { continue }
+            try { let s = std.sys.Fs.stat("${d.0}/${e.name}")?; out.push(Transcript { file: "${d.0}/${e.name}", teller: d.1, size: s.len, changed: s.modified.ns }) } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+    out
+}
+
+priv fn last_of(all: Vec<str>, n: u64) -> Vec<str> { let out: Vec<str> = []; for i in (if all.len() > n { all.len() - n } else { 0 })..all.len() { out.push(all[i].clone()) }; out }
+
+/// Reads on in a transcript if it changed. Nothing when it didn't, or can't be read.
+priv fn Tail.look(mut a: Tail, study: Mutex<Study>) -> Option<Vec<Hop>> needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat(a.s.file)?
+        if s.len == a.size && s.modified.ns == a.changed { return .None }
+        let first = a.size == 0
+        a.size = s.len; a.changed = s.modified.ns
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a.s.file))?
+        if first {
+            let file = a.s.file.clone()
+            let known: Option<Session> = study.with { mut u => if u.sessions.find_index({ q => q.file == file }) is .Some(k) { let q = u.sessions[k]; .Some(Session { id: q.id.clone(), parent: q.parent.clone(), title: q.title.clone(), named: q.named, cwd: q.cwd.clone(), began: q.began }) } else { .None } }
+            let b = Tail.open(known, file, map.view_of())
+            a.s = move b.s
+        }
+        let hops = a.take(map.view_of())
+        try { map.close()? } catch { _ => {} }
+        a.belong()
+        .Some(move hops)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Claude keeps the ones a session started in a folder named after it, and all of them say the id of that one.
+pub fn Tail.belong(mut a: Tail) {
+    let raw = std.bytes.of_str(a.s.file)
+    let at = std.bytes.find(raw, 0, raw.len(), b"/subagents/")
+    if at >= raw.len() { return }
+    a.s.parent = std.text.from_utf8_lossy(raw[((std.bytes.rfind_byte(raw[0..at], '/') ?? 0) + 1)..at])
+    a.s.id = std.text.from_utf8_lossy(raw[((std.bytes.rfind_byte(raw, '/') ?? 0) + 1)..(raw.len() - 6)])
+}
+
+/// The transcripts of sessions whose helpers are at work but that aren't looked at yet, and the ids of all that have helpers.
+priv fn missing_parents(open: Vec<Tail>, study: Mutex<Study>) -> (Vec<(str, Teller)>, Vec<str>) needs { std.sys.Fs } {
+    let (files, ids): (Vec<(str, Teller)>, Vec<str>) = ([], [])
+    for a in open {
+        if a.s.parent == "" || ids.contains(a.s.parent) { continue }
+        ids.push(a.s.parent.clone())
+        let id = a.s.parent.clone()
+        if open.any({ o => o.s.id == id || o.s.file.ends_with("/$id.jsonl") }) { continue }
+        let raw = std.bytes.of_str(a.s.file)
+        let cut = std.bytes.find(raw, 0, raw.len(), b"/subagents/")
+        let file = if cut < raw.len() { "${std.text.from_utf8_lossy(raw[0..cut])}.jsonl" } else { study.with { mut u => if u.sessions.find_index({ q => q.id == id }) is .Some(k) { u.sessions[k].file.clone() } else { "" } } }
+        if file != "" && stamp_of(file) != 0 { files.push((file, a.teller)) }
+    }
+    (files, ids)
+}
+
+/// Two of us copy these, but not at the same time.
+pub fn copy_in_turn(study: Mutex<Study>, homes: Homes, mut seen: i64) needs { std.sys.Fs, std.sys.Process } {
+    let mine = study.with { mut u => let free = !u.copying; u.copying = true; free }
+    if !mine { return }
+    copy_opencode(homes, mut seen)
+    study.with { mut u => u.copying = false }
+}
+
+/// Looks at the sessions that are going on for as long as someone follows them, and sleeps otherwise.
+pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, DesktopSys, EventSys } {
+    let open: Vec<Tail> = []
+    let (seen, passed, checkouts): (Map<str, i64>, Map<str, i64>, Map<str, str>) = (Map.new<str, i64>(), Map.new<str, i64>(), Map.new<str, str>())
+    let (looked_new, looked_all, titles_of): (u64, u64, u64) = (0, 0, 0)
+    let database: i64 = 0
+    loop {
+        let (stop, on, away, told_of) = study.with { mut u => (u.stop, u.watched.on, u.gaze == .Away, u.told_of) }
+        if stop { return }
+        if !on || away {
+            // It starts from what's there then.
+            if !on { open.clear(); seen = Map.new<str, i64>(); passed = Map.new<str, i64>(); checkouts = Map.new<str, str>(); looked_all = 0 }
+            EventSys.linger()
+            continue
+        }
+        let now = std.time.wall_ns() / 1_000_000
+        let tick = std.perf.now_ns()
+        let found: Vec<Transcript> = []
+        if looked_new == 0 || tick - looked_new > NEW_NS { copy_in_turn(study, homes, mut database) }
+        if looked_all == 0 || tick - looked_all > ALL_NS { found = find_transcripts(homes) ?? []; looked_all = std.perf.now_ns(); looked_new = looked_all }
+        else if tick - looked_new > NEW_NS { let files: Vec<str> = []; for r in open { files.push(r.s.file.clone()) }; found = new_transcripts(homes, files, mut seen); looked_new = std.perf.now_ns() }
+        for f in found {
+            if is_packed(f.file) || f.size == 0 || now - f.changed / 1_000_000 > LONG_MS / 2 || (passed.get(f.file) ?? 0) == f.changed || open.any({ r => r.s.file == f.file }) { continue }
+            open.push(Tail { s: Session { file: f.file.clone() }, teller: f.teller })
+        }
+        let fresh: Vec<(u64, Vec<Hop>)> = []
+        for r in mut open {
+            if r.look(study) is .Some(hops) {
+                let list = hops.clone()
+                for h in mut list { h.path = main_checkout(h.path, mut checkouts) }
+                if list.len() > 0 { fresh.push((mark_of(std.bytes.of_str(r.s.file)), move list)) }
+            }
+        }
+        // One that others were started from stays for as long as they do.
+        let parents = missing_parents(open, study)
+        for p in parents.0 { open.push(Tail { s: Session { file: p.0.clone() }, teller: p.1 }) }
+        for r in open { if r.size > 0 && r.over(now) && !parents.1.contains(r.s.id) { passed.insert(r.s.file.clone(), r.changed) } }
+        open = open.filter({ r => (r.size > 0 || parents.0.any({ p => p.0 == r.s.file })) && (r.size == 0 || !r.over(now) || parents.1.contains(r.s.id)) })
+        // Codex keeps names somewhere else, and whoever reads everything knows them.
+        if told_of != titles_of { titles_of = told_of; for r in mut open { let file = r.s.file.clone(); let title = study.with { mut u => if u.briefs.len() == u.sessions.len() && u.sessions.find_index({ q => q.file == file }) is .Some(k) { u.briefs[k].title.clone() } else { "" } }; if title != "" { r.s.title = title } } }
+        let list = runners(open, now)
+        let changed = study.with { mut u =>
+            if !u.watched.on || (fresh.len() == 0 && same_runners(list, u.watched.all) && u.watched.version > 0) { return false }
+            // What the window hasn't fetched yet isn't lost.
+            for r in mut list {
+                if u.watched.all.find_index({ q => q.key == r.key }) is .Some(k) { r.hops = std.mem.take(mut u.watched.all[k].hops) }
+                for f in fresh { if f.0 == r.key { for h in f.1 { r.hops.push(h.clone()) } } }
+            }
+            u.watched.all = list.clone()
+            u.watched.version += 1
+            true
+        }
+        if changed { DesktopSys.send('l') }
+        std.time.sleep(std.time.millis(GLANCE_MS))
+    }
+}

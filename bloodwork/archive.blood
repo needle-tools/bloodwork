@@ -26,10 +26,14 @@ pub fn transcripts_in(top: str, teller: Teller, mut out: Vec<Transcript>) -> boo
         let failed = false
         let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { failed = true; [] } }
         if failed && try { std.sys.Fs.exists(dir)? } catch { _ => true } { return false }
+        let names: Map<str, bool> = Map.new<str, bool>()
+        for e in all { names.insert(e.name.clone(), true) }
         for e in all {
             let path = "$dir/${e.name}"
             if e.kind == .Dir { todo.push(path); continue }
-            if e.kind != .File || !e.name.ends_with(".jsonl") || e.name == "journal.jsonl" { continue }
+            let plain = bare_name(e.name)
+            // Codex packs the ones nobody has used for a while.
+            if e.kind != .File || !plain.ends_with(".jsonl") || plain == "journal.jsonl" || (plain != e.name && names.contains(plain)) { continue }
             try { let s = std.sys.Fs.stat(path)?; out.push(Transcript { file: path, teller, size: s.len, changed: s.modified.ns }) } catch { std.sys.IoError { .. } => {} }
         }
     }
@@ -37,7 +41,7 @@ pub fn transcripts_in(top: str, teller: Teller, mut out: Vec<Transcript>) -> boo
 }
 
 /// Brings `known` up to date with `now`, and adds what was said to the file `words`. Gives the sessions, and how many bytes had to be read.
-pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u64, words: str) -> (Vec<Session>, u64) needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u64, words: str) -> (Vec<Session>, u64) needs { std.sys.Fs, UnpackSys, std.tasks.Tasks } {
     let at = Map.new<str, u64>()
     for i in 0..known.len() { at.insert(known[i].file.clone(), i) }
     let kept: Vec<Session> = []
@@ -45,8 +49,8 @@ pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u
     let read: u64 = 0
     for t in now {
         let k = at.get(t.file) ?? NOWHERE
-        if k != NOWHERE { if known[k].changed == t.changed && t.size >= known[k].done { kept.push(std.mem.replace(mut known[k], Session {})); continue } }
-        let from = if k == NOWHERE || t.size < known[k].done || t.teller == .OpenCode { 0 } else { known[k].done }
+        if k != NOWHERE { if known[k].changed == t.changed && (is_packed(t.file) || t.size >= known[k].done) { kept.push(std.mem.replace(mut known[k], Session {})); continue } }
+        let from = if k == NOWHERE || t.size < known[k].done || t.teller == .OpenCode || is_packed(t.file) { 0 } else { known[k].done }
         read += t.size - from
         work_.push((Transcript { file: t.file.clone(), teller: t.teller, size: t.size, changed: t.changed }, k))
     }
@@ -63,7 +67,7 @@ pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u
                 if i >= work_.len() { break }
                 let s = if work_[i].1 == NOWHERE { Session {} } else { known[work_[i].1].clone() }
                 // Ours of opencode's are written anew each time.
-                if work_[i].0.teller == .OpenCode { s = Session {} }
+                if work_[i].0.teller == .OpenCode || is_packed(work_[i].0.file) { s = Session {} }
                 let before = if work_[i].0.size < s.done { Session {} } else { s.clone() }
                 read_one(mut s, work_[i].0)
                 let pages = s.said.pages(s.file, before.done, s.done)
@@ -83,10 +87,11 @@ pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u
 
 priv fn append_in_turn(turn: Mutex<bool>, path: str, pages: std.bytes.Bytes) -> bool needs { std.sys.Fs } { turn.with { mut _on => append_words(path, pages.view_of()) } }
 
-priv fn read_one(mut s: Session, t: Transcript) needs { std.sys.Fs } {
+priv fn read_one(mut s: Session, t: Transcript) needs { std.sys.Fs, UnpackSys } {
     s.file = t.file.clone()
     s.changed = t.changed
     s.unsettle()
+    if is_packed(t.file) { let _ = s.read_packed(t.file, t.teller); s.close_up(); s.settle(); return }
     try {
         let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(t.file))?
         try { map.advise(.Sequential)? } catch { _ => {} }
@@ -121,6 +126,8 @@ pub struct Brief {
     pub kids: Vec<u64> = []
     /// Folders of projects it worked in, and how much, the most first.
     pub at: Vec<(str, u64)> = []
+    /// The same as its `Runner` has, for following it.
+    pub key: u64 = 0
 }
 
 /// The project folder that `path` is in: the deepest one of `roots`.
@@ -143,7 +150,7 @@ pub fn brief(all: Vec<Session>, roots: Vec<str>) -> Vec<Brief> {
     for i in 0..all.len() { if all[i].id != "" { by_id.insert(all[i].id.clone(), i) } }
     let out: Vec<Brief> = []
     for s in all {
-        let b = Brief { title: s.title.clone(), teller: s.teller, began: s.began, ended: s.ended, asks: s.asks.len() }
+        let b = Brief { title: s.title.clone(), teller: s.teller, began: s.began, ended: s.ended, asks: s.asks.len(), key: mark_of(std.bytes.of_str(s.file)) }
         let owner: Vec<u64> = []
         for p in s.places { owner.push(if root_of(at, p) is .Some(k) { k } else { NOWHERE }) }
         let much: Vec<(u64, u64)> = []
@@ -191,7 +198,7 @@ pub struct Answer { pub to: Ask, pub history: History = History {}, pub text: st
 priv const MOST_HISTORY: u64 = 268_435_456
 priv const MOST_LINE: u64 = 8_388_608
 
-pub fn answer_to(a: Ask, git: str) -> Answer needs { std.sys.Fs, std.sys.Process } {
+pub fn answer_to(a: Ask, git: str) -> Answer needs { UnpackSys, std.sys.Fs, std.sys.Process } {
     let out = Answer { to: a.clone() }
     match a {
         .Commits { project: _, root, branch } => {
@@ -231,14 +238,8 @@ pub fn answer_to(a: Ask, git: str) -> Answer needs { std.sys.Fs, std.sys.Process
             else { out.text = "Git can't show this commit, or it's too big to show here." }
         }
         .Line { file, at, teller } => {
-            try {
-                let f = std.sys.Fs.open(file, .ReadNonBlock)?
-                let into = std.bytes.Bytes.new()
-                try { let _ = std.sys.Fs.read_at(f, at, MOST_LINE, mut into)? } catch { std.sys.IoError { .. } => {} }
-                std.sys.Fs.close(move f)?
-                let raw = into.view_of()
-                out.text = line_text(raw[0..std.bytes.find_byte(raw, 0, raw.len(), 10)], teller)
-            } catch { std.sys.IoError { .. } => out.text = "The transcript can't be read." }
+            let line = lines_at(file, [at], MOST_LINE)
+            out.text = if line[0].len() == 0 { "The transcript can't be read." } else { line_text(line[0].view_of(), teller) }
         }
     }
     out
@@ -288,7 +289,7 @@ priv const LOOK_EVERY_NS: u64 = 12_000_000_000
 priv const LOOK_AWAY_NS: u64 = 1_200_000_000_000
 
 /// Keeps the sessions up to date until told to stop. `keep` holds them between launches.
-pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) needs { std.sys.Stdio, std.sys.Process, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) needs { UnpackSys, std.sys.Stdio, std.sys.Process, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let kept = map_file(keep)
     let list = unpack_sessions(kept.view_of())
     unmap(move kept)
@@ -322,7 +323,7 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
         // Whoever opens the menu wants to know what's going on now.
         let hurry = DesktopSys.menu_opened() == 1
         if hurry || (round != 0 && (looked == 0 || std.perf.now_ns() - looked > pause)) {
-            copy_opencode(homes, mut database)
+            copy_in_turn(study, homes, mut database)
             let found = find_transcripts(homes)
             looked = std.perf.now_ns()
             let .Some(now) = found else { std.sys.Stdio.eprintln("Can't list the transcripts right now"); continue }
@@ -386,7 +387,7 @@ priv fn news_in(known: Vec<Session>, now: Vec<Transcript>) -> u64 {
     let sum: u64 = 0
     for t in now {
         let k = at.get(t.file) ?? NOWHERE
-        if k == NOWHERE { sum += t.size + 1 } else if known[k].changed != t.changed { sum += if t.size > known[k].done { t.size - known[k].done } else { 1 } }
+        if k == NOWHERE { sum += t.size + 1 } else if known[k].changed != t.changed { sum += if is_packed(t.file) { t.size } else if t.size > known[k].done { t.size - known[k].done } else { 1 } }
     }
     if now.len() < known.len() && sum == 0 { 1 } else { sum }
 }

@@ -166,6 +166,22 @@ void bloodwork_rouse(void) {
     pthread_mutex_unlock(&g_doze);
 }
 
+static pthread_mutex_t g_linger = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_stirred = PTHREAD_COND_INITIALIZER;
+static bool g_stir;
+void bloodwork_linger(void) {
+    pthread_mutex_lock(&g_linger);
+    while (!g_stir) pthread_cond_wait(&g_stirred, &g_linger);
+    g_stir = false;
+    pthread_mutex_unlock(&g_linger);
+}
+void bloodwork_stir(void) {
+    pthread_mutex_lock(&g_linger);
+    g_stir = true;
+    pthread_cond_signal(&g_stirred);
+    pthread_mutex_unlock(&g_linger);
+}
+
 void bloodwork_nap(void) {
     pthread_mutex_lock(&g_nap);
     while (!g_awake) pthread_cond_wait(&g_nudged, &g_nap);
@@ -188,6 +204,10 @@ int64_t bloodwork_made(const uint8_t *path, uint64_t len) {
     at[len] = 0;
     return lstat(at, &s) == 0 ? s.st_birthtimespec.tv_sec : 0;
 }
+
+// Whether a program with this number is running.
+#include <signal.h>
+uint64_t bloodwork_alive(uint64_t pid) { return pid > 0 && kill((pid_t)pid, 0) == 0; }
 
 // What came into a folder in a span of time: whole folders where they're new, else single files, and
 // all of a .git folder's new files as one. For each: bytes, when it was made, whether it's a folder,

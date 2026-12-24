@@ -1,0 +1,728 @@
+/// The sessions that are followed, on the map: a mark for each that goes from file to file and leaves a
+/// trail, a view that keeps them in sight without running after them, and what each does in a line below.
+namespace bloodwork
+
+/// The room below the map for the sessions.
+pub const WATCH_H: f32 = 94.0
+/// Everyone has a colour. None of them is one that says what happened, or that someone is needed.
+priv const TINTS: [u32; 7] = [0x62e2d0, 0xc4a4ff, 0xff8fbe, 0x86a6ff, 0xff9d88, 0xd5dce6, 0x8fd8ff]
+/// Waiting for someone, and nothing else.
+pub const NEEDS_YOU: u32 = 0xffd166
+/// How often it reminds of that, in milliseconds.
+priv const REMIND_MS: f64 = 9000.0
+
+/// A place a session has been: a folder of the index and perhaps a file in it, where that is on the map
+/// once that's known, and whether something was changed there.
+pub struct Stay { pub path: str, pub kind: u8, pub folder: u32 = NONE, pub file: str = "", pub spot: Spot = Spot {}, pub known: bool = false, pub kept: f64 = 0.0 }
+
+/// A ring that spreads: how long it has been there, below 0 for one that's still to come.
+@derive(Copy)
+priv struct Ripple { age: f64, tint: u32, wide: f64 }
+
+/// A session, and where it goes.
+pub struct Track {
+    pub r: Runner = Runner {}
+    /// Which colour it has.
+    pub slot: u64 = 0
+    /// Where it was, the last one is where it is, and where it still has to go.
+    pub been: Vec<Stay> = []
+    pub next: Vec<Stay> = []
+    /// How far it has come to the last place, and how long it has been there, in milliseconds.
+    pub part: f64 = 1.0
+    pub rest: f64 = 0.0
+    /// What it did last, one kind of step each, with those of its helpers.
+    pub beats: Vec<u8> = []
+    /// Whether it's still going on, and how much of it is there.
+    pub here: bool = true
+    pub there: f64 = 0.0
+    /// How much it's one of those that are followed.
+    pub lit: f64 = 0.0
+    ripples: Vec<Ripple> = []
+    /// Aside, where another one is at the same place.
+    dodge: Pt = Pt { x: 0.0, y: 0.0 }
+    /// How long ago it said that it needs someone.
+    called: f64 = 0.0
+    /// How far its ring is closed.
+    ring: f64 = 0.5
+}
+
+priv struct Tag_ { x: f32, y: f32, w: f32, text: str, tint: u32, alpha: f32, key: u64 }
+
+pub struct Watch {
+    pub on: bool = false
+    /// How much of all this is there.
+    pub much: f64 = 0.0
+    /// The view goes along.
+    pub view: bool = true
+    /// The ones to follow, or none for all of them, and whether it began with all of them.
+    pub only: Vec<u64> = []
+    pub whole: bool = true
+    pub tracks: Vec<Track> = []
+    /// Which news it has, and how often anything in the lines below has changed.
+    version: u64 = 0
+    pub told: u64 = 0
+    /// How long the view hasn't been right, in milliseconds. It moves at once when `fresh`.
+    off: f64 = 0.0
+    pub fresh: bool = true
+    tags: Vec<Tag_> = []
+    /// The folder that the top says.
+    at: u32 = NONE
+    /// Per project on the map, whether someone's there.
+    cast: Vec<bool> = []
+}
+
+/// Places that are remembered, steps in the line below, and places it may be behind.
+priv const TRAIL: u64 = 9
+priv const BEATS: u64 = 40
+priv const MOST_BEHIND: u64 = 5
+/// How long the view stays with one that's done.
+priv const DONE_MS: i64 = 20_000
+/// How long it takes from one place to the next, and stays there.
+priv const WAY_MS: f64 = 520.0
+priv const STAY_MS: f64 = 260.0
+
+pub fn Track.tint(k: Track) -> u32 { TINTS[k.slot % 7] }
+/// Its colour, or the one that says that it needs someone.
+pub fn Track.shown(k: Track) -> u32 { if k.r.doing == .Asking { NEEDS_YOU } else { k.tint() } }
+pub fn Track.top(k: Track) -> bool { k.r.key == k.r.root }
+
+/// The colour of a session, or the usual one of words when it has none yet.
+pub fn Watch.tint_of(w: Watch, key: u64) -> u32 { for k in w.tracks { if k.r.key == key { return k.shown() } }; TEXT }
+
+/// Whether a session is one of those to follow. Helpers go with the one that started them.
+pub fn Watch.follows(w: Watch, root: u64) -> bool { w.only.len() == 0 || w.only.contains(root) }
+
+/// Takes in what's new. Sessions keep their colour for as long as they're here.
+pub fn Watch.take(mut w: Watch, all: Vec<Runner>) {
+    for k in mut w.tracks { k.here = w.only.contains(k.r.key) || all.any({ r => r.key == k.r.key }) }
+    // The same one gets the same colour again whenever nobody else has it. By key, so it doesn't matter
+    // who was heard first.
+    let fresh: Vec<u64> = []
+    for r in all { if r.key == r.root && !fresh.contains(r.key) && !w.tracks.any({ k => k.r.key == r.key }) { fresh.push(r.key) } }
+    fresh.sort_by_key({ k => k })
+    let tints: Map<u64, u64> = Map.new<u64, u64>()
+    let used: Vec<u64> = []
+    for k in w.tracks { if k.top() { used.push(k.slot) } }
+    for key in fresh {
+        let (slot, n): (u64, u64) = (key % 7, 0)
+        while used.contains(slot) { n += 1; slot = (key % 7 + n) % 7 + n / 7 * 7 }
+        used.push(slot); tints.insert(key, slot)
+    }
+    // Whoever started others comes first, so they get its colour.
+    for tops in [true, false] { for r in all {
+        if (r.key == r.root) != tops { continue }
+        let i = w.tracks.find_index({ k => k.r.key == r.key }) ?? NOWHERE
+        let new = i == NOWHERE
+        if new {
+            let slot = tints.get(r.key) ?? r.key % 7
+            i = w.tracks.len()
+            w.tracks.push(Track { slot, ring: ring_of(r.doing) })
+        }
+        if !tops { if w.tracks.find_index({ k => k.r.key == r.root }) is .Some(up) { w.tracks[i].slot = w.tracks[up].slot } }
+        let was = w.tracks[i].r.doing
+        w.tracks[i].r = Runner { key: r.key, root: r.root, file: r.file.clone(), title: r.title.clone(), doing: r.doing, what: r.what.clone(), since: r.since }
+        if !new && was != r.doing && tops && (r.doing == .Asking || r.doing == .Finished) { w.tracks[i].call(r.doing == .Asking) }
+        for h in r.hops {
+            let s = Stay { path: h.path.clone(), kind: h.kind }
+            // Where it was before anyone looked is there at once.
+            if new { w.tracks[i].been.push(move s) } else { w.tracks[i].next.push(move s) }
+        }
+        if new { let n = w.tracks[i].been.len(); if n > TRAIL * 4 { w.tracks[i].been = last_stays(w.tracks[i].been, TRAIL * 4) } }
+        if w.tracks.find_index({ k => k.r.key == r.root }) is .Some(up) {
+            for h in r.hops { w.tracks[up].beats.push(h.kind) }
+            let n = w.tracks[up].beats.len()
+            if n > BEATS { let left: Vec<u8> = []; for q in (n - BEATS)..n { left.push(w.tracks[up].beats[q]) }; w.tracks[up].beats = left }
+        }
+    } }
+    w.told += 1
+}
+
+priv fn last_stays(all: Vec<Stay>, n: u64) -> Vec<Stay> { let out: Vec<Stay> = []; for i in (if all.len() > n { all.len() - n } else { 0 })..all.len() { out.push(all[i].clone()) }; out }
+
+/// It needs someone, or it's done.
+priv fn Track.call(mut k: Track, needs_you: bool) {
+    let tint = k.shown()
+    if needs_you { for n in 0..3 { k.ripples.push(Ripple { age: -700.0 * n.to_f64(), tint, wide: 46.0 }) } } else { k.ripples.push(Ripple { age: 0.0, tint, wide: 34.0 }) }
+}
+
+/// The ring is closed when nothing goes on inside, and open while a command runs.
+priv fn ring_of(d: Doing) -> f64 { match d { .Asking | .Finished => 1.0, .Running => 0.42, _ => 0.72 } }
+
+/// Goes on by `ms`. True while anything moves.
+pub fn Track.step(mut k: Track, ms: f64, lit: bool) -> bool {
+    let moving = false
+    let (there, want): (f64, f64) = (if k.here { 1.0 } else { 0.0 }, if lit { 1.0 } else { 0.0 })
+    k.there = glide(k.there, there, ms, 260.0)
+    k.lit = glide(k.lit, want, ms, 140.0)
+    let ring = ring_of(k.r.doing)
+    k.ring = glide(k.ring, ring, ms, 160.0)
+    if k.there != there || k.lit != want || k.ring != ring { moving = true }
+    for r in mut k.ripples { r.age += ms }
+    k.ripples = k.ripples.filter({ r => r.age < RIPPLE_MS })
+    if k.r.doing == .Asking && k.top() && k.here { k.called += ms; if k.called > REMIND_MS { k.called = 0.0; k.ripples.push(Ripple { age: 0.0, tint: NEEDS_YOU, wide: 26.0 }) } } else { k.called = 0.0 }
+    if k.ripples.len() > 0 { moving = true }
+    // What's committed is healed: the change calms down where it was made.
+    let healed = false
+    for i in 0..k.been.len() {
+        let j = k.been.len() - 1 - i
+        if k.been[j].kind == COMMIT || k.been[j].kind == PUSH { healed = j + 1 < k.been.len() || k.part >= 1.0; continue }
+        if healed && k.been[j].kept < 1.0 { k.been[j].kept = glide(k.been[j].kept, 1.0, ms, 700.0); moving = true }
+    }
+    // Far behind, it only goes where something was changed, and to the last place.
+    if k.next.len() > MOST_BEHIND {
+        let n = k.next.len()
+        let left: Vec<Stay> = []
+        for i in 0..n { if i + 1 == n || is_write(k.next[i].kind) { left.push(k.next[i].clone()) } }
+        k.next = last_stays(left, MOST_BEHIND)
+    }
+    if k.part < 1.0 {
+        k.part = std.f64.min(1.0, k.part + ms / WAY_MS * (1.0 + k.next.len().to_f64() * 0.35))
+        moving = true
+        if k.part >= 1.0 { k.rest = 0.0; k.arrive() }
+        return moving
+    }
+    k.rest += ms
+    if k.next.len() == 0 { return moving }
+    moving = true
+    if k.rest < STAY_MS && k.been.len() > 0 { return moving }
+    let to = k.next[0].clone()
+    k.next = last_stays(k.next, k.next.len() - 1)
+    let n = k.been.len()
+    // Again at the same place it doesn't go anywhere.
+    if n > 0 && k.been[n - 1].path == to.path { if is_write(to.kind) || !is_write(k.been[n - 1].kind) { k.been[n - 1].kind = to.kind }; k.rest = 0.0; if is_write(to.kind) { k.arrive() }; return moving }
+    k.been.push(move to)
+    if k.been.len() > TRAIL { k.been = last_stays(k.been, TRAIL) }
+    k.part = if n == 0 { 1.0 } else { 0.0 }
+    if n == 0 { k.arrive() }
+    moving
+}
+
+priv const RIPPLE_MS: f64 = 1100.0
+
+/// A change is felt where it lands. Looking at something leaves no wave.
+priv fn Track.arrive(mut k: Track) {
+    let kind = k.been[k.been.len() - 1].kind
+    if kind == COMMIT || kind == PUSH { k.ripples.push(Ripple { age: 0.0, tint: KEPT_, wide: 44.0 }); k.ripples.push(Ripple { age: -160.0, tint: KEPT_, wide: 30.0 }) }
+    else if is_write(kind) { k.ripples.push(Ripple { age: 0.0, tint: k.tint(), wide: 26.0 }) }
+}
+
+/// Where it is, or how long it waits.
+priv fn waiting_text(r: Runner, now: i64) -> str { let min = (now - r.since) / 60_000; if min > 0 { "Waiting ${long(now - r.since)}" } else { "Waiting for you" } }
+
+/// What it does, in a few words.
+pub fn Runner.said(r: Runner, now: i64) -> str {
+    let min = (now - r.since) / 60_000
+    if r.doing == .Asking { return if r.what != "" { r.what.clone() } else { "Waiting for you" } }
+    if r.doing == .Finished { return if min > 0 { "Finished ${long(now - r.since)} ago" } else { "Finished" } }
+    let what = if r.what == "" { "Thinking" } else { r.what.clone() }
+    if r.doing == .Running && min > 0 && !r.what.contains(" at work") { "$what, ${long(now - r.since)}" } else { what }
+}
+
+/// Which part of the map has to be seen, or is seen: its middle, and half its size.
+@derive(Copy)
+pub struct Area { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+/// The area that holds all of `spots`.
+pub fn area_of(spots: Vec<Spot>) -> Area {
+    if spots.len() == 0 { return Area {} }
+    let (x0, y0, x1, y1) = (spots[0].x - spots[0].r, spots[0].y - spots[0].r, spots[0].x + spots[0].r, spots[0].y + spots[0].r)
+    for s in spots { x0 = std.f64.min(x0, s.x - s.r); y0 = std.f64.min(y0, s.y - s.r); x1 = std.f64.max(x1, s.x + s.r); y1 = std.f64.max(y1, s.y + s.r) }
+    Area { x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0, w: (x1 - x0) / 2.0, h: (y1 - y0) / 2.0 }
+}
+
+/// How long the view may stay as it is when it should show `need`, in milliseconds, or nothing when it's fine.
+/// Something outside of it is a reason to move soon. That it could be closer is one only after a while.
+pub fn patience(seen: Area, need: Area) -> Option<f64> {
+    let out = std.f64.abs(need.x - seen.x) + need.w > seen.w * 1.02 || std.f64.abs(need.y - seen.y) + need.h > seen.h * 1.02
+    if out { return .Some(650.0) }
+    if std.f64.max(need.w / seen.w, need.h / seen.h) < 0.34 { .Some(4200.0) } else { .None }
+}
+
+/// Starts to follow all sessions that are going on, or only one.
+pub fn App.start_watch(mut s: App, only: Vec<u64>, study: Mutex<Study>) needs { EventSys } {
+    if s.shot != "" { s.say("Nothing goes on in a snapshot."); return }
+    if s.reel.what != .Nothing { s.untell() }
+    s.jump = false; s.theme = false; s.filters_open = false; s.reader.open = false
+    s.watch = Watch { on: true, whole: only.len() == 0, only: only.clone() }
+    s.listed += 1
+    study.with { mut u => u.watched = Watched { on: true } }
+    EventSys.stir()
+    s.rearrange()
+}
+
+pub fn App.stop_watch(mut s: App, study: Mutex<Study>) {
+    if !s.watch.on { return }
+    s.watch.on = false
+    s.listed += 1
+    study.with { mut u => u.watched = Watched {} }
+}
+
+/// Follows a session too, or no longer. Without any left it's all of them again, or nobody if it began with one.
+pub fn App.watch_only(mut s: App, key: u64, study: Mutex<Study>) needs { EventSys } {
+    if !s.watch.on { s.start_watch([key], study); return }
+    if s.watch.only.contains(key) { s.watch.only = s.watch.only.filter({ k => k != key }) } else { s.watch.only.push(key) }
+    if s.watch.only.len() == 0 && !s.watch.whole { s.stop_watch(study); s.rearrange(); return }
+    s.watch.view = true; s.watch.fresh = true; s.watch.told += 1; s.listed += 1
+}
+
+/// The project of the map that a folder is in, and otherwise the folder.
+priv fn App.home_of(s: App, t: Tree, folder: u32) -> u32 {
+    if s.mode != .Projects { return folder }
+    let at = folder
+    while at != NONE && !t.is_free(at) { if s.whole_of(at) is .Some(_) { return at }; at = t.dirs[at.to_u64()].up }
+    folder
+}
+
+/// Moves everyone on by a frame, and the view with them.
+pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Study>) needs { DesktopSys } {
+    let on: f64 = if s.watch.on { 1.0 } else { 0.0 }
+    if on == 0.0 && s.watch.much == 0.0 { return }
+    s.watch.much = glide(s.watch.much, on, ms, 150.0)
+    if s.watch.much != on { s.fading = true }
+    if s.watch.much == 0.0 { s.watch = Watch {}; return }
+    let known = s.watch.version
+    let news: Option<(u64, Vec<Runner>)> = if !s.watch.on { .None } else { study.with { mut u =>
+        if u.watched.version == known { return .None }
+        let all = u.watched.all.clone()
+        for r in mut u.watched.all { r.hops = [] }
+        .Some((u.watched.version, all))
+    } }
+    if news is .Some(n) { s.watch.version = n.0; s.watch.take(n.1); if s.browse && s.tales { s.listed += 1 } }
+    let roots: Map<str, (u32, bool)> = Map.new<str, (u32, bool)>()
+    let root = std.text.from_utf8_lossy(t.root)
+    let changed = false
+    let w = std.mem.replace(mut s.watch, Watch {})
+    let only = w.only.clone()
+    for k in mut w.tracks {
+        let been = k.been.len()
+        let (was, places) = (k.part, k.next.len())
+        // What's not on the map is no place to go to.
+        for q in 0..2 {
+            let list = if q == 0 { std.mem.take(mut k.been) } else { std.mem.take(mut k.next) }
+            for a in mut list { if a.folder == NONE {
+                let raw = std.bytes.of_str(a.path)
+                let cut = std.bytes.rfind_byte(raw, '/') ?? 0
+                let (up, sure) = folder_of(t, mut roots, std.text.from_utf8_lossy(raw[0..cut]))
+                if !sure || up == NONE || a.path == root { continue }
+                let kid = t.child(up, raw[(cut + 1)..raw.len()])
+                a.folder = if kid != NONE { kid } else { up }
+                a.file = if kid != NONE { "" } else { std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()]) }
+                if s.mode == .Projects && s.whole_of(s.home_of(t, a.folder)) is .None { a.folder = NONE; continue }
+                if s.mode == .Disk { s.disk.prepare(t, a.folder, version) } else { s.graph.prepare(t, a.folder, version) }
+            } }
+            let left = list.filter({ a => a.folder != NONE && !t.is_free(a.folder) })
+            if q == 0 { k.been = last_stays(left, TRAIL) } else { k.next = left }
+        }
+        if k.step(ms, only.len() == 0 || only.contains(k.r.root)) { s.fading = true }
+        if k.been.len() != been || k.next.len() != places || (was < 1.0) != (k.part < 1.0) { changed = true }
+        if was < 1.0 && k.part >= 1.0 && s.settings.sound > 0.0 && !s.headless && k.lit > 0.5 { if is_write(k.been[k.been.len() - 1].kind) { DesktopSys.play_pulse(0.2 + 0.6 * (k.slot % 5).to_f64() / 5.0, 0.25) } }
+        for a in mut k.been {
+            let there = if s.mode == .Disk { s.disk.where_is(t, a.folder, a.file) } else { s.graph.where_is(t, a.folder, a.file) }
+            // A file that was just made isn't on the map yet, but its folder is.
+            if there is .None && a.file != "" { there = if s.mode == .Disk { s.disk.where_is(t, a.folder, "") } else { s.graph.where_is(t, a.folder, "") } }
+            let .Some(p) = there else { a.known = false; continue }
+            if !a.known || s.headless && ms > 1000.0 { a.spot = p; a.known = true; continue }
+            let far = std.f64.hypot(p.x - a.spot.x, p.y - a.spot.y) + std.f64.abs(p.r - a.spot.r)
+            if far < p.r * 0.01 { a.spot = p; continue }
+            a.spot = between(a.spot, p, 1.0 - std.f64.exp(-ms / 150.0))
+            s.fading = true
+        }
+    }
+    let many = w.tracks.len()
+    w.tracks = w.tracks.filter({ k => k.here || k.there > 0.0 })
+    if w.tracks.len() != many { w.told += 1 }
+    // Who isn't here any more can't be the one to follow.
+    if news is .Some(_) || changed || w.cast.len() != s.projects.list.len() {
+        w.cast = Vec.filled(s.projects.list.len(), false)
+        let any = false
+        for k in w.tracks { if !k.here || !w.follows(k.r.root) { continue }
+            for i in (if k.been.len() > 4 { k.been.len() - 4 } else { 0 })..k.been.len() { if s.project_of(s.home_of(t, k.been[i].folder)) is .Some(p) { w.cast[p] = true; any = true } }
+        }
+        if !any { for c in mut w.cast { c = true } }
+    }
+    s.watch = move w
+    // With one to follow, the top says where that is.
+    if s.selected == NONE || s.selected == 0u32 {
+        let at = s.one_at()
+        if at != s.watch.at { s.watch.at = at; let _ = s.locate_at(t, at) }
+    }
+    s.steer(t, ms)
+}
+
+/// The folder that the only one to follow is in.
+priv fn App.one_at(s: App) -> u32 {
+    if !s.watch.on || !s.watch.view || s.watch.only.len() != 1 { return NONE }
+    for k in s.watch.tracks { if k.r.key == s.watch.only[0] && k.been.len() > 0 { return k.been[k.been.len() - 1].folder } }
+    NONE
+}
+
+/// How much of a project's light is left while others are followed.
+pub fn Watch.light(w: Watch, i: u64) -> f64 { if w.on && i < w.cast.len() && !w.cast[i] { 0.34 } else { 1.0 } }
+
+/// Where the view should look: at the folders someone is in when it follows one, at whole projects when
+/// there are several.
+priv fn App.attention(mut s: App, t: Tree) -> Vec<Spot> {
+    let (busy, idle): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..s.watch.tracks.len() {
+        let k = s.watch.tracks[i]
+        if !k.here || !s.watch.follows(k.r.root) || k.been.len() == 0 { continue }
+        // Those who wait for someone are worth a look too, and so is what was just finished.
+        if k.r.doing != .Finished || k.top() && s.now_s * 1000 - k.r.since < DONE_MS { busy.push(i) } else if k.top() { idle.push(i) }
+    }
+    if busy.len() == 0 { busy = idle }
+    let one = true
+    for i in busy { if s.watch.tracks[i].r.root != s.watch.tracks[busy[0]].r.root { one = false } }
+    let out: Vec<Spot> = []
+    for i in busy {
+        let been: Vec<(u32, bool)> = []
+        let k = s.watch.tracks[i]
+        let n = k.been.len()
+        for q in (if one && k.top() && n > 3 { n - 3 } else { n - 1 })..n { been.push((k.been[q].folder, k.been[q].known)) }
+        for b in been {
+            if !b.1 { continue }
+            let home = s.home_of(t, b.0)
+            let whole = if s.mode == .Disk { s.disk.where_is(t, home, "") } else { s.graph.where_is(t, home, "") }
+            let .Some(p) = whole else { continue }
+            if !one { out.push(p); continue }
+            let near = if s.mode == .Disk { s.disk.where_is(t, b.0, "") } else { s.graph.where_is(t, b.0, "") }
+            let .Some(f) = near else { out.push(p); continue }
+            // A folder with little in it still shows what it's in.
+            f.r = std.f64.min(p.r, std.f64.max(f.r * 1.15, p.r * 0.24))
+            out.push(f)
+        }
+    }
+    out
+}
+
+/// Takes the view along. It rests for as long as everyone is in sight.
+priv fn App.steer(mut s: App, t: Tree, ms: f64) {
+    if !s.watch.on || !s.watch.view || s.flying || s.pressed || s.zoom_left != 0.0 { return }
+    let spots = s.attention(t)
+    if spots.len() == 0 { return }
+    let need = area_of(spots)
+    let m = s.map()
+    let z = m.cam.zoom
+    let seen = Area { x: m.cam.x + ((m.left + m.w - m.right) / 2.0 - m.cx()) / z, y: m.cam.y + ((m.top + m.h - m.bottom) / 2.0 - m.cy()) / z, w: m.free_w() / 2.0 / z, h: m.free_h() / 2.0 / z }
+    let to = m.around(need.x, need.y, need.w * 2.5, need.h * 2.5)
+    let home = m.home()
+    if to.zoom < home.zoom { to = home }
+    let wait = patience(seen, need)
+    // On the whole map there's nothing further out, and nothing closer when it's as close as it gets.
+    if !s.watch.fresh && std.f64.abs(to.zoom / z - 1.0) < 0.02 && std.f64.hypot(to.x - m.cam.x, to.y - m.cam.y) * z < 8.0 { wait = .None }
+    if !s.watch.fresh {
+        let .Some(most) = wait else { s.watch.off = 0.0; return }
+        s.watch.off += ms
+        s.due = std.perf.now_ns() + 50_000_000
+        if s.watch.off < most { return }
+    }
+    s.watch.fresh = false; s.watch.off = 0.0
+    s.fly_to(to)
+    s.watch.view = true
+    let deep = std.f64.abs(std.f64.ln(s.to.zoom / s.from.zoom))
+    // Slower than when someone asks for it: nobody did.
+    s.flight_ns = (std.f64.min(1200.0 + deep * 330.0, 2400.0) * 1_000_000.0).to_u64()
+    s.fading = true
+}
+
+/// The way from one place to the next: a bow, so there and back are two lines.
+priv fn bend(a: Pt, b: Pt) -> [Pt; 4] {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    [a, Pt { x: a.x + dx / 3.0 - dy * 0.16, y: a.y + dy / 3.0 + dx * 0.16 }, Pt { x: a.x + dx / 1.5 - dy * 0.16, y: a.y + dy / 1.5 + dx * 0.16 }, b]
+}
+
+/// A folder that's wide open says little about where in it that was, so it stays quieter than a file.
+pub fn hush(folder: bool, r: f64) -> f64 { if folder { std.f64.min(1.0, 70.0 / std.f64.max(1.0, r)) } else { 1.0 } }
+
+/// Whether it went the same way again after `i`. One line is enough for that.
+priv fn gone_again(been: Vec<Stay>, i: u64) -> bool {
+    for j in (i + 1)..been.len() { if been[j].path == been[i].path && been[j - 1].path == been[i - 1].path { return true } }
+    false
+}
+
+/// The first part of a curve, which is a curve too.
+priv fn cut_bend(p: [Pt; 4], part: f64) -> [Pt; 4] {
+    let (ab, bc, cd) = (mix_pt(p[0], p[1], part), mix_pt(p[1], p[2], part), mix_pt(p[2], p[3], part))
+    let abc = mix_pt(ab, bc, part)
+    [p[0], ab, abc, mix_pt(abc, mix_pt(bc, cd, part), part)]
+}
+
+priv fn push_bend(mut out: Vec<Wire>, p: [Pt; 4], width: f64, alpha: f64, from: u32, to: u32, m: DiskMap) {
+    let (x0, x1) = (std.f64.min(p[0].x, p[3].x), std.f64.max(p[0].x, p[3].x))
+    let (y0, y1) = (std.f64.min(p[0].y, p[3].y), std.f64.max(p[0].y, p[3].y))
+    let slack = (x1 - x0 + y1 - y0) * 0.2
+    if alpha < 0.01 || x1 + slack < 0.0 || y1 + slack < 0.0 || x0 - slack > m.w || y0 - slack > m.h { return }
+    out.push(Wire { x0: p[0].x.to_f32(), y0: p[0].y.to_f32(), x1: p[1].x.to_f32(), y1: p[1].y.to_f32(), x2: p[2].x.to_f32(), y2: p[2].y.to_f32(), x3: p[3].x.to_f32(), y3: p[3].y.to_f32(), width: width.to_f32(), alpha: alpha.to_f32(), from, to })
+}
+
+/// Part of a circle, from an angle on.
+priv fn push_arc(mut out: Vec<Wire>, c: Pt, r: f64, from: f64, sweep: f64, width: f64, alpha: f64, tint: u32, m: DiskMap) {
+    let n = std.num.max(1u64, std.f64.ceil(sweep / 1.6).to_u64())
+    let step = sweep / n.to_f64()
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0) * r
+    for i in 0..n {
+        let (a, b) = (from + step * i.to_f64(), from + step * (i + 1).to_f64())
+        let (ax, ay, bx, by) = (std.f64.cos(a), std.f64.sin(a), std.f64.cos(b), std.f64.sin(b))
+        push_bend(mut out, [Pt { x: c.x + ax * r, y: c.y + ay * r }, Pt { x: c.x + ax * r - ay * k, y: c.y + ay * r + ax * k }, Pt { x: c.x + bx * r + by * k, y: c.y + by * r - bx * k }, Pt { x: c.x + bx * r, y: c.y + by * r }], width, alpha, tint, tint, m)
+    }
+}
+
+/// Where a track is now, and the way it came.
+priv fn Track.place(k: Track, m: DiskMap) -> Option<Pt> {
+    let n = k.been.len()
+    if n == 0 { return .None }
+    if !k.been[n - 1].known { return .None }
+    let to = seen_at(m, k.been[n - 1].spot)
+    if n == 1 || k.part >= 1.0 || !k.been[n - 2].known { return .Some(to) }
+    .Some(cut_bend(bend(seen_at(m, k.been[n - 2].spot), to), smooth(k.part))[3])
+}
+
+priv fn seen_at(m: DiskMap, p: Spot) -> Pt { Pt { x: m.cx() + (p.x - m.cam.x) * m.cam.zoom, y: m.cy() + (p.y - m.cam.y) * m.cam.zoom } }
+
+/// Marks closer than this move aside.
+priv const APART: f64 = 24.0
+
+/// Keeps marks at the same place from covering each other, and says what each is at.
+pub fn App.set_marks(mut s: App, ms: f64) {
+    if s.watch.much == 0.0 { return }
+    let w = std.mem.replace(mut s.watch, Watch {})
+    let m = s.map()
+    let at: Vec<Pt> = []
+    for k in w.tracks { at.push(k.place(m) ?? Pt { x: -9999.0, y: -9999.0 }) }
+    let to = at.clone()
+    for _i in 0..4 { for a in 0..at.len() { for b in (a + 1)..at.len() {
+        if w.tracks[a].lit < 0.5 || w.tracks[b].lit < 0.5 || at[a].x < -9000.0 || at[b].x < -9000.0 { continue }
+        let near = if w.tracks[a].top() && w.tracks[b].top() { APART } else { APART * 0.62 }
+        let (dx, dy) = (to[b].x - to[a].x, to[b].y - to[a].y)
+        let d = std.f64.hypot(dx, dy)
+        if d >= near { continue }
+        // At the very same place each has its own way out.
+        if d < 0.5 { let way = b.to_f64() * 2.4; dx = std.f64.cos(way); dy = std.f64.sin(way); d = 1.0 }
+        let by = (near - std.f64.hypot(to[b].x - to[a].x, to[b].y - to[a].y)) / 2.0
+        to[a] = Pt { x: to[a].x - dx / d * by, y: to[a].y - dy / d * by }
+        to[b] = Pt { x: to[b].x + dx / d * by, y: to[b].y + dy / d * by }
+    } } }
+    let part = 1.0 - std.f64.exp(-ms / 130.0)
+    let moving = false
+    w.tags = []
+    let taken: Vec<(f64, f64, f64)> = []
+    // Among several projects it matters which one that is. The file is in the line below.
+    let tops: u64 = 0
+    for k in w.tracks { if k.top() && k.here && w.follows(k.r.root) { tops += 1 } }
+    let far = tops > 1
+    for i in 0..w.tracks.len() {
+        let want = Pt { x: to[i].x - at[i].x, y: to[i].y - at[i].y }
+        let d = w.tracks[i].dodge
+        if std.f64.hypot(want.x - d.x, want.y - d.y) < 0.2 { w.tracks[i].dodge = want } else { w.tracks[i].dodge = mix_pt(d, want, part); moving = true }
+        let k = w.tracks[i]
+        if !k.top() || k.lit * k.there < 0.02 || at[i].x < -9000.0 { continue }
+        let last = k.been[k.been.len() - 1]
+        let text = if k.r.doing == .Asking { "Waiting for you" } else if k.r.doing == .Finished { "Finished" } else if last.kind == COMMIT { "Committed" } else if last.kind == PUSH { "Pushed" } else if far && s.place_of(k) != "" { shorter(s.place_of(k), 28) } else { let name = shorter(name_part(last.path), 28); if k.part < 1.0 { "→ $name" } else { name } }
+        let wide = text.char_count().to_f64() * 6.1 + 12.0
+        let (x, y) = (at[i].x + k.dodge.x - wide / 2.0, at[i].y + k.dodge.y + 13.0)
+        if taken.any({ o => x < o.0 + o.2 && o.0 < x + wide && std.f64.abs(y - o.1) < 16.0 }) { y -= 42.0 }
+        if taken.any({ o => x < o.0 + o.2 && o.0 < x + wide && std.f64.abs(y - o.1) < 16.0 }) || x < m.left || x + wide > m.w - m.right || y < m.top || y > m.h - m.bottom { continue }
+        taken.push((x, y, wide))
+        w.tags.push(Tag_ { x: x.to_f32(), y: y.to_f32(), w: wide.to_f32(), text, tint: blend(k.shown(), 0xffffffu32, if k.r.doing == .Asking { 0.35 } else { 0.3 }, 1.0), alpha: (k.lit * k.there * w.much * (1.0 - std.f64.min(1.0, s.away * 2.4)) * (if k.r.doing == .Finished { 0.6 } else { 1.0 })).to_f32(), key: k.slot })
+    }
+    if moving { s.fading = true }
+    s.watch = move w
+}
+
+/// How much of a name on the map is left beside the words of the marks.
+pub fn Watch.leaves(w: Watch, x: f32, y: f32, wide: f32, tall: f32) -> f32 {
+    let out: f32 = 1.0
+    for g in w.tags { out = std.f32.min(out, 1.0 - g.alpha * (1.0 - beside_card(Quad { a: g.x, b: g.y, c: g.w, d: 16.0 }, x, y, wide, tall))) }
+    out
+}
+
+/// Marks, trails and lit cells for this frame.
+pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
+    let out = Scene_ {}
+    let w = s.watch
+    if w.tracks.len() == 0 { return out }
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..m.cells.len() { at.insert(m.cells[i].key(), i) }
+    out.heat = Vec.filled(m.cells.len(), 0.0f64)
+    for k in w.tracks {
+        let much = k.there * k.lit * w.much
+        if much < 0.01 || k.been.len() == 0 { continue }
+        let n = k.been.len()
+        let calm = if k.r.doing == .Finished { 0.55 } else { 1.0 }
+        let tint = k.tint()
+        for i in 0..n {
+            let a = k.been[i]
+            if !a.known { continue }
+            // How long ago that was, in places. What's new comes as the mark gets there.
+            let back = (n - 1 - i).to_f64() - 1.0 + smooth(k.part)
+            let left = std.f64.pow(std.f64.max(0.0, 1.0 - std.f64.max(0.0, back) / TRAIL.to_f64()), 1.5) * much * calm
+            let new = if i + 1 == n { smooth(k.part * 2.0 - 1.0) } else { 1.0 }
+            let d = stand_of(t, m, at, a.folder, a.file)
+            let light = left * new * (if is_write(a.kind) { 1.0 - a.kept } else { -0.34 })
+            for q in 0..d.n { let now = light * d.parts[q] * hush(m.cells[d.cells[q]].key() >> 32 == NONE.to_u64(), m.cells[d.cells[q]].r); if std.f64.abs(now) > std.f64.abs(out.heat[d.cells[q]]) { out.heat[d.cells[q]] = now } }
+            let here = seen_at(m, a.spot)
+            if i + 1 < n && is_write(a.kind) { push_line(mut out.wires, here, here, if k.top() { 4.6 } else { 3.2 }, left * 0.9, tint, m) }
+            if i == 0 || !k.been[i - 1].known || gone_again(k.been, i) { continue }
+            let from = seen_at(m, k.been[i - 1].spot)
+            if std.f64.hypot(here.x - from.x, here.y - from.y) < 7.0 { continue }
+            let p = bend(from, here)
+            push_bend(mut out.wires, if i + 1 == n { cut_bend(p, smooth(k.part)) } else { p }, (if k.top() { 1.7 } else { 1.1 }) * (0.55 + 0.45 * left), left * 0.8, blend(tint, 0x0a0e11u32, 0.35, 1.0), tint, m)
+        }
+        let .Some(p) = k.place(m) else { continue }
+        let c = Pt { x: p.x + k.dodge.x, y: p.y + k.dodge.y }
+        for r in k.ripples {
+            if r.age < 0.0 { continue }
+            let part = r.age / RIPPLE_MS
+            let far = 1.0 - (1.0 - part) * (1.0 - part) * (1.0 - part)
+            push_arc(mut out.wires, c, 7.0 + r.wide * far, 0.0, 6.2832, 1.8 - part, (1.0 - part) * (1.0 - part) * 0.85 * much, r.tint, m)
+        }
+        if !k.top() {
+            // A helper is a smaller one of the same colour. Once it's done there's nothing to see of it.
+            let busy = if k.r.doing == .Finished { 0.0 } else { much }
+            push_line(mut out.wires, c, c, 3.4, busy, blend(tint, 0xffffffu32, 0.4, 1.0), m)
+            push_arc(mut out.wires, c, 5.0, 0.0, 6.2832, 0.9, busy * 0.8, tint, m)
+            continue
+        }
+        let asks = k.r.doing == .Asking
+        let r = if asks { 10.0 } else { 8.0 }
+        let tint = k.shown()
+        // Dark behind it, so it's seen on a bright cell too.
+        push_line(mut out.wires, c, c, r * 2.0 + 3.0, much * 0.5, 0x071013u32, m)
+        push_line(mut out.wires, c, c, r * 2.0 + 9.0, much * calm * (if asks { 0.24 } else { 0.13 }), tint, m)
+        let half_ = 3.14159 * k.ring
+        push_arc(mut out.wires, c, r, -half_ / 2.0, half_, if asks { 2.2 } else { 1.6 }, much * calm, tint, m)
+        push_arc(mut out.wires, c, r, 3.14159 - half_ / 2.0, half_, if asks { 2.2 } else { 1.6 }, much * calm, tint, m)
+        if k.r.doing != .Finished { push_line(mut out.wires, c, c, if asks { 6.0 } else { 4.6 }, much, if asks { 0xffffffu32 } else { blend(tint, 0xffffffu32, 0.75, 1.0) }, m) }
+    }
+    out
+}
+
+priv fn draw_marks(s: App, mut v: ui.View<Msg>) {
+    for g in s.watch.tags {
+        v.col_ix(0x6000_0000 + g.key, ui.Box { w: .Fixed(g.x + g.w), h: .Hug, pad: ui.Insets { left: g.x, top: g.y } }) { mut v =>
+            v.col("tag", ui.Box { w: .Fixed(g.w), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(pane(0x0a1014u32, 0.62 * g.alpha)), radius: 8.0 }) }) { mut v => v.text_box("t", g.text, .Fixed(g.w), .Fixed(13.0), v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_MONO, .Center), color: .Some(pane(g.tint, g.alpha)) })) }
+        }
+    }
+}
+
+/// How many sessions fit in the line below, `wide` points in all, and how wide each is.
+pub fn lanes_in(wide: f32, many: u64) -> (u64, f32) {
+    let fit = std.num.max(1u64, (wide / 176.0).to_u64())
+    let n = std.num.min(many, fit)
+    (n, std.f32.min(290.0, wide / std.num.max(1u64, n).to_f32()))
+}
+
+/// The sessions in the line below, each always at its place. When there's no room for all, the ones that are done go first.
+pub fn Watch.lanes(w: Watch, most: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..w.tracks.len() { if w.tracks[i].top() && w.tracks[i].here { all.push(i) } }
+    if all.len() > most {
+        all.sort_by_key({ i => (match w.tracks[i].r.doing { .Asking => 0i64, .Finished => 2i64, _ => 1i64 }) * 1000 + w.tracks[i].slot.to_i64() })
+        all.truncate(most)
+    }
+    all.sort_by_key({ i => w.tracks[i].slot.to_i64() })
+    all
+}
+
+priv const BEAT_H: f32 = 13.0
+
+/// The sessions that are followed, below the map: what each is about, what it does now, and its pulse.
+priv fn draw_watch(s: App, mut v: ui.View<Msg>) {
+    let (left, wide) = s.ruler_at()
+    let around = v.style(ui.Style { fade_enter: true, fade_exit: true, pad: ui.Insets { left, bottom: 14.0 } })
+    let many: u64 = 0
+    for k in s.watch.tracks { if k.top() && k.here { many += 1 } }
+    let room = wide - 128.0
+    let (fit, each) = lanes_in(room, many)
+    v.col("watch", ui.Box { w: .Fixed(left + wide), h: .Fill, justify: .End, style: around }) { mut v =>
+        v.row("lanes", ui.Box { w: .Fixed(wide), h: .Fixed(58.0), align: .End }) { mut v =>
+            if many == 0 { caption(mut v, "none", if s.watch.version == 0 { "Looking for sessions" } else { "No session is at work" }) }
+            for i in s.watch.lanes(fit) {
+                let k = s.watch.tracks[i]
+                let on = s.watch.follows(k.r.key)
+                let asks = k.r.doing == .Asking
+                let look = v.style(ui.Style { bg: if asks { .Some(pane(NEEDS_YOU, 0.045)) } else { .None }, opacity: if asks { 1.0 } else if !on { 0.6 } else if k.r.doing == .Finished { 0.62 } else { 1.0 }, hover_opacity: .Some(1.0), hover_bg: .Some(pane(0xffffffu32, 0.04)), radius: 6.0, pad: ui.Insets { left: 8.0, right: 10.0, top: 4.0, bottom: 4.0 } })
+                v.col_ix(k.slot, ui.Box { w: .Fixed(each), h: .Fixed(58.0), style: look, gap: 3.0 }) { mut v =>
+                    v.row("name", ui.Box { h: .Fixed(16.0), align: .Center, gap: 7.0 }) { mut v =>
+                        let full = k.r.doing != .Finished
+                        v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(pane(k.shown(), if full { 1.0 } else { 0.0 })), border_w: 1.4, border: .Some(ink(k.shown())), radius: 4.0 }) })
+                        v.text_box("t", if k.r.title == "" { "New session" } else { k.r.title.clone() }, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+                    }
+                    v.text_box("does", k.r.said(s.now_s * 1000), .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, if asks { NEEDS_YOU } else { MUTED }))
+                    v.row("pulse", ui.Box { h: .Fixed(BEAT_H), align: .End, gap: if asks || k.beats.len() == 0 { 0.0 } else { 8.0 } }) { mut v =>
+                        let at = s.place_of(k)
+                        let place = if !asks { at } else if at == "" { waiting_text(k.r, s.now_s * 1000) } else { "$at, ${lower(waiting_text(k.r, s.now_s * 1000))}" }
+                        let words_w = std.f32.min(if asks { each - 26.0 } else { each * 0.55 }, place.char_count().to_f32() * 6.1 + 3.0)
+                        let n = std.num.min(if asks { 0u64 } else { k.beats.len() }, std.f32.max(0.0, (each - 26.0 - words_w) / 3.0).to_u64())
+                        v.row("beats", ui.Box { w: .Fixed(n.to_f32() * 3.0), h: .Fixed(BEAT_H), align: .End, gap: 1.0 }) { mut v => for q in 0..n {
+                            let kind = k.beats[k.beats.len() - n + q]
+                            let (tall, much): (f32, f32) = if kind == COMMIT || kind == PUSH { (BEAT_H, 1.0) } else if is_write(kind) { (BEAT_H - 3.0, 0.95) } else { (3.0, 0.5) }
+                            v.col_ix(q, ui.Box { w: .Fixed(2.0), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pane(if kind == COMMIT || kind == PUSH { KEPT_ } else { k.tint() }, much * (0.35 + 0.65 * (q + 1).to_f32() / n.to_f32()))) }) }) { mut _v => }
+                        } }
+                        if place != "" { v.text_box("at", place, .Fixed(words_w), .Fixed(12.0), words(mut v, 10.0, ui.FACE_MONO, if asks { blend(NEEDS_YOU, 0x0a0e11u32, 0.3, 1.0) } else { 0x8d9a9eu32 })) }
+                    }
+                    v.on_click(.WatchOnly(k.r.key))
+                }
+            }
+            v.spacer("push", .Fill, .Fixed(1.0))
+            v.col("set", ui.Box { w: .Fixed(128.0), h: .Fixed(58.0), align: .End, justify: .End }) { mut v =>
+                if many > fit { caption(mut v, "more", "${many - fit} more") }
+                v.row("do", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center }) { mut v =>
+                    tool(mut v, "view", "", if s.watch.view { "Following" } else { "Follow" }, s.watch.view, if s.watch.view { TEXT } else { MUTED }, .WatchView)
+                    tool(mut v, "close", "", "Close", false, TEXT, .Watch)
+                }
+            }
+        }
+    }
+}
+
+/// The project a session is in now.
+priv fn App.place_of(s: App, k: Track) -> str {
+    if k.been.len() == 0 { return "" }
+    if s.project_at(k.been[k.been.len() - 1].path) is .Some(i) { s.full.list[i].name.clone() } else { "" }
+}
+
+/// What Jump to has for following.
+pub fn App.watch_goals(s: App) -> Vec<Goal> {
+    let out: Vec<Goal> = [Goal { name: if s.watch.on { "Stop following" } else { "Follow live" }, about: if s.watch.on { "" } else { live_text(s.at_work()) }, icon: "live", go: .Watch }]
+    if std.text.trim(s.query) == "" || s.watch.on { return out }
+    for b in s.briefs { if out.len() < 6 && s.is_live(b) { out.push(Goal { name: "Follow ${shorter(b.title, 60)}", about: "", icon: "live", go: .WatchOnly(b.key) }) } }
+    out
+}
+
+priv fn live_text(n: u64) -> str { if n == 0 { "" } else if n == 1 { "1 session at work" } else { "$n sessions at work" } }
+
+/// Whether something happened in a session just now.
+pub fn App.is_live(s: App, b: Brief) -> bool { !b.inner && b.title != "" && s.now_s * 1000 - b.ended < OVER_MS }
+pub fn App.at_work(s: App) -> u64 { let n: u64 = 0; for b in s.briefs { if s.is_live(b) { n += 1 } }; n }
+
+/// Follows for `lasts` milliseconds as a window does, and says how long the work for a frame takes and how
+/// old what's shown is when it arrives. For images of it, and for measuring.
+pub fn App.measure_watch(mut s: App, live: Mutex<Live>, study: Mutex<Study>, lasts: u64) -> str needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+    let (times, late): (Vec<u64>, Vec<i64>) = ([], [])
+    s.refresh(live, study)
+    s.arrive()
+    s.frame_ms = 8.0
+    let (began, last, moved, version) = (std.perf.now_ns(), std.perf.now_ns(), 0u64, 0u64)
+    let newest: i64 = 0
+    while std.perf.now_ns() - began < lasts * 1_000_000 {
+        let at = std.perf.now_ns()
+        s.frame_ms = std.f64.min(42.0, (at - last).to_f64() / 1_000_000.0)
+        last = at
+        s.refresh(live, study)
+        times.push((std.perf.now_ns() - at) / 1000)
+        if !s.still { moved += 1 }
+        if s.watch.version != version {
+            let now = std.time.wall_ns() / 1_000_000
+            let was = newest
+            for k in s.watch.tracks { newest = std.num.max(newest, k.r.since) }
+            if version != 0 && newest != was { late.push(now - newest) }
+            version = s.watch.version
+        }
+        let took = (std.perf.now_ns() - at) / 1_000_000
+        if took < 8 { std.time.sleep(std.time.millis((8 - took).to_i64())) }
+    }
+    times.sort_by_key({ t => t.to_i64() })
+    late.sort_by_key({ t => t })
+    let n = times.len()
+    "following ${s.watch.tracks.len()}: frame work usual ${times[n / 2]} us, slowest 1% ${times[n * 99 / 100]} us, ${moved * 100 / n}% of $n frames moved, news ${if late.len() > 0 { "${late[late.len() / 2]} ms old, at most ${late[late.len() - 1]} ms" } else { "none" }}"
+}

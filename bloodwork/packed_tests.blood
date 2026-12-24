@@ -1,0 +1,51 @@
+namespace bloodwork
+
+/// Three lines of a Codex transcript, packed with zstd: who it is, a question, and an answer.
+priv const PACKED: str = "28b52ffd64f700a50600428c26195079033968c38d021c87ef3c294e671bf2608a21c9cc13130640ce99ca3d58ffeec49638c17bb189bf79de7ac62899cabd60ddbde674ed27de26a9455d83fed17faafdd6df5ecf2c8cdd011d434163fede7ddebd2acf7fcbb057bdf5d00b20e7b6ddc61122215e343904dab5b1adcbda98753bd2fa3a68ebddabecdd3076dcb5fd23bf839628a543a5f429a88018d4e8da9f673d766ffb2e031720806868303c1ca2c7ad2acaf0a26e96f5052ec43a90071f630171379881c3e4a3bb0ad0431875ad105cccb40424ee95a5da5cc030016bd93e13"
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let of = std.bytes.of_str("0123456789abcdef")
+    let out: Vec<u8> = []
+    for i in 0..(raw.len() / 2) { out.push(((std.bytes.find_byte(of, 0, 16, raw[i * 2]) * 16) + std.bytes.find_byte(of, 0, 16, raw[i * 2 + 1])).to_u8()) }
+    out
+}
+
+test "a packed transcript is read like any other" {
+    provide { std.sys.Host, UnpackSys } {
+        std.r#test.with_temp_dir("bloodwork-packed", |dir: str| {
+            let file = "$dir/rollout-one.jsonl.zst"
+            std.sys.Fs.write(file, from_hex(PACKED))?
+            let s = Session { file: file.clone() }
+            assert s.read_packed(file, .Codex)
+            assert s.asks == ["Why is the kiln cold?"] && s.id == "00000000-0000-4000-8000-00000000000a" && s.cwd == "/w/kiln"
+            let ask = s.steps[s.steps.find_index({ t => t.kind == PROMPT }) ?? 0].line
+            let lines = lines_at(file, [ask, ask + 1, 99_999], 1_000_000)
+            assert line_text(lines[0].view_of(), .Codex).contains("Why is the kiln cold?") && lines[1].len() == 0 && lines[2].len() == 0
+            // Cut off in the middle.
+            std.sys.Fs.write(file, from_hex(PACKED)[0..60].to_vec())?
+            let torn = Session {}
+            assert !torn.read_packed(file, .Codex)
+        })?
+    }
+}
+
+test "a transcript that's there twice is read once" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-twice", |dir: str| {
+            for n in ["a.jsonl", "a.jsonl.zst", "b.jsonl.zst", "c.zst"] { std.sys.Fs.write("$dir/$n", std.bytes.of_str("x"))? }
+            let all: Vec<Transcript> = []
+            assert transcripts_in(dir, .Codex, mut all)
+            all.sort_by({ a, b => a.file.cmp(b.file) })
+            assert all.map({ t => name_part(t.file) }) == ["a.jsonl", "b.jsonl.zst"]
+        })?
+    }
+}
+
+test "keys aren't part of an excerpt, and names and commits are" {
+    // Put together here, so nobody takes them for real ones.
+    let made = "sk-or-v1-${"0a1b2c3d".repeat(6)}"
+    assert without_keys("use $made now") == "use sk-o… now"
+    assert without_keys("TOKEN=${"aB3xY9qLw2Zk".repeat(3)}!") == "TOKEN=aB3x…!"
+    for fine in ["3e49ea1f49ea8c835659b5610a1b2c3d4e5f6a7b", "00000000-0000-4000-8000-00000000000a", "sk-learn is fine", "NEEDLE_materials_layered_with_long_name", "handleVeryLongFunctionNameInTheEditor", "geändert: größer"] { assert without_keys(fine) == fine }
+}

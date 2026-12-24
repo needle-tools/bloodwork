@@ -5,7 +5,7 @@ test "a command says what's asked, and what's wrong with it" {
     let a = command_in(["sessions", "moved", "the", "shop", "--since", "2w", "--limit", "3", "--json", "--agent", "Pi"]) ?? Asked {}
     assert a.what == "sessions" && a.words == ["moved", "the", "shop"] && a.since == 1_209_600 && a.limit == 3 && a.json && a.agent == "pi" && a.wrong == ""
     assert (command_in(["--help"]) ?? Asked {}).what == "help" && (command_in(["left", "--help"]) ?? Asked {}).what == "help"
-    for bad in ["find --json", "sessions --since soon", "sessions --limit many", "disk --quick", "session --at here", "sessions --agent bob", "sessions --limit"] {
+    for bad in ["find --json", "sessions --since soon", "sessions --limit many", "disk --quick", "session --at here", "sessions --agent bob", "sessions --limit", "sessions --limit 0", "disk now", "size a b"] {
         assert (command_in(bad.split(" ").map({ b => b.clone() })) ?? Asked {}).wrong != ""
     }
 }
@@ -14,6 +14,8 @@ test "a session is found by its ID, the start of it, or its file" {
     let all: Vec<Session> = [Session { id: "0a1b2c3d-1", file: "/a.jsonl" }, Session { id: "0a1b2c99-2", file: "/b.jsonl" }]
     assert session_named(all, "0a1b2c99-2") == .Some(1) && session_named(all, "0a1b2c9") == .Some(1) && session_named(all, "/a.jsonl") == .Some(0)
     // Too short to mean one.
+    // Several start like this, and one has to say which.
+    assert sessions_like(all, "0a1b2c").len() == 2 && sessions_like(all, "0a1b2c3d-1") == [0] && sessions_like(all, "") == []
     assert session_named(all, "0a1") is .None && session_named(all, "") is .None
 }
 
@@ -57,6 +59,11 @@ test "what's new in a repository is found and sorted by what git knows of it" {
             for want in ["kept.txt git", "loose.txt new", "target ignored", ".git history"] { assert kind_of.contains(want) }
             let target = all[all.find_index({ t => t.path == "$dir/target" }) ?? 99]
             assert target.folder && target.bytes >= 50_000
+            // A file that git had before and that's only written again isn't new.
+            assert git_in(git, dir, ["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "commit", "-qm", "One"]) is .Some(_)
+            let old = there_at(git, dir, now + 60)
+            assert old.contains("$dir/kept.txt") && there_at(git, dir, now - 3600).len() == 0
+            assert !only_new(all, old).any({ t => t.kind == "git" }) && only_new(all, old).any({ t => t.kind == "new" })
             // Nothing of it was there before that.
             assert born_in(dir, now - 7200, now - 3600).len() == 0
             assert EventSys.made(std.bytes.of_str("$dir/kept.txt")) >= now - 60 && EventSys.made(std.bytes.of_str("$dir/none")) == 0
@@ -67,4 +74,15 @@ test "what's new in a repository is found and sorted by what git knows of it" {
 test "~ is the home folder of whoever ran the command" {
     assert full_path("~/shop/a.ts", "/home/ada/other/deep") == "/home/ada/shop/a.ts"
     assert full_path("~", "/Users/ada/x") == "/Users/ada" && full_path("a~b", "/home/ada") == "/home/ada/a~b"
+}
+
+test "a shell that goes somewhere first was there, and its commits too" {
+    assert paths_in("cd ~/shop && npm run build", "/home/ada/till") == [("/home/ada/shop", READ)]
+    let s = Session {}
+    assert s.git_steps(0, 0, "cd ~/shop; git commit -m One", "/home/ada/till") && s.place(s.steps[0]) == "/home/ada/shop"
+}
+
+test "a copy of a package that a project ships isn't where the package lives" {
+    assert is_copy("/w/viewer", "/w/viewer/public/mesh") && is_copy("/w/viewer", "/w/viewer/.cache/mesh") && is_copy("/w/viewer", "/w/viewer/a/vendor/mesh")
+    assert !is_copy("/w/viewer", "/w/viewer") && !is_copy("/w/viewer", "/w/viewer/packages/mesh") && !is_copy("/w/public/viewer", "/w/public/viewer/mesh")
 }

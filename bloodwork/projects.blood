@@ -328,6 +328,13 @@ pub fn asked_for(list: Vec<Project>) -> Vec<(u64, Vec<Need>)> {
 }
 
 /// Reads every manifest and works out who uses whom.
+/// Whether a package in `dir` of a project is a copy of someone else's that it ships or keeps.
+pub fn is_copy(root: str, dir: str) -> bool {
+    if dir.len() <= root.len() { return false }
+    let parts = std.text.from_utf8_lossy(std.bytes.of_str(dir)[(root.len() + 1)..dir.len()]).split("/")
+    parts.any({ p => p.starts_with(".") || ["public", "static", "vendor", "vendored", "third_party", "third-party", "thirdparty", "external", "externals", "dist", "assets"].any({ n => n == p }) })
+}
+
 pub fn link_projects(mut all: Projects) needs { std.sys.Fs, std.tasks.Tasks } {
     let list = all.list
     let next = std.sync.Atomic.new(0u64)
@@ -358,7 +365,7 @@ pub fn link_projects(mut all: Projects) needs { std.sys.Fs, std.tasks.Tasks } {
     // then the shorter path: that's the original more often than a copy or fork is.
     let owner: Map<str, u64> = Map.new<str, u64>()
     for i in 0..found.len() {
-        if found[i].3.name == "" { continue }
+        if found[i].3.name == "" || is_copy(all.list[found[i].0.to_u64()].path, found[i].4) { continue }
         let key = eco_key(found[i].2, found[i].3.name)
         let before = held(owner, key)
         if before is .Some(k) {

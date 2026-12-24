@@ -294,6 +294,8 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
         let named = if dot is .Some(d) { d > 0 && word.len() - d <= 8 && word.len() - d > 1 && raw_letter(word[d + 1]) } else { false }
         if slash || named { out.push((full_path(w, here), READ)) }
     }
+    // Whatever it ran there, it was there.
+    if out.len() == 0 && here != cwd { out.push((here, READ)) }
     out
 }
 
@@ -365,18 +367,27 @@ pub fn Session.add(mut s: Session, at: i64, line: u64, kind: u8, path: str, outc
 pub fn Session.read_more(mut s: Session, raw: [u8], teller: Teller) {
     s.teller = teller
     if raw.len() < s.done { s.start_over() }
-    let at = s.done
+    let from = s.done
+    s.read_lines(raw[from..raw.len()], from, teller)
+    s.done_reading()
+}
+
+/// Reads the whole lines in `raw`, which starts at `base` of the transcript.
+pub fn Session.read_lines(mut s: Session, raw: [u8], base: u64, teller: Teller) {
+    s.teller = teller
+    let at: u64 = 0
     while at < raw.len() {
         let end = std.bytes.find_byte(raw, at, raw.len(), 10)
         // The last line may still be on its way.
         if end >= raw.len() { break }
         let line: [u8] = raw[at..end]
-        match teller { .Codex => s.codex_line(line, at), .Claude => s.claude_line(line, at), .OpenCode => s.open_line(line, at), .Pi => s.pi_line(line, at) }
+        match teller { .Codex => s.codex_line(line, base + at), .Claude => s.claude_line(line, base + at), .OpenCode => s.open_line(line, base + at), .Pi => s.pi_line(line, base + at) }
         at = end + 1
-        s.done = at
+        s.done = base + at
     }
-    if s.steps.len() > 0 { s.began = s.steps[0].at; s.ended = s.steps[s.steps.len() - 1].at }
 }
+
+pub fn Session.done_reading(mut s: Session) { if s.steps.len() > 0 { s.began = s.steps[0].at; s.ended = s.steps[s.steps.len() - 1].at } }
 
 priv fn Session.start_over(mut s: Session) {
     let fresh = Session { file: s.file.clone(), teller: s.teller }
@@ -414,12 +425,31 @@ pub fn Session.prompt(mut s: Session, at: i64, line: u64, text: str) {
 }
 
 /// `line` holds one JSON object, which starts at `from` in the file.
+/// Until the summer of 2026 it wrote its commands down as calls only.
+priv fn Session.codex_call(mut s: Session, line: [u8], from: u64) {
+    let .Some(p) = field(line, 0, b"payload") else { return }
+    let name = string_in(line, p, b"name", 40)
+    if name != "exec_command" && name != "shell_command" && name != "shell" { return }
+    let text = string_in(line, p, b"arguments", 40_000)
+    let given = std.bytes.of_str(text)
+    let command = string_in(given, 0, b"cmd", 20_000)
+    if command == "" { command = string_in(given, 0, b"command", 20_000) }
+    if command == "" { if field(given, 0, b"command") is .Some(c) { let all = values(given, c); if all.len() > 0 { command = text_at(given, all[all.len() - 1], 20_000) } } }
+    if command == "" { return }
+    let cwd = string_in(given, 0, b"workdir", 4000)
+    if cwd == "" { cwd = s.cwd.clone() }
+    let at = if field(line, 0, b"timestamp") is .Some(t) { let e = string_end(line, t); if e > t + 1 { time_of(line[(t + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
+    s.said.say(from, BY_SHELL, shorter(command, LONGEST_RUN))
+    if !s.git_steps(at, from, command, cwd) { for q in paths_in(command, cwd) { s.add(at, from, q.1, q.0, DONE) } }
+}
+
 priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
     if line.len() < 2 || line[0] != '{' { return }
     // Most lines are something else, and their first few bytes say so.
     let head = if line.len() < 320 { line.len() } else { 320 }
     let item = std.bytes.find(line, 0, head, b"item_completed") < head
     let meta = std.bytes.find(line, 0, head, b"session_meta") < head
+    if std.bytes.find(line, 0, head, b"\"function_call\"") < head { s.codex_call(line, from); return }
     if !item && !meta && std.bytes.find(line, 0, head, b"turn_context") >= head { return }
     let .Some(p) = field(line, 0, b"payload") else { return }
     let at = if field(line, 0, b"timestamp") is .Some(t) { let e = string_end(line, t); if e > t + 1 { time_of(line[(t + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
@@ -502,7 +532,7 @@ pub fn Session.git_steps(mut s: Session, at: i64, line: u64, command: str, cwd: 
         let end = i + skip
         while end < raw.len() && raw[end] != 32 && raw[end] != ';' && raw[end] != '&' && raw[end] != 10 { end += 1 }
         let to = std.text.from_utf8_lossy(raw[(i + skip)..end]).replace("\"", "").replace("'", "")
-        if to != "" && !to.contains("$") && !to.starts_with("~") && !to.starts_with("-") { here = full_path(to, here) }
+        if to != "" && !to.contains("$") && !to.starts_with("-") { here = full_path(to, here) }
     }
     if commit { s.add(at, line, COMMIT, here, UNKNOWN) }
     if push { s.add(at, line, PUSH, here, UNKNOWN) }

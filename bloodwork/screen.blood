@@ -162,6 +162,7 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
             tool(mut v, "projects", "", "Projects", !disk, TEXT, .Show(.Projects))
             tool(mut v, "disk", "", "Disk", disk, TEXT, .Show(.Disk))
             v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+            tool(mut v, "live", "live", "", s.watch.on, if s.watch.on { KEPT_ } else { TEXT }, .Watch)
             tool(mut v, "find", "search", "", s.jump, TEXT, .OpenJump)
             // The disk has nothing to filter.
             if disk { v.row("filters", ui.Box { w: .Fixed(TOOL_W), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: 0.2 }) }) { mut v => icon(mut v, "icon", "filter", 15.0, TEXT) } }
@@ -436,7 +437,7 @@ priv fn draw_toast(s: App, mut v: ui.View<Msg>) {
 
 pub fn draw_app(s: App, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box.fill()) { mut v =>
-        v.stack("map", ui.Box.fill()) { mut v => draw_labels(s, mut v); draw_tags(s, mut v) }
+        v.stack("map", ui.Box.fill()) { mut v => draw_labels(s, mut v); draw_marks(s, mut v); draw_tags(s, mut v) }
         v.on_input { move e =>
             match e.kind {
                 .Down { button, clicks } => if button == .Left { .Send(.Down { x: e.x, y: e.y, clicks }) } else { .Pass }
@@ -448,7 +449,7 @@ pub fn draw_app(s: App, mut v: ui.View<Msg>) {
                 _ => .Pass
             }
         }
-        if s.reel.what != .Nothing { if !s.reader.open { draw_reel(s, mut v) } } else if !s.map_only && !s.reader.open { draw_foot(s, mut v) }
+        if s.reel.what != .Nothing { if !s.reader.open { draw_reel(s, mut v) } } else if s.watch.on { if !s.reader.open { draw_watch(s, mut v) } } else if !s.map_only && !s.reader.open { draw_foot(s, mut v) }
         if s.has_panel() { draw_panel(s, mut v) }
         if s.browse && !s.map_only { draw_browse(s, mut v) }
         draw_tools(s, mut v)
@@ -475,6 +476,7 @@ priv fn draw_keys(mut v: ui.View<Msg>) {
     let none = ui.Mods {}
     let cmd = ui.Mods { cmd: true }
     v.key(.Char { ch: 'f' }, none, .Focus)
+    v.key(.Char { ch: 'l' }, none, .Watch)
     v.key(.Enter, none, .Focus)
     v.key(.Down, none, .Walk(.Next))
     v.key(.Up, none, .Walk(.Back))
@@ -565,7 +567,7 @@ priv fn open_live(path: str, root: str) -> Option<Live> needs { DiskSys, EventSy
 
 /// Runs the menu-bar app. `--root PATH` picks the folder to measure.
 pub fn run_app(args: Vec<str>) -> u8
-    needs { DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    needs { UnpackSys, DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let dir = home_folder()
     let home_dir = std.sys.Env.var("HOME") ?? "/"
     let root = home_dir.clone()
@@ -597,6 +599,7 @@ pub fn run_app(args: Vec<str>) -> u8
     let review = false
     let (file, line) = ("", 0u64)
     let settled = false
+    let follow = ""
     let after: f64 = 0.0
     let model_path = std.sys.Env.var("BLOODWORK_MODEL") ?? ""
     if model_path == "" { model_path = beside_app("model.bin") }
@@ -642,6 +645,8 @@ pub fn run_app(args: Vec<str>) -> u8
         // Waits for git, sessions and texts before the image is taken.
         if args[i] == "--settled" { settled = true }
         if args[i] == "--sessions" { s.tales = true; s.browse = true }
+        // Follows what's going on: all of it, or one session by words of its title.
+        if args[i] == "--follow" && i + 1 < args.len() { follow = args[i + 1].clone() }
         if args[i] == "--packages" { s.packs = true; s.browse = true }
         if args[i] == "--list" { s.browse = true }
         if args[i] == "--filters" { s.filters_open = true }
@@ -658,7 +663,7 @@ pub fn run_app(args: Vec<str>) -> u8
         // Started by the Finder, nobody would see what goes wrong.
         DesktopSys.keep_log(std.bytes.of_str("$dir/bloodwork.log"))
         // Two of them would write over each other's files.
-        if DesktopSys.only_one(std.bytes.of_str("$dir/bloodwork.lock")) == 0 { std.sys.Stdio.eprintln("Bloodwork is running already"); return 0u8 }
+        if DesktopSys.only_one(std.bytes.of_str("$dir/bloodwork.lock")) == 0 { std.sys.Stdio.eprintln("Bloodwork is running already. For what it can do in a terminal: bloodwork help"); return 0u8 }
     }
     if !s.headless { DesktopSys.set_volume(s.settings.sound / 100.0) }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -700,6 +705,7 @@ pub fn run_app(args: Vec<str>) -> u8
             let librarian = fork { run_leaves(study, model, "$dir/sessions.bin.words") }
             let historian = fork { if !frozen { run_sessions(study, model, homes, "$dir/sessions.bin") } }
             let typist = fork { run_pages(study) }
+            let companion = fork { if !frozen { run_watch(study, homes) } }
             let quiet_run = s.headless
             let scout = fork { if !frozen && !quiet_run { run_places(live, study, home_dir, temp, "$dir/places.bin") } }
             s.refresh(live, study)
@@ -783,6 +789,20 @@ pub fn run_app(args: Vec<str>) -> u8
             if on_wire != NOWHERE { s.refresh(live, study); let p = s.wire_middle(on_wire); pointer = [p.x.to_f32(), p.y.to_f32()] }
             if pointer[0] > 0.0 { s.refresh(live, study); s.px = pointer[0]; s.py = pointer[1]; s.point(s.px, s.py); s.looked = 0; s.refresh(live, study)
                 if click { s.on(.Down { x: s.px, y: s.py, clicks: 1u32 }, live, study, model); s.on(.Up { x: s.px, y: s.py }, live, study, model); s.refresh(live, study); s.refresh(live, study) } }
+            if follow != "" {
+                let one: u64 = 0
+                if follow != "all" { for _i in 0..150 {
+                    s.looked = 0
+                    s.refresh(live, study)
+                    for b in s.briefs { if s.is_live(b) && b.title.contains(follow) { one = b.key; break } }
+                    if one != 0 { break }
+                    std.time.sleep(std.time.millis(100))
+                } }
+                if one != 0 { s.on(.WatchOnly(one), live, study, model) } else { s.on(.Watch, live, study, model) }
+                for _i in 0..300 { if study.with({ mut t => t.watched.version > 0 }) { break }; std.time.sleep(std.time.millis(10)) }
+                // From here on it moves as it does in a window.
+                if s.headless { std.sys.Stdio.eprintln(s.measure_watch(live, study, std.num.max(1i64, hold).to_u64() * 1000)); s.frame_ms = 0.0; hold = 0 }
+            }
             // For measuring from outside.
             if hold > 0 { std.time.sleep(std.time.millis(hold * 1000)) }
             if save_shot != "" { std.sys.Stdio.eprintln("snapshot saved: ${export_shot(save_shot, live, s, study)}") }
@@ -822,11 +842,13 @@ pub fn run_app(args: Vec<str>) -> u8
             EventSys.poke()
             EventSys.nudge()
             EventSys.rouse()
+            EventSys.stir()
             std.tasks.Task.join_ok(move engine)
             std.tasks.Task.join_ok(move student)
             std.tasks.Task.join_ok(move typist)
             std.tasks.Task.join_ok(move librarian)
             std.tasks.Task.join_ok(move historian)
+            std.tasks.Task.join_ok(move companion)
             std.tasks.Task.join_ok(move scout)
         }
         let _ = Mutex.into_inner(move live)

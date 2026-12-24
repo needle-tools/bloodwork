@@ -55,6 +55,10 @@ Orange is a change, green is a commit. Open any step to read that part of the tr
 
 ![One session step by step: changes in orange, commits in green, across several projects](docs/session.webp)
 
+### What they're doing right now
+
+Press L to follow every session that's at work, or pick one or several. Each has its own colour and leaves a trail from file to file. The line below the map says what it's doing, and when it's waiting for you.
+
 ### Git history
 
 Play a project's commits by branch, year or month. Marks above the timeline are agent sessions from the same time. Compare any two commits to see the lines added and removed in each file.
@@ -79,6 +83,7 @@ bloodwork spare                 # packages, build files and caches that can be m
 bloodwork size ~/shop           # how big a folder is, what's in it, and what grew
 bloodwork find "the session where we moved the shop to another host"
 bloodwork session ID            # what happened in a session: questions, answers, files, commits
+bloodwork session ID --at 1234  # all of what was said there. Searches give the position
 bloodwork project shop          # what it uses, what uses it, and its sessions
 ```
 
@@ -114,6 +119,7 @@ Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, yo
 | ⌘F, / | Search |
 | ⌘1 ⌘2 | Projects, Disk |
 | ⌘B ⌘I | List, details |
+| L | Follow live sessions, or stop |
 | ⌘C | Copy the path |
 | ⌘E | Edit the file |
 | ⌘, | Settings |
@@ -182,4 +188,4 @@ blood test bloodwork
 
 [MIT](LICENSE). Made by [Needle](https://needle.tools).
 
-Built with Blood, wgpu-native, potion-code-16M, gpu-lexer and Sparkle ([licenses](THIRD-PARTY.txt)).
+Built with Blood, wgpu-native, potion-code-16M, gpu-lexer, zstd and Sparkle ([licenses](THIRD-PARTY.txt)).

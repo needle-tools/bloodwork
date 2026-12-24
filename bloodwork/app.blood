@@ -137,6 +137,10 @@ pub enum Msg {
     ShowWhen(When)
     SiftPast(str)
     Untell
+    /// Follows the sessions that are going on or stops, one more or one less of them, and takes the view along or not.
+    Watch
+    WatchOnly(u64)
+    WatchView
     Play
     /// Goes to a beat, or some beats on.
     Seek(u64)
@@ -289,6 +293,8 @@ pub struct App {
     /// What's being played on the map, how much of it is there, and which projects are in it.
     reel: Reel = Reel {}
     reeled: f64 = 0.0
+    /// The sessions that are followed while they're at work.
+    pub watch: Watch = Watch {}
     cast: Vec<bool> = []
     /// What was asked for and hasn't come yet, and where to start it.
     awaited: Told = .Nothing
@@ -612,7 +618,8 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     // While the first scan runs there's nothing to compare sizes with.
     let compare = t.dirs[0].base > 0
     let marks: Vec<Mark> = []
-    let play = s.reel_on(t, m)
+    let play = if s.watch.much > 0.0 { s.watch_scene(t, m) } else { s.reel_on(t, m) }
+    let told = std.f64.max(s.reeled, s.watch.much)
     for at in 0..m.cells.len() {
         let d = m.cells[at]
         let real = d.id != FILES && d.id != REST && d.id != LEAF
@@ -627,12 +634,12 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
         let focus = if s.mode == .Projects { s.focus_of(me) } else { 1.0 }
         if at < play.there.len() { focus *= 1.0 - (1.0 - play.there[at]) * s.reeled }
         let sunk = 1.0 - (1.0 - sunk_of(if s.mode == .Projects { s.presence_of(me) } else { 1.0 }, focus)) * (if s.mode == .Projects && me < s.crisp.len() { s.crisp[me] } else { 1.0 })
-        let usual = if real && compare && d.id != 0u32 { growth_heat(d.weight, t.dirs[d.id.to_u64()].base) * (1.0 - s.reeled) } else { 0.0 }
+        let usual = if real && compare && d.id != 0u32 { growth_heat(d.weight, t.dirs[d.id.to_u64()].base) * (1.0 - told) } else { 0.0 }
         cells.push(Cell {
             x: d.x.to_f32(), y: d.y.to_f32(), r: d.r.to_f32(), open: d.open.to_f32(), alpha: alpha.to_f32()
             phase: d.look.phase, turn: d.look.turn, base, git: top_byte(1.0 - focus) | if project && me < s.signs.len() { s.signs[me].0.to_u32() | (s.signs[me].1.to_u32() << 8u32) | (s.signs[me].2.to_u32() << 16u32) } else { 0u32 }
             fill: d.look.tint, flags: flags | top_byte(sunk), port: d.look.port, ports: d.look.ports, blob: d.look.blob, blobs: d.look.blobs
-            heat: (if at < play.heat.len() { if play.heat[at] != 0.0 { play.heat[at] * s.reeled } else { usual } } else { usual }).to_f32()
+            heat: (if at < play.heat.len() { if play.heat[at] != 0.0 { play.heat[at] * told } else { usual } } else { usual }).to_f32()
         })
         if project && d.r > 12.0 && d.open < 0.99 { mark_project(s.projects.list[me], d, alpha, sunk, mut marks) }
     }
@@ -1181,6 +1188,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if s.flying { s.fly() }
     s.zoom_on(ms)
     s.play_on(l.index.tree, l.version, ms)
+    s.watch_on(l.index.tree, l.version, ms, study)
     if !s.framed { s.framed = true; s.fit() }
     if s.waiting && l.phase != .Scanning { s.waiting = false; s.turn_to(.Projects); s.selected = 0u32; s.listed += 1 }
     if !s.asked && l.phase != .Scanning { s.asked = true; s.sized = s.settings.size; l.orders.projects = true; l.orders.size = s.sized; EventSys.poke() }
@@ -1204,6 +1212,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     let far = s.aim.path.clone()
     if s.take_aim(l.index.tree) && far != "" { s.read_full(far, study) }
     s.light(ms)
+    s.set_marks(ms)
     let names = std.mem.replace(mut s.names, Fader {})
     let labels = s.labels_for(l.index.tree, s.map(), mut names)
     let pending = s.map().pending
@@ -1213,7 +1222,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.labels = labels.filter({ l => l.alpha > 0.012 })
     s.paint(l.index.tree, s.map())
     // Letters stay in the plane that's in focus.
-    for l in mut s.labels { l.alpha *= 1.0 - l.sunk }
+    for l in mut s.labels { l.alpha *= (1.0 - l.sunk) * s.watch.leaves(l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
     s.card = s.card_for(l.index.tree)
     let there: f64 = if s.card.title != "" { 1.0 } else { 0.0 }
     if there > 0.0 { s.lens = Quad { a: s.card.x, b: s.card.y, c: s.card.w, d: CARD_H } }
@@ -1233,6 +1242,8 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     for i in 0..5 { if now[i] != s.told[i] { same = false } }
     if !same { s.told = now; s.panel = s.describe(l.index.tree) }
     if pending { s.due = std.perf.now_ns() + 8_000_000 }
+    // How long someone has been waiting is a matter of time alone.
+    else if s.watch.on && s.due == 0 { s.due = std.perf.now_ns() + 1_000_000_000 }
 }
 
 /// Takes the files that were read since last time, and asks for the ones the map is missing.
@@ -1317,7 +1328,7 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
     s.away = glide(s.away, away, ms, 95.0)
     s.captions = glide(s.captions, captions, ms, 95.0)
     if s.shade_l != l || s.shade_r != r || s.away != away || s.captions != captions { s.fading = true }
-    DesktopSys.set_focus(s.away.to_f32(), s.captions.to_f32(), s.reeled.to_f32())
+    DesktopSys.set_focus(s.away.to_f32(), s.captions.to_f32(), std.f64.max(s.reeled, s.watch.much).to_f32())
     // For the first picture the lamp comes up and somebody turns the focus until it's sharp.
     let turned = if s.welcome { s.turn } else { 1.0 }
     DesktopSys.set_lamp((1.0 - smooth(turned / 0.3)).to_f32(), (2.7 - 2.15 * smooth(turned * 1.05)).to_f32(), s.welcome)
@@ -1332,7 +1343,7 @@ pub fn App.make_room(mut s: App) {
     let left = if s.browse && !s.map_only { BROWSE_W.to_f64() } else { 0.0 }
     let right = if s.has_panel() { PANEL_W.to_f64() } else { 0.0 }
     let top: f64 = if s.map_only { 30.0 } else { TOP_H.to_f64() + 6.0 }
-    let bottom: f64 = if s.reel.what != .Nothing { REEL_H.to_f64() } else if s.map_only { 14.0 } else { 34.0 }
+    let bottom: f64 = if s.reel.what != .Nothing { REEL_H.to_f64() } else if s.watch.on { WATCH_H.to_f64() } else if s.map_only { 14.0 } else { 34.0 }
     s.disk.make_room(left, right, top, bottom)
     s.graph.make_room(left, right, top, bottom)
 }
@@ -1341,7 +1352,8 @@ pub fn App.make_room(mut s: App) {
 pub fn App.rearrange(mut s: App) {
     let home = s.map().at_home()
     s.make_room()
-    if home { s.fly_to(if s.mode == .Disk { s.disk.home() } else { s.graph.home() }) }
+    let along = s.watch.view
+    if home { s.fly_to(if s.mode == .Disk { s.disk.home() } else { s.graph.home() }); s.watch.view = along }
 }
 
 /// Lets the wheel's zoom arrive over a few frames.
@@ -1404,7 +1416,7 @@ priv fn App.light(mut s: App, ms: f64) {
     let fresh = s.signs.len() != n
     if fresh { s.signs = Vec.filled(n, (0.0f64, 0.0f64, 0.0f64)) }
     for i in 0..n {
-        let to = if s.reel.what != .Nothing && s.cast.len() == n { if s.cast[i] { 1.0 } else { 0.0 } } else if s.focus is .Some(_) { if s.near[i] { 1.0 } else { 0.0 } } else { 1.0 }
+        let to = if s.reel.what != .Nothing && s.cast.len() == n { if s.cast[i] { 1.0 } else { 0.0 } } else if s.focus is .Some(_) { if s.near[i] { 1.0 } else { 0.0 } } else { s.watch.light(i) }
         // The pointer brings what's below it most of the way up.
         if i == over { to = std.f64.max(to, 0.86) }
         s.lit[i] = glide(s.lit[i], to, ms, 110.0)
@@ -1519,11 +1531,11 @@ pub fn App.update_goal(s: App) -> Goal {
 
 pub fn App.say(mut s: App, note: str) { s.toast = note.clone(); s.toast_until = std.perf.now_ns() + 2_600_000_000 }
 
-/// Finds the selected project and its chain, and starts its lines growing when it's a new one.
-pub fn App.follow(mut s: App, t: Tree) {
+/// Says at the top where `folder` is. Gives the project it's in.
+pub fn App.locate_at(mut s: App, t: Tree, folder: u32) -> Option<u64> {
     let steps: Vec<(u32, str)> = []
     let picked: Option<u64> = .None
-    let at = s.selected
+    let at = folder
     while at != 0u32 && at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
         steps.push((at, std.text.from_utf8_lossy(t.name(at))))
         if s.mode == .Projects { if s.project_of(at) is .Some(p) { picked = .Some(p); break } }
@@ -1531,6 +1543,13 @@ pub fn App.follow(mut s: App, t: Tree) {
     }
     s.crumbs.clear()
     for i in 0..steps.len() { let k = steps.len() - 1 - i; s.crumbs.push((steps[k].0, steps[k].1.clone())) }
+    picked
+}
+
+/// Finds the selected project and its chain, and starts its lines growing when it's a new one.
+pub fn App.follow(mut s: App, t: Tree) {
+    let picked = s.locate_at(t, s.selected)
+    if (s.selected == NONE || s.selected == 0u32) && s.watch.at != NONE { let _ = s.locate_at(t, s.watch.at) }
     let n = s.projects.links.len()
     if s.links_on.len() == n && picked == s.focus { return }
     let ties: Vec<(u64, u64)> = []
@@ -1591,6 +1610,7 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
         orders.push(Goal { name: "History of ${s.full.list[i].name}", about: "Every commit, on the map", icon: "clock", go: .Tell(.Past(i)) })
         orders.push(Goal { name: "Files of ${s.full.list[i].name}", about: "", icon: "file", go: .Browse_(i) })
     }
+    for g in s.watch_goals() { orders.push(g.clone()) }
     if s.scope_ != .All { orders.push(Goal { name: "Show all projects", about: "", icon: "overview", go: .ShowAll }) }
     for (name, icon, go) in [("Projects", "overview", Msg.Show(.Projects)), ("Disk", "disk", Msg.Show(.Disk)), ("Filters", "filter", Msg.FiltersOpen), ("Package versions", "package", Msg.Packages), ("Sessions", "clock", Msg.Tales), ("Replay everything agents did", "play", Msg.Tell(.All)), ("Save a snapshot", "camera", Msg.Export), ("Open a snapshot", "file", Msg.OpenShot), ("Map only", "maponly", Msg.MapOnly), ("Copy a picture of the map", "camera", Msg.Picture), (if s.settings.sound > 0.0 { "Sound off" } else { "Sound on" }, "sound", Msg.Mute), ("Settings", "theme", Msg.Theme)] {
         orders.push(Goal { name: name.clone(), about: "", icon: icon.clone(), go: go.clone() })
@@ -1604,7 +1624,7 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     if s.filters.count() > 0 { orders.push(Goal { name: "Clear filters", about: "", icon: "filter", go: .KeepAll }) }
     s.found.clear()
     let query = std.text.trim(s.query).clone()
-    if query == "" { s.quotes.clear(); s.offer("Commands", orders, "", 12, true); s.chosen = 0; return }
+    if query == "" { s.quotes.clear(); s.offer("Commands", orders, "", 13, true); s.chosen = 0; return }
     let projects: Vec<Goal> = []
     for p in s.full.list { projects.push(Goal { name: p.name.clone(), about: "${kind_word(p)}${size_text(p.bytes)}", icon: if kind_icon(p) == "" { host_icon(p) } else { kind_icon(p) }, go: .GoTo(p.id) }) }
     let packages: Vec<Goal> = []
@@ -1708,6 +1728,7 @@ pub fn App.resize(mut s: App, w: f32, h: f32) {
 pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
     let m = s.map()
     if s.reel.what != .Nothing && y > s.h - REEL_H { return false }
+    if s.watch.on && y > s.h - WATCH_H { return false }
     // A click beside it closes it, one inside is its own.
     if s.past_open && x > (m.w - m.right).to_f32() - FILTERS_W - 24.0 && y > s.h * 0.3 { return false }
     if s.jump || s.reader.open || x.to_f64() < m.left || x.to_f64() > m.w - m.right { return false }
@@ -1730,6 +1751,8 @@ pub fn App.go(mut s: App, t: Tree, id: u32, version: u64) {
 
 pub fn App.fly_to(mut s: App, to: Camera) {
     s.flying = true
+    // Whoever goes somewhere isn't taken along any more.
+    s.watch.view = false
     s.zoom_left = 0.0
     s.began = s.clock
     s.from = if s.mode == .Disk { s.disk.cam } else { s.graph.cam }
@@ -1835,11 +1858,12 @@ pub fn App.folder_at(s: App, x: f32, y: f32) -> u32 {
 pub fn App.gaze(s: App) -> Gaze { if !s.shown || s.covered { .Away } else if s.beside { .Beside } else { .Here } }
 
 /// Tells everyone who works for the window whether someone looks at it.
-priv fn App.attend(s: App, live: Mutex<Live>, study: Mutex<Study>) needs { DesktopSys } {
+priv fn App.attend(s: App, live: Mutex<Live>, study: Mutex<Study>) needs { DesktopSys, EventSys } {
     let gaze = s.gaze()
     if study.with({ mut t => let new = t.gaze != gaze; t.gaze = gaze; new }) {
         live.with { mut l => l.away = gaze == .Away }
         DesktopSys.hush(if gaze == .Away { 1 } else { 0 })
+        EventSys.stir()
     }
 }
 
@@ -1893,7 +1917,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.pressed {
                 s.moved += std.f32.abs(x - s.px) + std.f32.abs(y - s.py)
                 if s.moved > 4.0 {
-                    s.reel.follow = false
+                    s.reel.follow = false; s.watch.view = false
                     let dx = (x - s.px).to_f64()
                     let dy = (y - s.py).to_f64()
                     if s.mode == .Disk { s.disk.pan(dx, dy) } else { s.graph.pan(dx, dy) }
@@ -1917,7 +1941,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Leave => { s.hover = NONE; s.hover_up = NONE; s.wire = .None }
         .Wheel { x, y, dx, dy, zoom } => {
             if !s.on_map(x, y) { return }
-            s.flying = false; s.reel.follow = false; s.aim = Aim {}
+            s.flying = false; s.reel.follow = false; s.watch.view = false; s.aim = Aim {}
             let (px, py) = (x.to_f64(), y.to_f64())
             if zoom {
                 s.zoom_left = std.f64.max(-3.0, std.f64.min(3.0, s.zoom_left - dy.to_f64() / 140.0))
@@ -1932,7 +1956,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             // A project that isn't on this map brings back the map of all of them.
             if s.mode == .Projects && s.scope_ != .All && s.whole_of(id) is .Some(_) && s.project_of(id) is .None { s.rescope(.All, true); s.turn = 1.0 }
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.rescope(.All, true) } else { live.with { mut l =>
+        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.rescope(.All, true) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
             // Leaving a project's own cell goes back to all of them.
             let top = s.mode == .Projects && s.project_of(s.selected) is .Some(_)
@@ -2062,6 +2086,9 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             EventSys.nudge()
         }
         .Untell => { s.untell(); s.rearrange(); s.look_back() }
+        .Watch => { if s.watch.on { s.jump = false; s.stop_watch(study); s.rearrange() } else { s.start_watch([], study) } }
+        .WatchOnly(key) => { s.jump = false; s.watch_only(key, study) }
+        .WatchView => { s.watch.view = !s.watch.view; s.watch.fresh = s.watch.view }
         .Play => { if !s.reel.playing && s.reel.cursor >= s.reel.last().to_f64() { s.reel.cursor = s.reel.low.to_f64() }; s.reel.playing = !s.reel.playing; s.reel.then = false; s.reel.aim = s.reel.cursor }
         .Seek(i) => s.seek_beat(i)
         .Beats(by) => s.reel.hop(by.to_i64())
@@ -2072,11 +2099,13 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.reader.beside(if way == .Next { 1 } else { -1 }) is .Some(path) { s.reader.read(path); s.reader.reveal(s.reader_h() - 40.0) }
         }
         .Walk(way) => { s.reel.follow = false; live.with { mut l => s.walk(l.index.tree, l.version, way) } }
+        // With nothing selected, what's in focus are the ones that are followed.
+        .Focus if s.watch.on && !s.reader.open && s.selected == 0u32 && s.tied is .None && s.cluster is .None => { s.watch.view = true; s.watch.fresh = true }
         .Focus => { if s.reader.open { return }; s.reel.follow = false; live.with { mut l => s.focus_on(l.index.tree, l.version) } }
         .Closer(by) => {
             if s.reader.open { return }
             live.with { mut l => let at = s.zoom_spot(l.index.tree, l.version); s.zoom_x = at.x; s.zoom_y = at.y }
-            s.flying = false; s.reel.follow = false; s.aim = Aim {}
+            s.flying = false; s.reel.follow = false; s.watch.view = false; s.aim = Aim {}
             s.zoom_left = std.f64.max(-3.0, std.f64.min(3.0, s.zoom_left + by))
         }
         .Look => {
