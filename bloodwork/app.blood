@@ -142,6 +142,9 @@ pub enum Msg {
     Watch
     WatchOnly(u64)
     WatchView
+    /// Get the language model, or drop it.
+    Mind(bool)
+    MindTerms
     /// Only this one, or all again.
     WatchThis(u64)
     /// To the round before, or to the next one.
@@ -336,6 +339,7 @@ pub struct App {
     pub caught_up: bool = false
     /// How far the time here is from UTC, in seconds.
     pub zone_s: i64 = 0
+    pub mind: Mind = Mind {}
     pub now_ms: i64 = 0
     /// The beat that was last heard.
     beaten: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -546,7 +550,7 @@ pub const EDGE: f32 = 10.0
 pub const TOP_H: f32 = 62.0
 pub const THEME_W: f32 = 236.0
 /// With its margins, for what's under it on the map.
-pub const THEME_H: f32 = 490.0
+pub const THEME_H: f32 = 552.0
 pub const FILTERS_W: f32 = 290.0
 pub const GREW: u32 = 0xffb479
 pub const SHRANK: u32 = 0x93c7ff
@@ -1146,6 +1150,7 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { s
     if s.reader.open { let _new = s.reader.learn_colours() }
     s.now_s = std.time.wall_ns() / 1_000_000_000
     s.now_ms = std.time.wall_ns() / 1_000_000
+    s.mind = study.with { mut u => u.mind }
     s.zone_s = DesktopSys.zone()
     s.follow_edit()
     // What's left to review changes with every commit.
@@ -2131,6 +2136,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .GoRound(back) => s.go_round(back, live, study)
         .GoBeat(i) => { s.past_open = false; if s.reel.what == .Nothing { s.rewind(i, live, study); s.reel.playing = !s.headless } else { s.seek_beat(i) } }
         .BackLive => s.back_live(study)
+        .Mind(get) => { study.with { mut t => if get { t.mind.get = true } else { t.mind.drop = true } }; s.mind.state = if get { .Loading } else { .Missing }; s.mind.part = 0.0 }
+        .MindTerms => DesktopSys.browse(std.bytes.of_str("https://ai.google.dev/gemma/terms"))
         .WatchView => { s.watch.view = !s.watch.view; s.watch.fresh = s.watch.view }
         .Play => { if !s.reel.playing && s.reel.cursor >= s.reel.last().to_f64() { s.reel.cursor = s.reel.low.to_f64() }; s.reel.playing = !s.reel.playing; s.reel.then = false; s.reel.aim = s.reel.cursor }
         .Seek(i) => s.seek_beat(i)

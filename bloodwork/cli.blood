@@ -194,6 +194,8 @@ priv fn full_folder(path: str) -> str needs { std.sys.Env } {
 
 /// Below this score, the first session is hardly ever the one that was meant.
 priv const FITS: f64 = 1.2
+/// The same with the language model.
+priv const MEANT: f64 = 3.0
 
 /// The sessions that changed `path` or something in it, the last ones first: how often, when last, and
 /// where that is in the transcript.
@@ -275,16 +277,20 @@ priv fn show_changed(a: Asked, dir: str, home: str, model: Model, now: i64) -> u
 }
 
 /// Sessions as a list, from words or the last ones. Gives how many there are.
-priv fn show_sessions(a: Asked, dir: str, home: str, model: Model, now: i64, mut json: Vec<(str, str)>) -> u64 needs { UnpackSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+priv fn show_sessions(a: Asked, dir: str, home: str, model: Model, now: i64, mut json: Vec<(str, str)>) -> u64 needs { UnpackSys, DesktopSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let query = std.text.join(a.words, " ")
     let t = sessions_now(dir, home, model, query != "")
     let most = if a.limit > 0 { a.limit } else if a.what == "find" { 6 } else { 10 }
     let folder = if a.folder == "" { "" } else { full_folder(a.folder) }
     let found: Vec<Recalled> = []
+    let fits = FITS
     if query != "" {
         let want = want_of(query)
         let ask = model.encode(if want.words.len() > 0 { spaced(std.text.join(want.words, " ")) } else { query })
-        found = recall(t.all, want, ask, title_meanings(t.all, model), t.words, now, 200)
+        let _ = UnpackSys.meaning_at(std.bytes.of_str("${helper_path()}\n${model_in(dir)}"))
+        let sense_ = sense(dir, query)
+        if sense_.on { fits = MEANT }
+        found = recall_by(t.all, want, ask, title_meanings(t.all, model), sense_, t.words, now, 200)
     } else {
         let ids: Map<str, bool> = Map.new<str, bool>()
         for s in t.all { if s.id != "" { ids.insert(s.id.clone(), true) } }
@@ -304,7 +310,7 @@ priv fn show_sessions(a: Asked, dir: str, home: str, model: Model, now: i64, mut
     })
     kept.truncate(std.num.min(most, kept.len()))
     let rows: Vec<str> = []
-    let weak = query != "" && kept.len() > 0 && !kept.any({ f => f.score >= FITS })
+    let weak = query != "" && kept.len() > 0 && !kept.any({ f => f.score >= fits })
     if !a.json && kept.len() > 0 { put(if query == "" { "Last sessions" } else if weak { "Sessions. None fits well, so it may not be among them" } else { "Sessions" }) }
     for f in kept {
         let s = t.all[f.session]

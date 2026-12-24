@@ -1,0 +1,228 @@
+/// What every question to an agent, with its answer, is about: from a language model that's downloaded
+/// when someone wants it. It runs on this Mac, in a program of its own that ends when nobody asks.
+namespace bloodwork
+
+pub const MEANING_BYTES: u64 = 333590944
+priv const MEANING_URL: str = "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/0f741b5a6585bd53aeb15cd1372c56f2a0f65e12/embeddinggemma-300M-Q8_0.gguf"
+priv const MEANING_SHA: str = "b5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63"
+priv const DIM: u64 = 768
+/// A row: which transcript, which question, what it said, the scale, and the vector.
+priv const ROW: u64 = 32 + DIM
+priv const MEANINGS_MAGIC: u64 = 0x3130_474E_4E4D_4442u64
+priv const AT_ONCE: u64 = 48
+
+@derive(Copy, Eq)
+pub enum Learned { Missing, Loading, Broken, Learning, Ready }
+
+/// How it stands with the model, for the settings.
+@derive(Copy)
+pub struct Mind {
+    pub state: Learned = .Missing
+    /// How much of the download or of the sessions is done.
+    pub part: f64 = 0.0
+    /// What someone clicked: get it, or drop it.
+    pub get: bool = false
+    pub drop: bool = false
+}
+
+/// What was asked for, and how close every question comes to it.
+pub struct Sense { pub near: Map<(u64, u64), f64> = Map.new<(u64, u64), f64>(), pub on: bool = false }
+
+pub fn model_in(dir: str) -> str { "$dir/meaning.gguf" }
+pub fn meanings_in(dir: str) -> str { "$dir/sessions.bin.meaning" }
+
+/// What the model reads: a question and the last answer to it.
+@derive(Eq)
+pub struct Lesson { pub key: u64, pub line: u64, pub hash: u64, pub text: str }
+
+priv fn start_of(raw: [u8], most: u64) -> str {
+    let n = std.num.min(raw.len(), most)
+    // Not in the middle of a letter.
+    while n > 0 && n < raw.len() && raw[n] & 0xC0u8 == 0x80u8 { n -= 1 }
+    std.text.from_utf8_lossy(raw[0..n])
+}
+
+/// All questions in the pages of one transcript, which are in the order they were read.
+pub fn lessons_in(raw: [u8], pages: Vec<Page>, title: str) -> Vec<Lesson> {
+    let out: Vec<Lesson> = []
+    let (asked, answer, line, open): (str, str, u64, bool) = ("", "", 0, false)
+    let key: u64 = if pages.len() > 0 { pages[0].key } else { 0 }
+    let head = start_of(std.bytes.of_str(first_line(title)), 80)
+    for p in pages {
+        let page = unpack_page(raw, p)
+        if page.len() == 0 { continue }
+        let n = std.bytes.load_u32_le(page, 0).to_u64()
+        let text: [u8] = page[(4 + n * 16)..page.len()]
+        let from: u64 = 0
+        for i in 0..n {
+            let end = std.num.min(std.bytes.load_u32_le(page, 4 + i * 16 + 8).to_u64(), text.len())
+            let who = std.bytes.load_u32_le(page, 4 + i * 16 + 12)
+            if who == BY_USER {
+                if open { out.push(lesson(key, line, head, asked, answer)) }
+                asked = start_of(text[from..end], 700); answer = ""; line = std.bytes.load_u64_le(page, 4 + i * 16); open = true
+            } else if who == BY_AGENT && open { answer = start_of(text[from..end], 500) }
+            from = std.num.max(from, end)
+        }
+    }
+    if open { out.push(lesson(key, line, head, asked, answer)) }
+    out
+}
+
+priv fn lesson(key: u64, line: u64, head: str, asked: str, answer: str) -> Lesson {
+    let said = "$asked\n$answer"
+    Lesson { key, line, hash: mark_of(std.bytes.of_str(said)), text: "title: $head | text: $said" }
+}
+
+/// Which rows count: the last one for each question. By transcript and line: the row, and what it was made from.
+pub fn rows_in(raw: [u8]) -> Map<(u64, u64), (u64, u64)> {
+    let out: Map<(u64, u64), (u64, u64)> = Map.new<(u64, u64), (u64, u64)>()
+    if raw.len() < 8 || std.bytes.load_u64_le(raw, 0) != MEANINGS_MAGIC { return out }
+    let at: u64 = 8
+    while at + ROW <= raw.len() { out.insert((std.bytes.load_u64_le(raw, at), std.bytes.load_u64_le(raw, at + 8)), (at, std.bytes.load_u64_le(raw, at + 16))); at += ROW }
+    out
+}
+
+pub fn row_of(l: Lesson, scale: u32, cells: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(ROW)
+    b.push_u64_le(l.key); b.push_u64_le(l.line); b.push_u64_le(l.hash); b.push_u32_le(scale); b.push_u32_le(0u32)
+    b.push_bytes(cells)
+    b
+}
+
+/// How close every question is to a vector as the model gives it: the scale, then the cells.
+pub fn sense_of(raw: [u8], ask: [u8]) -> Sense {
+    let out = Sense {}
+    if ask.len() != 4 + DIM || raw.len() < 8 + ROW || std.bytes.load_u64_le(raw, 0) != MEANINGS_MAGIC { return out }
+    let scale = f32.from_bits(std.bytes.load_u32_le(ask, 0)).to_f64()
+    let one: [u8] = ask[4..(4 + DIM)]
+    out.on = true
+    let at: u64 = 8
+    while at + ROW <= raw.len() {
+        let near = dot(one, raw, at + 32, DIM).to_f64() * scale * f32.from_bits(std.bytes.load_u32_le(raw, at + 24)).to_f64()
+        out.near.insert((std.bytes.load_u64_le(raw, at), std.bytes.load_u64_le(raw, at + 8)), near)
+        at += ROW
+    }
+    out
+}
+
+priv fn ask_all(texts: Vec<str>, mut out: Vec<u8>) -> bool needs { UnpackSys } {
+    let b = std.bytes.Bytes.new()
+    for t in texts { let raw = std.bytes.of_str(t); b.push_u32_le(raw.len().to_u32()); b.push_bytes(raw) }
+    UnpackSys.meaning(b.view_of(), texts.len(), mut out) == DIM
+}
+
+/// What a search means. Nothing without the model, or before it has read any sessions.
+pub fn sense(dir: str, query: str) -> Sense needs { UnpackSys, std.sys.Fs } {
+    if !(try { std.sys.Fs.exists(model_in(dir))? } catch { _ => false }) { return Sense {} }
+    let m = map_file(meanings_in(dir))
+    let out = Sense {}
+    if m.view_of().len() >= 8 + ROW {
+        let ask: Vec<u8> = Vec.filled(4 + DIM, 0u8)
+        if ask_all(["task: search result | query: $query"], mut ask) { out = sense_of(m.view_of(), ask) }
+    }
+    unmap(move m)
+    out
+}
+
+/// What there is to learn, from the sessions that somebody started themselves. The latest first.
+priv fn lessons_due(all: Vec<Session>, words: str, have: Map<(u64, u64), (u64, u64)>, only: Map<u64, bool>) -> (Vec<Lesson>, u64) needs { std.sys.Fs } {
+    let m = map_file(words)
+    let raw = m.view_of()
+    let by: Map<u64, Vec<Page>> = Map.new<u64, Vec<Page>>()
+    for p in pages_in(raw) { if only.contains(p.key) { let l: Vec<Page> = try { by.get(p.key)?.clone() } catch { _ => [] }; l.push(p); by.insert(p.key, move l) } }
+    let out: Vec<Lesson> = []
+    let many: u64 = 0
+    for s in all {
+        let key = mark_of(std.bytes.of_str(s.file))
+        if !only.contains(key) { continue }
+        let pages: Vec<Page> = try { by.get(key)?.clone() } catch { _ => continue }
+        pages.sort_by_key({ p => p.from.to_i64() })
+        let some = lessons_in(raw, pages, s.title)
+        many += some.len()
+        for i in 0..some.len() {
+            let l = some[some.len() - 1 - i]
+            if (have.get((l.key, l.line)) ?? (0u64, 0u64)).1 == l.hash { continue }
+            out.push(l.clone())
+        }
+    }
+    unmap(move m)
+    (out, many)
+}
+
+/// Keeps what's known about the sessions up to date, once there's a model for it, and gets that when it's wanted.
+pub fn run_meanings(study: Mutex<Study>, dir: str, program: str) needs { UnpackSys, DesktopSys, std.sys.Fs, std.sys.Clock } {
+    let model = model_in(dir)
+    let file = meanings_in(dir)
+    let loading: i64 = 0
+    // When each transcript had last changed when it was learned from.
+    let known: Map<u64, i64> = Map.new<u64, i64>()
+    let last: u64 = 0
+    let ready = UnpackSys.meaning_at(std.bytes.of_str("$program\n$model")) == 1
+    study.with { mut s => s.mind.state = if ready { .Ready } else { .Missing } }
+    loop {
+        std.time.sleep(std.time.millis(400))
+        let (stop, get, drop_, gaze, told) = study.with { mut s => let o = (s.stop, s.mind.get, s.mind.drop, s.gaze, s.sessions.len() > 0); s.mind.get = false; s.mind.drop = false; o }
+        if stop || drop_ {
+            if loading != 0 { let _ = UnpackSys.fetched(loading, 1); loading = 0 }
+            UnpackSys.meaning_end()
+            if stop { return }
+            for f in [model.clone(), "$model.new", file.clone()] { try { std.sys.Fs.remove(f)? } catch { _ => {} } }
+            ready = false; known = Map.new<u64, i64>()
+            say_mind(study, .Missing, 0.0)
+        }
+        if get && !ready && loading == 0 {
+            loading = UnpackSys.fetch(std.bytes.of_str("$MEANING_URL\n$model.new"))
+            say_mind(study, if loading == 0 { .Broken } else { .Loading }, 0.0)
+        }
+        if loading != 0 {
+            let said = UnpackSys.fetched(loading, 0)
+            if said < 0 {
+                let size = try { std.sys.Fs.stat("$model.new")?.len } catch { _ => 0 }
+                say_mind(study, .Loading, std.f64.min(1.0, size.to_f64() / MEANING_BYTES.to_f64()))
+                continue
+            }
+            loading = 0
+            // Only this very file. Another one is thrown away, and what's cut off can go on later.
+            let whole = said == 0 && UnpackSys.is_file(std.bytes.of_str("$model.new\n$MEANING_SHA")) == 1
+            ready = whole && (try { std.sys.Fs.rename("$model.new", model)?; true } catch { _ => false }) && UnpackSys.meaning_at(std.bytes.of_str("$program\n$model")) == 1
+            if said == 0 && !whole { try { std.sys.Fs.remove("$model.new")? } catch { _ => {} } }
+            say_mind(study, if ready { .Ready } else { .Broken }, 1.0)
+            last = 0
+        }
+        // One that's at work says something new all the time, and that's found by its words until then.
+        if !ready || !told || gaze == .Away || (last != 0 && std.perf.now_ns() - last < 600_000_000_000) { continue }
+        let all = study.with { mut s => s.sessions.map({ q => Session { file: q.file.clone(), title: q.title.clone(), parent: q.parent.clone(), changed: q.changed } }) }
+        let only: Map<u64, bool> = Map.new<u64, bool>()
+        for s in all { let k = mark_of(std.bytes.of_str(s.file)); if s.parent == "" && (known.get(k) ?? i64.MIN) != s.changed { only.insert(k, true) } }
+        last = std.num.max(1u64, std.perf.now_ns())
+        if only.len() == 0 { continue }
+        let m = map_file(file)
+        let have = rows_in(m.view_of())
+        unmap(move m)
+        let (due, _many) = lessons_due(all, "$dir/sessions.bin.words", have, only)
+        let broken = false
+        if due.len() > 0 {
+            if have.len() == 0 { let b = std.bytes.Bytes.new(); b.push_u64_le(MEANINGS_MAGIC); try { std.sys.Fs.write(file, b.view_of().to_vec())? } catch { _ => broken = true } }
+            let i: u64 = 0
+            while i < due.len() && !broken {
+                let (stop_, drop__) = study.with { mut s => (s.stop, s.mind.drop) }
+                if stop_ || drop__ { broken = true; break }
+                if due.len() > 400 { say_mind(study, .Learning, i.to_f64() / due.len().to_f64()) }
+                let end = std.num.min(due.len(), i + AT_ONCE)
+                let out: Vec<u8> = Vec.filled((end - i) * (4 + DIM), 0u8)
+                if !ask_all(due[i..end].to_vec().map({ l => l.text.clone() }), mut out) { broken = true; break }
+                let b = std.bytes.Bytes.new()
+                for k in i..end { let at = (k - i) * (4 + DIM); b.push_bytes(row_of(due[k], std.bytes.load_u32_le(out, at), out[(at + 4)..(at + 4 + DIM)]).view_of()) }
+                if !append_words(file, b.view_of()) { broken = true }
+                i = end
+            }
+            say_mind(study, .Ready, 1.0)
+        }
+        if !broken { for s in all { known.insert(mark_of(std.bytes.of_str(s.file)), s.changed) } }
+    }
+}
+
+priv fn say_mind(study: Mutex<Study>, state: Learned, part: f64) needs { DesktopSys } {
+    let new = study.with { mut s => let n = s.mind.state != state || std.f64.floor(s.mind.part * 100.0) != std.f64.floor(part * 100.0); if n { s.mind.state = state; s.mind.part = part; s.version += 1 }; n }
+    if new { DesktopSys.send('c') }
+}

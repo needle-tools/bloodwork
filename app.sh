@@ -37,6 +37,9 @@ cp Bloodwork.icns "$dest/Contents/Resources/Bloodwork.icns"
 cp .deps/model.bin "$dest/Contents/Resources/model.bin"
 cp THIRD-PARTY.txt "$dest/Contents/Resources/THIRD-PARTY.txt"
 rm -f "$dest/Contents/Resources/gpu-lexer-LICENSE"
+# Knows what sessions are about, once its model is there.
+cp .deps/meaning "$dest/Contents/MacOS/meaning.new"
+mv "$dest/Contents/MacOS/meaning.new" "$dest/Contents/MacOS/meaning"
 # Updates the app.
 sparkle="$dest/Contents/Frameworks/Sparkle.framework"
 rm -rf "$sparkle"
@@ -51,7 +54,7 @@ identity="${BLOODWORK_IDENTITY:-${identity:--}}"
 stamp=--timestamp
 [ "$identity" = - ] && stamp=--timestamp=none
 # From the inside out.
-for part in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" "$sparkle" "$dest"; do
+for part in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" "$sparkle" "$dest/Contents/MacOS/meaning" "$dest"; do
   codesign --force --options runtime "$stamp" --sign "$identity" "$part"
 done
 echo "Installed $dest"

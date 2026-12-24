@@ -584,6 +584,8 @@ uint64_t bloodwork_only_one(const uint8_t *path, uint64_t len) {
     }
 }
 
+void bloodwork_browse(const uint8_t *url, uint64_t len) { @autoreleasepool { NSURL *u = [NSURL URLWithString:text(url, len)]; if (u) [NSWorkspace.sharedWorkspace openURL:u]; } }
+
 int64_t bloodwork_zone(void) { return NSTimeZone.localTimeZone.secondsFromGMT; }
 
 void bloodwork_trim(void) { malloc_zone_pressure_relief(NULL, 0); }

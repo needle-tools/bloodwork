@@ -75,6 +75,8 @@ Play a project's commits by branch, year or month. Marks above the timeline are 
 
 ⌘K searches projects, packages, files and agent transcripts. Projects and files also by meaning: "planets and galaxies" finds `moon-phases` and `star-atlas`.
 
+For sessions, describe what you remember: "the session where we moved the shop to another host". Download EmbeddingGemma in the settings (334 MB) to find them by meaning too. It runs on your Mac.
+
 ![Searching for "planets and galaxies" finds exoplanet-notes, moon-phases, light-pollution and star-atlas](docs/search.webp)
 
 ### In the terminal
@@ -186,7 +188,7 @@ The "Mine" filter uses the owners you set with `git config bloodwork.owners NAME
 
 ## Build it yourself
 
-Requires [Blood](https://github.com/anomalyco/blood) 0.0.19, Xcode's command line tools and Python 3.
+Requires [Blood](https://github.com/anomalyco/blood) 0.0.19, Xcode's command line tools, CMake and Python 3.
 
 ```sh
 ./app.sh          # builds and installs to ~/Applications
@@ -197,4 +199,4 @@ blood test bloodwork
 
 [MIT](LICENSE). Made by [Needle](https://needle.tools).
 
-Built with Blood, wgpu-native, potion-code-16M, gpu-lexer, zstd and Sparkle ([licenses](THIRD-PARTY.txt)).
+Built with Blood, wgpu-native, potion-code-16M, gpu-lexer, llama.cpp, zstd and Sparkle ([licenses](THIRD-PARTY.txt)).

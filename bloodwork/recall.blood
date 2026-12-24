@@ -251,7 +251,14 @@ pub fn respell(word: str, all: Vec<Session>) -> Option<str> {
 
 /// The sessions that fit best. `ask` is what the whole question means, `titles` what the titles do, and
 /// `now` is in seconds.
-pub fn recall(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, raw: [u8], now: i64, most: u64) -> Vec<Recalled> needs { std.tasks.Tasks } {
+pub fn recall(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, raw: [u8], now: i64, most: u64) -> Vec<Recalled> needs { std.tasks.Tasks } { recall_by(all, want, ask, titles, Sense {}, raw, now, most) }
+
+/// How much it counts that a question is this close, by the language model. It's right far more often
+/// than words are, so it decides, and words choose among what's about equally close.
+priv fn meant_as(near: f64) -> f64 { 16.0 * std.f64.max(0.0, near - 0.25) }
+
+/// The same with what the language model makes of it, if there's one.
+pub fn recall_by(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, sense: Sense, raw: [u8], now: i64, most: u64) -> Vec<Recalled> needs { std.tasks.Tasks } {
     let n = all.len()
     let (by_id, by_key): (Map<str, u64>, Map<u64, u64>) = (Map.new<str, u64>(), Map.new<u64, u64>())
     for i in 0..n { if all[i].id != "" { by_id.insert(all[i].id.clone(), i) }; by_key.insert(mark_of(std.bytes.of_str(all[i].file)), i) }
@@ -288,7 +295,16 @@ pub fn recall(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, raw: 
     let near: Map<(u64, u64), f64> = Map.new<(u64, u64), f64>()
     for i in 0..n {
         let f = Recalled { session: top[i], inside: i, line: 0 }
-        if ask.scale > 0.0 {
+        if sense.on {
+            let key = mark_of(std.bytes.of_str(all[i].file))
+            for t in all[i].steps {
+                if t.kind != PROMPT { continue }
+                let x = sense.near.get((key, t.line)) ?? 0.0
+                if x == 0.0 { continue }
+                near.insert((i, t.line), x)
+                if meant_as(x) > f.score { f.score = meant_as(x); f.line = t.line }
+            }
+        } else if ask.scale > 0.0 {
             let q = all[i]
             let (k, e): (u64, u64) = (0, 0)
             let open: Option<(u64, f64, u64)> = .None
@@ -317,7 +333,7 @@ pub fn recall(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, raw: 
         for e in t.turns {
             let much: f64 = 0.0
             for w in 0..m { if e.counts[w] > 0.0 { much += rare[w] * e.counts[w] * 2.2 / (e.counts[w] + 1.2 * (0.4 + 0.6 * e.long / usual)) } }
-            much = (if sum > 0.0 { much / sum } else { 0.0 }) * share + about_as(near.get((i, e.asked)) ?? 0.0)
+            much = (if sum > 0.0 { much / sum } else { 0.0 }) * share + (if sense.on { meant_as(near.get((i, e.asked)) ?? 0.0) } else { about_as(near.get((i, e.asked)) ?? 0.0) })
             if much > best[i].score { best[i] = Recalled { session: top[i], inside: i, line: e.line, who: .Some(e.who), text: e.text.clone(), score: much } }
         }
     }
@@ -333,7 +349,7 @@ pub fn recall(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, raw: 
             let at = at_of_word(title, std.bytes.of_str(words[w]), 0)
             if at is .Some(a) { if begins(title, a) { named += rare[w] } } else if lower(q.teller.name()) == words[w] { named += rare[w] }
         }
-        f.score += 0.4 * (if sum > 0.0 { named / sum } else { 0.0 }) + (if i < titles.scales.len() && ask.scale > 0.0 { 0.35 * about_as(titles.near(ask, i)) } else { 0.0 })
+        f.score += 0.4 * (if sum > 0.0 { named / sum } else { 0.0 }) + (if !sense.on && i < titles.scales.len() && ask.scale > 0.0 { 0.35 * about_as(titles.near(ask, i)) } else { 0.0 })
         if f.score < 0.3 { continue }
         f.text = without_keys(f.text)
         let age = std.f64.max(0.0, (now - q.ended / 1000).to_f64()) / 86_400.0
@@ -391,13 +407,14 @@ pub fn title_meanings(all: Vec<Session>, model: Model) -> Vectors {
 }
 
 /// What Jump to shows for a question about sessions.
-pub fn recall_goals(study: Mutex<Study>, model: Model, words: str, query: str) -> Vec<Goal> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+pub fn recall_goals(study: Mutex<Study>, model: Model, words: str, query: str) -> Vec<Goal> needs { UnpackSys, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     let now = std.time.wall_ns() / 1_000_000_000
     let want = want_of(query)
     let ask = model.encode(if want.words.len() > 0 { spaced(std.text.join(want.words, " ")) } else { query })
     let all = study.with { mut u => u.sessions.clone() }
     let m = map_file(words)
-    let found = recall(all, want, ask, title_meanings(all, model), m.view_of(), now, 6)
+    let dir = std.text.from_utf8_lossy(std.bytes.of_str(words)[0..(std.bytes.rfind_byte(std.bytes.of_str(words), '/') ?? 0)])
+    let found = recall_by(all, want, ask, title_meanings(all, model), sense(dir, query), m.view_of(), now, 6)
     unmap(move m)
     let out: Vec<Goal> = []
     for f in found {

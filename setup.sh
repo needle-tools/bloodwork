@@ -19,8 +19,11 @@ LEXER_SHA=818a9ff6fbf40c8ed4aea552cb0f0e327f396066139e484c5386191d50f855ce
 
 ZSTD_URL=https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
 ZSTD_SHA=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+# llama.cpp v1.2.0
+LLAMA_URL=https://github.com/ggml-org/llama.cpp/archive/7b923e60af99239b876f33c192b736623ab573cf.tar.gz
+LLAMA_SHA=f9de435f3b356d0be32198a3db551c100dcf2f6a4c85afb9c0f69a986a422fc0
 
-stamp=$(cat setup.sh ui-webgpu/* | shasum -a 256 | cut -d' ' -f1)
+stamp=$(cat setup.sh ui-webgpu/* meaning/* | shasum -a 256 | cut -d' ' -f1)
 [ "$(cat .deps/stamp 2>/dev/null || true)" = "$stamp" ] && exit 0
 
 if [ "$(git -C .deps/blood rev-parse HEAD 2>/dev/null || true)" != "$BLOOD_COMMIT" ]; then
@@ -83,6 +86,28 @@ if [ ! -d .deps/sparkle/Sparkle.framework ]; then
     for part in XPCServices Headers PrivateHeaders Modules; do rm -rf ".deps/sparkle.new/Sparkle.framework/$part" ".deps/sparkle.new/Sparkle.framework/Versions/B/$part"; done
     mv .deps/sparkle.new .deps/sparkle
 fi
+# What runs the language model for finding sessions: only the parts of llama.cpp that it needs, for this kind of Mac.
+if [ ! -f .deps/llama/libllama.a ]; then
+    command -v cmake >/dev/null || { echo "This needs cmake: brew install cmake" >&2; exit 1; }
+    rm -rf .deps/llama .deps/llama.new
+    mkdir -p .deps/llama.new/src
+    curl -fsSL "$LLAMA_URL" -o .deps/llama.tar.gz
+    echo "$LLAMA_SHA  .deps/llama.tar.gz" | shasum -a 256 -c - >/dev/null
+    tar xzf .deps/llama.tar.gz -C .deps/llama.new/src --strip-components 1
+    rm .deps/llama.tar.gz
+    cmake -S .deps/llama.new/src -B .deps/llama.new/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+        -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_METAL_EMBED_LIBRARY=ON \
+        -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF >/dev/null
+    cmake --build .deps/llama.new/build --target llama -j "$(sysctl -n hw.perflevel0.physicalcpu)" >/dev/null
+    mkdir .deps/llama
+    find .deps/llama.new/build -name '*.a' -exec cp {} .deps/llama/ \;
+    cp .deps/llama.new/src/include/*.h .deps/llama.new/src/ggml/include/*.h .deps/llama.new/src/LICENSE .deps/llama/
+    rm -rf .deps/llama.new
+fi
+c++ -std=c++17 -O2 -Wno-deprecated-declarations -mmacosx-version-min=15.0 -I.deps/llama meaning/meaning.cpp .deps/llama/libllama.a .deps/llama/libggml.a \
+    .deps/llama/libggml-cpu.a .deps/llama/libggml-metal.a .deps/llama/libggml-blas.a .deps/llama/libggml-base.a \
+    -framework Accelerate -framework Metal -framework MetalKit -framework Foundation -Wl,-dead_strip -o .deps/meaning
+strip .deps/meaning
 # pkg/ is generated from the pinned checkout, so it's made again from scratch.
 rm -rf pkg
 mkdir pkg

@@ -139,3 +139,18 @@ test "a misspelt word finds what was meant" {
         assert letters_off(b"kiln", b"kiln") == 0 && letters_off(b"kiln", b"klin") == 2 && letters_off(b"kiln", b"bread") == 3
     }
 }
+
+test "what the language model finds comes before what only has the words" {
+    provide { std.tasks.PoolTasks } {
+        let raw = std.bytes.Bytes.new()
+        let all: Vec<Session> = [
+            one("a", "Shop", 1, [(0, BY_USER, "Move the shop to another host"), (10, BY_AGENT, "Done")], mut raw),
+            one("b", "Bakery", 1, [(0, BY_USER, "Migration of the bakery"), (10, BY_AGENT, "It runs on the new server now")], mut raw),
+        ]
+        for s in mut all { let f = s.file.clone(); s.add(0, 0, PROMPT, f, 0u8) }
+        let near: Map<(u64, u64), f64> = Map.new<(u64, u64), f64>()
+        near.insert((mark_of(std.bytes.of_str("/b")), 0), 0.7); near.insert((mark_of(std.bytes.of_str("/a")), 0), 0.3)
+        assert recall_by(all, want_of("shop host"), Vector {}, Vectors {}, Sense { near, on: true }, raw.view_of(), THEN, 6)[0].session == 1
+        assert recall(all, want_of("shop host"), Vector {}, Vectors {}, raw.view_of(), THEN, 6)[0].session == 0
+    }
+}

@@ -1,0 +1,37 @@
+namespace bloodwork
+
+priv fn cells_of(x: u8, y: u8) -> Vec<u8> { let c: Vec<u8> = Vec.filled(768, 0u8); c[0] = x; c[700] = y; c }
+priv fn asked_with(x: u8, y: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x3C23_D70Au32); b.push_bytes(cells_of(x, y).view_of())
+    b.view_of().to_vec()
+}
+priv fn learned_row(key: u64, line: u64, x: u8, y: u8) -> std.bytes.Bytes { row_of(Lesson { key, line, hash: 5, text: "" }, 0x3C23_D70Au32, cells_of(x, y)) }
+
+test "the question that means the same is the closest, and only its last version counts" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_le(0x3130_474E_4E4D_4442u64)
+    raw.push_bytes(learned_row(1, 10, 100u8, 0u8).view_of())
+    raw.push_bytes(learned_row(1, 20, 0u8, 100u8).view_of())
+    raw.push_bytes(learned_row(1, 10, 60u8, 80u8).view_of())
+    let s = sense_of(raw.view_of(), asked_with(100u8, 0u8))
+    assert s.on && s.near.len() == 2
+    assert std.f64.abs((s.near.get((1, 10)) ?? 0.0) - 0.6) < 0.001 && std.f64.abs(s.near.get((1, 20)) ?? 1.0) < 0.001
+    assert rows_in(raw.view_of()).len() == 2
+    // Cut off while it was written.
+    assert rows_in(raw.view_of()[0..(raw.len() - 9)]).len() == 2
+    assert !sense_of(std.bytes.of_str("nonsense"), asked_with(1u8, 1u8)).on
+}
+
+test "a question is learned with its last answer, also when that came later" {
+    let first = Words {}
+    first.say(0, BY_USER, "Bake bread"); first.say(10, BY_AGENT, "Kneading"); first.say(20, BY_SHELL, "ls")
+    let more = Words {}
+    more.say(30, BY_AGENT, "It's baked"); more.say(40, BY_USER, "Sell it")
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(first.pages("a", 0, 30).view_of()); raw.push_bytes(more.pages("a", 30, 50).view_of())
+    let all = lessons_in(raw.view_of(), pages_in(raw.view_of()), "The bakery")
+    assert all.len() == 2
+    assert all[0].line == 0 && all[0].text == "title: The bakery | text: Bake bread\nIt's baked"
+    assert all[1].line == 40 && all[1].text == "title: The bakery | text: Sell it\n"
+}

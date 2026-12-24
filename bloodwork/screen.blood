@@ -206,10 +206,11 @@ priv fn draw_theme(s: App, mut v: ui.View<Msg>) {
                 v.text_box("value", s.folder, .Fill, .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(ink(MUTED)) }))
             }
             v.row("do", ui.Box { gap: 4.0 }) { mut v =>
-                tool(mut v, "folder", "folder", "Choose folder…", false, TEXT, .ChooseFolder)
+                tool(mut v, "folder", "folder", "Folder…", false, TEXT, .ChooseFolder)
                 tool(mut v, "disk", "disk", "Whole disk", s.folder == "Whole disk", TEXT, .WholeDisk)
             }
         }
+        draw_mind(s, mut v)
         tick(mut v, "login", "Open at login", s.login, true, .Login)
         if s.version != "" {
             tick(mut v, "updates", "Check for updates automatically", s.updates, true, .AutoUpdate)
@@ -219,6 +220,25 @@ priv fn draw_theme(s: App, mut v: ui.View<Msg>) {
                 tool(mut v, "update", "", if s.ready { "Restart into ${s.newest}" } else if s.newest != "" { "Update to ${s.newest}…" } else { "Check now" }, s.newest != "", TEXT, .Update)
             }
         }
+    }
+}
+
+/// The language model for finding sessions, which is too big to come with the app.
+priv fn draw_mind(s: App, mut v: ui.View<Msg>) {
+    v.col("mind", ui.Box { gap: 3.0 }) { mut v =>
+        let m = s.mind
+        let part = "${(m.part * 100.0).to_u64()}%"
+        v.row("words", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text_box("label", "Find sessions by meaning", .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+            v.text("value", match m.state { .Missing => "Off", .Loading => part, .Broken => "Failed", .Learning => "Learning, $part", .Ready => "On" }, words(mut v, 11.0, ui.FACE_REGULAR, MUTED))
+        }
+        v.row("do", ui.Box { gap: 4.0 }) { mut v => match m.state {
+            .Missing => tool(mut v, "get", "save", "Download, 334 MB", false, TEXT, .Mind(true))
+            .Broken => tool(mut v, "get", "undo", "Try again", false, TEXT, .Mind(true))
+            .Loading => tool(mut v, "drop", "", "Cancel", false, TEXT, .Mind(false))
+            _ => tool(mut v, "drop", "gone", "Remove", false, TEXT, .Mind(false))
+        }; tool(mut v, "terms", "outside", "Terms", false, MUTED, .MindTerms) }
+        caption(mut v, "whose", "EmbeddingGemma, on this Mac")
     }
 }
 
@@ -555,7 +575,10 @@ priv fn snapshot_path(dir: str, root: str) -> str {
 }
 
 /// A file in the app's Resources, or beside the program when it isn't in an app.
-priv fn beside_app(name: str) -> str needs { DesktopSys } {
+/// The program that knows what texts are about.
+pub fn helper_path() -> str needs { DesktopSys, std.sys.Env } { std.sys.Env.var("BLOODWORK_HELPER") ?? beside_app("../MacOS/meaning") }
+
+pub fn beside_app(name: str) -> str needs { DesktopSys } {
     let raw = std.bytes.Bytes.zeroed(4096)
     let n = DesktopSys.resources(mut raw.slice_mut(0, 4096))
     "${std.text.from_utf8_lossy(raw.view_of()[0..n])}/$name"
@@ -705,11 +728,13 @@ pub fn run_app(args: Vec<str>) -> u8
         let packed: Vec<u8> = if frozen { parts[1].clone() } else { [] }
         if frozen { let before = unpack_known(parts[2]); study.with { mut t => t.recall(move before) } }
         parts = []
+        let (helper, minds) = (helper_path(), dir.clone())
         scope {
             let engine = fork { if frozen { run_shot(live, packed) } else { run_engine(live, path, path.replace("/index-", "/projects-"), model) } }
             let student = fork { if !frozen { run_study(study, model, path.replace("/index-", "/study-")) } }
             let librarian = fork { run_leaves(study, model, "$dir/sessions.bin.words") }
             let historian = fork { if !frozen { run_sessions(study, model, homes, "$dir/sessions.bin") } }
+            let scholar = fork { if !frozen { run_meanings(study, minds, helper) } }
             let typist = fork { run_pages(study) }
             let companion = fork { if !frozen { run_watch(study, homes) } }
             let quiet_run = s.headless
@@ -852,6 +877,7 @@ pub fn run_app(args: Vec<str>) -> u8
             EventSys.stir()
             std.tasks.Task.join_ok(move engine)
             std.tasks.Task.join_ok(move student)
+            std.tasks.Task.join_ok(move scholar)
             std.tasks.Task.join_ok(move typist)
             std.tasks.Task.join_ok(move librarian)
             std.tasks.Task.join_ok(move historian)
