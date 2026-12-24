@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1 – Unreleased – In the Dock
+
+### Fixed
+
+- Bloodwork is in the Dock and ⌘Tab while its window is open.
+
 ## 1.0.0 – 2026-12-24 – Your disk's bloodwork
 
 The first release of **Bloodwork**, a native Mac app that maps all your git repositories.

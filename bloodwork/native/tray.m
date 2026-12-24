@@ -92,11 +92,17 @@ static void quit_on_signals(void) {
     }
 }
 
-void bloodwork_tray_open(void) {
+// In the Dock and in ⌘Tab as long as there's a window, otherwise only in the menu bar.
+static void show_in_dock(bool on) {
+    NSApplicationActivationPolicy want = on ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory;
+    if (NSApp.activationPolicy != want) [NSApp setActivationPolicy:want];
+}
+
+void bloodwork_tray_open(uint64_t window) {
     quit_on_signals();
     @autoreleasepool {
         g_menu = [BloodworkMenu new];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        show_in_dock(window != 0);
         g_item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
         g_item.button.image = icon_of(0, @[]);
         g_item.button.imagePosition = NSImageLeading;
@@ -291,11 +297,11 @@ void bloodwork_edit_file(const uint8_t *path, uint64_t len) {
 
 // After the window closes, so whatever was in use before gets the keyboard back.
 void bloodwork_step_back(void) {
-    @autoreleasepool { [NSApp hide:nil]; }
+    @autoreleasepool { [NSApp hide:nil]; show_in_dock(false); }
 }
 
 void bloodwork_come_forward(void) {
-    @autoreleasepool { if (!NSApp.active) [NSApp activateIgnoringOtherApps:YES]; }
+    @autoreleasepool { show_in_dock(true); if (!NSApp.active) [NSApp activateIgnoringOtherApps:YES]; }
 }
 
 // Asks for a folder. Returns the path's length, or 0 when cancelled.
