@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 – 2026-12-24 – At your fingertips
 
 ### Added
 
