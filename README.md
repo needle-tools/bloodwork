@@ -2,7 +2,13 @@
 
 # Bloodwork
 
+[![Latest release](https://img.shields.io/github/v/release/needle-tools/bloodwork?color=d7263d&label=release)](https://github.com/needle-tools/bloodwork/releases/latest)
+[![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-8b0000)](https://github.com/anomalyco/blood)
+[![WebGPU](https://img.shields.io/badge/WebGPU-wgpu--native-005a9c?logo=webgpu&logoColor=white)](https://github.com/gfx-rs/wgpu-native)
+
 **Get your disk's bloodwork done.** Bloodwork is a native Mac app that maps all your git repositories: how big they are, what depends on what, what's filling your disk, and what your coding agents changed. Written in [Blood](https://github.com/anomalyco/blood), drawn with WebGPU, MIT licensed.
+
+**[Download Bloodwork](https://github.com/needle-tools/bloodwork/releases/latest)** for Macs with Apple silicon and macOS 15 or later.
 
 ![65 projects as cells in seven groups, with lines between those that use each other](docs/map.webp)
 
@@ -71,7 +77,7 @@ Double-click a file to read it. Highlighting runs on the GPU with [gpu-lexer](ht
 
 Requires Apple silicon and macOS 15 or later.
 
-Download the zip from the [releases](https://github.com/needle-tools/bloodwork/releases), unpack it and move Bloodwork to Applications. It updates itself from the menu.
+Download the zip from the [latest release](https://github.com/needle-tools/bloodwork/releases/latest), unpack it and move Bloodwork to Applications. It updates itself from the menu.
 
 It maps your home folder by default. Pick another folder or the whole disk in the settings.
 
