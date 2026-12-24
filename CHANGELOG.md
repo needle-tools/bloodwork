@@ -12,6 +12,9 @@
 
 ### Improved
 
+- Files that are seen as a whole no longer show patterns that aren't there.
+- Edit files of up to 16 MB, instead of 1 MB. When a file can't be edited, it says why.
+- Buttons have icons.
 - Older Codex sessions, which Codex compresses, are included.
 - Files that agents change in the terminal are recognized more often, also when a command sets variables or commits right away.
 - Keys and tokens are hidden in what Bloodwork shows of a session.

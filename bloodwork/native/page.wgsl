@@ -9,7 +9,14 @@ struct Stroke { row: u32, at: u32, slot: u32, tint: u32 }
 
 struct StrokeOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) tint: u32,
   @location(2) @interpolate(flat) alpha: f32, // Below 0 for a bar.
-  @location(3) @interpolate(flat) blur: f32 }
+  @location(3) @interpolate(flat) blur: f32,
+  @location(4) @interpolate(flat) reach: vec2f, // Half a bar, in pixels. For a bar, `uv` is where in it, in pixels too.
+  @location(5) @interpolate(flat) fine: f32 }
+// How much of a filter one pixel wide, or a softer one two pixels wide, lies before `x`.
+fn before(x: vec2f, fine: f32) -> vec2f {
+  let t = clamp(x, vec2f(-1.0), vec2f(1.0));
+  let soft = select(1.0 - (1.0 - t) * (1.0 - t) * 0.5, (1.0 + t) * (1.0 + t) * 0.5, t < vec2f(0.0));
+  return mix(clamp(x + 0.5, vec2f(0.0), vec2f(1.0)), soft, fine); }
 @vertex fn stroke_v(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> StrokeOut {
   let s = strokes[i]; let k = v / 6u * 3u; let q = corner(v % 6u) * 0.5 + 0.5;
   // Where the lane starts and the size of a letter; rows in a column, how far apart columns are, how much
@@ -18,17 +25,20 @@ struct StrokeOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @locat
   let rows = u32(b.x); let wide = f32(s.at >> 16u);
   let at = a.xy + vec2f(f32(s.row / rows) * b.y + (f32(s.at & 65535u) - 16.0) * a.z, f32(s.row % rows) * a.w);
   if (s.slot == 0xffffffffu) {
-    // A bar thinner than a point of the screen gets fainter instead.
-    let full = vec2f(wide * a.z, a.w * 0.68); let least = 1.0 / frame.scale; let size = max(full, vec2f(least));
-    let part = full.x / size.x * full.y / size.y;
-    return StrokeOut(clip(at + vec2f(0.0, a.w * 0.16) + q * size), vec2f(0.0), s.tint, 0.62 * pow(1.0 - b.z, 4.0) * b.w * part, -1.0); }
+    // The bar with a pixel around it. How much of each pixel it covers is worked out exactly, because rows
+    // thinner than a pixel would make patterns otherwise.
+    let half_ = vec2f(wide * a.z, a.w * 0.68) * 0.5; let room = half_ + 1.0 / frame.scale;
+    let o = (q * 2.0 - 1.0) * room;
+    return StrokeOut(clip(at + vec2f(0.0, a.w * 0.16) + half_ + o), o * frame.scale, s.tint, 0.62 * pow(1.0 - b.z, 4.0) * b.w, -1.0,
+      half_ * frame.scale, 1.0 - steps(2.0, 5.0, a.w * frame.scale)); }
   // A place in the atlas is half as wide as it's high, with room around the letter.
   let size = vec2f(a.w * 0.5 * wide, a.w); let from_ = at - vec2f((size.x - a.z * wide) * 0.5, 0.0);
   let place = vec2f(f32(s.slot % 32u), f32(s.slot / 32u));
-  return StrokeOut(clip(from_ + q * size), (place + q * vec2f(wide, 1.0)) / 32.0, s.tint, b.z * b.w, c.x); }
+  return StrokeOut(clip(from_ + q * size), (place + q * vec2f(wide, 1.0)) / 32.0, s.tint, b.z * b.w, c.x, vec2f(0.0), 0.0); }
 @fragment fn stroke_f(in: StrokeOut) -> @location(0) vec4f {
   let ink = textureSampleBias(letters, flat_, in.uv, max(in.blur, 0.0) - 0.35).r;
-  return vec4f(hex(in.tint), in.alpha * select(ink, 1.0, in.blur < 0.0)); }
+  let part = before(in.uv + in.reach, in.fine) - before(in.uv - in.reach, in.fine);
+  return vec4f(hex(in.tint), in.alpha * select(ink, part.x * part.y, in.blur < 0.0)); }
 
 struct PlateOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) k: u32 }
 @vertex fn plate_v(@builtin(vertex_index) v: u32) -> PlateOut {

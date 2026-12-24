@@ -75,6 +75,8 @@ uint64_t bloodwork_edit_open(const uint8_t *raw, uint64_t len, float x, float y,
         g_text.verticallyResizable = YES;
         g_text.autoresizingMask = NSViewWidthSizable;
         g_text.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+        // A big file is laid out only where it's seen.
+        if (len > 1 << 20) g_text.layoutManager.allowsNonContiguousLayout = YES;
         g_text.string = words;
         g_text.delegate = g_editor;
         g_text.accessibilityLabel = @"File";

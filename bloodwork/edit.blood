@@ -19,7 +19,9 @@ pub struct Editing {
     pub conflict: bool = false
 }
 
-pub const MOST_EDIT: u64 = 1_048_576
+pub const MOST_EDIT: u64 = 16_777_216
+/// Colours are worked out again after every pause in typing, which takes too long for more than this.
+priv const MOST_COLOURED: u64 = 1_048_576
 pub const EDIT_HEAD: f64 = 38.0
 
 /// A text with only `\n` at the ends of lines, and whether they all were `\r\n`. `None` when it's
@@ -85,9 +87,9 @@ pub fn App.start_edit(mut s: App, asked: str, t: Tree, version: u64) needs { Des
     s.stop_edit()
     let path = if asked.starts_with("//") { std.text.from_utf8_lossy(std.bytes.of_str(asked)[1..asked.len()]) } else { asked.clone() }
     let stamp = stamp_of(path)
-    let .Some(raw) = read_start(path, MOST_EDIT + 1, true) else { s.edit = Editing { note: "This file can't be read" }; return }
+    let .Some(raw) = read_start(path, MOST_EDIT + 1, true) else { s.say("This file can't be read"); return }
     let bad = no_edit(raw)
-    if bad != "" { s.doing = bad; return }
+    if bad != "" { s.say(bad); return }
     let .Some((plain, crlf)) = unix_lines(raw) else { return }
     s.reader.open = false; s.jump = false; s.theme = false; s.filters_open = false
     if s.file == "" || asked != "${path_str(t, s.file_of)}/${s.file}" { let _there = s.aim_at(t, version, path, 0) }
@@ -154,6 +156,7 @@ pub fn runs_of(r: Reader) -> Vec<u32> {
 }
 
 priv fn App.colour_edit(s: App, now: str) needs { LexSys, DesktopSys } {
+    if now.len() > MOST_COLOURED { return }
     let r = Reader { path: s.edit.path.clone(), size: now.len() }
     for l in now.split("\n") { r.lines.push(l.clone()) }
     if !r.learn_colours() { r.colour() }
@@ -205,8 +208,8 @@ pub fn draw_edit(s: App, mut v: ui.View<Msg>) {
                 v.text("name", name_part(e.path), words(mut v, 12.5, ui.FACE_SEMIBOLD, TEXT))
                 v.text_box("note", if e.note != "" { e.note.clone() } else if e.changed { "Not saved" } else { "" }, .Fill, .Fixed(15.0), words(mut v, 11.0, ui.FACE_REGULAR, if e.note != "" { GREW } else { MUTED }))
                 if e.changed {
-                    tool(mut v, "drop", "", "Discard", false, TEXT, .EditDrop)
-                    if e.conflict { tool(mut v, "anyway", "", "Overwrite", false, TEXT, .EditSave(true)) } else { tool(mut v, "save", "", "Save", true, TEXT, .EditSave(false)) }
+                    tool(mut v, "drop", "undo", "Discard", false, TEXT, .EditDrop)
+                    if e.conflict { tool(mut v, "anyway", "save", "Overwrite", false, TEXT, .EditSave(true)) } else { tool(mut v, "save", "save", "Save", true, TEXT, .EditSave(false)) }
                 }
                 tool(mut v, "close", "close", "", false, TEXT, .EditClose)
             }
