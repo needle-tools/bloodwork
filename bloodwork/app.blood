@@ -1853,6 +1853,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 if raw[i] == 'r' { s.open_choices(live) }
                 else if raw[i] == 'p' { let k = DesktopSys.choice(); if k < s.choices.len() { s.on(s.choices[k].go.clone(), live, study, model) } }
                 else if raw[i] == 's' { s.on(.Theme, live, study, model) }
+                else if raw[i] == 'n' { s.open_picked(live, study) }
                 else if raw[i] == 'E' { s.take_edit(true) }
                 else if raw[i] == 'S' { s.save_edit(false) }
                 else if raw[i] == 'X' { s.stop_edit() }
@@ -2159,6 +2160,44 @@ pub fn App.order(mut s: App, live: Mutex<Live>, what: u8) needs { EventSys } {
     live.with { mut l => if what == 'b' { l.orders.rebase = true } else { l.orders.rescan = true } }
     s.due = 0
     EventSys.poke()
+}
+
+/// The project of the last beat that's on the map.
+priv fn App.last_project(s: App, t: Tree) -> u32 {
+    let i = s.reel.beats.len()
+    while i > 0 {
+        i -= 1
+        let b = s.reel.beats[i]
+        if b.first == b.end { continue }
+        let at = s.reel.spots[s.reel.touches[b.first.to_u64()].place.to_u64()].0
+        while at != NONE && !t.is_free(at) {
+            if s.whole_of(at) is .Some(_) { return at }
+            at = t.dirs[at.to_u64()].up
+        }
+    }
+    NONE
+}
+
+/// Shows the session that was picked in the menu.
+priv fn App.open_picked(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { DesktopSys, EventSys, LexSys, std.sys.Clock } {
+    let raw = std.bytes.Bytes.zeroed(4096)
+    let n = DesktopSys.picked_session(mut raw.slice_mut(0, 4096))
+    let file = std.text.from_utf8_lossy(raw.view_of()[0..n])
+    s.menu('o', live)
+    // The menu may know of it before the window does.
+    s.take_answers(live, study)
+    let k = study.with { mut u => u.sessions.find_index({ q => q.file == file }) ?? NOWHERE }
+    s.branch = ""
+    if k == NOWHERE { return }
+    s.tell(.One(k), 0, live, study)
+    // Where it is now, not where it began days ago.
+    if s.reel.what != .One(k) { return }
+    s.seek_beat(s.reel.last())
+    s.reel.cursor = s.reel.aim
+    live.with { mut l =>
+        let id = s.last_project(l.index.tree)
+        if id != NONE { s.fly_to(if s.mode == .Disk { s.disk.frame(l.index.tree, id, l.version) } else { s.graph.frame(l.index.tree, id, l.version) }) }
+    }
 }
 
 /// A choice from the menu-bar item.

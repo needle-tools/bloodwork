@@ -1,0 +1,75 @@
+namespace bloodwork
+
+priv fn step(at: i64, place: u32, kind: u8) -> Step { Step { at, line: 0, place, kind } }
+
+test "the menu lists the sessions in which something happened last, with where that was" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-recent", |dir: str| {
+        for d in ["shop", "shop/.git", "shop/src", "atlas", "atlas/.git"] { std.sys.Fs.create_dir("$dir/$d")? }
+        let a = Session { id: "a", file: "/t/a", title: "Bake", cwd: "$dir/shop", ended: 100i64 }
+        a.places = ["$dir/shop", "$dir/shop/src/x.ts", "$dir/atlas/y.ts"]
+        for i in 0..100 { a.steps.push(step(i.to_i64(), 1u32, READ)) }
+        for i in 0..70 { a.steps.push(step(200i64 + i.to_i64(), 2u32, EDIT)) }
+        // Where it was started, which isn't where it works.
+        a.steps.push(step(300i64, 0u32, PROMPT))
+        let b = Session { id: "b", file: "/t/b", title: "Old", cwd: "$dir", ended: 50i64 }
+        // Its own last step is older than the one of what it started.
+        let c = Session { id: "c", file: "/t/c", title: "Led", ended: 10i64 }
+        let d = Session { id: "d", file: "/t/d", title: "Helper", parent: "c", ended: 900i64 }
+        d.places = ["$dir/shop/src/gone/z.ts", "$dir/atlas/q.ts", "$dir/loose.ts"]
+        d.steps = [step(880i64, 2u32, EDIT), step(890i64, 0u32, EDIT), step(895i64, 1u32, EDIT), step(900i64, 0u32, EDIT)]
+        let all: Vec<Session> = [a, b, c, d]
+        let got = recent(all, brief(all, []), 3)
+        for r in mut got { r.locate() }
+        assert got.len() == 3
+        assert got[0].title == "Led" && got[0].ended == 900 && got[0].places == ["$dir/shop", "$dir/atlas"]
+        assert got[1].title == "Bake" && got[1].places == ["$dir/atlas"]
+        assert got[2].title == "Old" && got[2].places == ["$dir"]
+        assert recent(all, brief(all, []), 1).len() == 1
+        })?
+    }
+}
+
+test "a session that goes on in another file is listed once, and one without a name isn't" {
+    let all: Vec<Session> = [Session { file: "/t/a", title: "Bake", ended: 9i64 }, Session { file: "/t/b", title: "Bake", ended: 5i64 }, Session { file: "/t/c", ended: 4i64 }]
+    let got = recent(all, brief(all, []), 3)
+    assert got.len() == 1 && got[0].file == "/t/a"
+}
+
+test "each session is a line for the menu" {
+    assert recent_text([Recent { file: "/t/a", title: "Bake\tbread", ended: 5_900i64, places: ["/w/shop", "/w/atlas"] }]) == "Bake bread\t5\tshop, atlas\t/t/a\n"
+}
+
+test "Codex's own names for sessions are read, the last one counts" {
+    let names = codex_names(b"{\"id\":\"a\",\"thread_name\":\"One\"}\nnonsense\n{\"id\":\"a\",\"thread_name\":\"Two\"}\n{\"id\":\"b\"}\n")
+    assert (names.get("a") ?? "") == "Two" && names.len() == 1
+}
+
+test "a session has the title Claude gave it, and the one a person gave it before that" {
+    // A transcript only grows, and is read on from where it ended.
+    let lines: Vec<str> = ["{\"type\":\"user\",\"sessionId\":\"s\",\"cwd\":\"/w\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hey can you fix it\"}}"]
+    let s = Session {}
+    s.read_more(told_lines(lines), .Claude)
+    assert s.title == "hey can you fix it"
+    lines.push("{\"type\":\"ai-title\",\"aiTitle\":\"Oven repair\",\"sessionId\":\"s\"}")
+    s.read_more(told_lines(lines), .Claude)
+    assert s.title == "Oven repair"
+    lines.push("{\"type\":\"custom-title\",\"customTitle\":\"My oven\",\"sessionId\":\"s\"}")
+    lines.push("{\"type\":\"ai-title\",\"aiTitle\":\"Oven repair\",\"sessionId\":\"s\"}")
+    s.read_more(told_lines(lines), .Claude)
+    assert s.title == "My oven"
+}
+
+test "transcripts that can't be listed right now aren't taken as gone, and a missing folder is no trouble" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-listing", |dir: str| {
+        for d in ["claude", "claude/projects", "claude/projects/a"] { std.sys.Fs.create_dir("$dir/$d")? }
+        std.sys.Fs.write("$dir/claude/projects/a/x.jsonl", std.bytes.of_str("{}\n"))?
+        assert (find_transcripts(("$dir/claude", "$dir/none")) ?? []).len() == 1
+        // A file where the folder should be: it's there, but there's no listing it.
+        std.sys.Fs.create_dir("$dir/codex")?
+        std.sys.Fs.write("$dir/codex/sessions", std.bytes.of_str(""))?
+        assert find_transcripts(("$dir/claude", "$dir/codex")) is .None
+        })?
+    }
+}

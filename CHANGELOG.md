@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The menu lists the last three agent sessions, with the projects they worked in. Click one to see on the map where it is now.
+
+### Improved
+
+- Sessions are listed by the title Claude or Codex gave them, or by yours, instead of their first question. All of them are read once more for that after the update.
+
 ## 1.2.0 – 2026-12-24 – At your fingertips
 
 ### Added

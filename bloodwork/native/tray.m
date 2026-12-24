@@ -13,7 +13,7 @@
 
 static int g_pipe[2] = { -1, -1 };
 static NSStatusItem *g_item;
-static NSMenuItem *g_line, *g_head, *g_mover[6];
+static NSMenuItem *g_line, *g_head, *g_mover[6], *g_recent_gap, *g_recent_head, *g_recent[3];
 static NSArray<NSString *> *g_moved;
 static void fill_movers(void);
 static void hear_right_clicks(void);
@@ -53,10 +53,18 @@ uint64_t bloodwork_ui_read(uint8_t *out, uint64_t len) {
 
 #include "growth.inc"
 
-@interface BloodworkMenu : NSObject
+static atomic_bool g_opened;
+static NSArray<NSString *> *g_sessions;
+static NSString *g_session;
+static void fill_recent(void);
+
+@interface BloodworkMenu : NSObject <NSMenuDelegate>
 @end
 @implementation BloodworkMenu
 - (void)pick:(NSMenuItem *)item { bloodwork_ui_send((uint8_t)item.tag); }
+- (void)pickSession:(NSMenuItem *)item { g_session = item.representedObject; bloodwork_ui_send('n'); }
+// The times in it are as old as the last time it was filled.
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; atomic_store(&g_opened, true); fill_recent(); }
 - (void)quit:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply { (void)event; (void)reply; bloodwork_ui_send('q'); }
 @end
 static BloodworkMenu *g_menu;
@@ -147,6 +155,13 @@ void bloodwork_tray_open(uint64_t window) {
         g_head.hidden = YES;
         [menu addItem:g_head];
         for (int i = 0; i < 6; i++) { g_mover[i] = add(menu, @"", @"", 0); g_mover[i].hidden = YES; }
+        g_recent_gap = NSMenuItem.separatorItem;
+        [menu addItem:g_recent_gap];
+        g_recent_head = [NSMenuItem sectionHeaderWithTitle:@"Recent sessions"];
+        [menu addItem:g_recent_head];
+        for (int i = 0; i < 3; i++) { g_recent[i] = add(menu, @"", @"", 0); g_recent[i].action = @selector(pickSession:); }
+        fill_recent();
+        menu.delegate = g_menu;
         [menu addItem:NSMenuItem.separatorItem];
         add(menu, @"Open Bloodwork", @"", 'o');
         [menu addItem:NSMenuItem.separatorItem];
@@ -248,7 +263,11 @@ void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t s
 static NSAttributedString *mover_title(NSArray<NSString *> *f) {
     NSMutableParagraphStyle *how = [NSMutableParagraphStyle new];
     how.tabStops = @[ [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:CHART_W - 62 options:@{}] ];
-    NSString *name = f[0].length > 30 ? [[f[0] substringToIndex:29] stringByAppendingString:@"…"] : f[0];
+    NSDictionary *font = @{ NSFontAttributeName: [NSFont menuFontOfSize:0] };
+    const double room = CHART_W - 62 - 12 - [f[1] sizeWithAttributes:font].width;
+    NSString *name = f[0];
+    for (NSUInteger n = name.length; n > 1 && [name sizeWithAttributes:font].width > room;)
+        name = [[f[0] substringToIndex:[f[0] rangeOfComposedCharacterSequenceAtIndex:--n].location] stringByAppendingString:@"…"];
     NSString *note = f[3].length > 46 ? [NSString stringWithFormat:@"%@…%@", [f[3] substringToIndex:26], [f[3] substringFromIndex:f[3].length - 19]] : f[3];
     NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@\t%@", name, f[1]] attributes:@{ NSFontAttributeName: [NSFont menuFontOfSize:0], NSParagraphStyleAttributeName: how }];
     [title addAttribute:NSForegroundColorAttributeName value:NSColor.secondaryLabelColor range:NSMakeRange(name.length + 1, f[1].length)];
@@ -287,6 +306,51 @@ static void fill_movers(void) {
     [when setLocalizedDateFormatFromTemplate:[NSCalendar.currentCalendar isDateInToday:since] ? @"HHmm" : @"EEEdMMM"];
     g_head.title = [NSString stringWithFormat:@"Changed most%@ since %@", inside, [when stringFromDate:since]];
 }
+
+// Filled when something is going on in it.
+static NSImage *session_dot(bool now) {
+    return [NSImage imageWithSize:NSMakeSize(12, 12) flipped:NO drawingHandler:^BOOL(NSRect box) {
+        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(box, 3, 3)];
+        dot.lineWidth = 1;
+        [(now ? NSColor.labelColor : NSColor.tertiaryLabelColor) set];
+        if (now) [dot fill]; else [dot stroke];
+        return YES;
+    }];
+}
+
+// As `ago` in status.blood, but an agent can be quiet for a while and still be at work.
+static NSString *ago(double at) {
+    const long s = lround(NSDate.date.timeIntervalSince1970 - at);
+    if (s < 120) return @"now";
+    if (s < 3600) return [NSString stringWithFormat:@"%ld min", s / 60];
+    if (s < 86400) return [NSString stringWithFormat:@"%ld h", s / 3600];
+    return [NSString stringWithFormat:@"%ld d", s / 86400];
+}
+
+static void fill_recent(void) {
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSArray<NSString *> *f = i < g_sessions.count ? [g_sessions[i] componentsSeparatedByString:@"\t"] : @[];
+        g_recent[i].hidden = f.count != 4;
+        if (f.count != 4) continue;
+        NSString *when = ago(f[1].doubleValue);
+        g_recent[i].image = session_dot([when isEqualToString:@"now"]);
+        g_recent[i].attributedTitle = mover_title(@[f[0], when, @"", f[2]]);
+        g_recent[i].toolTip = [f[0] stringByAppendingString:@"\nShow on the map"];
+        g_recent[i].representedObject = f[3];
+    }
+    g_recent_gap.hidden = g_recent_head.hidden = g_recent[0].hidden;
+}
+
+// Also while the menu is open.
+void bloodwork_tray_recent(const uint8_t *lines, uint64_t len) {
+    @autoreleasepool {
+        NSArray<NSString *> *all = [text(lines, len) componentsSeparatedByString:@"\n"];
+        dispatch_async(dispatch_get_main_queue(), ^{ g_sessions = all; fill_recent(); });
+    }
+}
+
+uint64_t bloodwork_tray_session(uint8_t *out, uint64_t room) { @autoreleasepool { return put_text(g_session, out, room); } }
+uint64_t bloodwork_tray_opened(void) { return atomic_exchange(&g_opened, false); }
 
 void bloodwork_tray_movers(const uint8_t *lists, uint64_t len) {
     @autoreleasepool {

@@ -18,7 +18,7 @@ Each cell is a git repository, sized by disk space. Lines are dependencies. Rela
 
 ### What filled your disk
 
-The menu bar shows free space over a day, week or month, when the disk will be full, and which projects grew.
+The menu bar shows free space over a day, week or month, when the disk will be full, which projects grew, and your last agent sessions.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/menu-dark.webp">

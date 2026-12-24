@@ -9,24 +9,27 @@ pub fn agent_homes(home: str) -> (str, str) needs { std.sys.Env } {
     (std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude", std.sys.Env.var("CODEX_HOME") ?? "$home/.codex")
 }
 
-/// Finds every transcript in the places of `homes`.
-pub fn find_transcripts(homes: (str, str)) -> Vec<Transcript> needs { std.sys.Fs } {
+/// Finds every transcript in the places of `homes`. Nothing when a folder can't be listed right now: what
+/// was in it would seem to be gone, and all of it would be read again.
+pub fn find_transcripts(homes: (str, str)) -> Option<Vec<Transcript>> needs { std.sys.Fs } {
     let (claude, codex) = (homes.0.clone(), homes.1.clone())
     let out: Vec<Transcript> = []
-    transcripts_in("$claude/projects", .Claude, mut out)
-    transcripts_in("$codex/sessions", .Codex, mut out)
-    transcripts_in("$codex/archived_sessions", .Codex, mut out)
-    out
+    if !transcripts_in("$claude/projects", .Claude, mut out) { return .None }
+    if !transcripts_in("$codex/sessions", .Codex, mut out) { return .None }
+    if !transcripts_in("$codex/archived_sessions", .Codex, mut out) { return .None }
+    .Some(out)
 }
 
-/// Transcripts in `top` and the folders below it.
-pub fn transcripts_in(top: str, teller: Teller, mut out: Vec<Transcript>) needs { std.sys.Fs } {
+/// Transcripts in `top` and the folders below it. False when one of those is there but can't be listed.
+pub fn transcripts_in(top: str, teller: Teller, mut out: Vec<Transcript>) -> bool needs { std.sys.Fs } {
     let todo: Vec<str> = [top.clone()]
     while todo.len() > 0 {
         let dir = todo[todo.len() - 1].clone()
         let n = todo.len() - 1
         todo.truncate(n)
-        let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+        let failed = false
+        let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { failed = true; [] } }
+        if failed && try { std.sys.Fs.exists(dir)? } catch { _ => true } { return false }
         for e in all {
             let path = "$dir/${e.name}"
             if e.kind == .Dir { todo.push(path); continue }
@@ -34,6 +37,7 @@ pub fn transcripts_in(top: str, teller: Teller, mut out: Vec<Transcript>) needs 
             try { let s = std.sys.Fs.stat(path)?; out.push(Transcript { file: path, teller, size: s.len, changed: s.modified.ns }) } catch { std.sys.IoError { .. } => {} }
         }
     }
+    true
 }
 
 /// Brings `known` up to date with `now`, and adds what was said to the file `words`. Gives the sessions, and how many bytes had to be read.
@@ -285,7 +289,7 @@ priv const LOOK_EVERY_NS: u64 = 12_000_000_000
 priv const LOOK_AWAY_NS: u64 = 1_200_000_000_000
 
 /// Keeps the sessions up to date until told to stop. `keep` holds them between launches.
-pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: str) needs { DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: str) needs { std.sys.Stdio, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let kept = map_file(keep)
     let list = unpack_sessions(kept.view_of())
     unmap(move kept)
@@ -300,7 +304,7 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: 
     let (looked, saved, round): (u64, u64, u64) = (0, std.perf.now_ns(), 0)
     let unsaved = false
     let checkouts: Map<str, str> = Map.new<str, str>()
-    if list.len() > 0 { study.with { mut s => s.sessions = move list } }
+    if list.len() > 0 { study.with { mut s => s.briefs = brief(list, s.roots); s.sessions = move list }; tell_menu(study) }
     loop {
         let (stop, now_round, roots) = study.with { mut s => (s.stop, s.round, if s.round != round { s.roots.clone() } else { [] }) }
         if stop || (unsaved && std.perf.now_ns() - saved > SAVE_NS) {
@@ -315,8 +319,12 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: 
             DesktopSys.send('c')
         }
         let pause = study.with { mut s => match s.gaze { .Here => LOOK_EVERY_NS, .Beside => 5 * LOOK_EVERY_NS, .Away => LOOK_AWAY_NS } }
-        if round != 0 && (looked == 0 || std.perf.now_ns() - looked > pause) {
-            let now = find_transcripts(homes)
+        // Whoever opens the menu wants to know what's going on now.
+        let hurry = DesktopSys.menu_opened() == 1
+        if hurry || (round != 0 && (looked == 0 || std.perf.now_ns() - looked > pause)) {
+            let found = find_transcripts(homes)
+            looked = std.perf.now_ns()
+            let .Some(now) = found else { std.sys.Stdio.eprintln("Can't list the transcripts right now"); continue }
             let fresh = study.with { mut s => news_in(s.sessions, now) }
             if fresh > 0 {
                 if fresh > 2_000_000_000 { note(study, "Reading sessions") }
@@ -328,8 +336,11 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: (str, str), keep: 
                 // Tens of thousands of folders, and next time there are only a few.
                 checkouts = Map.new<str, str>()
                 for s in mut all { while s.about.scales.len() < s.asks.len() { s.about.add(model.encode(s.asks[s.about.scales.len()])) } }
+                let names = try { codex_names(std.sys.Fs.read("${homes.1}/session_index.jsonl")?) } catch { std.sys.IoError { .. } => Map.new<str, str>() }
+                for s in mut all { if s.teller == .Codex { let n = names.get(s.id) ?? ""; if n != "" { s.title = n.clone() } } }
                 study.with { mut s => s.briefs = brief(all, s.roots); s.sessions = move all; s.told_of += 1; s.version += 1 }
                 if fresh > 2_000_000_000 { note(study, "") }
+                tell_menu(study)
                 DesktopSys.trim()
                 DesktopSys.send('c')
                 unsaved = true
@@ -349,6 +360,13 @@ priv fn save_sessions(study: Mutex<Study>, keep: str) needs { std.sys.Fs } {
     put_sessions_head(mut f.b, n)
     for i in 0..n { let one = study.with { mut s => s.sessions[i].clone() }; put_session(mut f.b, one); f.pass() }
     let _ = f.finish()
+}
+
+/// The menu lists the last few. It's told from here, because the window's own thread waits while a menu is open.
+priv fn tell_menu(study: Mutex<Study>) needs { DesktopSys, std.sys.Fs } {
+    let few = study.with { mut s => recent(s.sessions, s.briefs, 3) }
+    for r in mut few { r.locate() }
+    DesktopSys.set_recent(std.bytes.of_str(recent_text(few)))
 }
 
 /// The transcripts that say something new.

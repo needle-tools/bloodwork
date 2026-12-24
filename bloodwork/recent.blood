@@ -1,0 +1,105 @@
+/// The last sessions of coding agents, for the menu: what each is called, when something last happened
+/// in it, and which projects it was in then.
+namespace bloodwork
+
+pub struct Recent { pub file: str = "", pub title: str = "", pub ended: i64 = 0, pub cwd: str = ""
+    /// The files and folders of its last steps, the latest first.
+    pub last: Vec<str> = []
+    /// The projects those are in, the one with the most steps first.
+    pub places: Vec<str> = [] }
+
+/// What a session did last says where it is now, and one that runs for days has been in many places.
+priv const LAST_STEPS: u64 = 60
+
+/// The `most` sessions in which something happened last. One that others were started from counts with them.
+pub fn recent(all: Vec<Session>, briefs: Vec<Brief>, most: u64) -> Vec<Recent> {
+    let order: Vec<(u64, i64)> = []
+    for i in 0..briefs.len() {
+        if briefs[i].inner || briefs[i].title == "" { continue }
+        let ended = briefs[i].ended
+        for k in briefs[i].kids { ended = std.num.max(ended, briefs[k].ended) }
+        order.push((i, ended))
+    }
+    order.sort_by_key({ o => -o.1 })
+    let out: Vec<Recent> = []
+    for o in order {
+        if out.len() >= most { break }
+        // A session that was carried on in a new file is listed once.
+        let title = briefs[o.0].title.clone()
+        if out.any({ r => r.title == title }) { continue }
+        let steps: Vec<(i64, str)> = []
+        last_places(all[o.0], mut steps)
+        for k in briefs[o.0].kids { last_places(all[k], mut steps) }
+        steps.sort_by_key({ s => -s.0 })
+        let one = Recent { file: all[o.0].file.clone(), title, ended: o.1, cwd: all[o.0].cwd.clone() }
+        for s in steps { if one.last.len() < LAST_STEPS { one.last.push(s.1.clone()) } }
+        out.push(move one)
+    }
+    out
+}
+
+/// When and where the last steps were. A question is asked where the session was started, which says nothing.
+priv fn last_places(s: Session, mut out: Vec<(i64, str)>) {
+    let (i, n) = (s.steps.len(), 0u64)
+    while i > 0 && n < LAST_STEPS {
+        i -= 1
+        let t = s.steps[i]
+        if t.kind != PROMPT { out.push((t.at, s.place(t))); n += 1 }
+    }
+}
+
+/// Finds the repositories it was in. It asks the disk instead of the index, which may still be catching up or be about another folder.
+pub fn Recent.locate(mut r: Recent) needs { std.sys.Fs } {
+    let known: Map<str, str> = Map.new<str, str>()
+    let much: Vec<(str, u64)> = []
+    for p in r.last {
+        let root = repo_of(p, mut known)
+        if root == "" { continue }
+        if much.find_index({ m => m.0 == root }) is .Some(k) { much[k].1 += 1 } else { much.push((root, 1)) }
+    }
+    much.sort_by_key({ m => -m.1.to_i64() })
+    r.places.clear()
+    for m in much { if r.places.len() < 2 { r.places.push(m.0.clone()) } }
+    if r.places.len() == 0 && r.cwd != "" { r.places.push(r.cwd.clone()) }
+}
+
+/// The closest folder with a `.git` in it, from `path` on up, or nothing.
+priv fn repo_of(path: str, mut known: Map<str, str>) -> str needs { std.sys.Fs } {
+    let tried: Vec<str> = []
+    let at = path.clone()
+    let found = ""
+    while at != "" && at != "/" {
+        let had = known.get(at) ?? "?"
+        if had != "?" { found = had; break }
+        tried.push(at.clone())
+        if try { std.sys.Fs.exists("$at/.git")? } catch { _ => false } { found = at.clone(); break }
+        at = parent_path(at)
+    }
+    for t in tried { known.insert(t.clone(), found.clone()) }
+    found
+}
+
+/// A line for each: title, seconds since 1970, places and the transcript, with tabs between them.
+pub fn recent_text(all: Vec<Recent>) -> str {
+    let out = ""
+    for r in all {
+        let where_ = ""
+        for p in r.places { where_ = if where_ == "" { place_name(p) } else { "$where_, ${place_name(p)}" } }
+        out = "$out${r.title.replace("\t", " ").replace("\n", " ")}\t${r.ended / 1000}\t$where_\t${r.file}\n"
+    }
+    out
+}
+
+/// Codex keeps the names of its sessions in a list of its own: a line for each time one got a name.
+pub fn codex_names(raw: [u8]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        let l = std.bytes.of_str(line)
+        if l.len() == 0 || l[0] != '{' { continue }
+        let .Some(i) = field(l, 0, b"id") else { continue }
+        let .Some(n) = field(l, 0, b"thread_name") else { continue }
+        let name = text_at(l, n, 200)
+        if name != "" { out.insert(text_at(l, i, 200), name) }
+    }
+    out
+}
