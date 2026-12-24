@@ -47,6 +47,17 @@ pub enum Msg {
     Tie(u64, u64)
     /// A line of a project's file.
     ReadLine(u64, str, u64)
+    /// Compares with this commit from now on, or no longer.
+    Baseline_
+    SortChurn
+    PatchOf(str)
+    /// Only one kind of a session's steps, or all again.
+    OnlyKind(u8)
+    /// The commit an agent made in a project at a time.
+    CommitOf(u64, i64)
+    SinceDays(i64)
+    Review
+    Round_(u64)
     /// To the clipboard.
     Copy(str)
     /// In its usual app, and in Finder.
@@ -367,6 +378,16 @@ pub struct App {
     strand: Option<u64> = .None
     /// What the open menu does, line by line.
     choices: Vec<Choice> = []
+    /// The commit that others are compared with, how much each file changed between the two, and for which.
+    baseline: Option<u64> = .None
+    churn: Vec<Churn> = []
+    churn_for: str = ""
+    churn_known: bool = false
+    churn_sort: ChurnSort = .Most
+    /// The list of sessions: only those of the last days, or what's left to review.
+    since_days: i64 = 0
+    reviewing: bool = false
+    rounds: Vec<Round> = []
     link_tint: Vec<u32> = []
     /// Per link: how far its middle dips under the plane in focus.
     link_dip: Vec<f64> = []
@@ -1130,6 +1151,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         s.grown_at = now
     }
     s.ask_ties(l.index.tree, study)
+    s.ask_churn(study)
     if s.string_up(l.index.tree, l.version, ms) { s.fading = true }
     s.fetch_files(l.index.tree, study)
     s.open_pages(l.index.tree, l.version, study)
@@ -1546,6 +1568,7 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     let clusters: Vec<Goal> = []
     if s.scope_ == .All { for i in 0..s.full.clusters.len() { clusters.push(Goal { name: s.full.clusters[i].name.clone(), about: "${s.full.clusters[i].members.len()} projects", icon: "overview", go: .Cluster(i) }) } }
     if s.reel.what is .Past(_) { s.offer("Commits", s.commit_goals(), query, 6, false) }
+    if s.reel.what is .Past(_) { for g in s.past_goals(query) { if !s.found.any({ f => f.go == g.go }) { s.found.push(g.clone()) } } }
     s.offer("Projects", projects, query, 5, false)
     s.offer("Packages", packages, query, 3, false)
     s.offer("Clusters", clusters, query, 2, false)
@@ -1925,6 +1948,14 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .ReadPath(i, path) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
         .Tie(a, b) => { s.selected = 0u32; s.tied = .Some((a, b)); s.listed += 1 }
         .ReadLine(i, path, line) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", line, live, study) } }
+        .Baseline_ => { s.baseline = if s.baseline is .Some(_) { .None } else { .Some(s.reel.now()) }; s.listed += 1 }
+        .SortChurn => { s.churn_sort = s.churn_sort.next(); s.listed += 1 }
+        .PatchOf(path) => { if s.reel.what is .Past(i) { let c = s.compared(); let root = s.full.list[i].path.clone(); study.with { mut u => u.ask.push(.Patch { root: root.clone(), id: c.1.clone(), base: c.0.clone(), path: path.clone() }) }; EventSys.nudge() } }
+        .OnlyKind(k) => { s.reel.only = if s.reel.only == k { 255u8 } else { k }; s.listed += 1 }
+        .CommitOf(i, at) => { if i < s.full.list.len() { let root = s.full.list[i].path.clone(); study.with { mut u => u.ask.push(.CommitAt { root: root.clone(), at }) }; EventSys.nudge() } }
+        .SinceDays(d) => { s.since_days = d; s.reviewing = false; s.listed += 1 }
+        .Review => { s.reviewing = !s.reviewing; if s.reviewing { s.rounds = study.with { mut u => u.rounds() } }; s.listed += 1 }
+        .Round_(k) => { if k < s.rounds.len() { let (root, files) = (s.rounds[k].root.clone(), s.rounds[k].files.clone()); study.with { mut u => u.ask.push(.Work { root: root.clone(), files: files.clone() }) }; EventSys.nudge() } }
         .Copy(words) => { DesktopSys.copy_text(std.bytes.of_str(words)); return }
         .OpenWith(path) => { DesktopSys.open_file(std.bytes.of_str(path)); return }
         .RevealAt(path) => { DesktopSys.show_in_finder(std.bytes.of_str(path)); return }

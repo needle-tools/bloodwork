@@ -1,0 +1,177 @@
+/// What can be looked up about a session or a history while it's shown: how much each file changed,
+/// between any two commits, and which work of agents nobody has committed yet.
+namespace bloodwork
+
+/// How many lines a file gained and lost. Both are 0 for one that isn't text.
+pub struct Churn { pub path: str, pub more: u64 = 0, pub less: u64 = 0, pub text: bool = true }
+
+@derive(Copy, Eq)
+pub enum ChurnSort { Path, Grew, Shrank, Most }
+
+pub fn ChurnSort.next(c: ChurnSort) -> ChurnSort { match c { .Path => .Most, .Most => .Grew, .Grew => .Shrank, .Shrank => .Path } }
+pub fn ChurnSort.words(c: ChurnSort) -> str { match c { .Path => "by path", .Most => "most changed", .Grew => "grew most", .Shrank => "shrank most" } }
+
+/// Takes what `git diff --numstat -z` prints.
+pub fn read_churn(raw: [u8]) -> Vec<Churn> {
+    let out: Vec<Churn> = []
+    let from: u64 = 0
+    while from < raw.len() {
+        let end = std.bytes.find_byte(raw, from, raw.len(), 0)
+        let a = std.bytes.find_byte(raw, from, end, '\t')
+        let b = std.bytes.find_byte(raw, std.num.min(a + 1, end), end, '\t')
+        if b < end {
+            let (more, less) = (std.text.from_utf8_lossy(raw[from..a]).parse_u64() ?? 0, std.text.from_utf8_lossy(raw[(a + 1)..b]).parse_u64() ?? 0)
+            out.push(Churn { path: std.text.from_utf8_lossy(raw[(b + 1)..end]), more, less, text: raw[from] != '-' })
+        }
+        from = end + 1
+    }
+    out
+}
+
+pub fn sort_churn(mut all: Vec<Churn>, by: ChurnSort) {
+    match by {
+        .Path => {}
+        .Most => all.sort_by_key({ c => -(c.more + c.less).to_i64() })
+        .Grew => all.sort_by_key({ c => c.less.to_i64() - c.more.to_i64() })
+        .Shrank => all.sort_by_key({ c => c.more.to_i64() - c.less.to_i64() })
+    }
+}
+
+pub fn Churn.said(c: Churn) -> str { if !c.text { "binary" } else if c.less == 0 { "+${count_text(c.more)}" } else if c.more == 0 { "−${count_text(c.less)}" } else { "+${count_text(c.more)} −${count_text(c.less)}" } }
+
+/// What git is asked for the changes between two commits, or of one against the one before it.
+pub fn churn_args(base: str, head: str, extra: [str]) -> Vec<str> {
+    let out: Vec<str> = if base == "" { ["diff-tree", "-r", "--root", "-m", "--first-parent", "--no-commit-id", "--no-renames"] } else { ["diff", "--no-ext-diff", "--no-textconv", "--no-renames"] }
+    for e in extra { out.push(e.clone()) }
+    if base != "" { out.push(base.clone()) }
+    out.push(head.clone())
+    out
+}
+
+/// The commits on both sides of what's compared, the older first. Without a baseline that's just one.
+pub fn App.compared(s: App) -> (str, str) {
+    let i = s.reel.now()
+    let head = s.reel.commits[s.reel.beats[i].source].id.clone()
+    let .Some(k) = s.baseline else { return ("", head) }
+    if k == i || k >= s.reel.beats.len() { return ("", head) }
+    let base = s.reel.commits[s.reel.beats[k].source].id.clone()
+    if k < i { (base, head) } else { (head, base) }
+}
+
+/// Asks how much each file changed in the commit that's shown, once it has stopped there.
+pub fn App.ask_churn(mut s: App, study: Mutex<Study>) needs { EventSys } {
+    let .Past(p) = s.reel.what else { return }
+    if s.reel.playing || s.reel.cursor != s.reel.aim || s.reel.beats.len() == 0 { return }
+    let c = s.compared()
+    let key = "${c.0}..${c.1}"
+    if key == s.churn_for { return }
+    s.churn_for = key; s.churn = []; s.churn_known = false; s.listed += 1
+    let root = s.full.list[p].path.clone()
+    study.with { mut u => u.ask.push(.Changes { root: root.clone(), base: c.0.clone(), head: c.1.clone() }) }
+    EventSys.nudge()
+}
+
+/// The files of the commit that's shown, with how much of each changed.
+pub fn App.tell_churn(s: App, k: u64, mut p: Panel) {
+    let i = s.reel.now()
+    if s.baseline is .Some(b) { if b < s.reel.beats.len() && b != i {
+        let c = s.reel.commits[s.reel.beats[b].source]
+        p.rows.push(Row { name: "Compared with ${shorter(c.title, 60)}", value: "clear", color: SAID, go: .Some(.Baseline_) })
+    } } else { p.rows.push(Row { name: "Compare from here", value: "", go: .Some(.Baseline_) }) }
+    if !s.churn_known { return }
+    let all = s.churn.clone()
+    sort_churn(mut all, s.churn_sort)
+    let (more, less) = (0u64, 0u64)
+    for c in all { more += c.more; less += c.less }
+    p.heads.push((p.rows.len(), "${if all.len() == 1 { "1 file" } else { "${count_text(all.len())} files" }}  +${count_text(more)} −${count_text(less)}"))
+    if all.len() > 1 { p.rows.push(Row { name: "Sorted", value: s.churn_sort.words(), color: SAID, go: .Some(.SortChurn) }) }
+    for n in 0..all.len() {
+        if n >= 60 { p.rows.push(Row { name: "${count_text(all.len() - n)} more", value: "" }); break }
+        let c = all[n]
+        p.rows.push(Row { name: c.path.clone(), value: c.said(), color: if c.more > c.less * 2 { kind_tint(ADDED) } else if c.less > c.more * 2 { kind_tint(REMOVED) } else { kind_tint(EDIT) }, go: .Some(.PatchOf(c.path.clone())) })
+    }
+}
+
+/// How often each kind of step is in what's shown, the most frequent first.
+pub fn Reel.kinds(r: Reel) -> Vec<(u8, u64)> {
+    let many: [u64; 16] = [0; 16]
+    for b in r.beats { for k in b.first..b.end { let t = r.touches[k.to_u64()].kind.to_u64(); if t < 16 { many[t] += 1 } } }
+    let out: Vec<(u8, u64)> = []
+    for k in 0u8..16u8 { if many[k.to_u64()] > 0 { out.push((k, many[k.to_u64()])) } }
+    out.sort_by_key({ o => -o.1.to_i64() })
+    out
+}
+
+/// Work of an agent that isn't committed: the session, its project of the full list, and the files.
+pub struct Round { pub session: u64, pub project: u64, pub root: str, pub files: Vec<str>, pub at: i64 = 0 }
+
+priv const MOST_ROUNDS: u64 = 100
+
+/// Which of a session's edits are still among a project's uncommitted changes.
+pub fn uncommitted(s: Session, root: str, g: Git) -> (Vec<str>, i64) {
+    let open: Vec<bool> = []
+    for p in s.places { open.push(g.changes.any({ c => p == "$root/${c.path}" || (c.path.ends_with("/") && p.starts_with("$root/${c.path}")) })) }
+    let (files, last): (Vec<str>, i64) = ([], 0i64)
+    for t in s.steps {
+        if t.kind != EDIT || !open[t.place.to_u64()] || t.at < g.last() * 1000 { continue }
+        let rel = std.text.from_utf8_lossy(std.bytes.of_str(s.places[t.place.to_u64()])[(root.len() + 1)..s.places[t.place.to_u64()].len()])
+        if !files.contains(rel) { files.push(rel) }
+        last = std.num.max(last, t.at)
+    }
+    (files, last)
+}
+
+pub fn Study.rounds(u: Study) -> Vec<Round> {
+    let out: Vec<Round> = []
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..u.roots.len() { if u.git[i].local() > 0 { at.insert(u.roots[i].clone(), i) } }
+    for i in 0..u.briefs.len() {
+        if i >= u.sessions.len() || out.len() >= MOST_ROUNDS { break }
+        for a in u.briefs[i].at {
+            let .Some(k) = held(at, a.0) else { continue }
+            let got = uncommitted(u.sessions[i], a.0, u.git[k])
+            if got.0.len() > 0 { out.push(Round { session: i, project: k, root: a.0.clone(), files: got.0.clone(), at: got.1 }) }
+        }
+    }
+    out.sort_by_key({ r => -r.at })
+    out
+}
+
+/// The uncommitted changes of some files as one patch. Git leaves out files it doesn't know yet.
+pub fn work_patch(git: str, root: str, files: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"]
+    for f in files { args.push(f.clone()) }
+    let out: str = ""
+    if git_in(git, root, args) is .Some(raw) { out = std.text.from_utf8_lossy(raw) }
+    for f in files {
+        if git_in(git, root, ["ls-files", "--", f.clone()]) is .Some(raw) { if raw.len() > 0 { continue } }
+        let .Some(raw) = read_start("$root/$f", 262_144, false) else { continue }
+        let b: Vec<u8> = std.bytes.of_str("${out}diff --git a/$f b/$f\nnew file\n--- /dev/null\n+++ b/$f\n+")
+        for x in raw { b.push(x); if x == '\n' { b.push('+') } }
+        b.push('\n')
+        out = std.text.from_utf8_lossy(b)
+    }
+    out
+}
+
+/// Commits by their id, and files with the last commit that touched them.
+pub fn App.past_goals(s: App, query: str) -> Vec<Goal> {
+    let out: Vec<Goal> = []
+    let want = lower(query)
+    let r = s.reel
+    let hex = want.len() >= 4
+    for b in std.bytes.of_str(want) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { hex = false } }
+    if hex { for i in 0..r.commits.len() { if r.commits[i].id.starts_with(want) || want.starts_with(r.commits[i].id) { out.push(Goal { name: r.commits[i].title.clone(), about: "${r.commits[i].id}, ${ago(r.commits[i].at, s.now_s)}", icon: "clock", go: .Seek(i), head: "Commits" }) } } }
+    let .Past(p) = r.what else { return out }
+    let skip = s.full.list[p].path.len() + 1
+    let words_ = words_in(query)
+    let (found, hits): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..r.places.len() { if found.len() < 6 && r.places[i].len() > skip { let low_ = lower(std.text.from_utf8_lossy(std.bytes.of_str(r.places[i])[skip..r.places[i].len()])); if !words_.any({ w => !low_.contains(w) }) { found.push(i); hits.push(NOWHERE) } } }
+    if found.len() == 0 { return out }
+    for i in 0..r.beats.len() { for k in r.beats[i].first..r.beats[i].end { let place = r.touches[k.to_u64()].place.to_u64(); if found.find_index({ f => f == place }) is .Some(x) { hits[x] = i } } }
+    for x in 0..found.len() {
+        if hits[x] == NOWHERE { continue }
+        out.push(Goal { name: std.text.from_utf8_lossy(std.bytes.of_str(r.places[found[x]])[skip..r.places[found[x]].len()]), about: "Last changed ${ago(r.beats[hits[x]].at / 1000, s.now_s)}", icon: "file", go: .Seek(hits[x]), head: if x == 0 { "Changed files" } else { "" } })
+    }
+    out
+}

@@ -254,6 +254,7 @@ pub fn App.start(mut s: App, move r: Reel, live: Mutex<Live>) {
     s.awaited = .Nothing
     s.beaten = u64.MAX
     s.selected = 0u32; s.file = ""
+    s.baseline = .None; s.churn_for = ""; s.churn_known = false
     s.peek = true
     let past = r.what
     s.reel = move r
@@ -350,7 +351,7 @@ pub fn App.evidence(mut s: App, study: Mutex<Study>) needs { EventSys } {
     if s.reel.what == .Nothing { return }
     let b = s.reel.beats[s.reel.now()]
     s.reel.playing = false; s.reel.aim = s.reel.cursor
-    let ask: Ask = if s.reel.what is .Past(i) { .Patch { root: s.full.list[i].path.clone(), id: s.reel.commits[b.source].id.clone() } } else { .Line { file: s.reel.files[b.lane.to_u64()].clone(), at: b.source, codex: s.reel.files[b.lane.to_u64()].contains("/rollout-") } }
+    let ask: Ask = if s.reel.what is .Past(i) { .Patch { root: s.full.list[i].path.clone(), id: s.compared().1, base: s.compared().0, path: "" } } else { .Line { file: s.reel.files[b.lane.to_u64()].clone(), at: b.source, codex: s.reel.files[b.lane.to_u64()].contains("/rollout-") } }
     study.with { mut u => u.ask.push(ask.clone()) }
     EventSys.nudge()
 }
@@ -379,7 +380,10 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
             }
             .Said(q) => s.take_said(q, a.goals)
             .Ties { path, around: _ } => s.take_ties(path, a.ties.clone())
-            .Patch { root: _, id } => s.show_text("$id.diff", a.text)
+            .Patch { root: _, id, base: _, path } => s.show_text(if path == "" { "$id.diff" } else { "${name_part(path)}.diff" }, a.text)
+            .Work { root, files: _ } => { s.show_text("work.diff", a.text); s.reader.title = name_part(root) }
+            .CommitAt { root: _, at: _ } => s.show_text("commit.diff", a.text)
+            .Changes { root: _, base, head } => { if s.churn_for == "$base..$head" { s.churn = a.churn.clone(); s.churn_known = true; s.listed += 1 } }
             .Line { file: _, at: _, codex: _ } => s.show_text(if a.text.starts_with("diff ") || a.text.contains("\ndiff ") { "step.diff" } else { "step.md" }, if a.text == "" { "There's nothing more to read about this step." } else { a.text.clone() })
         }
     }
@@ -446,6 +450,8 @@ pub fn App.describe_reel(s: App) -> Panel {
         p.size = c.id.clone()
         p.facts = "Commit ${count_text(i + 1 - std.num.min(i, r.low))} of ${count_text(r.many())} in ${r.title}${if r.time == .Always { "" } else { ", ${r.time.words()}" }}"
         r.tell_beside(i, mut p)
+        s.tell_churn(k, mut p)
+        if s.churn_known { return p }
         let n = b.end - b.first
         if n > 0u32 { p.heads.push((p.rows.len(), if n == 1u32 { "1 file" } else { "${count_text(n.to_u64())} files" })) }
         let root = s.full.list[k].path.len() + 1
@@ -477,10 +483,16 @@ pub fn App.describe_reel(s: App) -> Panel {
     for q in b.first..b.end {
         let t = r.touches[q.to_u64()]
         if t.kind != COMMIT { continue }
-        if s.project_at(r.places[t.place.to_u64()]) is .Some(x) { p.rows.push(Row { name: "Show in the history of ${s.full.list[x].name}", value: "", go: .Some(.TellTime(.Past(x), b.at)) }); break }
+        if s.project_at(r.places[t.place.to_u64()]) is .Some(x) { p.rows.push(Row { name: "Show its changes", value: "", go: .Some(.CommitOf(x, b.at)) }); p.rows.push(Row { name: "Show in the history of ${s.full.list[x].name}", value: "", go: .Some(.TellTime(.Past(x), b.at)) }); break }
+    }
+    let kinds = r.kinds()
+    if kinds.len() > 1 {
+        p.heads.push((p.rows.len(), "Steps"))
+        for q in kinds { p.rows.push(Row { name: kind_verb(q.0), value: if r.only == q.0 { "only these" } else { count_text(q.1) }, color: kind_tint(q.0), share: share(q.1.to_i64(), kinds[0].1.to_i64()), go: .Some(.OnlyKind(q.0)) }) }
     }
     if r.what is .One(k) { if k < s.briefs.len() {
         let a = s.briefs[k]
+        if a.inner { for j in 0..s.briefs.len() { if s.briefs[j].kids.contains(k) { p.heads.push((p.rows.len(), "Started by")); p.rows.push(Row { name: s.briefs[j].title.clone(), value: ago(s.briefs[j].ended / 1000, s.now_s), go: .Some(.TellTime(.One(j), a.began)) }); break } } }
         if a.at.len() > 0 { p.heads.push((p.rows.len(), "Worked in")) }
         for j in 0..a.at.len() {
             if j >= 8 { break }

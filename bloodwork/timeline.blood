@@ -113,6 +113,26 @@ priv fn draw_past(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// What agents changed and nobody committed yet.
+priv fn draw_rounds(s: App, mut v: ui.View<Msg>, want: Vec<str>, here: str) {
+    let many: u64 = 0
+    for k in 0..s.rounds.len() {
+        let r = s.rounds[k]
+        if r.session >= s.briefs.len() || r.project >= s.full.list.len() || (here != "" && r.root != here) { continue }
+        let (b, name) = (s.briefs[r.session].title.clone(), s.full.list[r.project].name.clone())
+        let low_ = lower("$b $name")
+        if want.any({ w => !low_.contains(w) }) { continue }
+        many += 1
+        let look = v.style(ui.Style { hover_bg: .Some(pane(0xffffffu32, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0) })
+        v.col_ix(k, ui.Box { style: look, gap: 2.0 }) { mut v =>
+            v.text_box("title", b, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+            caption(mut v, "about", "$name, ${if r.files.len() == 1 { "1 file" } else { "${r.files.len()} files" }}, ${ago(r.at / 1000, s.now_s)}")
+            v.on_click(.Round_(k))
+        }
+    }
+    if many == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => v.text("t", "Everything is committed", words(mut v, 11.5, ui.FACE_REGULAR, MUTED)) } }
+}
+
 /// Sessions of coding agents, the latest first: all of them, or those of the selected project.
 priv fn draw_tales(s: App, mut v: ui.View<Msg>) {
     let want = words_in(s.sift)
@@ -123,8 +143,14 @@ priv fn draw_tales(s: App, mut v: ui.View<Msg>) {
         if b.inner || b.title == "" { continue }
         if here != "" && !b.at.any({ a => a.0 == here }) { continue }
         if want.len() > 0 { let low_ = lower(b.title); if want.any({ w => !low_.contains(w) }) { continue } }
+        if s.since_days > 0 && b.ended / 1000 < s.now_s - s.since_days * 86_400 { continue }
         list.push(i)
     }
+    let spans: Vec<(str, bool, Msg)> = []
+    for d in [0i64, 1, 7, 30] { spans.push((if d == 0 { "All" } else if d == 1 { "Today" } else if d == 7 { "Week" } else { "Month" }, s.since_days == d && !s.reviewing, .SinceDays(d))) }
+    spans.push(("To review", s.reviewing, .Review))
+    v.row("spans", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 7.0 } }) { mut v => chips(mut v, "c", spans) }
+    if s.reviewing { draw_rounds(s, mut v, want, here); return }
     v.row("head", ui.Box { align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 5.0 } }) { mut v =>
         caption(mut v, "t", if here == "" { "Sessions" } else { "Sessions here" })
         v.spacer("push", .Fill, .Fixed(1.0))

@@ -1,0 +1,27 @@
+namespace bloodwork
+
+test "changed lines are read and sorted" {
+    let c = read_churn("3\t10\ta.ts\0-\t-\tb.png\08\t0\tsrc/c d.ts\0")
+    assert c.len() == 3 && c[0].said() == "+3 −10" && c[1].said() == "binary" && c[2].path == "src/c d.ts" && c[2].said() == "+8"
+    sort_churn(mut c, .Grew); assert c[0].path == "src/c d.ts" && c[2].path == "a.ts"
+    sort_churn(mut c, .Most); assert c[0].path == "a.ts"
+    assert churn_args("", "h", ["--numstat"])[0] == "diff-tree" && churn_args("b", "h", [])[5] == "h"
+}
+
+test "only edits that nobody committed since are left to review" {
+    let s = Session { places: ["/w/a/x.ts", "/w/a/new/y.ts", "/w/a/done.ts"], steps: [
+        Step { at: 500_000, line: 0, place: 0u32, kind: EDIT }, Step { at: 3_000_000, line: 1, place: 1u32, kind: EDIT }
+        Step { at: 3_000_000, line: 2, place: 2u32, kind: EDIT }, Step { at: 4_000_000, line: 3, place: 0u32, kind: READ }
+    ] }
+    let g = Git { known: true, untracked: 1, commits: [Commit { at: 1000, id: "a", who: "w", title: "t" }], changes: [Change { mark: "M", path: "x.ts" }, Change { mark: "?", path: "new/" }] }
+    let (files, at) = uncommitted(s, "/w/a", g)
+    assert files.len() == 1 && files[0] == "new/y.ts" && at == 3_000_000
+}
+
+test "steps can be narrowed to one kind" {
+    let r = Reel { beats: [Beat { at: 1, lane: 0u32, first: 0u32, end: 2u32, source: 0 }, Beat { at: 2, lane: 0u32, first: 2u32, end: 3u32, source: 0 }], touches: [Touch { place: 0u32, kind: READ }, Touch { place: 0u32, kind: READ }, Touch { place: 0u32, kind: EDIT }] }
+    assert r.kinds() == [(READ, 2u64), (EDIT, 1u64)]
+    assert r.counts(0) && r.counts(1)
+    r.only = EDIT
+    assert !r.counts(0) && r.counts(1)
+}

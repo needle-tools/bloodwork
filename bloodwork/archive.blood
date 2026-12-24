@@ -167,7 +167,14 @@ pub fn brief(all: Vec<Session>, roots: Vec<str>) -> Vec<Brief> {
 pub enum Ask {
     /// The commits of a project of the full list, in this folder, and on this branch if one's named.
     Commits { project: u64, root: str, branch: str }
-    Patch { root: str, id: str }
+    /// A commit, or with `base` all that changed since that one, of all files or of the one at `path`.
+    Patch { root: str, id: str, base: str, path: str }
+    /// How much each file changed.
+    Changes { root: str, base: str, head: str }
+    /// The commit somebody made at a time, in milliseconds.
+    CommitAt { root: str, at: i64 }
+    /// What's uncommitted in some files.
+    Work { root: str, files: Vec<str> }
     /// Everything that was said, for these words.
     Said(str)
     /// What a file has to do with others: its path, its project of the full list, and the ones around that.
@@ -176,7 +183,7 @@ pub enum Ask {
     Line { file: str, at: u64, codex: bool }
 }
 
-pub struct Answer { pub to: Ask, pub history: History = History {}, pub text: str = "", pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [] }
+pub struct Answer { pub to: Ask, pub history: History = History {}, pub text: str = "", pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [] }
 
 priv const MOST_HISTORY: u64 = 268_435_456
 priv const MOST_LINE: u64 = 8_388_608
@@ -194,7 +201,29 @@ pub fn answer_to(a: Ask, git: str) -> Answer needs { std.sys.Fs, std.sys.Process
         }
         .Said(_) => {}
         .Ties { path: _, around: _ } => {}
-        .Patch { root, id } => {
+        .Changes { root, base, head } => { if git_in(git, root, churn_args(base, head, ["--numstat", "-z"])) is .Some(raw) { out.churn = read_churn(raw) } }
+        .Work { root, files } => { out.text = work_patch(git, root, files); if out.text == "" { out.text = "These changes are gone." } }
+        .CommitAt { root, at } => {
+            // The closest within two minutes.
+            let best: (i64, str) = (120, "")
+            if git_in(git, root, ["log", "--all", "--format=%ct %H", "--since=@${at / 1000 - 121}", "--until=@${at / 1000 + 121}"]) is .Some(raw) {
+                for l in std.text.from_utf8_lossy(raw).split("\n") {
+                    let p: Vec<str> = []
+                    for x in l.split(" ") { p.push(x.clone()) }
+                    if p.len() != 2 { continue }
+                    let off = (p[0].parse_u64() ?? 0).to_i64() - at / 1000
+                    if off < 0 { off = -off }
+                    if off < best.0 { best = (off, p[1].clone()) }
+                }
+            }
+            if best.1 == "" { out.text = "This commit isn't in the repository any more." } else if git_in(git, root, ["show", "--no-ext-diff", "--no-textconv", "--first-parent", "--stat=100", "--patch", "--format=%B", best.1.clone()]) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) }
+        }
+        .Patch { root, id, base, path } if base != "" || path != "" => {
+            let args = churn_args(base, id, ["--patch"])
+            if path != "" { args.push("--"); args.push(path.clone()) }
+            if git_in(git, root, args) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) } else { out.text = "Git can't show these changes, or they're too big to show here." }
+        }
+        .Patch { root, id, base: _, path: _ } => {
             if git_in(git, root, ["show", "--no-ext-diff", "--no-textconv", "--first-parent", "--stat=100", "--patch", "--format=%B", id.clone()]) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) }
             else { out.text = "Git can't show this commit, or it's too big to show here." }
         }
