@@ -8,6 +8,7 @@ It only reads. Nothing is ever deleted or changed.
   bloodwork find WORDS…        Sessions, projects and files, by name or by what they're about
   bloodwork sessions [WORDS…]  Sessions of Claude Code, Codex, opencode and pi. Without words, the last ones
   bloodwork session [ID]       What happened in a session: questions, answers, files, commits
+  bloodwork changed PATH       The sessions that changed a file, or something in a folder
   bloodwork left [ID]          What a session left on the disk
   bloodwork left --all         Temporary folders of all sessions, the biggest first
   bloodwork disk               Free space, how fast it goes, and what grew
@@ -26,13 +27,15 @@ It only reads. Nothing is ever deleted or changed.
   --in PATH      Only sessions that worked in this folder
   --at POSITION  With session: all of what's said there, and the answer to a question. Searches give it
 
-Data that files share as APFS clones counts once, so du can say much more.
+Copies that share their data (APFS clones) split its size between them, so du can say much more.
+In --json, \"own\" is the session that runs the command, \"weak\" that no match fits well, and \"frees\" the
+bytes that are gone for sure when a folder is deleted.
 Exit code 0: found. 1: nothing found, or it can't be read. 2: the command isn't right.
 "
 
 pub struct Asked { pub what: str = "", pub words: Vec<str> = [], pub json: bool = false, pub all: bool = false, pub limit: u64 = 0, pub since: i64 = 0, pub agent: str = "", pub folder: str = "", pub line: Option<u64> = .None, pub wrong: str = "" }
 
-priv const COMMANDS: [str; 10] = ["version", "find", "sessions", "session", "left", "disk", "size", "spare", "project", "help"]
+priv const COMMANDS: [str; 11] = ["changed", "version", "find", "sessions", "session", "left", "disk", "size", "spare", "project", "help"]
 
 /// Seconds in `7d` and the like, or 0.
 priv fn span_of(s: str) -> i64 {
@@ -47,6 +50,7 @@ priv fn span_of(s: str) -> i64 {
 pub fn command_in(args: Vec<str>) -> Option<Asked> {
     if args.len() == 0 { return .None }
     let first = if args[0] == "--help" || args[0] == "-h" { "help" } else if args[0] == "--version" || args[0] == "-v" { "version" } else { args[0].clone() }
+    if ["--json", "--all", "--limit", "--since", "--agent", "--in", "--at"].any({ o => o == first }) { return .Some(Asked { what: "help", json: args.contains("--json"), wrong: "Which command? $first comes after it." }) }
     if !COMMANDS.any({ c => c == first }) { return .None }
     let a = Asked { what: first.clone() }
     let i: u64 = 1
@@ -66,8 +70,8 @@ pub fn command_in(args: Vec<str>) -> Option<Asked> {
         else { a.words.push(w) }
         i += 1
     }
-    if a.wrong == "" && ((a.words.len() > 0 && (first == "disk" || first == "spare" || first == "version")) || (a.words.len() > 1 && (first == "session" || first == "left" || first == "size"))) { a.wrong = "That's more than $first takes: ${a.words[a.words.len() - 1]}" }
-    if (first == "find" || first == "project") && a.words.len() == 0 && a.what != "help" && a.wrong == "" { a.wrong = "What should it look for?" }
+    if a.wrong == "" && ((a.words.len() > 0 && (first == "disk" || first == "spare" || first == "version")) || (a.words.len() > 1 && (first == "session" || first == "left" || first == "size" || first == "changed"))) { a.wrong = "That's more than $first takes: ${a.words[a.words.len() - 1]}" }
+    if (first == "find" || first == "project" || first == "changed") && a.words.len() == 0 && a.what != "help" && a.wrong == "" { a.wrong = "What should it look for?" }
     .Some(move a)
 }
 
@@ -187,6 +191,41 @@ priv fn full_folder(path: str) -> str needs { std.sys.Env } {
     full_path(path, std.sys.Env.var("PWD") ?? "/")
 }
 
+/// Below this score, the first session is hardly ever the one that was meant.
+priv const FITS: f64 = 1.2
+
+/// The sessions that changed `path` or something in it, the last ones first: how often, when last, and
+/// where that is in the transcript.
+pub fn changed_by(all: Vec<Session>, path: str) -> Vec<(u64, u64, i64, u64)> {
+    let out: Vec<(u64, u64, i64, u64)> = []
+    for i in 0..all.len() {
+        let there = all[i].places.map({ p => p == path || p.starts_with("$path/") })
+        if !there.any({ x => x }) { continue }
+        let (n, at, line): (u64, i64, u64) = (0, 0, 0)
+        for s in all[i].steps { if s.kind == EDIT && s.outcome != FAILED && s.place.to_u64() < there.len() && there[s.place.to_u64()] { n += 1; if s.at >= at { at = s.at; line = s.line } } }
+        if n > 0 { out.push((i, n, at, line)) }
+    }
+    out.sort_by_key({ o => -o.2 })
+    out
+}
+
+priv fn show_changed(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 needs { UnpackSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let path = full_folder(a.words[0])
+    let t = sessions_now(dir, home, model, false)
+    let all = changed_by(t.all, path).filter({ c => (a.agent == "" || lower(t.all[c.0].teller.name()) == a.agent) && (a.since == 0 || now - c.2 / 1000 <= a.since) })
+    let most = std.num.min(all.len(), if a.limit > 0 { a.limit } else { 10 })
+    if a.json {
+        let rows: Vec<str> = []
+        for c in all[0..most] { rows.push(session_json(t.all, c.0, [("times", "${c.1}"), ("last", "${c.2 / 1000}"), ("at", "${c.3}")])) }
+        put(object([("path", jtext(path)), ("sessions_in_all", "${all.len()}"), ("sessions", array(rows))]))
+    } else if most == 0 { put("No session is known to have changed $path. Changes made by scripts can't be seen.") }
+    else {
+        put("${all.len()} ${if all.len() == 1 { "session" } else { "sessions" }} changed $path")
+        for c in all[0..most] { let s = t.all[c.0]; put("\n  ${shorter(first_line(s.title), 90)}\n  ${s.teller.name()}, ${if c.1 == 1 { "once" } else { "${c.1} times" }}, last ${ago_text(c.2 / 1000, now)}\n  bloodwork session ${if s.id == "" { s.file.clone() } else { s.id.clone() }} --at ${c.3}") }
+    }
+    if most > 0 { 0u8 } else { 1u8 }
+}
+
 /// Sessions as a list, from words or the last ones. Gives how many there are.
 priv fn show_sessions(a: Asked, dir: str, home: str, model: Model, now: i64, mut json: Vec<(str, str)>) -> u64 needs { UnpackSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let query = std.text.join(a.words, " ")
@@ -205,7 +244,11 @@ priv fn show_sessions(a: Asked, dir: str, home: str, model: Model, now: i64, mut
         found.sort_by_key({ f => -t.all[f.session].ended })
     }
     let own = own_id()
-    let kept = found.filter({ f =>
+    // One that went on in another file is still one. The best of its files stands for it.
+    let once: Vec<Recalled> = []
+    let met: Map<str, bool> = Map.new<str, bool>()
+    for f in found { let id = t.all[f.session].id.clone(); if id != "" && met.contains(id) { continue }; met.insert(id, true); once.push(f.clone()) }
+    let kept = once.filter({ f =>
         let s = t.all[f.session]
         // Whoever looks for a session from inside of one means another.
         (query == "" || own == "" || s.id != own) &&
@@ -213,7 +256,8 @@ priv fn show_sessions(a: Asked, dir: str, home: str, model: Model, now: i64, mut
     })
     kept.truncate(std.num.min(most, kept.len()))
     let rows: Vec<str> = []
-    if !a.json && kept.len() > 0 { put(if query == "" { "Last sessions" } else { "Sessions" }) }
+    let weak = query != "" && kept.len() > 0 && !kept.any({ f => f.score >= FITS })
+    if !a.json && kept.len() > 0 { put(if query == "" { "Last sessions" } else if weak { "Sessions. None fits well, so it may not be among them" } else { "Sessions" }) }
     for f in kept {
         let s = t.all[f.session]
         let id = if t.all[f.inside].id == "" { t.all[f.inside].file.clone() } else { t.all[f.inside].id.clone() }
@@ -228,7 +272,7 @@ priv fn show_sessions(a: Asked, dir: str, home: str, model: Model, now: i64, mut
         if f.text != "" { put("  “${shorter(f.text, 150)}”") }
         put("  bloodwork session $id${if query != "" && f.line > 0 { " --at ${f.line}" } else { "" }}")
     }
-    if a.json { json.push(("sessions", array(rows))) }
+    if a.json { json.push(("sessions", array(rows))); if query != "" { json.push(("weak", if weak { "true" } else { "false" })) } }
     kept.len()
 }
 
@@ -305,17 +349,24 @@ priv fn pick(all: Vec<Session>, a: Asked) -> Option<u64> needs { std.sys.Stdio, 
     if some.len() == 0 { let _ = refuse(a, "No session $name. To find one: bloodwork sessions WORDS"); return .None }
     let lines: Vec<str> = []
     for k in 0u64..std.num.min(6u64, some.len()) { let s = all[some[k]]; lines.push("  ${s.id}  ${shorter(first_line(s.title), 60)}") }
-    let _ = refuse(a, "${some.len()} sessions start with $name:\n${std.text.join(lines, "\n")}")
+    if a.json { put(object([("error", jtext("${some.len()} sessions start with $name")), ("candidates", array(some.map({ k => object([("id", jtext(all[k].id)), ("title", jtext(all[k].title))]) })))])) }
+    else { grumble("${some.len()} sessions start with $name:\n${std.text.join(lines, "\n")}") }
     .None
 }
 
 /// The session with this ID or file, or else all whose ID starts with it, the last ones first.
-pub fn sessions_like(all: Vec<Session>, name: str) -> Vec<u64> {
+pub fn sessions_like(all: Vec<Session>, called: str) -> Vec<u64> {
     let some: Vec<u64> = []
+    let name = called.clone()
     if name == "" { return some }
-    for i in 0..all.len() { if all[i].id == name || all[i].file == name { return [i] }; if all[i].id.starts_with(name) { some.push(i) } }
+    if !name.contains("/") { name = lower(name) }
+    for i in 0..all.len() { if all[i].id == name || all[i].file == name || all[i].id.starts_with(name) { some.push(i) } }
     some.sort_by_key({ i => -all[i].ended })
-    some
+    if some.find_index({ i => all[i].id == name || all[i].file == name }) is .Some(k) { return [some[k]] }
+    // One that went on in another file is still one.
+    let once: Vec<u64> = []
+    for i in some { if !once.any({ o => all[o].id == all[i].id }) { once.push(i) } }
+    once
 }
 
 /// Something that came to be while a session ran.
@@ -638,7 +689,7 @@ priv fn was_then(before: Option<(Tree, i64, str)>, path: str) -> i64 {
     if whole && b.0.dirs[id.to_u64()].base > 0 { b.0.dirs[id.to_u64()].base } else { -1 }
 }
 
-priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
+priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys, EventSys, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
     let path = full_folder(if a.words.len() > 0 { a.words[0].clone() } else { "." })
     let one = try { let s = std.sys.Fs.stat(path)?; if s.kind == .Dir { -1 } else { s.len.to_i64() } } catch { std.sys.IoError { .. } => return refuse(a, "Can't read $path") }
     if one >= 0 {
@@ -667,11 +718,12 @@ priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys
     let files = list_files(std.bytes.of_str(path))
     files.sort_by_key({ f => -f.bytes })
     let old = was_then(before, path)
+    let frees = EventSys.frees(std.bytes.of_str(path))
     if a.json {
         let (out, fs): (Vec<str>, Vec<str>) = ([], [])
         for k in 0..std.num.min(most, rows.len()) { let p = path_str(t, rows[k].0); let o = was_then(before, p); out.push(object([("path", jtext(p)), ("bytes", "${rows[k].1}"), ("grew", if o < 0 { "null" } else { "${t.dirs[rows[k].0.to_u64()].total - o}" })])) }
         for k in 0..std.num.min(most, files.len()) { fs.push(object([("path", jtext("$path/${files[k].name}")), ("bytes", "${files[k].bytes}")])) }
-        put(object([("path", jtext(path)), ("bytes", "${t.dirs[0].total}"), ("folders", "${t.live}"), ("files", "${t.files}"), ("unreadable", "${t.blocked}"), ("grew", if old < 0 { "null" } else { "${t.dirs[0].total - old}" }), ("inside", array(out)), ("own_files", array(fs))]))
+        put(object([("path", jtext(path)), ("bytes", "${t.dirs[0].total}"), ("frees", "$frees"), ("folders", "${t.live}"), ("files", "${t.files}"), ("unreadable", "${t.blocked}"), ("grew", if old < 0 { "null" } else { "${t.dirs[0].total - old}" }), ("inside", array(out)), ("own_files", array(fs))]))
         return 0u8
     }
     put("${size_text(t.dirs[0].total)}  $path\n${t.files} files in ${t.live} folders${if old >= 0 && t.dirs[0].total != old { ", ${growth_text(t.dirs[0].total - old)} since Bloodwork started counting" } else { "" }}${if t.blocked > 0 { ", ${t.blocked} can't be read" } else { "" }}\n")
@@ -682,6 +734,7 @@ priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys
         let more = t.dirs[rows[k].0.to_u64()].total - o
         put(sized(rows[k].1, "$p/${if o >= 0 && (more > 1_000_000 || more < -1_000_000) { "  ${growth_text(more)}" } else { "" }}"))
     }
+    if frees * 10 < t.dirs[0].total * 9 { put("  Deleting it frees at least ${size_text(frees)}. The rest is shared with copies.") }
     if rows.len() > most { put("             and ${rows.len() - most} more folders") }
     for k in 0u64..std.num.min(5u64, files.len()) { if files[k].bytes > 1_000_000 { put(sized(files[k].bytes, "$path/${files[k].name}")) } }
     let _ = now
@@ -809,7 +862,11 @@ priv fn show_project(a: Asked, dir: str, home: str, model: Model, now: i64) -> u
 
 /// Projects and files, by name and by what they're about.
 priv fn find_places(a: Asked, dir: str, home: str, model: Model, mut json: Vec<(str, str)>) -> u64 needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs } {
-    let .Some((t, _at, path)) = index_now(dir, home) else { return 0 }
+    let .Some((t, _at, path)) = index_now(dir, home) else {
+        // Finding nothing would mean something else.
+        if a.json { json.push(("not_searched", "[\"projects\",\"files\"]")) } else { grumble("Projects and files weren't searched: Bloodwork hasn't looked at the disk yet. Open it once: open -a Bloodwork") }
+        return 0
+    }
     let all = projects_now(t, path)
     let want = want_of(std.text.join(a.words, " "))
     let plain = std.text.join(want.words, " ")
@@ -840,7 +897,7 @@ priv fn find_places(a: Asked, dir: str, home: str, model: Model, mut json: Vec<(
 }
 
 pub fn run_command(a: Asked) -> u8 needs { UnpackSys, DiskSys, EventSys, DesktopSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
-    if a.what == "help" { put(if a.json { object([("help", jtext(HELP))]) } else { HELP }); return 0u8 }
+    if a.what == "help" && a.wrong == "" { put(if a.json { object([("help", jtext(HELP))]) } else { HELP }); return 0u8 }
     if a.wrong != "" { let _ = refuse(a, "${a.wrong}\nFor all commands: bloodwork help"); return 2u8 }
     if a.what == "version" { let raw: Vec<u8> = Vec.filled(64, 0u8); let n = DesktopSys.version(mut raw); let v = if n == 0 { "unknown" } else { std.text.from_utf8_lossy(raw[0..std.num.min(64, n)]) }; put(if a.json { object([("version", jtext(v))]) } else { "Bloodwork $v" }); return 0u8 }
     let home = std.sys.Env.var("HOME") ?? "/"
@@ -852,8 +909,10 @@ pub fn run_command(a: Asked) -> u8 needs { UnpackSys, DiskSys, EventSys, Desktop
     let at = std.sys.Env.var("BLOODWORK_MODEL") ?? ""
     let model = read_model(if at == "" { beside_app("model.bin") } else { at })
     if a.what == "session" { return show_session(a, dir, home, model, now) }
+    if a.what == "changed" { return show_changed(a, dir, home, model, now) }
     if a.what == "left" { return show_left(a, dir, home, model, now) }
     if a.what == "project" { return show_project(a, dir, home, model, now) }
+    if a.folder != "" { let f = full_folder(a.folder); let known = try { std.sys.Fs.stat(f)?; true } catch { std.sys.IoError { .. } => false }; if !known { grumble("There's no folder $f any more. Sessions that worked there are still found.") } }
     let json: Vec<(str, str)> = []
     let n = show_sessions(a, dir, home, model, now, mut json)
     if a.what == "find" { n += find_places(a, dir, home, model, mut json) }

@@ -258,12 +258,34 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
     let program: str = ""
     let into = false
     let i: u64 = 0
+    // What the command calls by a name of its own, and whether it's still known where it is.
+    let names: Map<str, str> = Map.new<str, str>()
+    let lost = false
+    // Where what's typed into a program ends.
+    let typed: str = ""
     while i < raw.len() && out.len() < 12 {
         let b = raw[i]
         if b == 32 || b == 9 { i += 1; continue }
-        if b == ';' || b == '|' || b == '&' || b == 10 || b == '(' || b == ')' { program = ""; into = false; i += 1; continue }
+        if b == ';' || b == '|' || b == '&' || b == 10 || b == '(' || b == ')' {
+            program = ""; into = false; i += 1
+            if b == 10 && typed != "" {
+                let end = std.bytes.find(raw, i - 1, raw.len(), std.bytes.of_str("\n$typed"))
+                if end >= raw.len() { break }
+                i = end + 1 + typed.len(); typed = ""
+            }
+            continue
+        }
         // What follows is typed into a program, not a command.
-        if b == '<' && i + 1 < raw.len() && raw[i + 1] == '<' { break }
+        if b == '<' && i + 1 < raw.len() && raw[i + 1] == '<' {
+            i += 2
+            while i < raw.len() && (raw[i] == '<' || raw[i] == '-' || raw[i] == 32 || raw[i] == 39 || raw[i] == 34) { i += 1 }
+            let from = i
+            while i < raw.len() && raw_word(raw[i]) { i += 1 }
+            typed = std.text.from_utf8_lossy(raw[from..i])
+            if typed == "" { break }
+            if i < raw.len() && (raw[i] == 39 || raw[i] == 34) { i += 1 }
+            continue
+        }
         if b == '>' { into = true; i += 1; if i < raw.len() && raw[i] == '&' { i += 1; while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' { i += 1 }; into = false }; continue }
         let word: Vec<u8> = []
         let odd = false
@@ -271,11 +293,18 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
             let c = raw[i]
             if c == 39 || c == 34 {
                 let end = std.bytes.find_byte(raw, i + 1, raw.len(), c)
-                for k in raw[(i + 1)..end] { word.push(k); if k == 32 || k == 10 || k == '*' || k == '$' || k == '\\' || k == '|' { odd = true } }
+                let k_: u64 = i + 1
+                while k_ < end {
+                    let k = raw[k_]
+                    if k == '$' && c == 34 { let (known, past) = named_at(raw, k_, end, names); if known is .Some(v) { for x in std.bytes.of_str(v) { word.push(x) }; k_ = past; continue } }
+                    word.push(k); k_ += 1
+                    if k == 32 || k == 10 || k == '*' || k == '$' || k == '\\' || k == '|' { odd = true } }
                 i = if end < raw.len() { end + 1 } else { end }
                 continue
             }
             if c == 32 || c == 9 || c == 10 || c == ';' || c == '|' || c == '&' || c == '>' || c == '<' || c == '(' || c == ')' { break }
+            if c == '$' { let (known, past) = named_at(raw, i, raw.len(), names); if known is .Some(v) { for x in std.bytes.of_str(v) { word.push(x) }; i = past; continue } }
+            if c == '=' && program == "" && !odd && is_name(word) && names.len() < 40 { let (value, past) = value_at(raw, i + 1, names); if value is .Some(v) { names.insert(std.text.from_utf8_lossy(word), v) } else { names.remove(std.text.from_utf8_lossy(word)) }; word.clear(); i = past; break }
             if c == '*' || c == '$' || c == '{' || c == '`' || c == '\\' || c == '=' { odd = true }
             word.push(c)
             i += 1
@@ -284,10 +313,12 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
         // The number of a stream, as in 2>.
         if i < raw.len() && raw[i] == '>' && word.len() == 1 && word[0] >= '0' && word[0] <= '9' { continue }
         let w = std.text.from_utf8_lossy(word)
-        if into { into = false; if !odd && w != "/dev/null" { out.push((full_path(w, here), EDIT)) }; continue }
+        if into { into = false; if !odd && w != "/dev/null" && !(lost && !w.starts_with("/")) { out.push((full_path(w, here), EDIT)) }; continue }
         if program == "" { if !odd { program = w }; continue }
+        if program == "cd" && odd { lost = true; continue }
         if odd || word[0] == '-' { continue }
-        if program == "cd" { here = full_path(w, here); continue }
+        if program == "cd" { if !lost || w.starts_with("/") || w.starts_with("~") { here = full_path(w, here); lost = false }; continue }
+        if lost && !w.starts_with("/") { continue }
         if !READERS.contains(" $program ") { continue }
         let slash = word.contains('/')
         let dot = std.bytes.rfind_byte(word, '.')
@@ -295,8 +326,47 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
         if slash || named { out.push((full_path(w, here), READ)) }
     }
     // Whatever it ran there, it was there.
-    if out.len() == 0 && here != cwd { out.push((here, READ)) }
+    if out.len() == 0 && here != cwd && !lost { out.push((here, READ)) }
     out
+}
+
+priv fn is_name(word: [u8]) -> bool {
+    if word.len() == 0 || !(raw_letter(word[0]) || word[0] == '_') { return false }
+    for c in word { if !raw_word(c) || c >= 128 { return false } }
+    true
+}
+
+/// What `$NAME` or `${NAME}` at `at` stands for, and where it ends.
+priv fn named_at(raw: [u8], at: u64, end: u64, names: Map<str, str>) -> (Option<str>, u64) {
+    let i = at + 1
+    let wrapped = i < end && raw[i] == '{'
+    if wrapped { i += 1 }
+    let from = i
+    while i < end && raw_word(raw[i]) && raw[i] < 128 { i += 1 }
+    if i == from || (wrapped && (i >= end || raw[i] != '}')) { return (.None, at) }
+    let name: str = std.text.from_utf8_lossy(raw[from..i])
+    let known: Option<str> = if names.contains(name) { .Some(names.get(name) ?? "") } else { .None }
+    let past = if wrapped { i + 1 } else { i }
+    return (known, past)
+}
+
+/// What a name is set to, when that's plain text, and where it ends.
+priv fn value_at(raw: [u8], at: u64, names: Map<str, str>) -> (Option<str>, u64) {
+    let out: Vec<u8> = []
+    let (i, fine, quote): (u64, bool, u8) = (at, true, 0)
+    while i < raw.len() {
+        let c = raw[i]
+        if quote != 0 && c == quote { quote = 0; i += 1; continue }
+        if quote == 0 && (c == 39 || c == 34) { quote = c; i += 1; continue }
+        if quote == 0 && (c == 32 || c == 9 || c == 10 || c == ';' || c == '|' || c == '&') { break }
+        if c == '$' && quote != 39 { let (known, past) = named_at(raw, i, raw.len(), names); if known is .Some(v) { for x in std.bytes.of_str(v) { out.push(x) }; i = past; continue } }
+        if quote != 39 && (c == '$' || c == '`') || c == '*' { fine = false }
+        // What another program prints can have blanks in it.
+        if c == '(' { let depth: u64 = 0; while i < raw.len() { if raw[i] == '(' { depth += 1 } else if raw[i] == ')' { depth -= 1; if depth == 0 { break } }; i += 1 }; fine = false }
+        if i < raw.len() { out.push(raw[i]) }
+        i += 1
+    }
+    (if fine && out.len() < 1000 { .Some(std.text.from_utf8_lossy(out)) } else { .None }, i)
 }
 
 priv fn raw_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
@@ -440,7 +510,7 @@ priv fn Session.codex_call(mut s: Session, line: [u8], from: u64) {
     if cwd == "" { cwd = s.cwd.clone() }
     let at = if field(line, 0, b"timestamp") is .Some(t) { let e = string_end(line, t); if e > t + 1 { time_of(line[(t + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
     s.said.say(from, BY_SHELL, shorter(command, LONGEST_RUN))
-    if !s.git_steps(at, from, command, cwd) { for q in paths_in(command, cwd) { s.add(at, from, q.1, q.0, DONE) } }
+    s.shell_steps(at, from, command, cwd, DONE)
 }
 
 priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
@@ -503,10 +573,11 @@ priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
     let command: str = ""
     if field(line, i, b"command") is .Some(c) { let all = values(line, c); if all.len() > 0 { command = text_at(line, all[all.len() - 1], 20000) } }
     s.said.say(from, BY_SHELL, shorter(command, LONGEST_RUN))
+    for p in paths_in(command, cwd) { if p.1 == EDIT { s.add(at, from, EDIT, p.0, if bad { FAILED } else { DONE }) } }
     if s.git_steps(at, from, command, cwd) {
         let k = s.steps.len()
         let out: [u8] = if field(line, i, b"aggregated_output") is .Some(v) { line[v..value_end(line, v)] } else { line[0..0] }
-        while k > 0 && s.steps[k - 1].line == from { k -= 1; s.steps[k].outcome = git_outcome(out, s.steps[k].kind, bad) }
+        while k > 0 && s.steps[k - 1].line == from { k -= 1; if s.steps[k].kind != EDIT { s.steps[k].outcome = git_outcome(out, s.steps[k].kind, bad) } }
         return
     }
     if field(line, i, b"parsed_cmd") is .Some(c) { for v in values(line, c) {
@@ -515,7 +586,6 @@ priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
         let path = string_in(line, v, b"path", 4000)
         if path != "" { s.add(at, from, READ, full_path(path, cwd), if bad { FAILED } else { DONE }) }
     } }
-    for p in paths_in(command, cwd) { if p.1 == EDIT { s.add(at, from, EDIT, p.0, if bad { FAILED } else { DONE }) } }
 }
 
 /// Adds a step for each commit and push in a command.
@@ -584,7 +654,8 @@ priv fn Session.claude_line(mut s: Session, line: [u8], from: u64) {
     if s.id == "" && id != 0 { s.id = text_at(line, id, 200) }
     let at = if time != 0 { let e = string_end(line, time); if e > time + 1 { time_of(line[(time + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
     let .Some(c) = field(line, message, b"content") else { return }
-    if sum { s.said.say(from, BY_AGENT, if line[c] == '"' { text_at(line, c, LONGEST_SAID) } else { "" }); return }
+    // Nobody asked for them, and they're no answer.
+    if sum { s.said.say(from, BY_SHELL, if line[c] == '"' { text_at(line, c, LONGEST_SAID) } else { "" }); return }
     if line[c] == '"' { if mine && !inner { let t = text_at(line, c, LONGEST_SAID); if asked(t) != "" { s.said.say(from, BY_USER, t) }; s.prompt(at, from, text_at(line, c, LONGEST_TITLE)) }; return }
     for v in values(line, c) {
         let .Some(t) = field(line, v, b"type") else { continue }
@@ -599,6 +670,13 @@ priv fn Session.claude_line(mut s: Session, line: [u8], from: u64) {
             s.used(line, v, at, from)
         }
     }
+}
+
+/// What a shell command did. Files that were written before they were committed count too.
+pub fn Session.shell_steps(mut s: Session, at: i64, from: u64, command: str, cwd: str, outcome: u8) {
+    let paths = paths_in(command, cwd)
+    for p in paths { if p.1 == EDIT { s.add(at, from, p.1, p.0, outcome) } }
+    if !s.git_steps(at, from, command, cwd) { for p in paths { if p.1 != EDIT { s.add(at, from, p.1, p.0, outcome) } } }
 }
 
 /// A tool Claude started.
@@ -617,7 +695,7 @@ priv fn Session.used(mut s: Session, line: [u8], v: u64, at: i64, from: u64) {
     } else if says(line, name, b"Bash") {
         let command = string_in(line, input, b"command", 20000)
         let cwd = s.cwd.clone()
-        if !s.git_steps(at, from, command, cwd) { for p in paths_in(command, cwd) { s.add(at, from, p.1, p.0, DONE) } }
+        s.shell_steps(at, from, command, cwd, DONE)
     } else if says(line, name, b"Task") || says(line, name, b"Agent") {
         s.add(at, from, HANDOFF, string_in(line, input, b"description", 200), DONE)
     }

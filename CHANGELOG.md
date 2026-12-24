@@ -8,11 +8,12 @@
 - The menu lists the last three agent sessions, with the projects they worked in. Click one to see on the map where it is now.
 - Find a session by what you remember of it: press ⌘K and write "the session where we converted the models". It looks at everything that was said, and at what questions and answers were about. Misspelt words are fine.
 - Sessions of opencode and pi, next to those of Claude Code and Codex.
-- Bloodwork in the terminal, for you and your agents: find sessions, projects and files, see where the space went, what a session left on the disk, and what can be made again. Every command has `--json`, and none changes anything. See the README.
+- Bloodwork in the terminal, for you and your agents: find sessions, projects and files, see where the space went, which sessions changed a file, what a session left on the disk, and what can be made again. Every command has `--json`, and none changes anything. See the README.
 
 ### Improved
 
 - Older Codex sessions, which Codex compresses, are included.
+- Files that agents change in the terminal are recognized more often, also when a command sets variables or commits right away.
 - Keys and tokens are hidden in what Bloodwork shows of a session.
 - Sessions are listed by the title their agent gave them, or by yours, instead of their first question. All of them are read once more for that after the update.
 

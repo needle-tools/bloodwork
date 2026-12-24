@@ -86,3 +86,25 @@ test "a copy of a package that a project ships isn't where the package lives" {
     assert is_copy("/w/viewer", "/w/viewer/public/mesh") && is_copy("/w/viewer", "/w/viewer/.cache/mesh") && is_copy("/w/viewer", "/w/viewer/a/vendor/mesh")
     assert !is_copy("/w/viewer", "/w/viewer") && !is_copy("/w/viewer", "/w/viewer/packages/mesh") && !is_copy("/w/public/viewer", "/w/public/viewer/mesh")
 }
+
+test "an option without a command is refused, and doesn't open the app" {
+    let a = command_in(["--json"]) ?? Asked {}
+    assert a.wrong != "" && a.json
+    assert command_in(["--root", "/w"]) is .None
+}
+
+test "who changed a file, or something in a folder, the last one first" {
+    let (a, b, c): (Session, Session, Session) = (Session { id: "a", cwd: "/w" }, Session { id: "b", cwd: "/w" }, Session { id: "c", cwd: "/w" })
+    a.shell_steps(10, 5, "echo 1 > src/x.ts", "/w", DONE); a.shell_steps(20, 9, "echo 2 > src/x.ts", "/w", DONE)
+    b.shell_steps(30, 7, "echo 1 > src/y.ts", "/w", DONE)
+    c.shell_steps(40, 7, "cat src/x.ts", "/w", DONE); c.shell_steps(41, 8, "echo 1 > src/x.ts", "/w", FAILED)
+    let all = [a.clone(), b.clone(), c.clone()].to_vec()
+    assert changed_by(all, "/w/src/x.ts") == [(0u64, 2u64, 20i64, 9u64)]
+    assert changed_by(all, "/w/src").map({ x => x.0 }) == [1u64, 0]
+    assert changed_by(all, "/w/sr").len() == 0
+}
+
+test "an ID can be in capitals, and a session in several files is one" {
+    let all: Vec<Session> = [Session { id: "abcdef-1", file: "/1", ended: 1 }, Session { id: "abcdef-1", file: "/2", ended: 2 }, Session { id: "fedcba-1", file: "/3" }]
+    assert sessions_like(all, "FEDCBA") == [2u64] && sessions_like(all, "abcd") == [1u64]
+}

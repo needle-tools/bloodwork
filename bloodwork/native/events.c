@@ -1,5 +1,7 @@
 // FSEvents for Bloodwork: which folders changed, starting from a saved position. Events collect in a
 // buffer that Blood empties; a byte on a pipe says there's something in it.
+#include <sys/attr.h>
+#include <sys/vnode.h>
 #include <stdbool.h>
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
@@ -259,4 +261,57 @@ uint64_t bloodwork_born(const uint8_t *path, uint64_t len, int64_t since, int64_
     }
     fts_close(f);
     return at;
+}
+
+// The bytes in a folder that no other file shares: what's free for sure once it's deleted. Files with
+// several names are left out.
+static int64_t frees_in(int dir) {
+  struct attrlist want = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                          .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE,
+                          .fileattr = ATTR_FILE_LINKCOUNT,
+                          .forkattr = ATTR_CMNEXT_PRIVATESIZE};
+  char *room = malloc(65536);
+  int64_t sum = 0;
+  int n;
+  while (room && (n = getattrlistbulk(dir, &want, room, 65536, FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW)) > 0) {
+    char *entry = room;
+    for (int i = 0; i < n; i++) {
+      uint32_t size;
+      memcpy(&size, entry, 4);
+      char *p = entry + 4;
+      attribute_set_t has;
+      memcpy(&has, p, sizeof has);
+      p += sizeof has;
+      attrreference_t ref = {0};
+      char *name = p;
+      if (has.commonattr & ATTR_CMN_NAME) { memcpy(&ref, p, sizeof ref); name = p + ref.attr_dataoffset; p += sizeof ref; }
+      fsobj_type_t type = 0;
+      if (has.commonattr & ATTR_CMN_OBJTYPE) { memcpy(&type, p, sizeof type); p += sizeof type; }
+      uint32_t links = 1;
+      if (has.fileattr & ATTR_FILE_LINKCOUNT) { memcpy(&links, p, 4); p += 4; }
+      if (type == VDIR) {
+        int sub = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (sub >= 0) { sum += frees_in(sub); close(sub); }
+      } else if ((has.forkattr & ATTR_CMNEXT_PRIVATESIZE) && links == 1) {
+        off_t own;
+        memcpy(&own, p, sizeof own);
+        sum += own;
+      }
+      entry += size;
+    }
+  }
+  free(room);
+  return sum;
+}
+
+int64_t bloodwork_frees(const uint8_t *path, uint64_t len) {
+  char at[4096];
+  if (len >= sizeof at) return 0;
+  memcpy(at, path, len);
+  at[len] = 0;
+  int dir = open(at, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir < 0) return 0;
+  int64_t sum = frees_in(dir);
+  close(dir);
+  return sum;
 }

@@ -84,6 +84,7 @@ bloodwork size ~/shop           # how big a folder is, what's in it, and what gr
 bloodwork find "the session where we moved the shop to another host"
 bloodwork session ID            # what happened in a session: questions, answers, files, commits
 bloodwork session ID --at 1234  # all of what was said there. Searches give the position
+bloodwork changed src/cart.ts   # which sessions changed a file, or something in a folder
 bloodwork project shop          # what it uses, what uses it, and its sessions
 ```
 
