@@ -27,6 +27,10 @@ pub struct Git {
     pub default_behind: u64 = 0
     pub commits: Vec<Commit> = []
     pub changes: Vec<Change> = []
+    /// Commits of one's own and of everyone, and the commit they were counted at.
+    pub mine: u64 = 0
+    pub total: u64 = 0
+    pub counted: str = ""
 }
 
 priv const MOST_CHANGES: u64 = 200
@@ -148,6 +152,16 @@ pub fn read_git(program: str, dir: str) -> Git needs { std.sys.Process } {
         if git_in(program, dir, ["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"]) is .Some(raw) { g.unpublished = raw.len() > 0 }
     }
     g
+}
+
+/// Counts commits. In a big repository that takes a moment, so only after there are new ones.
+pub fn Git.count(mut g: Git, program: str, dir: str) needs { std.sys.Process } {
+    g.mine = 0; g.total = 0; g.counted = g.head.clone()
+    let .Some(who) = git_in(program, dir, ["config", "user.email"]) else { return }
+    let mail = std.text.trim(std.text.from_utf8_lossy(who))
+    if mail == "" { return }
+    if git_in(program, dir, ["rev-list", "--count", "HEAD"]) is .Some(raw) { g.total = std.text.trim(std.text.from_utf8_lossy(raw)).parse_u64() ?? 0 }
+    if git_in(program, dir, ["rev-list", "--count", "--fixed-strings", "--author=<$mail>", "HEAD"]) is .Some(raw) { g.mine = std.text.trim(std.text.from_utf8_lossy(raw)).parse_u64() ?? 0 }
 }
 
 /// How long ago something was, in one unit.

@@ -43,16 +43,16 @@ test "a filter keeps what fits it, and time fades things out gradually" {
     let now: i64 = 1_800_000_000
     let p = Project { id: 1u32, path: "/a", name: "a", host: "github.com", owner: "acme" }
     let g = Git { known: true, unstaged: 2, commits: [Commit { at: now - 86_400 * 10, id: "", who: "", title: "" }] }
-    assert presence(p, g, 50, Filters {}, now) == 1.0
-    assert presence(p, g, 50, Filters { state: .Changed }, now) == 1.0
-    assert presence(p, g, 50, Filters { state: .Unpushed }, now) == 0.0
-    assert presence(p, g, 50, Filters { owner: "acme" }, now) == 1.0
-    assert presence(p, g, 50, Filters { owner: "other" }, now) == 0.0
-    assert presence(p, g, 50, Filters { days: 30.0 }, now) == 1.0
-    let fading = presence(p, g, 50, Filters { days: 5.0 }, now)
+    assert presence(p, g, 50, Filters {}, now, now - 60, 0.5) == 1.0
+    assert presence(p, g, 50, Filters { state: .Changed }, now, now - 60, 0.5) == 1.0
+    assert presence(p, g, 50, Filters { state: .Unpushed }, now, now - 60, 0.5) == 0.0
+    assert presence(p, g, 50, Filters { owner: "acme" }, now, now - 60, 0.5) == 1.0
+    assert presence(p, g, 50, Filters { owner: "other" }, now, now - 60, 0.5) == 0.0
+    assert presence(p, g, 50, Filters { days: 30.0 }, now, now - 60, 0.5) == 1.0
+    let fading = presence(p, g, 50, Filters { days: 5.0 }, now, now - 60, 0.5)
     assert fading > 0.0 && fading < 1.0
-    assert presence(p, g, 50, Filters { days: 1.0 }, now) == 0.0
-    assert presence(p, g, 50, Filters { files: 1000.0 }, now) == 0.0
+    assert presence(p, g, 50, Filters { days: 1.0 }, now, now - 60, 0.5) == 0.0
+    assert presence(p, g, 50, Filters { files: 1000.0 }, now, now - 60, 0.5) == 0.0
 }
 
 test "the age slider goes from a day to any age" {
@@ -74,4 +74,17 @@ priv fn flat(x: f32, y: f32) -> Vector {
     s[0] = x
     s[1] = y
     pack_vector(s)
+}
+
+test "filters for agents at work and for one's own influence" {
+    let (p, g) = (Project { id: 0u32, path: "/a", name: "a" }, Git { known: true, ahead: 1 })
+    assert presence(p, g, 1, Filters { state: .Active }, 1000, 900, 1.0) == 1.0
+    assert presence(p, g, 1, Filters { state: .Active }, 1000, 600, 1.0) == 0.0
+    assert presence(p, g, 1, Filters { state: .Local }, 1000, 0, 1.0) == 1.0
+    assert presence(p, Git { known: true }, 1, Filters { state: .Local }, 1000, 0, 1.0) == 0.0
+    // None of one's own, a few, more, one's own repository, and one nobody else worked on.
+    let w = influence_of([(0, 9, false), (3, 90, false), (40, 90, false), (5, 50, true), (2, 2, false)])
+    assert w[0] == -1.0 && w[1] == 0.25 && w[2] == 0.5 && w[3] == 0.75 && w[4] == 1.0
+    assert presence(p, g, 1, Filters { influence: 0.5 }, 0, 0, w[2]) == 1.0 && presence(p, g, 1, Filters { influence: 0.5 }, 0, 0, w[1]) == 0.0
+    assert presence(p, g, 1, Filters { influence: 0.05 }, 0, 0, w[0]) == 0.0
 }

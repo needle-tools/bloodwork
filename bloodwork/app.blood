@@ -75,6 +75,7 @@ pub enum Msg {
     Days(f32)
     Files(f32)
     Owner(str)
+    Influence(f32)
     KeepAll
     /// The list on the left shows packages.
     Packages
@@ -240,6 +241,9 @@ pub struct App {
     /// Where the two filter sliders are.
     days_at: f64 = 1000.0
     files_at: f64 = 0.0
+    /// When an agent last worked in each project of the full list, and where that stands by one's own commits.
+    worked: Vec<i64> = []
+    sway: Vec<f64> = []
     /// What the study found, by place in the full list.
     git: Vec<Git> = []
     no_git: Git = Git {}
@@ -972,6 +976,7 @@ pub fn App.tell_git(s: App, q: Project, k: u64, mut p: Panel) {
     let first = p.rows.len()
     let state = if g.unpublished && g.upstream == "" { "Not published" } else if g.synced() { "In sync" } else if g.ahead + g.behind == 0 { "" } else { "${if g.ahead > 0 { "${g.ahead} ahead " } else { "" }}${if g.behind > 0 { "${g.behind} behind" } else { "" }}" }
     p.rows.push(Row { name: if g.branch == "" { "No branch" } else { g.branch.clone() }, value: state, color: MUTED })
+    if g.mine > 0 { p.rows.push(Row { name: if g.mine == g.total { "All commits are yours" } else { "Your commits" }, value: if g.mine == g.total { count_text(g.total) } else { "${count_text(g.mine)} of ${count_text(g.total)}" } }) }
     if g.default != "" && g.default != g.branch && g.default_behind > 0 { p.rows.push(Row { name: "Behind ${g.default}", value: "${g.default_behind}" }) }
     p.heads.push((first, "Git"))
     if g.local() > 0 {
@@ -1090,6 +1095,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         // Connections go by place in the list.
         s.tied_to = ""; s.ties = []; s.strands = []; s.strand = .None; s.tied = .None
         for i in 0..s.full.list.len() { s.by_id.insert(s.full.list[i].id, i) }
+        s.who_works()
         study.with { mut t => t.set_roots(s.full) }
         // Places in the list may have moved, so a narrower map starts over from all of them.
         s.rescope(.All, home || s.scope_ != .All)
@@ -1636,7 +1642,7 @@ pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
     // A click beside it closes it, one inside is its own.
     if s.past_open && x > (m.w - m.right).to_f32() - FILTERS_W - 24.0 && y > s.h * 0.3 { return false }
     if s.jump || s.reader.open || x.to_f64() < m.left || x.to_f64() > m.w - m.right { return false }
-    if s.filters_open && x > (m.w - m.right).to_f32() - FILTERS_W - 14.0 && y < m.top.to_f32() + 380.0 { return false }
+    if s.filters_open && x > (m.w - m.right).to_f32() - FILTERS_W - 14.0 && y < m.top.to_f32() + 450.0 { return false }
     if s.theme && x > (m.w - m.right).to_f32() - THEME_W - 14.0 && y < m.top.to_f32() + THEME_H { return false }
     true
 }
@@ -1903,6 +1909,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Keep(k) => { s.filters.state = k; s.listed += 1 }
         .Days(x) => { s.days_at = x.to_f64(); s.filters.days = age_at(s.days_at); s.listed += 1 }
         .Files(x) => { s.files_at = x.to_f64(); s.filters.files = if x <= 0.0 { 0.0 } else { files_at(s.files_at) }; s.listed += 1 }
+        .Influence(x) => { s.filters.influence = x.to_f64() / 100.0; s.listed += 1 }
         .Owner(o) => { s.filters.owner = if s.filters.owner == o { "" } else { o.clone() }; s.listed += 1 }
         .KeepAll => { s.filters = Filters {}; s.days_at = 1000.0; s.files_at = 0.0; s.jump = false; s.listed += 1 }
         .Packages => { s.jump = false; s.tales = false; s.packs = if s.browse { !s.packs } else { true }; s.browse = true; s.map_only = false; s.sift = ""; s.listed += 1; s.rearrange() }

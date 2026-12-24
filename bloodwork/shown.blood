@@ -144,7 +144,7 @@ pub fn App.arrange_now(mut s: App, now_s: i64, ms: f64) {
     let keeps: Vec<bool> = []
     for i in 0..s.projects.list.len() {
         let of = s.projects.list[i].of
-        let want = if filtering { presence(s.projects.list[i], s.git_of(i), if of < s.file_counts.len() { s.file_counts[of] } else { 0 }, s.filters, now_s) } else { 1.0 }
+        let want = if filtering { presence(s.projects.list[i], s.git_of(i), if of < s.file_counts.len() { s.file_counts[of] } else { 0 }, s.filters, now_s, if of < s.worked.len() { s.worked[of] } else { 0 }, if of < s.sway.len() { s.sway[of] } else { -1.0 }) } else { 1.0 }
         if want > 0.5 { s.kept += 1 }
         keeps.push(want > 0.5)
         let is = s.there[i]
@@ -279,7 +279,20 @@ pub fn App.learn(mut s: App, study: Mutex<Study>) {
         s.doing = t.doing.clone()
         true
     }
-    if news { s.listed += 1 }
+    if news {
+        s.listed += 1
+        let all: Vec<(u64, u64, bool)> = []
+        for i in 0..s.git.len() { all.push((s.git[i].mine, s.git[i].total, i < s.full.list.len() && s.full.list[i].mine)) }
+        s.sway = influence_of(all)
+    }
+}
+
+/// When an agent last worked in each project, in seconds.
+pub fn App.who_works(mut s: App) {
+    s.worked = Vec.filled(s.full.list.len(), 0i64)
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..s.full.list.len() { at.insert(s.full.list[i].path.clone(), i) }
+    for b in s.briefs { for a in b.at { if held(at, a.0) is .Some(i) { s.worked[i] = std.num.max(s.worked[i], b.ended / 1000) } } }
 }
 
 /// Asks git again about the projects something changed in.

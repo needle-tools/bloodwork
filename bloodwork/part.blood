@@ -6,9 +6,9 @@ priv const ROOM: f64 = 18.0
 
 /// Which projects a filter keeps.
 @derive(Copy, Eq)
-pub enum Shown { All, Mine, Changed, Unpushed, Unpublished, Behind, Outdated, Worktrees, Synced }
+pub enum Shown { All, Active, Mine, Local, Changed, Unpushed, Unpublished, Behind, Outdated, Worktrees, Synced }
 
-pub const STATES: [(Shown, str); 9] = [(.All, "All"), (.Mine, "Mine"), (.Changed, "Uncommitted"), (.Unpushed, "Unpushed"), (.Unpublished, "Unpublished"), (.Behind, "Behind"), (.Outdated, "Behind main"), (.Worktrees, "Worktrees"), (.Synced, "In sync")]
+pub const STATES: [(Shown, str); 11] = [(.All, "All"), (.Active, "Agents at work"), (.Mine, "Mine"), (.Local, "Any local work"), (.Changed, "Uncommitted"), (.Unpushed, "Unpushed"), (.Unpublished, "Unpublished"), (.Behind, "Behind"), (.Outdated, "Behind main"), (.Worktrees, "Worktrees"), (.Synced, "In sync")]
 
 pub struct Filters {
     pub state: Shown = .All
@@ -17,10 +17,30 @@ pub struct Filters {
     /// Files of the project's own.
     pub files: f64 = 0.0
     pub owner: str = ""
+    /// Which part of the projects to leave out, from the one with the fewest commits of one's own.
+    pub influence: f64 = 0.0
+}
+
+/// How long after its last word an agent still counts as at work, in seconds.
+pub const AT_WORK_S: i64 = 300
+
+/// Where each project stands among those with commits of one's own, from 0 to 1. -1 without any.
+/// One's own projects come after the others, and those nobody else worked on last.
+pub fn influence_of(all: Vec<(u64, u64, bool)>) -> Vec<f64> {
+    let order: Vec<(i64, u64)> = []
+    let out: Vec<f64> = []
+    for i in 0..all.len() {
+        let (mine, total, own) = all[i]
+        out.push(-1.0)
+        if mine > 0 { order.push(((if mine == total { 2_000_000_000i64 } else { 0i64 }) + (if own { 1_000_000_000i64 } else { 0i64 }) + mine.to_i64(), i)) }
+    }
+    order.sort_by_key({ o => o.0 })
+    for k in 0..order.len() { out[order[k].1] = (k + 1).to_f64() / order.len().to_f64() }
+    out
 }
 
 pub fn Filters.count(f: Filters) -> u64 {
-    (if f.state == .All { 0 } else { 1 }) + (if f.days == std.f64.INFINITY { 0 } else { 1 }) + (if f.files > 0.0 { 1 } else { 0 }) + (if f.owner == "" { 0 } else { 1 })
+    (if f.state == .All { 0 } else { 1 }) + (if f.days == std.f64.INFINITY { 0 } else { 1 }) + (if f.files > 0.0 { 1 } else { 0 }) + (if f.owner == "" { 0 } else { 1 }) + (if f.influence > 0.0 { 1 } else { 0 })
 }
 
 priv fn ease(from: f64, to: f64, x: f64) -> f64 {
@@ -34,7 +54,9 @@ pub fn files_at(x: f64) -> f64 { std.f64.exp(std.f64.ln(50_001.0) * x / 1000.0) 
 
 pub fn Shown.fits(s: Shown, p: Project, g: Git) -> bool {
     match s {
-        .All => true
+        // It takes the time, which `presence` has.
+        .All | .Active => true
+        .Local => g.local() > 0 || g.ahead > 0 || g.unpublished
         .Mine => p.mine
         .Changed => g.local() > 0
         .Unpushed => g.ahead > 0 || g.unpublished
@@ -47,8 +69,10 @@ pub fn Shown.fits(s: Shown, p: Project, g: Git) -> bool {
 }
 
 /// How much of a project a filter leaves, from 0 to 1.
-pub fn presence(p: Project, g: Git, files: u64, f: Filters, now: i64) -> f64 {
+pub fn presence(p: Project, g: Git, files: u64, f: Filters, now: i64, active: i64, influence: f64) -> f64 {
     if !f.state.fits(p, g) || (f.owner != "" && p.owner != f.owner) { return 0.0 }
+    if f.state == .Active && now - active > AT_WORK_S { return 0.0 }
+    if f.influence > 0.0 && influence < f.influence { return 0.0 }
     let left: f64 = 1.0
     if f.days != std.f64.INFINITY && g.known {
         if g.last() == 0 { return 0.0 }
