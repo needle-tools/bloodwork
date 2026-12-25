@@ -320,7 +320,6 @@ pub struct App {
     past_months: Vec<i64> = []
     /// Places that grew most, as the menu lists them for each span, and when it was last told.
     pub home: str = ""
-    movers: Vec<Vec<str>> = []
     /// What was last found in what agents and people said.
     pub quotes: Vec<Goal> = []
     menu_at: u64 = 0
@@ -1172,10 +1171,13 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { s
                 told_ = [own.clone(), own.clone(), own]
             }
             for m in mut told_ { m.explain(l.index.tree, s.home) }
-            s.movers.clear()
-            for m in told_ { let paths: Vec<str> = []; for r in m.rows { paths.push(r.0.clone()) }; s.movers.push(paths) }
             DesktopSys.set_growth(l.growth.points().view_of(), l.growth.size, l.growth.alarm(), if l.growth.easing() { 1 } else { 0 }, std.bytes.of_str(l.growth.text()))
             DesktopSys.set_movers(std.bytes.of_str(moved_text(told_)))
+            if l.stepped {
+                l.stepped = false
+                for span in mut l.steps { for m in mut span { m.locate(l.index.tree, s.home) } }
+                DesktopSys.set_steps(std.bytes.of_str(steps_text(l.steps)))
+            }
         }
         if s.shown && !s.covered { s.look(mut l, study) }
     }
@@ -2304,12 +2306,11 @@ pub fn App.menu(mut s: App, what: u8, live: Mutex<Live>) needs { DesktopSys, Eve
             s.redraw = true
         }
         'w' => DesktopSys.update()
-        // One of the places that grew most: five for each span.
-        _ if what >= 160u8 && what < 175u8 => {
-            let k = (what - 160u8).to_u64()
-            if k / 5 >= s.movers.len() { return }
-            if k % 5 >= s.movers[k / 5].len() { return }
-            let path = s.movers[k / 5][k % 5].clone()
+        // One of the places that changed most.
+        'z' => {
+            let raw = std.bytes.Bytes.zeroed(4096)
+            let n = DesktopSys.picked_session(mut raw.slice_mut(0, 4096))
+            let path = std.text.from_utf8_lossy(raw.view_of()[0..n])
             let at = live.with { mut l => l.index.tree.locate(std.bytes.of_str(path)) }
             // The map only has what's in its folder. The Finder has everything.
             if !at.1 { DesktopSys.show_in_finder(std.bytes.of_str(path)); return }

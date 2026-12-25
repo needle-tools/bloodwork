@@ -53,10 +53,28 @@ test "a span starts at the last look before it" {
     assert m.since == 7200 && m.rows[0].1 == 2 * GB
 }
 
-test "old looks thin out to one a day and then go" {
+test "each piece of the diagram says what changed in it" {
+    let p = Places {}
+    // Quiet for an hour, then a lot at once that's gone again five minutes later.
+    p.add(0, 100 * GB, ["/tmp"], [("/tmp/a", GB), ("/tmp/b", GB)])
+    p.add(3600, 100 * GB, ["/tmp"], [("/tmp/a", GB), ("/tmp/b", GB)])
+    p.add(4300, 108 * GB, ["/tmp"], [("/tmp/a", 9 * GB), ("/tmp/b", GB)])
+    p.add(5000, 102 * GB, ["/tmp"], [("/tmp/a", GB), ("/tmp/b", 3 * GB)])
+    let day = p.steps(86_400, 5)
+    assert day.map({ m => m.came }) == [0, 8 * GB, -6 * GB]
+    assert day[1].since == 3600 && day[1].until == 4300 && day[1].rows == [("/tmp/a", 8 * GB)]
+    assert day[2].rows == [("/tmp/a", -8 * GB), ("/tmp/b", 2 * GB)]
+    // In a month these are one point: only what's left at the end counts.
+    let month = p.steps(30 * 86_400, 5)
+    assert month.len() == 1 && month[0].came == 2 * GB && month[0].rows == [("/tmp/b", 2 * GB)]
+    assert steps_text([month]) == "0\t\t5000\t${2 * GB}\t+2.0 GB\nb\t+2.0 GB\t/tmp/b\t\t${cell_level(2 * GB)}\t\n\u{2}\u{1}"
+    assert Places {}.steps(86_400, 5).len() == 0
+}
+
+test "old looks thin out, to one a day in the end, and then go" {
     let p = Places {}
     for i in 0i64..1200i64 { p.add(i * 3600, GB, ["/tmp"], [("/tmp/a", GB)]) }
-    assert p.looks.len() < 90 && p.looks.len() > 60
+    assert p.looks.len() < 140 && p.looks.len() > 110
     let last = p.looks[p.looks.len() - 1]
     assert last.at - p.looks[0].at <= 33 * 86_400
 }
@@ -69,15 +87,15 @@ test "looks come back from their file, and a damaged one is empty" {
     for n in [0u64, 7, 20, raw.len() / 2, raw.len() - 1] { assert Places.unpack(raw[0..n]).looks.len() == 0 }
 }
 
-test "it looks every few hours, and sooner when a lot came at once" {
+test "it looks every hour, and sooner when a lot came at once" {
     let p = Places {}
     assert p.due(5, GB)
     p.add(10_000, 100 * GB, ["/tmp"], [])
     // Two are needed to say anything, so the second comes soon.
     assert p.due(10_600, 100 * GB)
     p.add(10_001, 100 * GB, ["/tmp"], [])
-    assert !p.due(10_300, 101 * GB) && p.due(20_900, 100 * GB)
-    assert p.due(10_700, 104 * GB) && !p.due(10_100, 104 * GB)
+    assert p.due(13_700, 100 * GB)
+    assert !p.due(10_300, 100 * GB + 400_000_000) && p.due(10_300, 102 * GB) && p.due(10_300, 98 * GB) && !p.due(10_100, 104 * GB)
 }
 
 test "slow places are looked at once a day, and keep their size until then" {
@@ -97,7 +115,7 @@ test "slow places are looked at once a day, and keep their size until then" {
 
 test "the menu's words name the folder when it's only about that one" {
     let m = Moved { since: 5, inside: "git", rows: [("/git/x", 2 * GB), (SWAP, 1 * GB)], rest: 300_000_000, notes: ["Mostly packages in node_modules", ""] }
-    assert moved_text([m]) == "5\tgit\nx\t+2.0 GB\t/git/x\tMostly packages in node_modules\t${cell_level(2 * GB)}\t\nMemory moved to disk\t+1.0 GB\t/System/Volumes/VM\t\t${cell_level(GB)}\t\nEverything else\t+300 MB\t\tSmaller changes, and places it can't look at\t${cell_level(300_000_000)}\t\n\u{1}"
+    assert moved_text([m]) == "5\tgit\t0\t0\tNo change\nx\t+2.0 GB\t/git/x\tMostly packages in node_modules\t${cell_level(2 * GB)}\t\nMemory moved to disk\t+1.0 GB\t/System/Volumes/VM\t\t${cell_level(GB)}\t\nEverything else\t+300 MB\t\tSmaller changes, and places it can't look at\t${cell_level(300_000_000)}\t\n\u{1}"
 }
 
 /// Two projects whose build folders have the same name, and a folder that's in no project.
@@ -185,4 +203,41 @@ test "looking around leaves out what macOS would ask about" {
             assert some.tree.files == 1 && some.tree.blocked == 1
         })?
     }
+}
+
+priv fn look_at(mut near: Nearby, path: str) -> u64 needs { DiskSys, std.tasks.Tasks, std.sys.Clock } {
+    let study = Mutex.new(Study {})
+    let k = near.catch_up(path, study)
+    let _ = Mutex.into_inner(move study)
+    k
+}
+
+test "a place beside the map is read once, and then only where something changed" {
+    if !on_windows() { provide { DiskSys, EventSys, std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-beside", |given: str| {
+            let dir = if given.starts_with("/var/") { "/private$given" } else { given.clone() }
+            for d in ["tmp", "tmp/a", "tmp/b", "cache"] { std.sys.Fs.create_dir("$dir/$d")? }
+            std.sys.Fs.write("$dir/tmp/a/one", Vec.filled(100_000, 7u8))?
+            let near = Nearby {}
+            near.keep(["$dir/tmp"])
+            let k = look_at(mut near, "$dir/tmp")
+            let (was, listed) = (near.places[k].ix.tree.dirs[0].total, near.places[k].ix.listed)
+            assert was >= 100_000 && listed == 3
+            std.sys.Fs.write("$dir/tmp/b/two", Vec.filled(3_000_000, 7u8))?
+            // The system may take a moment to tell.
+            for _i in 0..50 {
+                near.hear(true)
+                let _ = look_at(mut near, "$dir/tmp")
+                if near.places[k].ix.tree.dirs[0].total != was { break }
+                std.time.sleep(std.time.millis(100))
+            }
+            assert near.places[k].ix.tree.dirs[0].total >= was + 3_000_000
+            // One more place leaves the first as it is.
+            near.keep(["$dir/tmp", "$dir/cache"])
+            assert near.places.len() == 2 && near.places[0].path == "$dir/tmp" && !near.places[0].ix.busy() && near.places[1].ix.busy()
+            near.keep(["$dir/cache"])
+            assert look_at(mut near, "$dir/tmp") == NOWHERE
+            near.keep([])
+        })?
+    } }
 }

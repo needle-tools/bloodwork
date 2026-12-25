@@ -196,11 +196,19 @@ priv fn menu_command(out: str, used: i64, daily: i64, days: i64, saved: str, loo
     if saved != "" {
         let (raw, seen): (Vec<u8>, Vec<u8>) = try { (std.sys.Fs.read(saved)?, std.sys.Fs.read(looked)?) } catch { std.sys.IoError { .. } => return 1u8 }
         let .Some((t, place)) = Tree.load(raw) else { return 1u8 }
+        // What was really on the disk, when that's beside it.
+        let was: Vec<u8> = try { std.sys.Fs.read("$looked.growth")? } catch { std.sys.IoError { .. } => [] }
+        let real = Growth.unpack(was)
+        if real.samples.len() > 0 { DesktopSys.set_growth(real.points().view_of(), real.size, real.alarm(), if real.easing() { 1 } else { 0 }, std.bytes.of_str(real.text())) }
         let own = Moved { since: place.based }
         for m in t.grown(5, LEAST_MOVE) { own.rows.push((path_str(t, m.0), m.1)) }
         let all = [own, Places.unpack(seen).moved(SPANS[0], 5)].to_vec()
         for m in mut all { m.explain(t, home_path()) }
         DesktopSys.set_movers(std.bytes.of_str(moved_text(all)))
+        let p = Places.unpack(seen)
+        let steps = [p.steps(SPANS[0], 5), p.steps(SPANS[1], 5), p.steps(SPANS[2], 5)].to_vec()
+        for span in mut steps { for m in mut span { m.locate(t, home_path()) } }
+        DesktopSys.set_steps(std.bytes.of_str(steps_text(steps)))
     }
     if DesktopSys.preview(std.bytes.of_str(out)) == 1 { 0u8 } else { 1u8 }
 }
@@ -213,7 +221,12 @@ priv fn places_command(saved: str, slow: bool) -> u8 needs { DiskSys, EventSys, 
     let live = Mutex.new(Live { index: Index { tree, dev: 0u32 }, place, phase: .Live })
     let study = Mutex.new(Study {})
     let timer = std.time.Timer.start()
-    let looked = look_around(live, home_path(), temp_path(), slow, study)
+    let beside = Nearby {}
+    let _ = look_around(live, home_path(), temp_path(), slow, mut beside, study)
+    let first = timer.elapsed_ms()
+    // The next one reads only what changed since.
+    timer = std.time.Timer.start()
+    let looked = look_around(live, home_path(), temp_path(), slow, mut beside, study)
     let _ = Mutex.into_inner(move study)
     let _ = Mutex.into_inner(move live)
     let .Some(found) = looked else { return 1u8 }
@@ -221,7 +234,7 @@ priv fn places_command(saved: str, slow: bool) -> u8 needs { DiskSys, EventSys, 
     let list = found.sizes.clone()
     list.sort_by_key({ f => -f.1 })
     for i in 0..std.num.min(list.len(), 25) { std.sys.Stdio.eprintln("${size_text(list[i].1)}  ${list[i].0}") }
-    std.sys.Stdio.eprintln("${list.len()} places in $took ms")
+    std.sys.Stdio.eprintln("${list.len()} places in $first ms, and in $took ms the next time")
     0u8
 }
 

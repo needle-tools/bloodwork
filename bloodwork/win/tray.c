@@ -32,18 +32,22 @@ int WINAPI GdipFillEllipse(void *, void *, float, float, float, float);
 int WINAPI GdipDrawEllipse(void *, void *, float, float, float, float);
 int WINAPI GdipFillRectangle(void *, void *, float, float, float, float);
 int WINAPI GdipFillPolygon(void *, void *, const PointF *, int, int);
+int WINAPI GdipSetClipRect(void *, float, float, float, float, int);
+int WINAPI GdipResetClip(void *);
 int WINAPI GdipDrawLines(void *, void *, const PointF *, int);
 int WINAPI GdipCreateBitmapFromScan0(int, int, int, int, BYTE *, void **);
 int WINAPI GdipGetImageGraphicsContext(void *, void **);
 int WINAPI GdipCreateHICONFromBitmap(void *, HICON *);
 int WINAPI GdipDisposeImage(void *);
 
-enum { WIDE = 332, CHART_W = 300, CHART_H = 142, PAD = 16, ROWS = 6, SESSIONS = 3, SHOWN = 40, HEAR = WM_APP + 1, FILL = WM_APP + 2, SCAN_STEPS = 24 };
+enum { WIDE = 332, CHART_W = 300, CHART_H = 160, PAD = 16, ROWS = 6, SESSIONS = 3, SHOWN = 40, HEAR = WM_APP + 1, FILL = WM_APP + 2, SCAN_STEPS = 24 };
 
 static SRWLOCK g_mu = SRWLOCK_INIT;
 // What Blood said last. Guarded by g_mu; the thread works on a copy of the pointers under it.
-static struct { int64_t *points; uint64_t count; int64_t size; double alarm; bool easing, busy; wchar_t *words, *moved, *recent, *line; } g_said;
+static struct { int64_t *points; uint64_t count; int64_t size; double alarm; bool easing, busy; wchar_t *words, *moved, *steps, *recent, *line; } g_said;
 static int g_range;
+// The time that was clicked in the diagram, or 0.
+static double g_pin;
 static HWND g_tray, g_fly;
 static atomic_bool g_opened;
 static char g_session[4096];
@@ -101,9 +105,9 @@ static size_t cut(wchar_t *s, wchar_t by, wchar_t **out, size_t room) {
     return n;
 }
 
-typedef struct { wchar_t *name, *more, *path, *note, *id; double level; int what; bool on, now; } Row;
+typedef struct { wchar_t *name, *more, *path, *note, *id; double level; int what; bool on, two, grew; } Row;
 // What the flyout shows. `raw` holds the words.
-typedef struct { wchar_t *raw, *words[5], *line, head[200]; size_t word_count; Row rows[ROWS], last[SESSIONS]; int row_count, last_count; } Sheet;
+typedef struct { wchar_t *raw, *words[5], *line, head[200]; size_t word_count; Row rows[ROWS], last[SESSIONS]; int row_count, last_count; double since, until; } Sheet;
 
 static wchar_t *copied(const wchar_t *s) { return s ? _wcsdup(s) : NULL; }
 static double number(const wchar_t *s) { return wcstod(s, NULL); }
@@ -131,16 +135,43 @@ static void time_text(double at, const wchar_t *day, wchar_t *out, int room) {
     if (same || !day) { if (n > 0) { wcscpy(out + n - 1, L", "); n++; } GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &l, NULL, out + n, room - n); }
 }
 
-static void fill(Sheet *s, int range) {
+// The piece of time with `t` in it, cut out of what Blood said: a list like the others. Free it.
+static wchar_t *piece_at(int range, double t, double *since, double *until) {
+    const wchar_t *at = g_said.steps;
+    for (int i = 0; at && i < range; i++) { at = wcschr(at, 1); if (at) at++; }
+    while (at && *at && *at != 1) {
+        const wchar_t *end = wcschr(at, 2);
+        if (!end) return NULL;
+        const wchar_t *in = wcschr(at, L'\t'), *to = in ? wcschr(in + 1, L'\t') : NULL;
+        if (to && to < end && t > number(at) && t <= number(to + 1)) {
+            wchar_t *out = calloc((size_t)(end - at) + 1, 2);
+            if (out) memcpy(out, at, (size_t)(end - at) * 2);
+            *since = number(at);
+            *until = number(to + 1);
+            return out;
+        }
+        at = end + 1;
+    }
+    return NULL;
+}
+
+static void short_time(double at, int range, wchar_t *out, int room);
+
+// With `shown`, the list is about the piece of time it's in. That gets as many rows as the span has,
+// each as high, so nothing moves while the pointer goes over the diagram.
+static void fill(Sheet *s, int range, double shown) {
     *s = (Sheet){ 0 };
     const size_t a = g_said.words ? wcslen(g_said.words) + 1 : 1, b = g_said.moved ? wcslen(g_said.moved) + 1 : 1, c = g_said.recent ? wcslen(g_said.recent) + 1 : 1, d = g_said.line ? wcslen(g_said.line) + 1 : 1;
-    s->raw = calloc(a + b + c + d, 2);
-    if (!s->raw) return;
-    wchar_t *w = s->raw, *m = w + a, *r = m + b, *l = r + c, *lists[3], *lines[ROWS + 2], *f[6];
+    wchar_t *piece = shown > 0 ? piece_at(range, shown, &s->since, &s->until) : NULL;
+    s->raw = calloc(a + b + c + d + (piece ? wcslen(piece) + 1 : 1), 2);
+    if (!s->raw) { free(piece); return; }
+    wchar_t *w = s->raw, *m = w + a, *r = m + b, *l = r + c, *q = l + d, *lists[3], *lines[ROWS + 2], *f[6];
     if (g_said.words) wcscpy(w, g_said.words);
     if (g_said.moved) wcscpy(m, g_said.moved);
     if (g_said.recent) wcscpy(r, g_said.recent);
     if (g_said.line) wcscpy(l, g_said.line);
+    if (piece) wcscpy(q, piece);
+    free(piece);
     s->line = l;
     s->word_count = cut(w, L'\n', s->words, 5);
     const size_t many = cut(m, 1, lists, 3), count = (size_t)range < many ? cut(lists[range], L'\n', lines, ROWS + 2) : 0;
@@ -154,11 +185,37 @@ static void fill(Sheet *s, int range) {
     }
     for (size_t i = 1; i < count && s->row_count < ROWS; i++) {
         if (cut(lines[i], L'\t', f, 6) != 6) continue;
-        s->rows[s->row_count] = (Row){ .name = f[0], .more = f[1], .path = f[2], .note = f[3], .level = number(f[4]) / 100, .what = 160 + range * 5 + (int)i - 1, .on = *f[2] != 0 };
+        s->rows[s->row_count] = (Row){ .name = f[0], .more = f[1], .path = f[2], .note = f[3], .level = number(f[4]) / 100, .id = f[2], .what = 'z', .on = *f[2] != 0, .two = *f[3] != 0 };
         s->row_count++;
     }
+    if (*s->head && !s->row_count) s->rows[s->row_count++] = (Row){ .name = L"Nothing by 50 MB or more", .more = L"", .path = L"", .note = L"" };
+    // What came and went isn't in the list of the span, but the pieces need room to say so.
+    int most = 0, some_rows = -1;
+    const wchar_t *look = g_said.steps;
+    for (int i = 0; look && i < range; i++) { look = wcschr(look, 1); if (look) look++; }
+    for (; look && *look && *look != 1; look++) {
+        if (*look == L'\n') some_rows++;
+        if (*look == 2) { if (some_rows > most) most = some_rows; some_rows = -1; }
+    }
+    while (*s->head && s->row_count < (most < 3 ? most : 3)) s->rows[s->row_count++] = (Row){ .name = L"", .more = L"", .path = L"", .note = L"", .two = true };
+    if (shown > 0 && s->row_count) {
+        const size_t n = *q ? cut(q, L'\n', lines, ROWS + 2) : 0;
+        wchar_t *head[5], from[80], to[80];
+        if (n && cut(lines[0], L'\t', head, 5) == 5) {
+            if (range) { time_text(s->since, NULL, from, 80); time_text(s->until, NULL, to, 80); }
+            else { short_time(s->since, 0, from, 80); short_time(s->until, 0, to, 80); }
+            swprintf(s->head, 200, L"%ls, %ls to %ls", head[4], from, to);
+        } else { if (range) time_text(shown, NULL, from, 80); else short_time(shown, 0, from, 80); swprintf(s->head, 200, L"Nothing recorded for %ls", from); }
+        for (int i = 0; i < s->row_count; i++) {
+            const bool two = s->rows[i].two;
+            const bool some = (size_t)i + 1 < n && cut(lines[i + 1], L'\t', f, 6) == 6;
+            s->rows[i] = some ? (Row){ .name = f[0], .more = f[1], .path = f[2], .id = f[2], .note = two ? f[3] : L"", .level = number(f[4]) / 100, .what = 'z', .on = *f[2] != 0, .grew = *f[1] == L'+' }
+                              : (Row){ .name = i || !n ? L"" : L"Nothing by 50 MB or more", .more = L"", .path = L"", .note = L"" };
+            s->rows[i].two = two;
+        }
+    }
     const size_t last = *r ? cut(r, L'\n', lines, SESSIONS) : 0;
-    for (size_t i = 0; i < last; i++) if (cut(lines[i], L'\t', f, 4) == 4) s->last[s->last_count++] = (Row){ .name = f[0], .more = f[1], .note = f[2], .id = f[3], .on = true };
+    for (size_t i = 0; i < last; i++) if (cut(lines[i], L'\t', f, 4) == 4) s->last[s->last_count++] = (Row){ .name = f[0], .more = f[1], .note = f[2], .id = f[3], .on = true, .two = *f[2] != 0 };
 }
 
 // ---- Drawing
@@ -184,15 +241,39 @@ static void bytes_text(double b, wchar_t *out, size_t room) {
 static const double SPANS[3] = { 86400, 7 * 86400, 30 * 86400 };
 static const wchar_t *const SPAN_NAMES[3] = { L"Day", L"Week", L"Month" };
 
-// The diagram at 0,0 with y down. `over` is where the pointer is, or below 0.
-static void draw_chart(Pen *p, Sheet *s, double top_y, int range, double over) {
+#define PLOT_L ((double)PAD)
+#define PLOT_R ((double)WIDE - PAD - 50)
+
+// When the sample at `over` was taken, or 0.
+static double time_at(int range, double over) {
+    const int64_t *v = g_said.points;
+    const uint64_t n = g_said.count;
+    if (!n || over < 0) return 0;
+    const double now = (double)v[2 * n - 2], want = now - SPANS[range] * (1 - part_of((over - PLOT_L) / (PLOT_R - PLOT_L)));
+    uint64_t at = n - 1;
+    while (at > 0 && fabs((double)v[2 * at - 2] - want) <= fabs((double)v[2 * at] - want)) at--;
+    return (double)v[2 * at];
+}
+
+static void short_time(double at, int range, wchar_t *out, int room) {
+    LARGE_INTEGER t = { .QuadPart = ((int64_t)at + 11644473600ll) * 10000000 };
+    FILETIME f = { t.LowPart, (DWORD)t.HighPart };
+    SYSTEMTIME u, l;
+    FileTimeToSystemTime(&f, &u);
+    SystemTimeToTzSpecificLocalTime(NULL, &u, &l);
+    if (range) GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &l, range == 1 ? L"ddd" : L"d MMM", out, room, NULL);
+    else GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &l, NULL, out, room);
+}
+
+// The diagram with y down, the pointer at `over` or below 0, and the piece of time at `shown` marked.
+static void draw_chart(Pen *p, Sheet *s, double top_y, int range, double over, double shown) {
     const Look *L = p->look;
-    const double left = PAD, right = WIDE - PAD, top = top_y + 38, low = top_y + CHART_H - 36;
-    const COLORREF line = mixed(L->text, L->red, g_said.alarm * 1.3);
+    const double left = PLOT_L, right = PLOT_R, top = top_y + 40, low = top_y + CHART_H - 52;
+    const COLORREF line = L->text;
 #define SAID(i) ((size_t)(i) < s->word_count ? s->words[i] : L"")
     words(p, SAID(0), left, top_y + 6, 170, STRONG, g_said.alarm > .5 ? L->red : L->text, DT_LEFT);
-    for (int i = 0; i < 3; i++) words(p, SPAN_NAMES[i], right - 46 * (3 - i), top_y + 8, 46, i == range ? HEAD : SMALL, i == range ? L->text : L->faint, DT_RIGHT);
-    bar(p->g, left, low, right - left, 1, argb(L->line, 1));
+    for (int i = 0; i < 3; i++) words(p, SPAN_NAMES[i], WIDE - PAD - 46 * (3 - i), top_y + 8, 46, i == range ? HEAD : SMALL, i == range ? L->text : L->quiet, DT_RIGHT);
+    bar(p->g, left, low, right - left, 1, argb(L->text, .3));
     const int64_t *v = g_said.points;
     const uint64_t n = g_said.count;
     if (!n) return;
@@ -208,14 +289,36 @@ static void draw_chart(Pen *p, Sheet *s, double top_y, int range, double over) {
     if (size - most < room) { roof = size; base = fmin(least - room * .1, size - room); }
 #define X_OF(t) (left + (right - left) * part_of(((double)(t) - from) / span))
 #define Y_OF(b) (low - (low - top) * ((double)(b) - base) / (roof - base))
-    if (roof >= size) {
-        void *pen = NULL;
-        GdipCreatePen1(argb(L->red, .7), 1, 2, &pen);
-        GdipSetPenDashArray(pen, (float[]){ 2, 3 }, 2);
-        GdipDrawLines(p->g, pen, (PointF[]){ { (float)left, (float)top + .5f }, { (float)right, (float)top + .5f } }, 2);
-        GdipDeletePen(pen);
-        words(p, L"full", left, top + 1, 60, TINY, L->red, DT_LEFT);
+    wchar_t said[160];
+    // Lines at round amounts of free space, about three of them.
+    double step = pow(10, floor(log10((roof - base) / 2)));
+    if (step * 5 <= (roof - base) / 2) step *= 5; else if (step * 2 <= (roof - base) / 2) step *= 2;
+    for (double spare = ceil((size - roof) / step) * step; spare < size - base; spare += step) {
+        const double y = round(Y_OF(size - spare));
+        if (y > low - 6) continue;
+        const bool full = spare < step / 2;
+        bar(p->g, left, y, right - left, 1, full ? argb(L->red, .8) : argb(L->text, .13));
+        if (full) wcscpy(said, L"full"); else bytes_text(spare, said, 160);
+        words(p, said, right, y - 7, WIDE - PAD - right, TINY, full ? L->red : L->quiet, DT_RIGHT);
     }
+    // Times: every six hours, every day, or every Monday. Local time is a whole number of quarters away.
+    for (double t = ceil(from / 900) * 900; t < now; t += 900) {
+        LARGE_INTEGER at = { .QuadPart = ((int64_t)t + 11644473600ll) * 10000000 };
+        FILETIME f = { at.LowPart, (DWORD)at.HighPart };
+        SYSTEMTIME u, l;
+        FileTimeToSystemTime(&f, &u);
+        SystemTimeToTzSpecificLocalTime(NULL, &u, &l);
+        if (l.wMinute || l.wHour % (range ? 24 : 6) || (range == 2 && l.wDayOfWeek != 1)) continue;
+        const double x = round(X_OF(t));
+        bar(p->g, x, top, 1, low - top + 3, argb(L->text, .13));
+        short_time(t, range, said, 160);
+        const double w = width_of(p, said, TINY);
+        if (x - w / 2 >= left - 6 && x + w / 2 <= right + 8) words(p, said, x - w / 2, low + 3, w + 2, TINY, L->quiet, DT_LEFT);
+    }
+
+    // What the list is about.
+    double a = 0, b = 0;
+    if (shown > 0 && s->until > 0) { a = X_OF(s->since); b = fmax(X_OF(s->until), a + 3); bar(p->g, a, top - 4, b - a, low - top + 4, argb(L->red, .2)); }
     const uint64_t many = n - first;
     PointF *path = malloc((many + 2) * sizeof *path);
     if (!path) return;
@@ -224,66 +327,63 @@ static void draw_chart(Pen *p, Sheet *s, double top_y, int range, double over) {
     path[many + 1] = (PointF){ path[0].x, (float)low };
     void *under = NULL, *pen = NULL;
     // It's darkest at the line, so the path is what stands out.
-    GdipCreateLineBrush(&(PointF){ 0, (float)top - 2 }, &(PointF){ 0, (float)low + 2 }, argb(line, .30), argb(line, .02), 3, &under);
+    GdipCreateLineBrush(&(PointF){ 0, (float)top - 2 }, &(PointF){ 0, (float)low + 2 }, argb(line, .22), argb(line, .03), 3, &under);
     if (many > 1) GdipFillPolygon(p->g, under, path, (int)many + 2, 0);
     GdipDeleteBrush(under);
-    GdipCreatePen1(argb(line, 1), 1.5f, 2, &pen);
+    GdipCreatePen1(argb(line, 1), 1.6f, 2, &pen);
     GdipSetPenLineJoin(pen, 2);
     if (many > 1) GdipDrawLines(p->g, pen, path, (int)many);
     GdipDeletePen(pen);
-    const double x1 = path[0].x, xn = path[many - 1].x, yn = path[many - 1].y;
-    dot(p->g, xn, yn, 2.5, argb(line, 1));
-    free(path);
-    // The scale bar of the instrument: a round number of bytes, as high as it is here.
-    double step = pow(10, floor(log10(room * .7)));
-    if (step * 5 < room * .7) step *= 5; else if (step * 2 < room * .7) step *= 2;
-    const double high = (low - top) * step / (roof - base);
-    wchar_t said[160];
-    if (xn - x1 < (right - left) * .7) {
-        bar(p->g, left, low - high, 1, high, argb(L->faint, 1));
-        bar(p->g, left, low - high, 4, 1, argb(L->faint, 1));
-        bytes_text(step, said, 160);
-        words(p, said, left + 6, low - 14, 90, TINY, L->faint, DT_LEFT);
+    if (b > a && many > 1) {
+        GdipSetClipRect(p->g, (float)a - 1, (float)top - 4, (float)(b - a) + 2, (float)(low - top) + 4, 0);
+        GdipCreatePen1(argb(L->red, 1), 2.2f, 2, &pen);
+        GdipSetPenLineJoin(pen, 2);
+        GdipDrawLines(p->g, pen, path, (int)many);
+        GdipDeletePen(pen);
+        GdipResetClip(p->g);
     }
-    const wchar_t *below = SAID(range + 1);
-    if (over >= 0) {
+    dot(p->g, path[many - 1].x, path[many - 1].y, 3, argb(g_said.alarm > .5 ? L->red : line, 1));
+    free(path);
+
+    const wchar_t *below = SAID(range + 1), *more = SAID(4);
+    if (shown > 0) {
         uint64_t at = first;
-        for (uint64_t i = first; i < n; i++) if (fabs(X_OF(v[2 * i]) - over) < fabs(X_OF(v[2 * at]) - over)) at = i;
+        for (uint64_t i = first; i < n; i++) if (fabs((double)v[2 * i] - shown) < fabs((double)v[2 * at] - shown)) at = i;
         const double x = X_OF(v[2 * at]), y = Y_OF(v[2 * at + 1]);
-        bar(p->g, x - .5, top, 1, low - top, argb(L->faint, 1));
-        dot(p->g, x, y, 2.5, argb(L->text, 1));
+        if (over >= 0) bar(p->g, x - .5, top - 4, 1, low - top + 4, argb(L->quiet, 1));
+        dot(p->g, x, y, 3, argb(L->text, 1));
         wchar_t some[40], when[80];
         bytes_text(size - (double)v[2 * at + 1], some, 40);
-        time_text((double)v[2 * at], range ? NULL : L"ddd d MMM", when, 80);
+        if (range) time_text((double)v[2 * at], NULL, when, 80); else short_time((double)v[2 * at], 0, when, 80);
         swprintf(said, 160, L"%ls free, %ls", some, when);
         below = said;
+        more = s->until <= 0 ? L"" : g_pin > s->since && g_pin <= s->until ? L"Click to let go" : L"Click to keep this in the list";
     }
-    words(p, below, left, low + 4, right - left, SMALL, L->quiet, DT_LEFT);
-    if (over < 0) words(p, SAID(4), left, low + 19, right - left, SMALL, g_said.alarm > .5 ? L->red : L->quiet, DT_LEFT);
+    words(p, below, left, low + 18, WIDE - PAD * 2, SMALL, L->text, DT_LEFT);
+    words(p, more, left, low + 33, WIDE - PAD * 2, SMALL, shown <= 0 && g_said.alarm > .5 ? L->red : L->quiet, DT_LEFT);
 }
 
 // Where everything is, from the top down. `at` gets the place of each thing that can be clicked.
 typedef struct { double y, h; int what; const wchar_t *id; } Spot;
 
-static double lay(Pen *p, Sheet *s, int range, double over, int hot, Spot *spots, int *count) {
+static double lay(Pen *p, Sheet *s, int range, double over, double shown, int hot, Spot *spots, int *count) {
     double y = 6;
     int n = 0;
 #define SPOT(high, does, name) do { if (spots) spots[n] = (Spot){ y, high, does, name }; if (p && hot == n && (does)) bar(p->g, 6, y, WIDE - 12, high, argb(p->look->over, 1)); n++; } while (0)
 #define GAP() do { if (p) bar(p->g, PAD, y + 5, WIDE - PAD * 2, 1, argb(p->look->line, 1)); y += 11; } while (0)
     if (*s->line) { if (p) words(p, s->line, PAD, y + 5, WIDE - PAD * 2, SMALL, p->look->quiet, DT_LEFT); y += 26; }
-    if (p) draw_chart(p, s, y, range, over);
+    if (p) draw_chart(p, s, y, range, over, shown);
     y += CHART_H + 4;
     if (*s->head) {
         if (p) words(p, s->head, PAD, y + 3, WIDE - PAD * 2, HEAD, p->look->quiet, DT_LEFT);
         y += 24;
-        if (!s->row_count) { if (p) words(p, L"Nothing by 50 MB or more", PAD, y + 3, WIDE - PAD * 2, BODY, p->look->quiet, DT_LEFT); y += 26; }
     }
     for (int pass = 0; pass < 2; pass++) {
         const int many = pass ? s->last_count : s->row_count;
         if (pass && many) { GAP(); if (p) words(p, L"Recent sessions", PAD, y + 1, WIDE - PAD * 2, HEAD, p->look->quiet, DT_LEFT); y += 22; }
         for (int i = 0; i < many; i++) {
             Row *r = pass ? &s->last[i] : &s->rows[i];
-            const double high = *r->note ? SHOWN : 26;
+            const double high = r->two ? SHOWN : 26;
             wchar_t ago[40];
             const wchar_t *more = r->more;
             bool now = false;
@@ -297,9 +397,9 @@ static double lay(Pen *p, Sheet *s, int range, double over, int hot, Spot *spots
             if (p) {
                 const double wide = width_of(p, more, BODY);
                 if (pass) draw_cell(p->g, PAD + 5, y + 13, 3, now ? 1 : 0, 0, now ? p->look->text : p->look->faint, p->look->red);
-                else draw_cell(p->g, PAD + 5, y + 13, 4.5, r->level, heat_of(r->level), p->look->text, p->look->red);
+                else if (*more) draw_cell(p->g, PAD + 5, y + 13, 4.5, r->level, heat_of(r->level), p->look->text, p->look->red);
                 words(p, r->name, PAD + 20, y + 3, WIDE - PAD * 2 - 32 - wide, BODY, p->look->text, DT_LEFT);
-                words(p, more, WIDE - PAD - wide - 2, y + 3, wide + 2, BODY, p->look->quiet, DT_RIGHT);
+                words(p, more, WIDE - PAD - wide - 2, y + 3, wide + 2, BODY, r->grew ? p->look->red : p->look->quiet, DT_RIGHT);
                 if (*r->note) words(p, r->note, PAD + 20, y + 20, WIDE - PAD * 2 - 20, SMALL, p->look->quiet, DT_LEFT | DT_PATH_ELLIPSIS);
             }
             y += high;
@@ -319,7 +419,7 @@ static double lay(Pen *p, Sheet *s, int range, double over, int hot, Spot *spots
 #undef GAP
 }
 
-static void draw_all(HDC dc, double k, const Look *look, double x, Sheet *s, int range, double over, int hot) {
+static void draw_all(HDC dc, double k, const Look *look, double x, Sheet *s, int range, double over, double shown, int hot) {
     plus_on();
     Pen p = { .dc = dc, .k = k, .look = look, .font = { made(13, FW_NORMAL, k), made(11.5, FW_NORMAL, k), made(11.5, FW_SEMIBOLD, k), made(10, FW_NORMAL, k), made(13, FW_SEMIBOLD, k) } };
     POINT was;
@@ -330,7 +430,7 @@ static void draw_all(HDC dc, double k, const Look *look, double x, Sheet *s, int
     GdipSetSmoothingMode(p.g, 4);
     GdipSetPixelOffsetMode(p.g, 4);
     GdipScaleWorldTransform(p.g, (float)k, (float)k, 0);
-    lay(&p, s, range, over, hot, NULL, NULL);
+    lay(&p, s, range, over, shown, hot, NULL, NULL);
     GdipDeleteGraphics(p.g);
     SelectObject(dc, font);
     for (int i = 0; i < 5; i++) DeleteObject(p.font[i]);
@@ -400,11 +500,14 @@ static void show_icon(double scan) {
 
 static struct { Sheet sheet; Spot spots[24]; int count, hot; double over, k; } F = { .hot = -1, .over = -1 };
 
+// The time the list is about, or 0 when it's about all of the diagram.
+static double time_shown(void) { return F.over >= 0 ? time_at(g_range, F.over) : g_pin; }
+
 static void refill(void) {
     AcquireSRWLockShared(&g_mu);
     free(F.sheet.raw);
-    fill(&F.sheet, g_range);
-    const double high = lay(NULL, &F.sheet, g_range, -1, -1, F.spots, &F.count);
+    fill(&F.sheet, g_range, time_shown());
+    const double high = lay(NULL, &F.sheet, g_range, -1, 0, -1, F.spots, &F.count);
     ReleaseSRWLockShared(&g_mu);
     // It grows upwards, away from the taskbar.
     RECT r;
@@ -437,8 +540,9 @@ static void show(void) {
     F.k = GetDpiForWindow(g_fly) / 96.0;
     AcquireSRWLockShared(&g_mu);
     free(F.sheet.raw);
-    fill(&F.sheet, g_range);
-    const double high = lay(NULL, &F.sheet, g_range, -1, -1, NULL, NULL);
+    g_pin = 0;
+    fill(&F.sheet, g_range, 0);
+    const double high = lay(NULL, &F.sheet, g_range, -1, 0, -1, NULL, NULL);
     ReleaseSRWLockShared(&g_mu);
     const int w = (int)lround(WIDE * F.k), h = (int)lround(high * F.k), gap = (int)lround(12 * F.k);
     int x = (icon.left + icon.right - w) / 2, y = icon.top > (about.rcWork.top + about.rcWork.bottom) / 2 ? about.rcWork.bottom - h - gap : about.rcWork.top + gap;
@@ -481,7 +585,7 @@ static LRESULT CALLBACK fly_hears(HWND w, UINT what, WPARAM a, LPARAM b) {
             FillRect(dc, &r, back);
             DeleteObject(back);
             AcquireSRWLockShared(&g_mu);
-            draw_all(dc, F.k, look, 0, &F.sheet, g_range, F.over, F.hot);
+            draw_all(dc, F.k, look, 0, &F.sheet, g_range, F.over, time_shown(), F.hot);
             ReleaseSRWLockShared(&g_mu);
             BitBlt(to, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
             SelectObject(dc, was);
@@ -493,20 +597,22 @@ static LRESULT CALLBACK fly_hears(HWND w, UINT what, WPARAM a, LPARAM b) {
         case WM_MOUSEMOVE: {
             int hot = -1;
             for (int i = 0; i < F.count; i++) if (F.spots[i].what && y >= F.spots[i].y && y < F.spots[i].y + F.spots[i].h) hot = i;
-            const double over = y > top + 30 && y < top + CHART_H ? x : -1;
-            if (hot != F.hot || over != F.over) { F.hot = hot; F.over = over; InvalidateRect(w, NULL, FALSE); }
+            const double over = y > top + 30 && y < top + CHART_H - 36 ? x : -1;
+            const bool moved = over != F.over;
+            if (hot != F.hot || moved) { F.hot = hot; F.over = over; if (moved) refill(); else InvalidateRect(w, NULL, FALSE); }
             TrackMouseEvent(&(TRACKMOUSEEVENT){ sizeof(TRACKMOUSEEVENT), TME_LEAVE, w, 0 });
             return 0;
         }
-        case WM_MOUSELEAVE: F.hot = -1; F.over = -1; InvalidateRect(w, NULL, FALSE); return 0;
+        case WM_MOUSELEAVE: F.hot = -1; F.over = -1; refill(); return 0;
         case WM_LBUTTONUP:
-            for (int i = 0; i < 3; i++) if (y >= top && y < top + 30 && x >= WIDE - PAD - 46 * (3 - i) && x < WIDE - PAD - 46 * (2 - i)) { g_range = i; refill(); return 0; }
+            for (int i = 0; i < 3; i++) if (y >= top && y < top + 30 && x >= WIDE - PAD - 46 * (3 - i) && x < WIDE - PAD - 46 * (2 - i)) { g_range = i; g_pin = 0; refill(); return 0; }
+            if (F.over >= 0) { if (F.sheet.until > 0) g_pin = g_pin > F.sheet.since && g_pin <= F.sheet.until ? 0 : time_shown(); refill(); return 0; }
             pick(F.hot);
             return 0;
         case WM_KEYDOWN:
             if (a == VK_ESCAPE) hide();
             if (a == VK_RETURN) pick(F.hot);
-            if (a == VK_LEFT || a == VK_RIGHT) { g_range = (g_range + (a == VK_RIGHT ? 1 : 2)) % 3; refill(); }
+            if (a == VK_LEFT || a == VK_RIGHT) { g_range = (g_range + (a == VK_RIGHT ? 1 : 2)) % 3; g_pin = 0; refill(); }
             if ((a == VK_DOWN || a == VK_UP) && F.count) { for (int i = 0; i < F.count; i++) { F.hot = (F.hot + (a == VK_DOWN ? 1 : F.hot < 0 ? 0 : F.count - 1) + F.count) % F.count; if (F.spots[F.hot].what) break; } InvalidateRect(w, NULL, FALSE); }
             return 0;
     }
@@ -569,6 +675,7 @@ void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t s
     tell();
 }
 void bloodwork_tray_movers(const uint8_t *lists, uint64_t len) { AcquireSRWLockExclusive(&g_mu); take(&g_said.moved, lists, len); ReleaseSRWLockExclusive(&g_mu); tell(); }
+void bloodwork_tray_steps(const uint8_t *lists, uint64_t len) { AcquireSRWLockExclusive(&g_mu); take(&g_said.steps, lists, len); ReleaseSRWLockExclusive(&g_mu); tell(); }
 void bloodwork_tray_recent(const uint8_t *lines, uint64_t len) { AcquireSRWLockExclusive(&g_mu); take(&g_said.recent, lines, len); ReleaseSRWLockExclusive(&g_mu); tell(); }
 uint64_t bloodwork_tray_opened(void) { return atomic_exchange(&g_opened, false); }
 uint64_t bloodwork_tray_session(uint8_t *out, uint64_t room) {
@@ -584,7 +691,18 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
     const double k = 2, wide = WIDE * 3 + 40;
     Sheet s[3];
     double high = 0;
-    for (int i = 0; i < 3; i++) { fill(&s[i], i); high = fmax(high, lay(NULL, &s[i], i, -1, -1, NULL, NULL)); }
+    double picked[3] = { 0 };
+    // The first two with their biggest change picked.
+    const wchar_t *at = g_said.steps;
+    for (int i = 0; at && i < 2; i++) {
+        double most = 0;
+        for (; *at && *at != 1; at = wcschr(at, 2) + 1) {
+            const wchar_t *to = wcschr(wcschr(at, L'\t') + 1, L'\t') + 1, *came = wcschr(to, L'\t') + 1;
+            if (fabs(number(came)) > most) { most = fabs(number(came)); picked[i] = number(to); }
+        }
+        if (*at) at++;
+    }
+    for (int i = 0; i < 3; i++) { fill(&s[i], i, picked[i]); high = fmax(high, lay(NULL, &s[i], i, -1, 0, -1, NULL, NULL)); }
     const int w = (int)(wide * k), h = (int)((high + 60) * k);
     BITMAPINFO how = { .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = w, .biHeight = -h * 2, .biPlanes = 1, .biBitCount = 32 } };
     HDC dc = CreateCompatibleDC(NULL);
@@ -620,7 +738,7 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
                 HBRUSH b = CreateSolidBrush(look->back);
                 FillRect(part, &r, b);
                 DeleteObject(b);
-                draw_all(part, k, look, 0, &s[i], i, i == 1 ? 180 : -1, i == 0 ? 0 : -1);
+                draw_all(part, k, look, 0, &s[i], i, -1, picked[i], i == 0 ? 0 : -1);
                 BitBlt(dc, (int)((10 + i * (WIDE + 10)) * k), light * h + (int)(56 * k), pw, ph, part, 0, 0, SRCCOPY);
                 SelectObject(part, old);
                 DeleteObject(own);

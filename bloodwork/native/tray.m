@@ -62,9 +62,10 @@ static void fill_recent(void);
 @end
 @implementation BloodworkMenu
 - (void)pick:(NSMenuItem *)item { bloodwork_ui_send((uint8_t)item.tag); }
-- (void)pickSession:(NSMenuItem *)item { g_session = item.representedObject; bloodwork_ui_send('n'); }
+// A session's file, or a folder.
+- (void)pickNamed:(NSMenuItem *)item { g_session = item.representedObject; bloodwork_ui_send((uint8_t)item.tag); }
 // The times in it are as old as the last time it was filled.
-- (void)menuWillOpen:(NSMenu *)menu { (void)menu; atomic_store(&g_opened, true); fill_recent(); }
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; atomic_store(&g_opened, true); g_over = -1; g_pin = 0; fill_movers(); fill_recent(); }
 - (void)quit:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply { (void)event; (void)reply; bloodwork_ui_send('q'); }
 @end
 static BloodworkMenu *g_menu;
@@ -154,12 +155,12 @@ void bloodwork_tray_open(uint64_t window) {
         g_head = [NSMenuItem sectionHeaderWithTitle:@""];
         g_head.hidden = YES;
         [menu addItem:g_head];
-        for (int i = 0; i < 6; i++) { g_mover[i] = add(menu, @"", @"", 0); g_mover[i].hidden = YES; }
+        for (int i = 0; i < 6; i++) { g_mover[i] = add(menu, @"", @"", 'z'); g_mover[i].action = @selector(pickNamed:); g_mover[i].hidden = YES; }
         g_recent_gap = NSMenuItem.separatorItem;
         [menu addItem:g_recent_gap];
         g_recent_head = [NSMenuItem sectionHeaderWithTitle:@"Recent sessions"];
         [menu addItem:g_recent_head];
-        for (int i = 0; i < 3; i++) { g_recent[i] = add(menu, @"", @"", 0); g_recent[i].action = @selector(pickSession:); }
+        for (int i = 0; i < 3; i++) { g_recent[i] = add(menu, @"", @"", 'n'); g_recent[i].action = @selector(pickNamed:); }
         fill_recent();
         menu.delegate = g_menu;
         [menu addItem:NSMenuItem.separatorItem];
@@ -260,7 +261,7 @@ void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t s
 
 // A name with its growth on the right, and in small what's to say about it. It's one text on two lines
 // because macOS 14 leaves out the subtitle of an item whose title has a style.
-static NSAttributedString *mover_title(NSArray<NSString *> *f) {
+static NSAttributedString *mover_title(NSArray<NSString *> *f, bool picked) {
     NSMutableParagraphStyle *how = [NSMutableParagraphStyle new];
     how.tabStops = @[ [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:CHART_W - 62 options:@{}] ];
     NSDictionary *font = @{ NSFontAttributeName: [NSFont menuFontOfSize:0] };
@@ -270,41 +271,73 @@ static NSAttributedString *mover_title(NSArray<NSString *> *f) {
         name = [[f[0] substringToIndex:[f[0] rangeOfComposedCharacterSequenceAtIndex:--n].location] stringByAppendingString:@"…"];
     NSString *note = f[3].length > 46 ? [NSString stringWithFormat:@"%@…%@", [f[3] substringToIndex:26], [f[3] substringFromIndex:f[3].length - 19]] : f[3];
     NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@\t%@", name, f[1]] attributes:@{ NSFontAttributeName: [NSFont menuFontOfSize:0], NSParagraphStyleAttributeName: how }];
-    [title addAttribute:NSForegroundColorAttributeName value:NSColor.secondaryLabelColor range:NSMakeRange(name.length + 1, f[1].length)];
+    [title addAttribute:NSForegroundColorAttributeName value:picked && [f[1] hasPrefix:@"+"] ? NSColor.systemRedColor : NSColor.secondaryLabelColor range:NSMakeRange(name.length + 1, f[1].length)];
     if (note.length) [title appendAttributedString:[[NSAttributedString alloc] initWithString:[@"\n" stringByAppendingString:note] attributes:@{ NSFontAttributeName: [NSFont menuFontOfSize:NSFont.smallSystemFontSize], NSForegroundColorAttributeName: NSColor.secondaryLabelColor }]];
     return title;
 }
 
-// Shows the list that belongs to the span of the diagram.
+// The rows of the list: those of the whole span, or of the piece with `shown` in it. A piece gets as many
+// rows as the span has, each as high, so nothing moves while the pointer goes over the diagram.
+static NSArray<NSArray<NSString *> *> *rows_in(NSString *list) {
+    NSMutableArray *out = [NSMutableArray new];
+    for (NSString *line in [list componentsSeparatedByString:@"\n"]) {
+        NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
+        if (f.count == 6 && out.count < 6) [out addObject:f];
+    }
+    return out;
+}
+static NSArray<NSArray<NSString *> *> *list_rows(double shown) {
+    static NSArray<NSString *> *none, *blank;
+    if (!none) { none = @[@"Nothing by 50 MB or more", @"", @"", @"", @"0", @""]; blank = @[@"", @"", @"", @"", @"0", @""]; }
+    NSArray<NSArray<NSString *> *> *all = g_growth.range < (int)g_moved.count ? rows_in(g_moved[(NSUInteger)g_growth.range]) : @[];
+    // An empty list would look like a broken one.
+    if (!all.count) all = @[none];
+    // What came and went isn't in the list of the span, but the pieces need room to say so.
+    NSUInteger most = 0;
+    if (g_growth.range < (int)g_steps.count) for (NSString *piece in g_steps[(NSUInteger)g_growth.range]) most = MAX(most, rows_in(piece).count);
+    while (all.count < MIN(most, 3)) all = [all arrayByAddingObject:@[@"", @"", @"", @" ", @"0", @""]];
+    if (shown <= 0) return all;
+    double from, to;
+    NSString *piece = piece_at(shown, &from, &to);
+    NSArray<NSArray<NSString *> *> *some = piece ? rows_in(piece) : @[];
+    NSMutableArray<NSArray<NSString *> *> *out = [NSMutableArray new];
+    for (NSUInteger i = 0; i < all.count; i++) {
+        NSArray<NSString *> *f = i < some.count ? some[i] : i || !piece ? blank : none;
+        // A space keeps the second line.
+        [out addObject:@[f[0], f[1], f[2], all[i][3].length ? f[3].length ? f[3] : @" " : @"", f[4], f[5]]];
+    }
+    return out;
+}
+static NSString *list_head(double shown) {
+    double from = 0, to = 0;
+    NSString *list = shown > 0 ? piece_at(shown, &from, &to) : g_growth.range < (int)g_moved.count ? g_moved[(NSUInteger)g_growth.range] : nil;
+    NSString *const how = g_growth.range ? @"EEEdMMMHHmm" : @"HHmm";
+    if (shown > 0 && !list) return [NSString stringWithFormat:@"Nothing recorded for %@", time_text(shown, how)];
+    NSArray<NSString *> *head = [[list componentsSeparatedByString:@"\n"].firstObject componentsSeparatedByString:@"\t"];
+    if (head.count < 5 || head[0].doubleValue <= 0) return nil;
+    if (shown > 0) return [NSString stringWithFormat:@"%@, %@ to %@", head[4], time_text(from, how), time_text(to, [NSCalendar.currentCalendar isDate:[NSDate dateWithTimeIntervalSince1970:from] inSameDayAsDate:[NSDate dateWithTimeIntervalSince1970:to]] ? @"HHmm" : how)];
+    NSString *inside = head[1].length ? [@" in " stringByAppendingString:head[1]] : @"";
+    return [NSString stringWithFormat:@"Changed most%@ since %@", inside, time_text(head[0].doubleValue, [NSCalendar.currentCalendar isDateInToday:[NSDate dateWithTimeIntervalSince1970:head[0].doubleValue]] ? @"HHmm" : @"EEEdMMM")];
+}
+
+// Shows the list that belongs to the span of the diagram, or to what's picked in it.
 static void fill_movers(void) {
-    NSArray<NSString *> *lines = g_growth.range < (int)g_moved.count ? [g_moved[(NSUInteger)g_growth.range] componentsSeparatedByString:@"\n"] : @[];
+    const double shown = time_shown();
+    NSString *head = list_head(shown);
+    NSArray<NSArray<NSString *> *> *rows = head ? list_rows(shown) : @[];
+    g_head.hidden = !head;
+    if (head) g_head.title = head;
     for (NSUInteger i = 0; i < 6; i++) {
-        NSArray<NSString *> *f = i + 1 < lines.count ? [lines[i + 1] componentsSeparatedByString:@"\t"] : @[];
-        g_mover[i].hidden = f.count != 6;
-        if (f.count != 6) continue;
-        g_mover[i].image = dot_of(f[4].doubleValue / 100);
-        g_mover[i].attributedTitle = mover_title(f);
+        g_mover[i].hidden = i >= rows.count;
+        if (i >= rows.count) continue;
+        NSArray<NSString *> *f = rows[i];
+        g_mover[i].image = f[1].length ? dot_of(f[4].doubleValue / 100) : nil;
+        g_mover[i].attributedTitle = mover_title(f, shown > 0);
         // The rest is in no place that could be shown.
         g_mover[i].enabled = f[2].length > 0;
         g_mover[i].toolTip = f[2].length ? [NSString stringWithFormat:@"%@\n%@", f[5].length ? @"Show on the map" : @"Show in the Finder", f[2]] : nil;
-        g_mover[i].tag = 160 + g_growth.range * 5 + (NSInteger)i;
+        g_mover[i].representedObject = f[2];
     }
-    NSArray<NSString *> *head = [lines.firstObject componentsSeparatedByString:@"\t"];
-    g_head.hidden = head.count < 2 || head[0].doubleValue <= 0;
-    if (g_head.hidden) return;
-    // An empty list would look like a broken one.
-    if (g_mover[0].hidden) {
-        g_mover[0].hidden = g_mover[0].enabled = NO;
-        g_mover[0].image = nil;
-        g_mover[0].toolTip = nil;
-        g_mover[0].attributedTitle = nil;
-        g_mover[0].title = @"Nothing by 50 MB or more";
-    }
-    NSString *inside = head.count > 1 && head[1].length ? [@" in " stringByAppendingString:head[1]] : @"";
-    NSDate *since = [NSDate dateWithTimeIntervalSince1970:head[0].doubleValue];
-    NSDateFormatter *when = [NSDateFormatter new];
-    [when setLocalizedDateFormatFromTemplate:[NSCalendar.currentCalendar isDateInToday:since] ? @"HHmm" : @"EEEdMMM"];
-    g_head.title = [NSString stringWithFormat:@"Changed most%@ since %@", inside, [when stringFromDate:since]];
 }
 
 // Filled when something is going on in it.
@@ -334,7 +367,7 @@ static void fill_recent(void) {
         if (f.count != 4) continue;
         NSString *when = ago(f[1].doubleValue);
         g_recent[i].image = session_dot([when isEqualToString:@"now"]);
-        g_recent[i].attributedTitle = mover_title(@[f[0], when, @"", f[2]]);
+        g_recent[i].attributedTitle = mover_title(@[f[0], when, @"", f[2]], false);
         g_recent[i].toolTip = [f[0] stringByAppendingString:@"\nShow on the map"];
         g_recent[i].representedObject = f[3];
     }
@@ -357,6 +390,16 @@ void bloodwork_tray_movers(const uint8_t *lists, uint64_t len) {
         g_moved = [text(lists, len) componentsSeparatedByString:@"\x01"];
         fill_movers();
         show_icon();
+    }
+}
+
+void bloodwork_tray_steps(const uint8_t *lists, uint64_t len) {
+    @autoreleasepool {
+        NSMutableArray<NSArray<NSString *> *> *all = [NSMutableArray new];
+        for (NSString *span in [text(lists, len) componentsSeparatedByString:@"\x01"]) [all addObject:[span componentsSeparatedByString:@"\x02"]];
+        g_steps = all;
+        fill_movers();
+        g_chart.needsDisplay = YES;
     }
 }
 

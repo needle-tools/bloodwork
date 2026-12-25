@@ -17,6 +17,8 @@
 
 ### Improved
 
+- Point at the diagram in the menu to see what changed at that time: the list below shows which places grew or shrank. Click to keep it there. The diagram has times and free space at its sides, and is easier to read.
+- The menu knows within minutes what filled the disk, instead of after up to three hours. Places outside of the scanned folder, such as caches and temporary files, are read once, and then only where something changed.
 - Files that are seen as a whole no longer show patterns that aren't there.
 - Edit files of up to 16 MB, instead of 1 MB. When a file can't be edited, it says why.
 - Buttons have icons.

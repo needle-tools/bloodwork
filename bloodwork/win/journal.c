@@ -288,6 +288,10 @@ void bloodwork_events_poke(void) {
     WakeAllConditionVariable(&g.news);
 }
 
+// Mostly the map has the whole drive here, so there's little beside it. That's read as it's needed.
+uint64_t bloodwork_beside_watch(const uint8_t *lines, size_t len) { (void)lines; (void)len; return 0; }
+uint64_t bloodwork_beside_take(uint8_t *out, size_t cap, uint64_t all) { (void)out; (void)cap; (void)all; return 0; }
+
 // For tasks that wait to be asked for something. A nudge that comes early isn't lost.
 #define BELL(wait, ring) \
     static struct { SRWLOCK mu; CONDITION_VARIABLE rung; bool on; } g_##wait = { SRWLOCK_INIT, CONDITION_VARIABLE_INIT, false }; \

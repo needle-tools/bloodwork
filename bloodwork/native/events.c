@@ -120,6 +120,83 @@ uint64_t bloodwork_events_take(uint8_t *out, size_t cap) {
     return n;
 }
 
+// A second stream, for the places beside the folder of the map. Whoever asks for its events does so
+// now and then, so nothing is woken up for them. Same records as above.
+static struct { pthread_mutex_t mu; FSEventStreamRef stream; dispatch_queue_t queue; uint8_t *buf; size_t len, cap; bool lost; } b = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void on_beside(ConstFSEventStreamRef s, void *ctx, size_t count, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
+    (void)s; (void)ctx;
+    char **names = paths;
+    pthread_mutex_lock(&b.mu);
+    for (size_t i = 0; i < count && !b.lost; i++) {
+        const uint32_t n = (uint32_t)strlen(names[i]);
+        const size_t need = b.len + 16u + n;
+        if (need > b.cap) {
+            size_t cap = b.cap ? b.cap * 2 : 65536;
+            while (cap < need) cap *= 2;
+            uint8_t *grown = cap > BUFFER_MAX ? NULL : realloc(b.buf, cap);
+            if (!grown) { b.lost = true; break; }
+            b.buf = grown;
+            b.cap = cap;
+        }
+        memcpy(b.buf + b.len, &ids[i], 8);
+        memcpy(b.buf + b.len + 8, &flags[i], 4);
+        memcpy(b.buf + b.len + 12, &n, 4);
+        memcpy(b.buf + b.len + 16, names[i], n);
+        b.len = need;
+    }
+    pthread_mutex_unlock(&b.mu);
+}
+
+static FSEventStreamEventId close_beside(void) {
+    if (!b.stream) return kFSEventStreamEventIdSinceNow;
+    FSEventStreamFlushSync(b.stream);
+    const FSEventStreamEventId last = FSEventStreamGetLatestEventId(b.stream);
+    FSEventStreamStop(b.stream);
+    FSEventStreamInvalidate(b.stream);
+    FSEventStreamRelease(b.stream);
+    b.stream = NULL;
+    dispatch_sync(b.queue, ^{});
+    return last ? last : kFSEventStreamEventIdSinceNow;
+}
+
+// Watches these folders, one per line, and no others from now on. What was heard so far stays.
+uint64_t bloodwork_beside_watch(const uint8_t *lines, size_t len) {
+    const FSEventStreamEventId since = close_beside();
+    CFStringRef said = len ? CFStringCreateWithBytes(NULL, lines, (CFIndex)len, kCFStringEncodingUTF8, false) : NULL;
+    if (!said) return 0;
+    CFArrayRef all = CFStringCreateArrayBySeparatingStrings(NULL, said, CFSTR("\n"));
+    b.stream = FSEventStreamCreate(NULL, on_beside, NULL, all, since, 5, kFSEventStreamCreateFlagNone);
+    CFRelease(all);
+    CFRelease(said);
+    if (!b.stream) return 0;
+    if (!b.queue) b.queue = dispatch_queue_create("tools.needle.bloodwork.beside", DISPATCH_QUEUE_SERIAL);
+    FSEventStreamSetDispatchQueue(b.stream, b.queue);
+    if (FSEventStreamStart(b.stream)) return 1;
+    FSEventStreamInvalidate(b.stream);
+    FSEventStreamRelease(b.stream);
+    b.stream = NULL;
+    return 0;
+}
+
+// As `bloodwork_events_take`. With `all`, what just happened is waited for.
+uint64_t bloodwork_beside_take(uint8_t *out, size_t cap, uint64_t all) {
+    if (all && b.stream) FSEventStreamFlushSync(b.stream);
+    pthread_mutex_lock(&b.mu);
+    size_t n = 0;
+    const bool lost = b.lost;
+    if (lost) { b.len = 0; b.lost = false; }
+    while (n + 16u <= b.len) {
+        uint32_t len;
+        memcpy(&len, b.buf + n + 12, 4);
+        if (n + 16u + len > cap) break;
+        n += 16u + len;
+    }
+    if (n) { memcpy(out, b.buf, n); memmove(b.buf, b.buf + n, b.len - n); b.len -= n; }
+    pthread_mutex_unlock(&b.mu);
+    return lost ? UINT64_MAX : n;
+}
+
 uint64_t bloodwork_events_now(void) { return FSEventsGetCurrentEventId(); }
 
 // The id of the volume's event log, 16 bytes. Saved positions only mean something in the same log.

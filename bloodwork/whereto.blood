@@ -28,7 +28,9 @@ pub fn Places.carry(p: Places, skipped: Vec<str>, mut to: Vec<str>, mut sizes: V
 
 /// What changed most since a time, and what changed without anyone knowing where.
 /// `inside` is the only folder it's about, if it isn't about the whole disk.
-pub struct Moved { pub since: i64 = 0, pub inside: str = "", pub rows: Vec<(str, i64)> = [], pub rest: i64 = 0,
+pub struct Moved { pub since: i64 = 0, pub until: i64 = 0,
+    /// How much more was on the disk then.
+    pub came: i64 = 0, pub inside: str = "", pub rows: Vec<(str, i64)> = [], pub rest: i64 = 0,
     /// What's to say about each row.
     pub notes: Vec<str> = []
     /// Which of them the map can show. The rest is for the Finder.
@@ -37,10 +39,10 @@ pub struct Moved { pub since: i64 = 0, pub inside: str = "", pub rows: Vec<(str,
 /// Memory that macOS moved to the disk. It has a volume of its own.
 pub const SWAP: str = "/System/Volumes/VM"
 
-priv const LOOK_S: i64 = 3 * 3600
+priv const LOOK_S: i64 = 3600
 /// Sooner when this much came, but not more often than this.
-priv const SOON_BYTES: i64 = 3_000_000_000
-priv const SOON_S: i64 = 600
+priv const SOON_BYTES: i64 = 500_000_000
+priv const SOON_S: i64 = 240
 /// Smaller places aren't kept, so one that comes up from below this seems to have grown by all it has.
 pub const LEAST_PLACE: i64 = 20_000_000
 /// Less than this isn't worth a line.
@@ -65,7 +67,8 @@ pub fn Places.due(p: Places, now: i64, used: i64) -> bool {
     age < 0 || age >= LOOK_S || (p.looks.len() == 1 && age >= SOON_S) || (age >= SOON_S && (much > SOON_BYTES || much < -SOON_BYTES))
 }
 
-/// Keeps what was found below `parents`: every look of two days, then one a day for a month.
+/// Keeps what was found below `parents`: every look of two days, one every three hours for
+/// eight, then one a day for a month.
 pub fn Places.add(mut p: Places, at: i64, used: i64, parents: Vec<str>, sizes: Vec<(str, i64)>) {
     while p.looks.len() > 0 && p.looks[p.looks.len() - 1].at >= at { let n = p.looks.len() - 1; p.looks.truncate(n) }
     let l = Look_ { at, used }
@@ -77,7 +80,11 @@ pub fn Places.add(mut p: Places, at: i64, used: i64, parents: Vec<str>, sizes: V
     for q in std.mem.take(mut p.looks) {
         let age = at - q.at
         if age > 32 * 86_400 { continue }
-        if age > 2 * 86_400 { if q.at / 86_400 == day { continue }; day = q.at / 86_400 }
+        if age > 2 * 86_400 {
+            let slot = if age > 8 * 86_400 { q.at / 86_400 * 8 } else { q.at / 10_800 }
+            if slot == day { continue }
+            day = slot
+        }
         kept.push(q.clone())
     }
     p.looks = move kept
@@ -92,15 +99,40 @@ priv fn parent_path(path: str) -> str {
 pub fn Places.moved(p: Places, span: i64, most: u64) -> Moved {
     let n = p.looks.len()
     if n < 2 { return Moved {} }
-    let now = p.looks[n - 1]
     let i = n - 2
-    while i > 0 && now.at - p.looks[i].at < span { i -= 1 }
+    while i > 0 && p.looks[n - 1].at - p.looks[i].at < span { i -= 1 }
+    p.between(i, n - 1, most)
+}
+
+/// Into how many pieces the menu's diagram is cut at most: each is wide enough to see.
+priv const STEPS: i64 = 140
+
+/// What changed most from look to look in the last `span` seconds, oldest first. Looks that are too
+/// close together to be told apart in the diagram are taken as one.
+pub fn Places.steps(p: Places, span: i64, most: u64) -> Vec<Moved> {
+    let out: Vec<Moved> = []
+    let n = p.looks.len()
+    if n < 2 { return out }
+    let i = n - 2
+    while i > 0 && p.looks[n - 1].at - p.looks[i].at < span { i -= 1 }
+    while i + 1 < n {
+        let k = i + 1
+        while k + 1 < n && p.looks[k].at - p.looks[i].at < span / STEPS { k += 1 }
+        out.push(p.between(i, k, most))
+        i = k
+    }
+    out
+}
+
+/// What changed most from look `i` to look `k`.
+priv fn Places.between(p: Places, i: u64, k: u64, most: u64) -> Moved {
     let then = p.looks[i]
+    let now = p.looks[k]
     let was: Map<u32, i64> = Map.new<u32, i64>()
     for s in then.sizes { was.insert(s.0, s.1) }
     let known: Map<str, bool> = Map.new<str, bool>()
     for q in then.parents { known.insert(p.names[q.to_u64()].clone(), true) }
-    let out = Moved { since: then.at }
+    let out = Moved { since: then.at, until: now.at, came: now.used - then.used }
     for s in now.sizes {
         let name = p.names[s.0.to_u64()]
         let old = was.get(s.0) ?? -1
@@ -223,27 +255,69 @@ priv fn hidden_ones(home: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-/// The size of a folder, and of each one in it. It takes its time, so nothing else has to.
-priv fn weigh(path: str, study: Mutex<Study>) -> Option<Index> needs { DiskSys, std.tasks.Tasks, std.sys.Clock } {
-    let .Some(ix) = Index.open(std.bytes.of_str(path)) else { return .None }
-    ix.shy = true
-    // What grew shows without opening every file, which on Windows takes a core for minutes.
-    ix.hasty = true
-    while ix.busy() {
-        if study.with({ mut s => s.stop }) { return .None }
-        let jobs = ix.deal()
-        let pieces = read_round(jobs, ix.dev, 1)
-        let _ = ix.settle(pieces)
+/// The places beside the folder of the map. They're read once, and then only where something changed.
+pub struct Nearby { pub places: Vec<Near> = [], watched: bool = false }
+pub struct Near { pub path: str, pub ix: Index }
+
+/// Keeps exactly these places.
+pub fn Nearby.keep(mut b: Nearby, paths: Vec<str>) needs { DiskSys, EventSys } {
+    if b.places.len() == paths.len() && b.places.all({ q => paths.contains(q.path) }) { return }
+    // First it's listened for changes, then read, so none is missed in between.
+    let lines = ""
+    for path in paths { lines = if lines == "" { path.clone() } else { "$lines\n$path" } }
+    b.watched = EventSys.watch_beside(std.bytes.of_str(lines)) == 1
+    let left: Vec<Near> = []
+    let old = std.mem.take(mut b.places)
+    while old.len() > 0 { let q = old.pop() ?? { break }; if paths.contains(q.path) { left.push(move q) } }
+    // They come out from the back.
+    left.reverse()
+    for path in paths {
+        if left.any({ q => q.path == path }) { continue }
+        let .Some(ix) = Index.open(std.bytes.of_str(path)) else { continue }
+        ix.shy = true
+        // What grew shows without opening every file, which on Windows takes a core for minutes.
+        ix.hasty = true
+        left.push(Near { path: path.clone(), ix: move ix })
+    }
+    b.places = move left
+}
+
+/// Notes which folders changed. With `all`, what just happened counts too.
+pub fn Nearby.hear(mut b: Nearby, all: bool) needs { EventSys } {
+    if !b.watched { return }
+    let raw = std.bytes.Bytes.zeroed(HEAR_BYTES)
+    loop {
+        let n = EventSys.take_beside(mut raw.slice_mut(0, HEAR_BYTES), if all { 1 } else { 0 })
+        if n == 0 { return }
+        for i in 0..b.places.len() {
+            if n == EVENTS_LOST { b.places[i].ix.ask_again(0u32) } else { let _ = b.places[i].ix.hear(raw.view_of()[0..n]) }
+        }
+    }
+}
+priv const HEAR_BYTES: u64 = 262_144
+
+/// Reads what changed in a place, or all of it the first time. It takes its time, so nothing else has
+/// to. Says which one it is, unless it's gone or it's time to stop.
+pub fn Nearby.catch_up(mut b: Nearby, path: str, study: Mutex<Study>) -> u64 needs { DiskSys, std.tasks.Tasks, std.sys.Clock } {
+    let i = b.places.find_index({ q => q.path == path }) ?? NOWHERE
+    if i == NOWHERE { return NOWHERE }
+    if !b.watched && !b.places[i].ix.busy() { b.places[i].ix.deep.push(0u32) }
+    b.places[i].ix.start_again(std.perf.now_ns() / 1_000_000)
+    while b.places[i].ix.busy() {
+        if study.with({ mut s => s.stop }) { return NOWHERE }
+        let jobs = b.places[i].ix.deal()
+        let pieces = read_round(jobs, b.places[i].ix.dev, 1)
+        let _ = b.places[i].ix.settle(pieces)
         std.time.sleep(std.time.millis(1))
     }
-    .Some(move ix)
+    i
 }
 
 /// What a look found, and the places it left out because they take long.
 priv struct Found_ { parents: Vec<str>, sizes: Vec<(str, i64)>, skipped: Vec<str> }
 
 /// Looks at all places. Those inside the index are known already.
-priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, study: Mutex<Study>) -> Option<Found_> needs { DiskSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, mut beside: Nearby, study: Mutex<Study>) -> Option<Found_> needs { DiskSys, EventSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let (parents, sizes): (Vec<str>, Vec<(str, i64)>) = ([], [])
     let root = live.with { mut l => std.text.from_utf8_lossy(l.index.tree.root) }
     let below = if root == "/" { root.clone() } else { "$root/" }
@@ -257,6 +331,10 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, study: 
     let skipped: Vec<str> = []
     // What's in the index's own folder, or in the home folder when that's inside of it.
     all.push(if home.starts_with(below) { home.clone() } else { root.clone() })
+    let outside: Vec<str> = []
+    for path in all { if path != root && !path.starts_with(below) && !outside.contains(path) { outside.push(path.clone()) } }
+    beside.keep(outside)
+    beside.hear(true)
     for i in 0..all.len() {
         let path = all[i]
         if study.with({ mut s => s.stop }) { return .None }
@@ -274,15 +352,17 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, study: 
                 out
             }
             for f in found { if f.1 >= LEAST_PLACE && !sizes.any({ s => s.0 == f.0 }) { sizes.push(f.clone()) } }
-        } else if !slow && lazy.contains(path) { skipped.push(path.clone()); continue }
-        else if weigh(path, study) is .Some(ix) {
-            let t = ix.tree
+        } else if !slow && !beside.watched && lazy.contains(path) { skipped.push(path.clone()); continue }
+        else {
+            let k = beside.catch_up(path, study)
+            if k == NOWHERE { continue }
+            let t = beside.places[k].ix.tree
             if single { if t.dirs[0].total >= LEAST_PLACE { sizes.push((path.clone(), t.dirs[0].total)) } }
             else {
                 let kid = t.dirs[0].first
                 while kid != NONE { if t.dirs[kid.to_u64()].total >= LEAST_PLACE { sizes.push((path_str(t, kid), t.dirs[kid.to_u64()].total)) }; kid = t.dirs[kid.to_u64()].next }
             }
-        } else { continue }
+        }
         // One that comes and goes is known by the home folder having been looked at.
         parents.push(if single { home.clone() } else { path.clone() })
     }
@@ -297,10 +377,11 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, study: 
 }
 
 /// Looks around until told to stop, and keeps what it found at `keep`.
-pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, keep: str) needs { DiskSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, keep: str) needs { DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let old: Vec<u8> = try { std.sys.Fs.read(keep)? } catch { std.sys.IoError { .. } => [] }
     let known = Places.unpack(old)
     let told = false
+    let beside = Nearby {}
     loop {
         if study.with({ mut s => s.stop }) { return }
         let (ready, used) = live.with { mut l => (l.phase == .Live, l.growth.used()) }
@@ -308,7 +389,7 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
         let look = ready && used > 0 && known.due(now, used)
         if look {
             let slow = known.slow_due(now)
-            if look_around(live, home, temp, slow, study) is .Some(f) {
+            if look_around(live, home, temp, slow, mut beside, study) is .Some(f) {
                 let (parents, sizes) = (f.parents.clone(), f.sizes.clone())
                 known.carry(f.skipped, mut parents, mut sizes)
                 known.add(now, used, parents, sizes)
@@ -322,10 +403,13 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
             told = true
             let m: Vec<Moved> = []
             for span in SPANS { m.push(known.moved(span, 5)) }
-            live.with { mut l => l.moved = m.clone(); l.version += 1 }
+            let steps: Vec<Vec<Moved>> = []
+            for span in SPANS { steps.push(known.steps(span, 5)) }
+            live.with { mut l => l.moved = m.clone(); l.steps = steps.clone(); l.stepped = true; l.version += 1 }
             // The menu shouldn't wait for it, also when nobody sees the window.
             DesktopSys.send('m')
         }
+        beside.hear(false)
         std.time.sleep(std.time.millis(400))
     }
 }
@@ -380,6 +464,12 @@ pub fn Moved.explain(mut m: Moved, t: Tree, home: str) {
     }
 }
 
+/// Says where the rows are. What fills a place is only known since the baseline, not for a piece of time.
+pub fn Moved.locate(mut m: Moved, t: Tree, home: str) {
+    m.notes = m.rows.map({ r => place_text(r.0, home) })
+    m.mapped = m.rows.map({ r => t.locate(std.bytes.of_str(r.0)).1 })
+}
+
 /// How big the dot of a place is in the icon and the menu, from 0 to 100: a bit for the least that's
 /// told, and all of the cell from 10 GB. Every ten times more adds as much.
 pub fn cell_level(bytes: i64) -> i64 {
@@ -393,11 +483,20 @@ pub fn cell_level(bytes: i64) -> i64 {
 /// whether the map has it per line.
 pub fn moved_text(all: Vec<Moved>) -> str {
     let out = ""
-    for m in all {
-        out = "$out${m.since}\t${m.inside}\n"
+    for m in all { out = "$out${m.text()}\u{1}" }
+    out
+}
+
+/// The pieces of the diagram for each span, as above, with what's after a time behind each.
+pub fn steps_text(all: Vec<Vec<Moved>>) -> str {
+    let out = ""
+    for span in all { for m in span { out = "$out${m.text()}\u{2}" }; out = "$out\u{1}" }
+    out
+}
+
+priv fn Moved.text(m: Moved) -> str {
+        let out = "${m.since}\t${m.inside}\t${m.until}\t${m.came}\t${if m.came == 0 { "No change" } else { growth_text(m.came) }}\n"
         for i in 0..m.rows.len() { let r = m.rows[i]; out = "$out${place_name(r.0)}\t${growth_text(r.1)}\t${r.0}\t${if i < m.notes.len() { m.notes[i].clone() } else { "" }}\t${cell_level(r.1)}\t${if i < m.mapped.len() && m.mapped[i] { "map" } else { "" }}\n" }
         if m.since != 0 && m.rows.len() > 0 && (m.rest > 100_000_000 || m.rest < -100_000_000) { out = "${out}Everything else\t${growth_text(m.rest)}\t\tSmaller changes, and places it can't look at\t${cell_level(m.rest)}\t\n" }
-        out = "$out\u{1}"
-    }
     out
 }

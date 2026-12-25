@@ -3,7 +3,7 @@
 #include <math.h>
 
 #define CHART_W 300.0
-#define CHART_H 142.0
+#define CHART_H 160.0
 
 static struct { NSData *points; int64_t size; double alarm; bool easing; NSArray<NSString *> *words; int range; } g_growth;
 
@@ -119,17 +119,60 @@ static NSString *const SPAN_NAMES[3] = { @"Day", @"Week", @"Month" };
 // Where each of them can be clicked, from the right.
 static NSRect span_box(int i) { return NSMakeRect(CHART_W - 14 - 46 * (3 - i), 4, 46, 24); }
 
-// Draws the diagram with y down. `over` is where the pointer is, or below 0.
-static void draw_chart(double over) {
-    const double left = 14, right = CHART_W - 14, top = 38, low = CHART_H - 36;
-    NSColor *quiet = NSColor.secondaryLabelColor, *red = NSColor.systemRedColor;
-    NSColor *line = [[NSColor.labelColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace] blendedColorWithFraction:part_of(g_growth.alarm * 1.3) ofColor:red] ?: red;
-    NSString *(^said)(NSUInteger) = ^NSString *(NSUInteger i) { return i < g_growth.words.count ? g_growth.words[i] : @""; };
-    put_words(said(0), left, 8, 12, NSFontWeightMedium, g_growth.alarm > .5 ? red : NSColor.labelColor, 0);
-    for (int i = 0; i < 3; i++) put_words(SPAN_NAMES[i], NSMaxX(span_box(i)), 10, 10, i == g_growth.range ? NSFontWeightSemibold : NSFontWeightRegular, i == g_growth.range ? NSColor.labelColor : NSColor.tertiaryLabelColor, 1);
+// The pieces of time that are known, for each span: the same text as a list, one for each.
+static NSArray<NSArray<NSString *> *> *g_steps;
+// Where the pointer is on the diagram, or below 0, and the time that was clicked, or 0.
+static double g_over = -1, g_pin;
+
+#define PLOT_L 14.0
+#define PLOT_R (CHART_W - 14 - 46)
+#define PLOT_T 40.0
+#define PLOT_B (CHART_H - 52)
+
+// When the pointer's sample was taken, or 0.
+static double time_at(double over) {
     const int64_t *p = g_growth.points.bytes;
     const NSUInteger n = g_growth.points.length / 16;
-    [NSColor.quaternaryLabelColor setFill];
+    if (!n || over < 0) return 0;
+    const double now = (double)p[2 * n - 2], want = now - SPANS[g_growth.range] * (1 - part_of((over - PLOT_L) / (PLOT_R - PLOT_L)));
+    NSUInteger at = n - 1;
+    while (at > 0 && fabs((double)p[2 * at - 2] - want) <= fabs((double)p[2 * at] - want)) at--;
+    return (double)p[2 * at];
+}
+
+// The time the list is about, or 0 when it's about all of the diagram.
+static double time_shown(void) { return g_over >= 0 ? time_at(g_over) : g_pin; }
+
+// The piece with this time in it: its text, and from when to when it goes.
+static NSString *piece_at(double t, double *from, double *to) {
+    if (t <= 0 || g_growth.range >= (int)g_steps.count) return nil;
+    for (NSString *piece in g_steps[(NSUInteger)g_growth.range]) {
+        NSArray<NSString *> *f = [[piece componentsSeparatedByString:@"\n"].firstObject componentsSeparatedByString:@"\t"];
+        if (f.count < 5) continue;
+        *from = f[0].doubleValue;
+        *to = f[2].doubleValue;
+        if (t > *from && t <= *to) return piece;
+    }
+    return nil;
+}
+
+static NSString *time_text(double t, NSString *how) {
+    static NSDateFormatter *when;
+    if (!when) when = [NSDateFormatter new];
+    [when setLocalizedDateFormatFromTemplate:how];
+    return [when stringFromDate:[NSDate dateWithTimeIntervalSince1970:t]];
+}
+
+// Draws the diagram with y down, the pointer at `over` or below 0, and the piece at `shown` marked.
+static void draw_chart(double over, double shown) {
+    const double left = PLOT_L, right = PLOT_R, top = PLOT_T, low = PLOT_B;
+    NSColor *quiet = NSColor.secondaryLabelColor, *red = NSColor.systemRedColor, *line = NSColor.labelColor, *grid = [NSColor.labelColor colorWithAlphaComponent:.13];
+    NSString *(^said)(NSUInteger) = ^NSString *(NSUInteger i) { return i < g_growth.words.count ? g_growth.words[i] : @""; };
+    put_words(said(0), left, 8, 13, NSFontWeightSemibold, g_growth.alarm > .5 ? red : NSColor.labelColor, 0);
+    for (int i = 0; i < 3; i++) put_words(SPAN_NAMES[i], NSMaxX(span_box(i)), 9, 11, i == g_growth.range ? NSFontWeightSemibold : NSFontWeightRegular, i == g_growth.range ? NSColor.labelColor : quiet, 1);
+    const int64_t *p = g_growth.points.bytes;
+    const NSUInteger n = g_growth.points.length / 16;
+    [[NSColor.labelColor colorWithAlphaComponent:.3] setFill];
     NSRectFillUsingOperation(NSMakeRect(left, low, right - left, 1), NSCompositingOperationSourceOver);
     if (!n) return;
     const double span = SPANS[g_growth.range], now = (double)p[2 * n - 2], from = now - span;
@@ -144,12 +187,44 @@ static void draw_chart(double over) {
     if (size - most < room) { roof = size; base = fmin(least - room * .1, size - room); }
     double (^x_of)(double) = ^double(double t) { return left + (right - left) * part_of((t - from) / span); };
     double (^y_of)(double) = ^double(double v) { return low - (low - top) * (v - base) / (roof - base); };
-    if (roof >= size) {
-        NSBezierPath *full = [NSBezierPath bezierPath];
-        [full moveToPoint:NSMakePoint(left, top + .5)]; [full lineToPoint:NSMakePoint(right, top + .5)];
-        [full setLineDash:(CGFloat[]){ 2, 3 } count:2 phase:0];
-        [[red colorWithAlphaComponent:.7] setStroke]; [full stroke];
-        put_words(@"full", left, top + 2, 9, NSFontWeightRegular, [red colorWithAlphaComponent:.9], 0);
+
+    // Lines at round amounts of free space, about three of them.
+    double step = pow(10, floor(log10((roof - base) / 2)));
+    if (step * 5 <= (roof - base) / 2) step *= 5; else if (step * 2 <= (roof - base) / 2) step *= 2;
+    for (double free = ceil((size - roof) / step) * step; free < size - base; free += step) {
+        const double y = round(y_of(size - free));
+        if (y > low - 6) continue;
+        const bool full = free < step / 2;
+        [(full ? [red colorWithAlphaComponent:.8] : grid) setFill];
+        NSRectFillUsingOperation(NSMakeRect(left, y, right - left, 1), NSCompositingOperationSourceOver);
+        put_words(full ? @"full" : bytes_text(free), CHART_W - 14, y - 6, 10, NSFontWeightRegular, full ? red : quiet, 1);
+    }
+    // Times: every six hours, every day, or every Monday.
+    NSCalendar *days = NSCalendar.currentCalendar;
+    NSDate *day = [days startOfDayForDate:[NSDate dateWithTimeIntervalSince1970:from]];
+    for (int i = 0; i < 40 && day.timeIntervalSince1970 < now; i++) {
+        for (int hour = 0; hour < (g_growth.range ? 1 : 24); hour += 6) {
+            NSDate *at = [days dateBySettingHour:hour minute:0 second:0 ofDate:day options:0];
+            const double t = at.timeIntervalSince1970;
+            if (!at || t < from || t > now || (g_growth.range == 2 && [days component:NSCalendarUnitWeekday fromDate:at] != 2)) continue;
+            const double x = round(x_of(t));
+            [grid setFill];
+            NSRectFillUsingOperation(NSMakeRect(x, top, 1, low - top + 3), NSCompositingOperationSourceOver);
+            NSString *name = time_text(t, g_growth.range == 0 ? @"HHmm" : g_growth.range == 1 ? @"EEE" : @"dMMM");
+            const double w = [name sizeWithAttributes:@{ NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightRegular] }].width;
+            if (x - w / 2 >= left - 6 && x + w / 2 <= right + 8) put_words(name, x - w / 2, low + 4, 10, NSFontWeightRegular, quiet, 0);
+        }
+        day = [days dateByAddingUnit:NSCalendarUnitDay value:1 toDate:day options:0];
+    }
+
+    // What the list is about.
+    double since = 0, until = 0;
+    NSRect band = NSZeroRect;
+    if (piece_at(shown, &since, &until)) {
+        const double a = x_of(since), b = fmax(x_of(until), a + 3);
+        band = NSMakeRect(a, top - 4, b - a, low - top + 4);
+        [[red colorWithAlphaComponent:.2] setFill];
+        NSRectFillUsingOperation(band, NSCompositingOperationSourceOver);
     }
     NSBezierPath *path = [NSBezierPath bezierPath];
     const double x1 = x_of((double)p[2 * first]);
@@ -159,59 +234,65 @@ static void draw_chart(double over) {
     NSBezierPath *under = [path copy];
     [under lineToPoint:NSMakePoint(xn, low)]; [under lineToPoint:NSMakePoint(x1, low)]; [under closePath];
     // It's darkest at the line, so the path is what stands out.
-    [[[NSGradient alloc] initWithStartingColor:[line colorWithAlphaComponent:.28] endingColor:[line colorWithAlphaComponent:.02]] drawInBezierPath:under angle:90];
-    path.lineWidth = 1.4; path.lineJoinStyle = NSLineJoinStyleRound;
+    [[[NSGradient alloc] initWithStartingColor:[line colorWithAlphaComponent:.2] endingColor:[line colorWithAlphaComponent:.03]] drawInBezierPath:under angle:90];
+    path.lineWidth = 1.6; path.lineJoinStyle = NSLineJoinStyleRound;
     [line setStroke]; [path stroke];
-    [line setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(xn - 2.5, yn - 2.5, 5, 5)] fill];
-    // The scale bar of the instrument: a round number of bytes, as high as it is here.
-    double step = pow(10, floor(log10(room * .7)));
-    if (step * 5 < room * .7) step *= 5; else if (step * 2 < room * .7) step *= 2;
-    const double high = (low - top) * step / (roof - base);
-    [NSColor.tertiaryLabelColor setFill];
-    if (xn - x1 < (right - left) * .7) {
-        NSRectFillUsingOperation(NSMakeRect(left, low - high, 1, high), NSCompositingOperationSourceOver);
-        NSRectFillUsingOperation(NSMakeRect(left, low - high, 4, 1), NSCompositingOperationSourceOver);
-        put_words(bytes_text(step), left + 6, low - 13, 9, NSFontWeightRegular, NSColor.tertiaryLabelColor, 0);
+    if (band.size.width > 0) {
+        [NSGraphicsContext saveGraphicsState];
+        [NSBezierPath clipRect:NSInsetRect(band, -1, 0)];
+        path.lineWidth = 2.2;
+        [red setStroke]; [path stroke];
+        [NSGraphicsContext restoreGraphicsState];
     }
-    NSString *below = said((NSUInteger)g_growth.range + 1);
-    if (over >= 0) {
+    [(g_growth.alarm > .5 ? red : line) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(xn - 3, yn - 3, 6, 6)] fill];
+
+    NSString *below = said((NSUInteger)g_growth.range + 1), *more = said(4);
+    if (shown > 0) {
         NSUInteger at = first;
-        for (NSUInteger i = first; i < n; i++) if (fabs(x_of((double)p[2 * i]) - over) < fabs(x_of((double)p[2 * at]) - over)) at = i;
+        for (NSUInteger i = first; i < n; i++) if (fabs((double)p[2 * i] - shown) < fabs((double)p[2 * at] - shown)) at = i;
         const double x = x_of((double)p[2 * at]), y = y_of((double)p[2 * at + 1]);
-        [NSColor.tertiaryLabelColor setFill];
-        NSRectFillUsingOperation(NSMakeRect(x - .5, top, 1, low - top), NSCompositingOperationSourceOver);
+        if (over >= 0) { [quiet setFill]; NSRectFillUsingOperation(NSMakeRect(x - .5, top - 4, 1, low - top + 4), NSCompositingOperationSourceOver); }
         [NSColor.labelColor setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x - 2.5, y - 2.5, 5, 5)] fill];
-        NSDateFormatter *when = [NSDateFormatter new];
-        [when setLocalizedDateFormatFromTemplate:g_growth.range == 0 ? @"HHmm" : @"EEEdMMMHHmm"];
-        below = [NSString stringWithFormat:@"%@ free, %@", bytes_text(size - (double)p[2 * at + 1]), [when stringFromDate:[NSDate dateWithTimeIntervalSince1970:(double)p[2 * at]]]];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x - 3, y - 3, 6, 6)] fill];
+        below = [NSString stringWithFormat:@"%@ free, %@", bytes_text(size - (double)p[2 * at + 1]), time_text((double)p[2 * at], g_growth.range == 0 ? @"HHmm" : @"EEEdMMMHHmm")];
+        more = since <= 0 ? @"" : g_pin > since && g_pin <= until ? @"Click to let go" : @"Click to keep this in the list";
     }
-    put_words(below, left, low + 5, 11, NSFontWeightRegular, quiet, 0);
-    if (over < 0) put_words(said(4), left, low + 19, 11, NSFontWeightRegular, g_growth.alarm > .5 ? red : quiet, 0);
+    put_words(below, left, low + 20, 11, NSFontWeightRegular, NSColor.labelColor, 0);
+    put_words(more, left, low + 34, 11, NSFontWeightRegular, shown <= 0 && g_growth.alarm > .5 ? red : quiet, 0);
 }
 
 @interface BloodworkChart : NSView
-@property double over;
 @end
 @implementation BloodworkChart
 - (BOOL)isFlipped { return YES; }
-- (void)drawRect:(NSRect)dirty { (void)dirty; draw_chart(self.over); }
+- (void)drawRect:(NSRect)dirty { (void)dirty; draw_chart(g_over, time_shown()); }
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
-    self.over = -1;
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil]];
     return self;
 }
 - (void)mouseMoved:(NSEvent *)event {
     const NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
-    self.over = at.y > 30 ? at.x : -1;
-    self.needsDisplay = YES;
+    [self point:at.y > 30 && at.y < PLOT_B + 16 ? at.x : -1];
 }
-- (void)mouseExited:(NSEvent *)event { (void)event; self.over = -1; self.needsDisplay = YES; }
+- (void)point:(double)over {
+    double from = 0, to = 0;
+    NSString *was = piece_at(time_shown(), &from, &to);
+    const bool all = time_shown() <= 0;
+    g_over = over;
+    self.needsDisplay = YES;
+    if (all || time_shown() <= 0 || was != piece_at(time_shown(), &from, &to)) fill_movers();
+}
+- (void)mouseExited:(NSEvent *)event { (void)event; [self point:-1]; }
 - (void)mouseUp:(NSEvent *)event {
     const NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
-    for (int i = 0; i < 3; i++) if (NSPointInRect(at, span_box(i))) g_growth.range = i;
+    for (int i = 0; i < 3; i++) if (NSPointInRect(at, span_box(i)) && g_growth.range != i) { g_growth.range = i; g_pin = 0; }
+    if (g_over >= 0) {
+        double from = 0, to = 0;
+        const double t = time_at(g_over);
+        if (piece_at(t, &from, &to)) g_pin = g_pin > from && g_pin <= to ? 0 : t;
+    }
     fill_movers();
     self.needsDisplay = YES;
 }
@@ -222,7 +303,9 @@ static void draw_chart(double over) {
 static BloodworkChart *g_chart;
 
 // The icon at seven stages, and the diagram as it is now for each span, on light and on dark.
-static NSAttributedString *mover_title(NSArray<NSString *> *f);
+static NSAttributedString *mover_title(NSArray<NSString *> *f, bool picked);
+static NSString *list_head(double shown);
+static NSArray<NSArray<NSString *> *> *list_rows(double shown);
 
 // The dots of a list's rows, from 0 to 1.
 static NSArray<NSNumber *> *dots_of(NSUInteger list) {
@@ -264,28 +347,38 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
                     [icon drawInRect:NSMakeRect(20 + i * 36, h * dark + h - 40, 32, 32) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
                 }
                 const int was = g_growth.range;
+                // The first two with their biggest change picked.
+                double picked[3] = { 0 };
+                for (NSUInteger i = 0; i < 2 && i < g_steps.count; i++) {
+                    double most = 0;
+                    for (NSString *piece in g_steps[i]) {
+                        NSArray<NSString *> *f = [[piece componentsSeparatedByString:@"\n"].firstObject componentsSeparatedByString:@"\t"];
+                        if (f.count == 5 && fabs(f[3].doubleValue) > most) { most = fabs(f[3].doubleValue); picked[i] = f[2].doubleValue; }
+                    }
+                }
                 for (int i = 0; i < 3; i++) {
                     [NSGraphicsContext saveGraphicsState];
                     NSAffineTransform *move = [NSAffineTransform transform];
                     [move translateXBy:10 + i * (CHART_W + 10) yBy:h * dark + 52];
                     [move concat];
                     g_growth.range = i;
-                    draw_chart(i == 1 ? 180 : -1);
+                    draw_chart(-1, picked[i]);
                     [NSGraphicsContext restoreGraphicsState];
                 }
-                g_growth.range = was;
                 for (NSUInteger i = 0; i < g_moved.count && i < 3; i++) {
-                    double y = h * dark + CHART_H + 64;
-                    for (NSString *line in [g_moved[i] componentsSeparatedByString:@"\n"]) {
-                        NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
-                        if (f.count != 6) continue;
-                        NSMutableAttributedString *title = [mover_title(f) mutableCopy];
+                    double y = h * dark + CHART_H + 60;
+                    g_growth.range = (int)i;
+                    put_words(list_head(picked[i]), 14 + i * (CHART_W + 10), y, 11, NSFontWeightSemibold, NSColor.secondaryLabelColor, 0);
+                    y += 20;
+                    for (NSArray<NSString *> *f in list_rows(picked[i])) {
+                        NSMutableAttributedString *title = [mover_title(f, picked[i] > 0) mutableCopy];
                         [title addAttribute:NSForegroundColorAttributeName value:NSColor.labelColor range:NSMakeRange(0, [title.string rangeOfString:@"\t"].location)];
-                        [dot_of(f[4].doubleValue / 100) drawInRect:NSMakeRect(10 + i * (CHART_W + 10), y + 3, 12, 12)];
+                        if (f[1].length) [dot_of(f[4].doubleValue / 100) drawInRect:NSMakeRect(10 + i * (CHART_W + 10), y + 3, 12, 12)];
                         [title drawInRect:NSMakeRect(28 + i * (CHART_W + 10), y, CHART_W - 36, 40)];
                         y += title.size.height + 6;
                     }
                 }
+                g_growth.range = was;
             }];
         }
         [NSGraphicsContext restoreGraphicsState];
