@@ -50,3 +50,68 @@ test "a window that's closed or behind others counts as unseen, one beside the a
     assert App { covered: true }.gaze() == .Away
     assert App { shown: false, beside: true }.gaze() == .Away
 }
+
+test "an answer that says nothing new is no news, and the next question waits longer" {
+    let s = Study {}
+    s.set_roots(Projects { list: [Project { id: 1u32, path: "/a", name: "a" }] })
+    assert s.due(10_000_000_000) == [0u64]
+    s.answer(0, Git { known: true, branch: "x" }, 10_000_000)
+    assert s.version == 1 && s.news == [0u64]
+    s.touch(0)
+    assert s.due(14_000_000_000) == [0u64]
+    s.answer(0, Git { known: true, branch: "x" }, 10_000_000)
+    assert s.version == 1
+    s.touch(0)
+    assert s.due(18_000_000_000).len() == 0
+    assert s.due(21_000_000_000) == [0u64]
+    // Something did change, so it's asked about as often as before.
+    s.answer(0, Git { known: true, branch: "y" }, 10_000_000)
+    assert s.version == 2 && s.git[0].branch == "y"
+    s.touch(0)
+    assert s.due(25_000_000_000) == [0u64]
+    // What was known stays when git can't answer.
+    s.answer(0, Git {}, 10_000_000)
+    assert s.version == 2 && s.git[0].branch == "y"
+}
+
+test "a project git takes long for is asked about less often" {
+    let s = Study {}
+    s.set_roots(Projects { list: [Project { id: 1u32, path: "/a", name: "a" }] })
+    assert s.due(10_000_000_000) == [0u64]
+    s.answer(0, Git { known: true, branch: "x" }, 500_000_000)
+    s.touch(0)
+    assert s.due(29_000_000_000).len() == 0
+    assert s.due(31_000_000_000) == [0u64]
+}
+
+test "a project with the same files as before is read again later, one with others right away" {
+    let s = Study {}
+    s.set_roots(Projects { list: [Project { id: 1u32, path: "/a", name: "a" }, Project { id: 2u32, path: "/b", name: "b" }] })
+    s.about[0] = [0u32]
+    assert s.unread([0u64, 1]) == [1u64]
+    assert s.unread([0u64]).len() == 0
+    assert s.reread() == [0u64]
+    assert s.reread().len() == 0
+}
+
+test "what git and its helpers store is no reason to ask git again, a commit or a branch is" {
+    let t = Tree.new("/r")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 1, 1u32, [".git", "lfs", "src"]), mut more)
+    let git = t.child(0u32, ".git")
+    let _ = t.merge(listing(git, true, 1, 1u32, ["lfs", "objects", "refs", "modules"]), mut more)
+    let _ = t.merge(listing(t.child(git, "lfs"), true, 1, 1u32, ["tmp"]), mut more)
+    let _ = t.merge(listing(t.child(git, "objects"), true, 1, 1u32, ["ab"]), mut more)
+    let _ = t.merge(listing(t.child(git, "refs"), true, 1, 1u32, ["heads"]), mut more)
+    let heads = t.child(t.child(git, "refs"), "heads")
+    let _ = t.merge(listing(heads, true, 1, 1u32, ["lfs"]), mut more)
+    let _ = t.merge(listing(t.child(git, "modules"), true, 1, 1u32, ["sub"]), mut more)
+    let sub = t.child(t.child(git, "modules"), "sub")
+    let _ = t.merge(listing(sub, true, 1, 1u32, ["lfs"]), mut more)
+    assert t.stored_by_git(t.child(t.child(git, "lfs"), "tmp"))
+    assert t.stored_by_git(t.child(t.child(git, "objects"), "ab"))
+    assert t.stored_by_git(t.child(sub, "lfs"))
+    assert !t.stored_by_git(git) && !t.stored_by_git(heads) && !t.stored_by_git(t.child(heads, "lfs"))
+    // A folder of one's own can have the same name.
+    assert !t.stored_by_git(t.child(0u32, "lfs")) && !t.stored_by_git(t.child(0u32, "src")) && !t.stored_by_git(0u32)
+}

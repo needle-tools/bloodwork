@@ -27,6 +27,10 @@
 - Keys and tokens are hidden in what Bloodwork shows of a session.
 - Sessions are listed by the title their agent gave them, or by yours, instead of their first question. All of them are read once more for that after the update.
 
+### Fixed
+
+- Bloodwork no longer keeps asking git about repositories with Git LFS in which nothing changed. With two of them, that took a sixth of a processor core for as long as the window was visible.
+
 ## 1.2.0 – 2026-12-24 – At your fingertips
 
 ### Added

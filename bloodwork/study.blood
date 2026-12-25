@@ -20,6 +20,9 @@ pub struct Study {
     again: Vec<u64> = []
     /// When git was last asked about each.
     asked: Vec<u64> = []
+    /// How long that took, and how often in a row the answer was the same as before.
+    took: Vec<u64> = []
+    calm: Vec<u64> = []
     pub git: Vec<Git> = []
     pub files: Vec<FileList> = []
     /// Per project: the files that were read, and what each is about.
@@ -29,6 +32,8 @@ pub struct Study {
     pub news: Vec<u64> = []
     /// Projects whose files may say something else now.
     stale: Vec<u64> = []
+    /// Projects that have the same files as before, with something else in them maybe.
+    worn: Vec<u64> = []
     /// Something here isn't in the file for the next start yet.
     unsaved: bool = false
     /// What's being worked on, for the status line.
@@ -67,7 +72,13 @@ priv const READ_FILES: u64 = 240
 priv const ASK_EVERY_NS: u64 = 3_000_000_000
 priv const PAUSE_MS: i64 = 400
 priv const FRESHEN_NS: u64 = 60_000_000_000
-priv const SAVE_NS: u64 = 120_000_000_000
+/// How often files are read again that were read before.
+priv const REREAD_NS: u64 = 600_000_000_000
+/// It's tens of megabytes each time, and what's lost without it is found again.
+priv const SAVE_NS: u64 = 600_000_000_000
+/// Asking takes at most one part in this many of the time.
+priv const ASK_SHARE: u64 = 40
+priv const MOST_CALM: u64 = 3
 
 /// Sets which projects to study. What's known about the ones that stay is kept.
 pub fn Study.set_roots(mut s: Study, all: Projects) {
@@ -78,8 +89,8 @@ pub fn Study.set_roots(mut s: Study, all: Projects) {
     if same { return }
     let old = s.known()
     s.round += 1
-    s.roots.clear(); s.asked.clear(); s.git.clear(); s.files.clear(); s.about.clear(); s.vectors.clear(); s.stale.clear()
-    for p in all.list { s.roots.push(p.path.clone()); s.asked.push(0); s.git.push(Git {}); s.files.push(FileList {}); s.about.push([]); s.vectors.push(Vectors {}) }
+    s.roots.clear(); s.asked.clear(); s.git.clear(); s.files.clear(); s.about.clear(); s.vectors.clear(); s.stale.clear(); s.worn.clear(); s.took.clear(); s.calm.clear()
+    for p in all.list { s.roots.push(p.path.clone()); s.asked.push(0); s.took.push(0); s.calm.push(0); s.git.push(Git {}); s.files.push(FileList {}); s.about.push([]); s.vectors.push(Vectors {}) }
     s.adopt(move old)
     let before = std.mem.take(mut s.past)
     s.adopt(move before)
@@ -134,10 +145,34 @@ pub fn Study.due(mut s: Study, now: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let rest: u64 = match s.gaze { .Here => ASK_EVERY_NS, .Beside => 5 * ASK_EVERY_NS, .Away => return out }
     let later: Vec<u64> = []
-    for i in s.again { if s.asked[i] == 0 || now - s.asked[i] > rest { s.asked[i] = now; out.push(i) } else { later.push(i) } }
+    for i in s.again { if s.asked[i] == 0 || now - s.asked[i] > std.num.max(rest, s.took[i] * ASK_SHARE) << s.calm[i] { s.asked[i] = now; out.push(i) } else { later.push(i) } }
     s.again = move later
     out
 }
+
+/// Takes git's answer about project `i`, which took `took` nanoseconds. An answer that's the same as
+/// the last one is no news, and the next question can wait longer.
+pub fn Study.answer(mut s: Study, i: u64, g: Git, took: u64) {
+    s.took[i] = took
+    if s.git[i] == g { s.calm[i] = std.num.min(s.calm[i] + 1, MOST_CALM); return }
+    s.calm[i] = 0
+    // One that failed says nothing about the project.
+    if !g.known && s.git[i].known { return }
+    s.git[i] = g.clone()
+    s.unsaved = true
+    s.told(i)
+}
+
+/// Which of the projects that were listed again to read now. The others have the same files as when
+/// they were read, and wait for `Study.reread`.
+pub fn Study.unread(mut s: Study, which: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in which { if s.about[i].len() == 0 { out.push(i) } else if !s.worn.contains(i) { s.worn.push(i) } }
+    out
+}
+
+/// Takes the projects to read once more.
+pub fn Study.reread(mut s: Study) -> Vec<u64> { std.mem.take(mut s.worn) }
 
 priv fn note(study: Mutex<Study>, doing: str) needs { DesktopSys } {
     study.with { mut s => s.doing = doing.clone(); s.version += 1 }
@@ -182,7 +217,7 @@ pub fn run_study(study: Mutex<Study>, model: Model, keep: str) needs { DesktopSy
     let git = find_git()
     let listed: u64 = 0
     let old = read_known(keep)
-    let (saved, freshened) = (std.perf.now_ns(), std.perf.now_ns())
+    let (saved, freshened, reread) = (std.perf.now_ns(), std.perf.now_ns(), std.perf.now_ns())
     loop {
         let (stop, round, roots, again) = study.with { mut s =>
             let a = s.due(std.perf.now_ns())
@@ -221,7 +256,11 @@ pub fn run_study(study: Mutex<Study>, model: Model, keep: str) needs { DesktopSy
         if now - freshened > FRESHEN_NS && study.with({ mut s => s.gaze != .Away }) {
             freshened = now
             let (which, all) = study.with { mut s => let w = std.mem.take(mut s.stale); (w, s.roots.clone()) }
-            if which.len() > 0 { work(.List, which, all, round, git, study, model); work(.Read, which, all, round, git, study, model); DesktopSys.send('c') }
+            if which.len() > 0 { work(.List, which, all.clone(), round, git, study, model) }
+            let old_ = now - reread > REREAD_NS
+            if old_ { reread = now }
+            let due = study.with { mut s => if s.round != round { [] } else { let a = s.unread(which); if old_ { for i in s.reread() { a.push(i) } }; a } }
+            if due.len() > 0 { work(.Read, due, all, round, git, study, model); DesktopSys.send('c') }
         }
         if now - saved > SAVE_NS { saved = now; save_known(study, keep) }
         std.time.sleep(std.time.millis(PAUSE_MS))
@@ -246,10 +285,12 @@ priv fn one_task(task: Task, which: Vec<u64>, k: u64, roots: Vec<str>, round: u6
     let i = which[k]
     match task {
         .AskGit => {
+            let asked = std.perf.now_ns()
             let g = read_git(git, roots[i])
+            let took = std.perf.now_ns() - asked
             let before = study.with { mut s => if s.round == round { (s.git[i].mine, s.git[i].total, s.git[i].counted.clone()) } else { (0u64, 0u64, "") } }
             g.mine = before.0; g.total = before.1; g.counted = before.2
-            study.with { mut s => if s.round == round { if g.known || !s.git[i].known { s.git[i] = g.clone(); s.unsaved = true; s.told(i) } } }
+            study.with { mut s => if s.round == round { s.answer(i, g, took) } }
             if g.known && g.head != "" && g.head != g.counted {
                 g.count(git, roots[i])
                 study.with { mut s => if s.round == round { s.git[i] = g.clone(); s.unsaved = true; s.told(i) } }
