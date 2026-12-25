@@ -299,40 +299,23 @@ pub fn App.who_works(mut s: App) {
     for b in s.briefs { for a in b.at { if held(at, a.0) is .Some(i) { s.worked[i] = std.num.max(s.worked[i], b.ended / 1000) } } }
 }
 
-/// A folder git and its helpers keep data in, which says nothing about what's checked out. They write
-/// there even when they're only asked something, so asking because of that would never end.
-pub fn Tree.stored_by_git(t: Tree, id: u32) -> bool {
-    let (at, stored) = (id, false)
-    while at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
-        let name = t.name(at)
-        if std.bytes.eq(name, b".git") { return stored }
-        // A branch can be called anything.
-        if std.bytes.eq(name, b"refs") || std.bytes.eq(name, b"logs") { stored = false }
-        else if std.bytes.eq(name, b"lfs") || std.bytes.eq(name, b"objects") { stored = true }
-        if at == 0u32 { break }
-        at = t.dirs[at.to_u64()].up
-    }
-    false
-}
-
 /// Asks git again about the projects something changed in.
 pub fn App.tell_study(mut s: App, mut l: Live, study: Mutex<Study>) {
-    if l.changed.len() == 0 && !l.all_changed { return }
+    // Until the projects are here, what changed has to wait for them.
+    if l.phase == .Scanning || s.full.list.len() == 0 { return }
     let (all, ids) = (l.all_changed, std.mem.take(mut l.changed))
     l.all_changed = false
-    if l.phase == .Scanning || s.full.list.len() == 0 { return }
-    let t = l.index.tree
     let which: Vec<u64> = []
     if all { for i in 0..s.full.list.len() { which.push(i) } }
-    for id in ids {
-        if t.stored_by_git(id) { continue }
-        let at = id
-        while at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
-            let k = s.by_id.get(at) ?? NOWHERE
-            if k != NOWHERE { if !which.contains(k) { which.push(k) }; break }
-            if at == 0u32 { break }
-            at = t.dirs[at.to_u64()].up
-        }
+    else if ids.len() > 0 {
+        let t = l.index.tree
+        let bare = study.with { mut st => st.git.map({ g => g.known && g.head == "" }) }
+        let (some, outside) = touched_by(t, s.by_id, s.full.list.map({ p => p.id }), bare, ids)
+        which = some.clone()
+        // One that was moved or replaced has another number now, so what happens in it isn't heard.
+        if outside { for i in 0..s.full.list.len() { if t.locate(std.bytes.of_str(s.full.list[i].path)) != (s.full.list[i].id, true) && !which.contains(i) { which.push(i) } } }
     }
-    study.with { mut st => for i in which { st.touch(i) } }
+    // Everything up to there has been passed on now.
+    let heard = if l.phase == .Live { l.place.event } else { 0u64 }
+    study.with { mut st => for i in which { st.touch(i) }; if heard != 0 { st.heard = heard } }
 }

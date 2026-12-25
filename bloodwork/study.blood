@@ -23,6 +23,10 @@ pub struct Study {
     /// How long that took, and how often in a row the answer was the same as before.
     took: Vec<u64> = []
     calm: Vec<u64> = []
+    /// Whether each answer still holds.
+    standing: Vec<Answered> = []
+    /// How far in the event log all changes have been passed on.
+    pub heard: u64 = 0
     pub git: Vec<Git> = []
     pub files: Vec<FileList> = []
     /// Per project: the files that were read, and what each is about.
@@ -84,13 +88,13 @@ priv const MOST_CALM: u64 = 3
 pub fn Study.set_roots(mut s: Study, all: Projects) {
     let same = s.roots.len() == all.list.len()
     if same { for i in 0..all.list.len() { if s.roots[i] != all.list[i].path { same = false; break } } }
+    if same { return }
     s.again.clear()
     for i in 0..all.list.len() { s.again.push(i) }
-    if same { return }
     let old = s.known()
     s.round += 1
-    s.roots.clear(); s.asked.clear(); s.git.clear(); s.files.clear(); s.about.clear(); s.vectors.clear(); s.stale.clear(); s.worn.clear(); s.took.clear(); s.calm.clear()
-    for p in all.list { s.roots.push(p.path.clone()); s.asked.push(0); s.took.push(0); s.calm.push(0); s.git.push(Git {}); s.files.push(FileList {}); s.about.push([]); s.vectors.push(Vectors {}) }
+    s.roots.clear(); s.asked.clear(); s.git.clear(); s.files.clear(); s.about.clear(); s.vectors.clear(); s.stale.clear(); s.worn.clear(); s.took.clear(); s.calm.clear(); s.standing.clear()
+    for p in all.list { s.roots.push(p.path.clone()); s.asked.push(0); s.took.push(0); s.calm.push(0); s.standing.push(.New); s.git.push(Git {}); s.files.push(FileList {}); s.about.push([]); s.vectors.push(Vectors {}) }
     s.adopt(move old)
     let before = std.mem.take(mut s.past)
     s.adopt(move before)
@@ -105,7 +109,7 @@ pub fn Study.known(s: Study) -> Vec<Known> {
 
 priv fn Study.known_of(s: Study, i: u64) -> Option<Known> {
     if s.files[i].len() == 0 && !s.git[i].known { return .None }
-    .Some(Known { path: s.roots[i].clone(), git: s.git[i].clone(), files: s.files[i].clone(), about: s.about[i].clone(), vectors: s.vectors[i].clone() })
+    .Some(Known { path: s.roots[i].clone(), sure: s.standing[i] == .Sure, git: s.git[i].clone(), files: s.files[i].clone(), about: s.about[i].clone(), vectors: s.vectors[i].clone() })
 }
 
 /// Takes over what was known before, where there's nothing newer.
@@ -115,7 +119,10 @@ pub fn Study.adopt(mut s: Study, move old: Vec<Known>) {
     for i in 0..s.roots.len() { at.insert(s.roots[i].clone(), i) }
     for k in mut old {
         let .Some(i) = held(at, k.path) else { continue }
-        if !s.git[i].known { s.git[i] = std.mem.replace(mut k.git, Git {}) }
+        if !s.git[i].known {
+            s.git[i] = std.mem.replace(mut k.git, Git {})
+            if k.sure && s.git[i].known { s.standing[i] = s.standing[i].adopted(); if s.standing[i] == .Sure { s.again.retain({ x => x != i }) } }
+        }
         if s.files[i].len() == 0 { s.files[i] = std.mem.replace(mut k.files, FileList {}); s.about[i] = std.mem.replace(mut k.about, []); s.vectors[i] = std.mem.replace(mut k.vectors, Vectors {}) }
         s.told(i)
     }
@@ -136,6 +143,7 @@ priv fn Study.told(mut s: Study, i: u64) {
 /// Something changed in a project's folder.
 pub fn Study.touch(mut s: Study, i: u64) {
     if i >= s.roots.len() { return }
+    s.standing[i] = s.standing[i].touched()
     if !s.again.contains(i) { s.again.push(i) }
     if !s.stale.contains(i) { s.stale.push(i) }
 }
@@ -145,7 +153,7 @@ pub fn Study.due(mut s: Study, now: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let rest: u64 = match s.gaze { .Here => ASK_EVERY_NS, .Beside => 5 * ASK_EVERY_NS, .Away => return out }
     let later: Vec<u64> = []
-    for i in s.again { if s.asked[i] == 0 || now - s.asked[i] > std.num.max(rest, s.took[i] * ASK_SHARE) << s.calm[i] { s.asked[i] = now; out.push(i) } else { later.push(i) } }
+    for i in s.again { if s.asked[i] == 0 || now - s.asked[i] > std.num.max(rest, s.took[i] * ASK_SHARE) << s.calm[i] { s.asked[i] = now; s.standing[i] = s.standing[i].asked(); out.push(i) } else { later.push(i) } }
     s.again = move later
     out
 }
@@ -154,6 +162,7 @@ pub fn Study.due(mut s: Study, now: u64) -> Vec<u64> {
 /// the last one is no news, and the next question can wait longer.
 pub fn Study.answer(mut s: Study, i: u64, g: Git, took: u64) {
     s.took[i] = took
+    s.standing[i] = s.standing[i].answered(g.known)
     if s.git[i] == g { s.calm[i] = std.num.min(s.calm[i] + 1, MOST_CALM); return }
     s.calm[i] = 0
     // One that failed says nothing about the project.
@@ -186,10 +195,27 @@ priv fn read_known(keep: str) -> Vec<Known> needs { std.sys.Fs } {
     all
 }
 
-/// Writes what's known to its file, if there's anything new.
-priv fn save_known(study: Mutex<Study>, keep: str) needs { std.sys.Fs, DesktopSys } {
-    let (n, round) = study.with { mut s => if s.unsaved { s.unsaved = false; (s.roots.len(), s.round) } else { (0u64, 0u64) } }
-    if n == 0 { return }
+/// Keeps for the next start that the answers about `roots` hold.
+priv fn hold(place: Trust, roots: Vec<str>, keep: str, git: str, home: str) needs { std.sys.Fs, EventSys, std.sys.Process } {
+    if place.event == 0 || place.log_a == 0 { return }
+    // Settings that changed since the first question make some answers old.
+    let now = git_setup(git, home)
+    write_trust(trust_path(keep), Trust { event: place.event, log_a: place.log_a, log_b: place.log_b, setup: if now == place.setup { now } else { 0u64 } }, roots)
+}
+
+/// Writes what's known to its file, if there's anything new, and then which of git's answers hold.
+priv fn save_known(study: Mutex<Study>, keep: str, trust: Trust, git: str, home: str) needs { std.sys.Fs, DesktopSys, EventSys, std.sys.Process } {
+    let sure: Vec<str> = []
+    // How far everything was heard comes first: what's heard from now on is told again at the next start.
+    let (n, round, heard, held_) = study.with { mut s =>
+        let held_: Vec<str> = []
+        if !s.unsaved { for i in 0..s.roots.len() { if s.standing[i] == .Sure { held_.push(s.roots[i].clone()) } } }
+        let out = (if s.unsaved { s.roots.len() } else { 0u64 }, s.round, s.heard, held_)
+        s.unsaved = false
+        out
+    }
+    let place = Trust { event: heard, log_a: trust.log_a, log_b: trust.log_b, setup: trust.setup }
+    if n == 0 { hold(place, held_, keep, git, home); return }
     // One at a time, so the window never waits for all of it. Without the file the next start looks at
     // everything again, which takes longer and nothing else.
     let which = study.with { mut s =>
@@ -202,32 +228,37 @@ priv fn save_known(study: Mutex<Study>, keep: str) needs { std.sys.Fs, DesktopSy
     let gone = false
     for i in which {
         let k: Option<Known> = study.with { mut s => if s.round == round { s.known_of(i) } else { .None } }
-        if k is .Some(x) { put_known(mut f.b, x); f.pass() } else { gone = true }
+        if k is .Some(x) { if x.sure { sure.push(x.path.clone()) }; put_known(mut f.b, x); f.pass() } else { gone = true }
     }
     if gone { f.ok = false }
-    let _ = f.finish()
+    if f.finish() { hold(place, sure, keep, git, home) }
     DesktopSys.trim()
 }
 
 @derive(Copy, Eq)
 priv enum Task { AskGit, List, Read }
 
-/// `keep` is the file that holds what's known between launches.
-pub fn run_study(study: Mutex<Study>, model: Model, keep: str) needs { DesktopSys, LexSys, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+/// `keep` is the file that holds what's known between launches. `trust` says which of git's answers in
+/// it still hold, and in which event log. Everything since then has to be told with `Study.touch`.
+pub fn run_study(study: Mutex<Study>, model: Model, keep: str, trust: Trust, home: str) needs { EventSys, DesktopSys, LexSys, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     let git = find_git()
     let listed: u64 = 0
     let old = read_known(keep)
+    let setup = git_setup(git, home)
+    trust.apply(mut old, setup)
+    let place = Trust { log_a: trust.log_a, log_b: trust.log_b, setup }
     let (saved, freshened, reread) = (std.perf.now_ns(), std.perf.now_ns(), std.perf.now_ns())
     loop {
+        let before: Vec<Known> = if study.with({ mut s => s.round != listed }) { std.mem.replace(mut old, []) } else { [] }
         let (stop, round, roots, again) = study.with { mut s =>
+            // Before the first question, or it would be about all of them.
+            if before.len() > 0 { s.adopt(move before) }
             let a = s.due(std.perf.now_ns())
             (s.stop, s.round, if a.len() > 0 || s.round != listed { s.roots.clone() } else { [] }, a)
         }
-        if stop { save_known(study, keep); return }
+        if stop { save_known(study, keep, place, git, home); return }
         let first = round != listed
         if first {
-            let before = std.mem.replace(mut old, [])
-            study.with { mut s => if s.round == round { s.adopt(move before) } }
             DesktopSys.send('c')
             // Only what nobody knew yet. The rest is right, or changes that are heard about say it isn't.
             let new = study.with { mut s =>
@@ -262,7 +293,7 @@ pub fn run_study(study: Mutex<Study>, model: Model, keep: str) needs { DesktopSy
             let due = study.with { mut s => if s.round != round { [] } else { let a = s.unread(which); if old_ { for i in s.reread() { a.push(i) } }; a } }
             if due.len() > 0 { work(.Read, due, all, round, git, study, model); DesktopSys.send('c') }
         }
-        if now - saved > SAVE_NS { saved = now; save_known(study, keep) }
+        if now - saved > SAVE_NS { saved = now; save_known(study, keep, place, git, home) }
         std.time.sleep(std.time.millis(PAUSE_MS))
     }
 }

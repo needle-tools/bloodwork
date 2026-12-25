@@ -722,6 +722,11 @@ pub fn run_app(args: Vec<str>) -> u8
         if !frozen && !stand_in { try { std.sys.Fs.write_atomic("$dir/root.txt", std.bytes.of_str(root))? } catch { std.sys.IoError { .. } => {} } }
         // The first time there are no projects to show before everything has been read.
         if opened.phase == .Scanning && s.mode == .Projects && !chosen { s.mode = .Disk; s.waiting = true }
+        // Git's answers from the last time hold until something changes, if everything since then is told.
+        let place = opened.place
+        let trust = Trust { log_a: place.log_a, log_b: place.log_b }
+        if !frozen && opened.phase == .CatchingUp { let t = read_trust(trust_path(path.replace("/index-", "/study-"))); if t.fits(place) { trust = t.clone() } }
+        let told_from = trust.event
         let live = Mutex.new(move opened)
         let study = Mutex.new(Study {})
         s.next_root = ""; s.next_shot = ""
@@ -730,8 +735,8 @@ pub fn run_app(args: Vec<str>) -> u8
         parts = []
         let (helper, minds) = (helper_path(), dir.clone())
         scope {
-            let engine = fork { if frozen { run_shot(live, packed) } else { run_engine(live, path, path.replace("/index-", "/projects-"), model) } }
-            let student = fork { if !frozen { run_study(study, model, path.replace("/index-", "/study-")) } }
+            let engine = fork { if frozen { run_shot(live, packed) } else { run_engine(live, path, path.replace("/index-", "/projects-"), model, told_from) } }
+            let student = fork { if !frozen { run_study(study, model, path.replace("/index-", "/study-"), trust, home_dir) } }
             let librarian = fork { run_leaves(study, model, "$dir/sessions.bin.words") }
             let historian = fork { if !frozen { run_sessions(study, model, homes, "$dir/sessions.bin") } }
             let scholar = fork { if !frozen { run_meanings(study, minds, helper) } }

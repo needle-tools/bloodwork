@@ -53,7 +53,7 @@ priv fn watch_command(root: str, path: str, seconds: u64) -> u8
     std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: open, folders=${opened.index.tree.live} bytes=${opened.index.tree.dirs[0].total}")
     let live = Mutex.new(move opened)
     scope {
-        let engine = fork { run_engine(live, path, "", Model {}) }
+        let engine = fork { run_engine(live, path, "", Model {}, 0) }
         let seen: u64 = 0
         while timer.elapsed_ms() < seconds * 1000 {
             std.time.sleep(std.time.millis(20))
@@ -138,7 +138,8 @@ priv fn embed_command(model: str, texts: str) -> u8 needs { std.sys.Fs, std.sys.
 
 /// `bloodwork study INDEX MODEL SECONDS [KEPT]` runs the background work on the projects of a saved index and
 /// says how long each part takes.
-priv fn study_command(saved: str, model: str, seconds: u64, keep: str) -> u8 needs { DesktopSys, LexSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+priv fn study_command(saved: str, model: str, seconds: u64, keep: str) -> u8 needs { EventSys, DesktopSys, LexSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = home_path()
     let raw: Vec<u8> = try { std.sys.Fs.read(saved)? } catch { std.sys.IoError { .. } => [] }
     let .Some((tree, _place)) = Tree.load(raw) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
     let all = Projects { list: find_projects(tree) }
@@ -147,7 +148,7 @@ priv fn study_command(saved: str, model: str, seconds: u64, keep: str) -> u8 nee
     study.with { mut t => t.set_roots(all) }
     let timer = std.time.Timer.start()
     scope {
-        let student = fork { run_study(study, m, keep) }
+        let student = fork { run_study(study, m, keep, Trust {}, home) }
         let was: str = "-"
         while timer.elapsed_ms() < seconds * 1000 {
             std.time.sleep(std.time.millis(20))

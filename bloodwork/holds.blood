@@ -1,0 +1,184 @@
+/// Whether git's last answer about a project still holds, so nobody has to ask again.
+///
+/// It does when every change that happened since the question was asked is still to be heard about.
+/// `holds_tests` goes through every state this can get into, with changes, crashes and saves at
+/// any moment.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Answered {
+    /// Nothing is known yet, and nothing was heard.
+    New
+    /// Something changed since the last question.
+    Due
+    /// Git is working on it.
+    Asking
+    /// The same, and something changed meanwhile.
+    Overtaken
+    /// Git couldn't answer.
+    Open
+    /// The answer holds until something changes.
+    Sure
+}
+
+pub fn Answered.touched(s: Answered) -> Answered { match s { .Asking => .Overtaken, .Overtaken => .Overtaken, _ => .Due } }
+pub fn Answered.asked(s: Answered) -> Answered { let _ = s; .Asking }
+pub fn Answered.answered(s: Answered, fine: bool) -> Answered { match s { .Asking => if fine { .Sure } else { .Open }, .Overtaken => .Due, _ => s } }
+/// Takes over an answer that held when it was saved. Whatever was heard since counts more.
+pub fn Answered.adopted(s: Answered) -> Answered { if s == .New { .Sure } else { s } }
+
+/// The answers that held at a place in the event log.
+pub struct Trust {
+    pub event: u64 = 0
+    pub log_a: u64 = 0
+    pub log_b: u64 = 0
+    /// Git and its settings outside of the projects.
+    pub setup: u64 = 0
+    /// Folder of each project, and when that folder was made.
+    pub held: Vec<(str, i64)> = []
+}
+
+priv const TRUST_MAGIC: u64 = 0x3130_5452_5553_5453u64
+/// Replaying more than this takes longer than asking.
+priv const MOST_REPLAY: u64 = 2_000_000
+
+pub fn Trust.pack(t: Trust) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for n in [TRUST_MAGIC, t.event, t.log_a, t.log_b, t.setup, t.held.len()] { b.push_u64_le(n) }
+    for h in t.held { put_text(mut b, h.0); b.push_u64_le(h.1.to_u64()) }
+    b
+}
+
+/// Empty when the file is no good.
+pub fn Trust.unpack(raw: [u8]) -> Trust {
+    let e = Eye {}
+    if e.whole(raw) != TRUST_MAGIC { return Trust {} }
+    let t = Trust { event: e.whole(raw), log_a: e.whole(raw), log_b: e.whole(raw), setup: e.whole(raw) }
+    for _i in 0..e.count(raw) { t.held.push((e.text(raw), e.whole(raw).to_i64())) }
+    if !e.ok || e.at != raw.len() { return Trust {} }
+    t
+}
+
+/// Whether listening from `event` on tells everything that happened since. `place` is where the index stands.
+pub fn Trust.fits(t: Trust, place: Place) -> bool {
+    t.event != 0 && place.event != 0 && t.log_a == place.log_a && t.log_b == place.log_b && (t.event >= place.event || place.event - t.event <= MOST_REPLAY)
+}
+
+/// Git's version and everything outside of a repository that its answers depend on, in one number. 0 when that can't be told.
+pub fn git_setup(git: str, home: str) -> u64 needs { std.sys.Process, std.sys.Fs } {
+    let all = std.bytes.Bytes.new()
+    let .Some(version) = git_in(git, home, ["--version"]) else { return 0 }
+    let .Some(said) = git_in(git, home, ["config", "--global", "--includes", "--list", "-z"]) else { return 0 }
+    // There may be none for the whole computer.
+    let more = git_in(git, home, ["config", "--system", "--includes", "--list", "-z"]) ?? []
+    let files: Vec<str> = ["$home/.config/git/ignore", "$home/.config/git/attributes", "/etc/gitattributes"]
+    for raw in [said.clone(), more.clone()] {
+        for line in std.text.from_utf8_lossy(raw).split("\0") {
+            let low = std.text.ascii_lower_str(line)
+            if low.starts_with("core.excludesfile\n") || low.starts_with("core.attributesfile\n") || (low.starts_with("includeif.") && low.contains(".path\n")) {
+                let at = std.bytes.of_str(line).len()
+                for i in 0..at { if std.bytes.of_str(line)[i] == '\n' { at = i; break } }
+                let path = std.text.from_utf8_lossy(std.bytes.of_str(line)[(at + 1)..std.bytes.of_str(line).len()])
+                files.push(if path.starts_with("~/") { "$home/${path.replace("~/", "")}" } else { path })
+            }
+        }
+    }
+    all.push_bytes(version); all.push_bytes(said); all.push_bytes(more)
+    for f in files { put_text(mut all, f); let raw: Vec<u8> = try { std.sys.Fs.read(f)? } catch { std.sys.IoError { .. } => [] }; all.push_bytes(raw) }
+    std.num.max(1u64, mark_of(all.view_of()))
+}
+
+/// Where the answers that hold are kept, beside the answers themselves.
+pub fn trust_path(keep: str) -> str { "$keep.held" }
+
+pub fn read_trust(path: str) -> Trust needs { std.sys.Fs } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    Trust.unpack(raw)
+}
+
+/// Another folder in the same place has another one of these.
+priv fn made_at(root: str) -> i64 needs { EventSys } { EventSys.made(std.bytes.of_str(root)).wrapping_mul(1_000_003) + EventSys.made(std.bytes.of_str("$root/.git")) }
+
+/// Marks what still holds in `all`, as far as that can be told before anything was heard.
+pub fn Trust.apply(t: Trust, mut all: Vec<Known>, setup: u64) needs { EventSys } {
+    if t.setup == 0 || t.setup != setup { return }
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..t.held.len() { at.insert(t.held[i].0.clone(), i) }
+    for k in mut all { if held(at, k.path) is .Some(i) { k.sure = t.held[i].1 == made_at(k.path) } }
+}
+
+/// Keeps which answers hold. `file` has to be written after the answers: older news about newer
+/// answers only means that some are asked for again.
+pub fn write_trust(file: str, t: Trust, roots: Vec<str>) needs { EventSys, std.sys.Fs } {
+    let all = Trust { event: t.event, log_a: t.log_a, log_b: t.log_b, setup: t.setup }
+    for r in roots { if keeps_to_itself(r) { all.held.push((r.clone(), made_at(r))) } }
+    // Without it everything is asked again, nothing else.
+    try { std.sys.Fs.write_atomic(file, all.pack().view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Whether everything git's answers about a project depend on is in its folder, except for `git_setup`.
+/// A submodule keeps it with the project it's in, and settings can include others from anywhere.
+pub fn keeps_to_itself(root: str) -> bool needs { std.sys.Fs } {
+    let config: Vec<u8> = try { std.sys.Fs.read("$root/.git/config")? } catch { std.sys.IoError { .. } => return false }
+    let low = std.text.ascii_lower_str(std.text.from_utf8_lossy(config))
+    if low.contains("[include") || low.contains("worktree") { return false }
+    let shared = try { std.sys.Fs.exists("$root/.git/objects/info/alternates")? || std.sys.Fs.exists("$root/.git/commondir")? } catch { _ => true }
+    !shared
+}
+
+/// Which projects a change in the folders `ids` can mean something for. `at` has the number of each
+/// project's folder, and `bare` the projects without a commit. Also whether something changed outside of all of them.
+pub fn touched_by(t: Tree, at: Map<u32, u64>, roots: Vec<u32>, bare: Vec<bool>, ids: Vec<u32>) -> (Vec<u64>, bool) {
+    let out: Vec<u64> = []
+    let outside = false
+    for id in ids {
+        if t.stored_by_git(id) { continue }
+        let (here, in_git, in_modules, found) = (id, false, false, false)
+        while here != NONE && here.to_u64() < t.dirs.len() && !t.is_free(here) {
+            let name = t.name(here)
+            if std.bytes.eq(name, b".git") { in_git = true }
+            if std.bytes.eq(name, b"modules") { in_modules = true }
+            let k = at.get(here) ?? NOWHERE
+            if k != NOWHERE {
+                found = true
+                if !out.contains(k) { out.push(k) }
+                // Submodules keep their git folder in that of the project around them.
+                if in_git && in_modules { for j in 0..roots.len() { if j != k && t.within(roots[j], here) && !out.contains(j) { out.push(j) } } }
+                // The project around one sees which commit is checked out in it, and its files when there's none.
+                if !in_git && !(k < bare.len() && bare[k]) { break }
+            }
+            if here == 0u32 { break }
+            here = t.dirs[here.to_u64()].up
+        }
+        if !found { outside = true }
+    }
+    (out, outside)
+}
+
+priv fn Tree.within(t: Tree, id: u32, top: u32) -> bool {
+    let at = id
+    while at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
+        if at == top { return true }
+        if at == 0u32 { return false }
+        at = t.dirs[at.to_u64()].up
+    }
+    false
+}
+
+/// A folder git and its helpers keep data in, which says nothing about what's checked out. They write
+/// there even when they're only asked something, so asking because of that would never end.
+pub fn Tree.stored_by_git(t: Tree, id: u32) -> bool {
+    let (at, stored) = (id, false)
+    while at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
+        let name = t.name(at)
+        if std.bytes.eq(name, b".git") { return stored }
+        // Branches and submodules can be called anything, so only the ones right in a git folder count.
+        if at != 0u32 && (std.bytes.eq(name, b"lfs") || std.bytes.eq(name, b"objects")) {
+            let up = t.dirs[at.to_u64()].up
+            if t.child(up, "objects") != NONE && t.child(up, "refs") != NONE { stored = true }
+        }
+        if at == 0u32 { break }
+        at = t.dirs[at.to_u64()].up
+    }
+    false
+}

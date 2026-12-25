@@ -1,0 +1,205 @@
+namespace bloodwork
+
+/// One project, git's answer about it, what was saved, and what the system still has to tell.
+@derive(Copy, Eq)
+priv struct Moment {
+    now: Answered = .New
+    /// The answer is what git would say now. One that's being worked on may be, too.
+    right: bool = false
+    /// There is one at all.
+    any: bool = false
+    fresh: bool = false
+    /// Something changed that hasn't been passed on.
+    untold: bool = false
+    /// What a save has so far: 0 nothing, 1 how far everything was told, 2 all of it.
+    saving: u32 = 0
+    /// Something changed after that place in the log.
+    saving_missed: bool = false
+    /// The answers on the disk, and which of them hold. These are two files.
+    kept: bool = false
+    kept_right: bool = false
+    next_sure: bool = false
+    has_trust: bool = false
+    trust_sure: bool = false
+    trust_missed: bool = false
+    /// This start could take over what was saved.
+    loaded: bool = false
+}
+
+priv fn number_of(a: Answered) -> u64 { match a { .New => 0, .Due => 1, .Asking => 2, .Overtaken => 3, .Open => 4, .Sure => 5 } }
+
+priv fn Moment.key(m: Moment) -> u64 {
+    let k = number_of(m.now) * 4 + m.saving.to_u64()
+    for b in [m.any, m.right, m.fresh, m.untold, m.saving_missed, m.kept, m.kept_right, m.next_sure, m.has_trust, m.trust_sure, m.trust_missed, m.loaded] { k = k * 2 + (if b { 1u64 } else { 0u64 }) }
+    k
+}
+
+/// Everything that can happen next.
+priv fn Moment.next(m: Moment) -> Vec<Moment> {
+    let out: Vec<Moment> = []
+    // A change. Every answer there is may be wrong from now on.
+    let a = m; a.right = false; a.fresh = false; a.untold = true; a.saving_missed = true; a.trust_missed = true; a.kept_right = false
+    out.push(a)
+    // The system says that something changed when nothing did.
+    let b = m; b.untold = true; b.saving_missed = true; b.trust_missed = true
+    out.push(b)
+    // It's passed on, all of it or the first part.
+    if m.untold { let c = m; c.now = m.now.touched(); out.push(c); c.untold = false; out.push(c) }
+    // Git is asked, and answers or doesn't.
+    if m.now == .New || m.now == .Due { let d = m; d.now = m.now.asked(); d.fresh = true; out.push(d) }
+    if m.now == .Asking || m.now == .Overtaken {
+        let e = m; e.now = m.now.answered(true); e.right = m.fresh; e.any = true; out.push(e)
+        let f = m; f.now = m.now.answered(false); out.push(f)
+    }
+    // A save: how far everything was told, then the answer with whether it holds, then a file for each.
+    if m.saving == 0u32 { let g = m; g.saving = 1u32; g.saving_missed = m.untold; out.push(g) }
+    if m.saving == 1u32 { let h = m; h.saving = 2u32; h.next_sure = m.now == .Sure; h.kept = m.any; h.kept_right = m.right; out.push(h) }
+    if m.saving == 2u32 { let i = m; i.saving = 0u32; i.has_trust = true; i.trust_sure = m.next_sure; i.trust_missed = m.saving_missed; out.push(i) }
+    // The app ends at any moment, and starts again from its files.
+    let j = Moment { kept: m.kept, kept_right: m.kept_right, has_trust: m.has_trust, trust_sure: m.trust_sure, trust_missed: m.trust_missed, untold: m.trust_missed || !m.has_trust }
+    out.push(j)
+    // What was saved is taken over, which can be after the first news.
+    if m.kept && !m.loaded && !m.any && m.now != .Asking && m.now != .Overtaken {
+        let k = m; k.loaded = true; k.any = true; k.right = m.kept_right
+        if m.has_trust && m.trust_sure { k.now = m.now.adopted() }
+        out.push(k)
+    }
+    out
+}
+
+test "an answer that holds is always what git would say, whatever happens and whenever the app ends" {
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let todo: Vec<Moment> = [Moment {}]
+    seen.insert(Moment {}.key(), true)
+    let (at, held_): (u64, u64) = (0, 0)
+    while at < todo.len() {
+        let m = todo[at]
+        at += 1
+        // Until everything has been passed on nobody can know better.
+        if m.now == .Sure && !m.untold { held_ += 1; assert m.right }
+        for n in m.next() { if !seen.contains(n.key()) { seen.insert(n.key(), true); todo.push(n) } }
+    }
+    // It went through many, and in some of them there's nothing to ask.
+    assert at > 1000 && held_ > 50
+}
+
+test "which answers hold comes back from its file, and not from half of one" {
+    let t = Trust { event: 9, log_a: 1, log_b: 2, setup: 3, held: [("/a", 5i64), ("/b", 6i64)] }
+    let raw = t.pack()
+    let back = Trust.unpack(raw.view_of())
+    assert back.event == 9 && back.setup == 3 && back.held.len() == 2 && back.held[1].0 == "/b" && back.held[1].1 == 6
+    assert Trust.unpack(raw.view_of()[0..(raw.len() - 1)]).event == 0
+    assert Trust.unpack([]).event == 0
+    assert t.fits(Place { event: 12, log_a: 1, log_b: 2 }) && t.fits(Place { event: 4, log_a: 1, log_b: 2 })
+    // Another log, or too long ago.
+    assert !t.fits(Place { event: 12, log_a: 1, log_b: 3 }) && !t.fits(Place { event: 90_000_000, log_a: 1, log_b: 2 }) && !Trust {}.fits(Place { event: 1 })
+}
+
+priv fn run_git(dir: str, args: [str]) needs { std.sys.Process } {
+    let all: Vec<str> = ["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "protocol.file.allow=always", "-c", "commit.gpgsign=false"]
+    for a in args { all.push(a.clone()) }
+    let _ = git_in(find_git_name(), dir, all)
+}
+priv fn find_git_name() -> str { "git" }
+
+/// What's in a folder, without what's in the folders below: names, sizes, dates and contents.
+priv fn looks_like(dir: str) -> u64 needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0 }
+    let names: Vec<str> = []
+    for e in all { names.push(if e.kind == .Dir { "${e.name}/" } else { e.name.clone() }) }
+    names.sort()
+    for n in names {
+        put_text(mut b, n)
+        if !n.ends_with("/") { let raw: Vec<u8> = try { std.sys.Fs.read("$dir/$n")? } catch { std.sys.IoError { .. } => [] }; b.push_bytes(raw) }
+    }
+    mark_of(b.view_of())
+}
+
+priv fn scanned(dir: str) -> Tree needs { DiskSys, std.tasks.Tasks } {
+    let .Some(ix) = Index.open(std.bytes.of_str(dir)) else { return Tree.new("/") }
+    ix.drain()
+    ix.tree.clone()
+}
+
+priv fn folders_of(t: Tree) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    let todo: Vec<u32> = [0u32]
+    let i: u64 = 0
+    while i < todo.len() {
+        out.push((todo[i], path_str(t, todo[i])))
+        let k = t.dirs[todo[i].to_u64()].first
+        while k != NONE { todo.push(k); k = t.dirs[k.to_u64()].next }
+        i += 1
+    }
+    out
+}
+
+/// The nearest folder of `path` that's still there, which is where the index looks for changes.
+priv fn there_of(t: Tree, path: str) -> u32 { t.locate(std.bytes.of_str(path)).0 }
+
+test "whenever git's answer about a project changes, the project counts as touched" {
+    if on_windows() { return }
+    provide { DiskSys, std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-holds", |given: str| {
+            let dir = if given.starts_with("/var/") { "/private$given" } else { given.clone() }
+            for d in ["lib", "shop", "shop/inner", "shop/src"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+            for r in ["lib", "shop", "shop/inner"] {
+                run_git("$dir/$r", ["init", "-q", "-b", "main"])
+                std.sys.Fs.write("$dir/$r/a.txt", std.bytes.of_str("a"))?
+                if r != "shop/inner" { run_git("$dir/$r", ["add", "a.txt"]); run_git("$dir/$r", ["commit", "-qm", "One"]) }
+            }
+            // Its names are those of folders that only git and its helpers use.
+            run_git("$dir/shop", ["submodule", "add", "-q", "$dir/lib", "lfs"])
+            run_git("$dir/shop", ["commit", "-qm", "Two"])
+            run_git("$dir/shop", ["clone", "-q", "$dir/shop", "$dir/copy"])
+            let roots: Vec<str> = ["$dir/lib", "$dir/shop", "$dir/shop/inner", "$dir/shop/lfs", "$dir/copy"]
+            let steps: Vec<(str, Vec<str>)> = [
+                ("shop", ["checkout", "-qb", "lfs/objects"]), ("shop", ["branch", "other"]), ("shop", ["commit", "-qm", "Empty", "--allow-empty"]),
+                ("shop/lfs", ["checkout", "-qb", "more"]), ("shop/lfs", ["commit", "-qm", "In it", "--allow-empty"]), ("shop", ["add", "lfs"]), ("shop", ["commit", "-qm", "Moved"]),
+                ("shop/inner", ["add", "a.txt"]), ("shop/inner", ["commit", "-qm", "First"]), ("shop/inner", ["commit", "-qm", "Second", "--allow-empty"]),
+                ("copy", ["fetch", "-q"]), ("copy", ["checkout", "-q", "-b", "mine", "origin/main"]), ("copy", ["branch", "--unset-upstream"]), ("copy", ["config", "user.email", "bob@example.com"]),
+                ("copy", ["reset", "-q", "--hard", "HEAD~1"]), ("copy", ["pack-refs", "--all"]), ("copy", ["gc", "-q"]), ("shop", ["worktree", "add", "-q", "$dir/tree"]), ("tree", ["commit", "-qm", "There", "--allow-empty"]),
+                ("shop", ["stash", "-u", "-q"]), ("shop", ["stash", "pop", "-q"]), ("shop", ["tag", "v1"]), ("shop", ["checkout", "-q", "main"]), ("shop", ["merge", "-q", "lfs/objects"]), ("shop", ["submodule", "deinit", "-f", "-q", "lfs"]),
+            ]
+            let files: Vec<str> = ["shop/src/b.txt", "shop/a.txt", "shop/.gitignore", "shop/.git/info/exclude", "shop/lfs/new.txt", "shop/inner/b/c.txt", "lib/x/y/z.txt", "copy/a.txt", "shop/tmp/deep/er.txt"]
+            // Files are written and removed between git's steps, in an order that's the same every time.
+            let dice: u64 = 42
+            let (changed, quiet): (u64, u64) = (0, 0)
+            let before = scanned(dir)
+            let was: Map<str, u64> = Map.new<str, u64>()
+            for f in folders_of(before) { was.insert(f.1.clone(), looks_like(f.1)) }
+            let said: Vec<Git> = []
+            for r in roots { said.push(read_git("git", r)) }
+            for i in 0..(steps.len() * 2) {
+                if i % 2 == 0 { run_git("$dir/${steps[i / 2].0}", steps[i / 2].1) }
+                else {
+                    dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+                    let f = "$dir/${files[(dice >> 33) % files.len()]}"
+                    if (dice >> 50) % 3 == 0 { try { std.sys.Fs.remove(f)? } catch { std.sys.IoError { .. } => {} } }
+                    else { let up = std.text.from_utf8_lossy(std.bytes.of_str(f)[0..(std.bytes.rfind_byte(std.bytes.of_str(f), '/') ?? 0)]); std.sys.Fs.make_dir_all(up)?; std.sys.Fs.write(f, std.bytes.of_str("line $i\n"))? }
+                }
+                let t = scanned(dir)
+                let now: Map<str, u64> = Map.new<str, u64>()
+                let ids: Vec<u32> = []
+                for f in folders_of(t) { let k = looks_like(f.1); now.insert(f.1.clone(), k); if (held(was, f.1) ?? 0) != k { ids.push(f.0) } }
+                for f in folders_of(before) { if !now.contains(f.1) { ids.push(there_of(t, f.1)) } }
+                let at: Map<u32, u64> = Map.new<u32, u64>()
+                let places: Vec<u32> = []
+                for r in 0..roots.len() { let (id, exact) = t.locate(std.bytes.of_str(roots[r])); places.push(id); if exact { at.insert(id, r) } }
+                let (touched, _outside) = touched_by(t, at, places, said.map({ g => g.known && g.head == "" }), ids)
+                for r in 0..roots.len() {
+                    let g = read_git("git", roots[r])
+                    if g == said[r] { if !touched.contains(r) { quiet += 1 }; continue }
+                    changed += 1
+                    if !touched.contains(r) { std.sys.Stdio.eprintln("step $i: ${roots[r]} changed and nobody was told") }
+                    assert touched.contains(r)
+                    said[r] = g.clone()
+                }
+                before = t.clone(); was = now.clone()
+            }
+            // Many answers changed, and even more didn't have to be asked for.
+            assert changed > 25 && quiet > changed
+        })?
+    }
+}
