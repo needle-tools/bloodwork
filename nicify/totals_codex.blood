@@ -1,0 +1,201 @@
+/// What the lines of Codex say about a session. Newer ones tell the tokens of each answer. Older ones
+/// have a counter that only goes up, and tell it again and again.
+namespace nicify
+
+fn Totals.hear_codex(mut t: Totals, line: [u8], h: Head) {
+    let p = h.payload
+    let at = line_time(line, h.time)
+    if line_says(line, h.kind, b"session_meta") { t.codex_began(line, p); return }
+    t.teller = .Codex
+    // A session that carries on from another one starts with a copy of it.
+    let copied = if t.first > 0 && h.ordinal != 0 { (line_number(line, h.ordinal) ?? t.first) < t.first } else { t.since > 0 && at > 0 && at < t.since }
+    if line_says(line, h.kind, b"turn_context") {
+        let name = line_text_in(line, p, b"model", 200)
+        if name == "" { if line_field(line, p, b"collaboration_mode") is .Some(c) { if line_field(line, c, b"settings") is .Some(s) { name = line_text_in(line, s, b"model", 200) } } }
+        if name != "" { t.model = name }
+        return
+    }
+    if line_says(line, h.kind, b"token_usage_record") { t.codex_answered(line, p, at, copied); return }
+    if line_says(line, h.kind, b"compacted") {
+        // How full it is after that comes with the next count.
+        if !copied && t.is_new(line_mark(line)) { t.context.compactions += 1; t.context.used = .None }
+        return
+    }
+    let .Some(k) = line_field(line, p, b"type") else { return }
+    if line_says(line, h.kind, b"response_item") { if !copied { t.codex_item(line, p, k, at) }; return }
+    if line_says(line, h.kind, b"event_msg") { t.codex_event(line, p, k, at, copied) }
+}
+
+fn Totals.codex_began(mut t: Totals, line: [u8], p: u64) {
+    t.teller = .Codex
+    // The second one is what the session it came from said about itself.
+    if !t.is_new(1) { return }
+    t.id = line_text_in(line, p, b"id", 200)
+    t.first = line_number_in(line, p, b"subagent_history_start_ordinal") ?? 0
+    if line_field(line, p, b"timestamp") is .Some(v) { t.since = line_time(line, v) }
+}
+
+priv fn codex_usage(line: [u8], at: u64) -> Usage {
+    Usage { input: line_count_in(line, at, b"input_tokens"), cached: line_count_in(line, at, b"cached_input_tokens"), written: line_count_in(line, at, b"cache_write_input_tokens"), output: line_count_in(line, at, b"output_tokens"), reasoning: line_count_in(line, at, b"reasoning_output_tokens") }
+}
+
+priv fn usage_in(line: [u8], at: u64, name: [u8]) -> Option<Usage> {
+    let .Some(v) = line_field(line, at, name) else { return .None }
+    if line[v] == '{' { .Some(codex_usage(line, v)) } else { .None }
+}
+
+/// What a counter says is new, given what it said before. One that says less has started again.
+priv fn counted_since(now: Usage, before: Option<Usage>) -> Option<Usage> {
+    let .Some(b) = before else { return .None }
+    if sum_of(now.input, now.output) < sum_of(b.input, b.output) { return .None }
+    .Some(now.minus(b))
+}
+
+/// The tokens of one answer.
+fn Totals.codex_answered(mut t: Totals, line: [u8], p: u64, at: i64, copied: bool) {
+    let total = usage_in(line, p, b"thread_token_usage")
+    let before: Option<Usage> = if t.by_answer { t.counted } else { .None }
+    t.by_answer = true
+    if total.is_some() { t.counted = total }
+    let .Some(own) = usage_in(line, p, b"usage") else { return }
+    if copied { return }
+    t.clock.answer(at)
+    if own.input > 0 { t.context.used = .Some(own.input) }
+    let name = line_text_in(line, p, b"model", 200)
+    if name == "" { name = t.model.clone() }
+    let id = line_mark_in(line, p, b"response_id")
+    if id != 0 { t.answer(id, name, at, own, own.input, true); return }
+    // Without a name for it, only the counter tells whether it's been heard.
+    let new = if total is .Some(all) { counted_since(all, before) ?? own } else { own }
+    t.answer(line_mark(line), name, at, new, own.input, true)
+}
+
+/// The counter of older sessions, which also tells how full the memory is.
+fn Totals.codex_counted(mut t: Totals, line: [u8], p: u64, at: i64, copied: bool) {
+    let info = p
+    if line_field(line, p, b"info") is .Some(i) { if line[i] == '{' { info = i } }
+    let last = usage_in(line, info, b"last_token_usage")
+    let total = usage_in(line, info, b"total_token_usage")
+    let room = line_number_in(line, info, b"model_context_window")
+    if room.is_some() && !copied { t.context.room = room }
+    if last is .Some(u) {
+        let v = line_field(line, info, b"last_token_usage") ?? 0
+        let whole = line_number_in(line, v, b"total_tokens") ?? 0
+        // Right after it was summed up only the size is known, and nothing was asked for that.
+        let bare = u.is_nothing() && whole > 0
+        if !copied { if u.input > 0 { t.context.used = .Some(u.input) } else if bare { t.context.used = .Some(whole) } }
+        if bare { return }
+    }
+    if t.by_answer { return }
+    let .Some(all) = total else {
+        if last is .Some(u) { if !copied { t.answer(line_mark(line), t.model.clone(), at, u, u.input, true) } }
+        return
+    }
+    // It can stand for the room instead of what was used.
+    let v = line_field(line, info, b"total_token_usage") ?? 0
+    if all.is_nothing() && (line_number_in(line, v, b"total_tokens") ?? 0) > 0 { return }
+    let before = t.counted
+    t.counted = .Some(all)
+    if copied || all.is_nothing() { return }
+    let new = counted_since(all, before) ?? (if before.is_some() { last ?? all } else { all })
+    let request = if last is .Some(u) { u.input } else { new.input }
+    t.answer(line_mark(line), t.model.clone(), at, new, request, true)
+}
+
+fn Totals.codex_event(mut t: Totals, line: [u8], p: u64, k: u64, at: i64, copied: bool) {
+    if line_says(line, k, b"token_count") { t.codex_counted(line, p, at, copied); if !copied && t.clock.busy { t.clock.work(at) }; return }
+    if line_says(line, k, b"thread_settings_applied") {
+        if line_field(line, p, b"thread_settings") is .Some(s) { let name = line_text_in(line, s, b"model", 200); if name != "" { t.model = name } }
+        return
+    }
+    if copied { return }
+    if line_says(line, k, b"task_started") {
+        if line_number_in(line, p, b"model_context_window") is .Some(n) { t.context.room = .Some(n) }
+        t.by_turn = true
+        t.drop_tools(); t.clock.start(at)
+    }
+    else if line_says(line, k, b"task_complete") || line_says(line, k, b"turn_aborted") { t.drop_tools(); t.clock.stop(at) }
+    else if line_says(line, k, b"user_message") { t.codex_asked(line_mark(line), at) }
+    else if line_says(line, k, b"patch_apply_end") {
+        let bad = if line_field(line, p, b"success") is .Some(v) { !line_true(line, v) } else { false }
+        if !bad { t.codex_files(line, p, line_mark_in(line, p, b"call_id")) }
+        t.clock.work(at)
+    }
+    else if line_says(line, k, b"item_completed") { if line_field(line, p, b"item") is .Some(i) { t.codex_done(line, i, at) } }
+}
+
+fn Totals.codex_asked(mut t: Totals, mark: u64, at: i64) {
+    if !t.is_new(mark) { return }
+    t.asked += 1
+    // Something added while it works doesn't mean that it waited.
+    if t.by_turn { t.clock.ask_more(at) } else { t.drop_tools(); t.clock.ask(at) }
+}
+
+/// A tool that's called, or its answer.
+fn Totals.codex_item(mut t: Totals, line: [u8], p: u64, k: u64, at: i64) {
+    let id = line_mark_in(line, p, b"call_id")
+    if line_says(line, k, b"function_call_output") || line_says(line, k, b"custom_tool_call_output") { t.clock.work(at); t.ran(id); return }
+    let script = line_says(line, k, b"custom_tool_call")
+    let shell = line_says(line, k, b"local_shell_call")
+    let search = line_says(line, k, b"web_search_call")
+    if !script && !shell && !search && !line_says(line, k, b"function_call") { return }
+    t.clock.work(at)
+    let name = if shell { "local_shell_call" } else if search { "web_search_call" } else { line_text_in(line, p, b"name", 200) }
+    if id == 0 { id = line_mark(line) }
+    // A script isn't a tool of its own. What it calls is written down when that's done.
+    if !(script && name == "exec") { t.use_(id, tool_sort(name)) }
+    if !search { t.run(id, Running { asks: tool_asks(name), helper: false, file: .None }) }
+}
+
+/// What a command did, as far as Codex could tell.
+priv fn codex_command(line: [u8], i: u64) -> str {
+    let (read, search, other) = (false, false, false)
+    if line_field(line, i, b"parsed_cmd") is .Some(c) { for v in line_values(line, c) {
+        let .Some(k) = line_field(line, v, b"type") else { continue }
+        if line_says(line, k, b"read") { read = true } else if line_says(line, k, b"search") || line_says(line, k, b"list_files") { search = true } else { other = true }
+    } }
+    if other || (!read && !search) { "run" } else if read { "read" } else { "search" }
+}
+
+/// Something that's done, with what came of it.
+fn Totals.codex_done(mut t: Totals, line: [u8], i: u64, at: i64) {
+    let .Some(k) = line_field(line, i, b"type") else { return }
+    let id = line_mark_in(line, i, b"id")
+    if line_says(line, k, b"UserMessage") { t.codex_asked(if id != 0 { id } else { line_mark(line) }, at); return }
+    t.clock.work(at)
+    let kind = line_text(line, k, 60)
+    let _ = match kind {
+        "CommandExecution" => { t.use_(id, codex_command(line, i)) }
+        "McpToolCall" | "ImageView" => { t.use_(id, tool_sort(kind)) }
+        "WebSearch" => { t.use_(id, "web") }
+        "Extension" => { t.use_(id, tool_sort(line_text_in(line, i, b"kind", 60))) }
+        "FileChange" => {
+            let fine = if line_field(line, i, b"status") is .Some(s) { line_says(line, s, b"completed") } else { true }
+            if fine { t.codex_files(line, i, id) }
+            t.use_(id, "edit")
+        }
+        "SubAgentActivity" => { t.helper(line_text_in(line, i, b"agent_thread_id", 200)); true }
+        _ => false
+    }
+}
+
+/// The files that a change is about.
+fn Totals.codex_files(mut t: Totals, line: [u8], at: u64, id: u64) {
+    let .Some(c) = line_field(line, at, b"changes") else { return }
+    // The same change can be told as an event and as an item.
+    if line[c] != '{' || !t.is_new(id) { return }
+    let i = c + 1
+    loop {
+        let .Some((a, b)) = line_next(line, mut i) else { break }
+        let path = line_text_in(line, i, b"move_path", 4000)
+        if path == "" { path = line_plain(line, a, b, 4000) }
+        let rows: Option<u64> = if line_field(line, i, b"content") is .Some(v) { .Some(line_rows(line, v)) } else { .None }
+        if line_field(line, i, b"type") is .Some(k) {
+            if line_says(line, k, b"add") { t.edit(id, FileEdit { path, change: .Added, plus: rows, minus: .Some(0) }) }
+            else if line_says(line, k, b"delete") { t.edit(id, FileEdit { path, change: .Deleted, plus: .Some(0), minus: rows }) }
+            else if line_field(line, i, b"unified_diff") is .Some(d) { let (plus, minus) = line_diff(line, d); t.edit(id, FileEdit { path, plus: .Some(plus), minus: .Some(minus) }) }
+            else { t.edit(id, FileEdit { path }) }
+        }
+        i = line_value_end(line, i)
+    }
+}

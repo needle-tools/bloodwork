@@ -1,0 +1,259 @@
+/// Tests for what a session took. The sessions are made up.
+namespace nicify
+
+fn hear_all(lines: Vec<str>) -> Totals { let t = Totals {}; for l in lines { t.hear(std.bytes.of_str(l)) }; t }
+
+/// A line of Claude at a second of a certain hour.
+fn a_stamp(second: u64) -> str { let (m, s) = (second / 60, second % 60); "2026-08-20T10:${if m < 10 { "0" } else { "" }}$m:${if s < 10 { "0" } else { "" }}$s.000Z" }
+fn a_person(second: u64, text: str) -> str { r#"{"type":"user","isSidechain":false,"sessionId":"s1","timestamp":"@AT","message":{"role":"user","content":"@TEXT"}}"#.replace("@AT", a_stamp(second)).replace("@TEXT", text) }
+fn answer_in(second: u64, id: str, part: str, usage: str, stop: str) -> str {
+    r#"{"type":"assistant","isSidechain":false,"sessionId":"s1","timestamp":"@AT","message":{"id":"@ID","model":"claude-opus-5","role":"assistant","content":[@PART],"stop_reason":"@STOP","usage":{@USAGE}}}"#
+        .replace("@AT", a_stamp(second)).replace("@ID", id).replace("@STOP", stop).replace("@USAGE", usage).replace("@PART", part)
+}
+/// What a tool said, with what else is on that line.
+fn a_result(second: u64, id: str, rest: str) -> str { r#"{"type":"user","isSidechain":false,"sessionId":"s1","timestamp":"@AT","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"@ID","content":"ok"}]}@REST}"#.replace("@AT", a_stamp(second)).replace("@ID", id).replace("@REST", rest) }
+fn a_tool(id: str, name: str, input: str) -> str { r#"{"type":"tool_use","id":"@ID","name":"@NAME","input":{@INPUT}}"#.replace("@ID", id).replace("@NAME", name).replace("@INPUT", input) }
+const SAID_TEXT: str = r#"{"type":"text","text":"Done."}"#
+const SOME_USAGE: str = r#""input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"output_tokens":50,"output_tokens_details":{"thinking_tokens":20},"cache_creation":{"ephemeral_1h_input_tokens":100,"ephemeral_5m_input_tokens":0}"#
+
+test "an answer that's written as several lines counts once" {
+    let t = hear_all([
+        a_person(0, "Tidy up"), answer_in(5, "m1", r#"{"type":"thinking","thinking":""}"#, SOME_USAGE, "tool_use")
+        answer_in(6, "m1", SAID_TEXT, SOME_USAGE, "tool_use"), answer_in(7, "m1", a_tool("t1", "Bash", r#""command":"ls""#), SOME_USAGE, "tool_use")
+        a_result(9, "t1", ""), answer_in(12, "m2", SAID_TEXT, SOME_USAGE, "end_turn")
+    ])
+    assert t.teller == .Claude && t.id == "s1" && t.asked == 1
+    assert t.usage() == Usage { input: 2_220, cached: 2_000, written: 200, written_hour: 200, output: 100, reasoning: 40 }
+    assert t.models.len() == 1 && t.models[0].priced == 2
+    // 10 * 5 + 1000 * 0.5 + 100 * 10 + 50 * 25 dollars for a million, twice.
+    assert t.cost() == .Whole(5_600_000)
+    assert t.context.used == .Some(1_110) && t.context.room == .Some(1_000_000)
+    assert (t.tools.get("run") ?? 0) == 1
+}
+
+test "an answer that grows counts with its last numbers" {
+    let t = hear_all([answer_in(1, "m1", SAID_TEXT, r#""input_tokens":10,"output_tokens":1"#, ""), answer_in(2, "m1", SAID_TEXT, r#""input_tokens":10,"output_tokens":90"#, ""), answer_in(2, "m1", SAID_TEXT, r#""input_tokens":10,"output_tokens":1"#, "")])
+    assert t.usage() == Usage { input: 10, output: 90 }
+    assert t.cost() == .Whole(2_300_000)
+}
+
+test "a session that's told again changes nothing" {
+    let lines: Vec<str> = [
+        a_person(0, "Tidy up"), answer_in(5, "m1", a_tool("t1", "Edit", r#""file_path":"/Users/ada/shop/a.ts","old_string":"a","new_string":"b""#), SOME_USAGE, "tool_use")
+        a_result(9, "t1", ""), answer_in(12, "m2", SAID_TEXT, SOME_USAGE, "end_turn")
+        r#"{"type":"system","subtype":"compact_boundary","uuid":"c1","timestamp":"2026-08-20T10:00:13.000Z","compactMetadata":{"preTokens":900,"postTokens":300}}"#
+    ]
+    let twice = lines.clone()
+    for l in lines { twice.push(l.clone()) }
+    let (once, again) = (hear_all(lines), hear_all(twice))
+    assert once.context.used == .Some(300)
+    assert again.context.compactions == 1
+    assert once.usage() == again.usage() && once.cost() == again.cost() && once.clock.times == again.clock.times && once.asked == again.asked && once.files == again.files
+}
+
+test "time is told apart into work, tools and waiting" {
+    let t = hear_all([
+        a_person(0, "Tidy up"), answer_in(10, "m1", a_tool("t1", "Bash", ""), SOME_USAGE, "tool_use"), answer_in(11, "m1", a_tool("t2", "Bash", ""), SOME_USAGE, "tool_use")
+        a_result(20, "t1", ""), a_result(25, "t2", ""), answer_in(30, "m2", SAID_TEXT, SOME_USAGE, "end_turn")
+        a_person(90, "And the rest"), answer_in(100, "m3", SAID_TEXT, SOME_USAGE, "end_turn")
+    ])
+    let c = t.clock.times
+    assert c.worked == 40_000 && c.waited == 60_000 && c.in_tools == 15_000 && c.idle == 0
+    assert c.ended - c.began == 100_000
+    assert t.asked == 2 && !t.clock.busy
+}
+
+test "its own questions are time it waits" {
+    let t = hear_all([a_person(0, "Tidy up"), answer_in(10, "m1", a_tool("t1", "AskUserQuestion", ""), SOME_USAGE, "tool_use"), a_result(70, "t1", ""), answer_in(75, "m2", SAID_TEXT, SOME_USAGE, "end_turn")])
+    assert t.clock.times.worked == 15_000 && t.clock.times.waited == 60_000 && t.clock.times.in_tools == 0
+    assert (t.tools.get("ask") ?? 0) == 1
+}
+
+test "news from a helper wakes it, but nobody asked" {
+    let news = r#"{"type":"user","timestamp":"2026-08-20T10:01:00.000Z","origin":{"kind":"task-notification"},"message":{"role":"user","content":"It's done"}}"#
+    let t = hear_all([a_person(0, "Tidy up"), answer_in(10, "m1", SAID_TEXT, SOME_USAGE, "end_turn"), news, answer_in(65, "m2", SAID_TEXT, SOME_USAGE, "end_turn")])
+    assert t.asked == 1
+    assert t.clock.times.worked == 15_000 && t.clock.times.waited == 0 && t.clock.times.idle == 50_000
+}
+
+test "commands of the person's own and notes don't mean that it works" {
+    let note = a_person(50, "Remember").replace(r#""isSidechain":false"#, r#""isMeta":true"#)
+    let t = hear_all([a_person(0, "Tidy up"), answer_in(10, "m1", SAID_TEXT, SOME_USAGE, "end_turn"), note, a_person(60, "<command-name>/cost</command-name>"), a_person(61, "<local-command-stdout>1</local-command-stdout>")])
+    assert !t.clock.busy && t.clock.times.waited == 50_000 && t.clock.times.idle == 0
+}
+
+test "a session that goes on is heard piece by piece" {
+    let whole = std.bytes.of_str("${a_person(0, "Tidy up")}\n${answer_in(5, "m1", SAID_TEXT, SOME_USAGE, "end_turn")}\n")
+    let t = Totals {}
+    let half = whole.len() / 2
+    let done = t.hear_lines(whole[0..half])
+    assert t.clock.busy && t.usage() == Usage {}
+    assert t.hear_lines(whole[done..whole.len()]) == whole.len() - done
+    assert !t.clock.busy && t.usage().output == 50
+}
+
+test "a model without a known price is named, and no money is made up" {
+    let line = answer_in(1, "m1", SAID_TEXT, SOME_USAGE, "").replace("claude-opus-5", "claude-opus-5-9")
+    let t = hear_all([line])
+    assert t.cost() == .Unknown && t.unpriced() == ["claude-opus-5-9"]
+    assert t.json().contains(r#""cost":{"usd":null,"whole":false,"unpriced":["claude-opus-5-9"]}"#)
+    t.hear(std.bytes.of_str(answer_in(2, "m2", SAID_TEXT, SOME_USAGE, "")))
+    assert t.cost() == .AtLeast(2_800_000)
+    // The same model in a hurry costs more than is listed.
+    let fast = hear_all([answer_in(1, "m1", SAID_TEXT, "$SOME_USAGE,\"speed\":\"fast\"", "")])
+    assert fast.cost() == .Unknown
+}
+
+test "nothing said yet costs nothing that's known" { assert Totals {}.cost() == .Unknown }
+
+test "a changed file counts what really changed, and only when it worked" {
+    let edit = r#""file_path":"/Users/ada/shop/a.ts","old_string":"one\ntwo\n","new_string":"one\n2\n3\n""#
+    let patch = r#","toolUseResult":{"filePath":"/Users/ada/shop/a.ts","structuredPatch":[{"oldStart":1,"lines":[" one","-two","+2","+3"]},{"oldStart":9,"lines":["-x"]}]}"#
+    let made = r#","toolUseResult":{"type":"create","filePath":"/Users/ada/shop/b.ts","content":"a\nb\n\\n\"c","structuredPatch":[]}"#
+    let failed = a_result(9, "t3", "").replace(r#""content":"ok""#, r#""is_error":true,"content":"No""#)
+    let t = hear_all([
+        answer_in(1, "m1", a_tool("t1", "Edit", edit), SOME_USAGE, "tool_use"), a_result(2, "t1", patch)
+        answer_in(3, "m2", a_tool("t2", "Write", r#""file_path":"/Users/ada/shop/b.ts","content":"a""#), SOME_USAGE, "tool_use"), a_result(4, "t2", made)
+        answer_in(5, "m3", a_tool("t3", "Edit", edit), SOME_USAGE, "tool_use"), failed
+        answer_in(6, "m4", a_tool("t4", "Edit", edit.replace("a.ts", "b.ts")), SOME_USAGE, "tool_use"), a_result(7, "t4", "")
+    ])
+    assert t.files == [
+        FileEdit { path: "/Users/ada/shop/a.ts", plus: .Some(2), minus: .Some(2) }
+        FileEdit { path: "/Users/ada/shop/b.ts", change: .Added, plus: .Some(5), minus: .Some(1) }
+    ]
+    assert (t.tools.get("edit") ?? 0) == 4
+}
+
+test "a helper adds its tokens and files, and what it shares counts once" {
+    let main = hear_all([a_person(0, "Tidy up"), answer_in(1, "m1", a_tool("t1", "Agent", r#""prompt":"Look""#), SOME_USAGE, "tool_use"), a_result(60, "t1", r#","toolUseResult":{"agentId":"h1","status":"completed"}"#)])
+    assert main.helpers == ["h1"]
+    let shared = answer_in(1, "m1", a_tool("t1", "Agent", ""), SOME_USAGE, "tool_use")
+    let first = hear_all([shared.clone(), answer_in(5, "m2", a_tool("t2", "Write", r#""file_path":"/Users/ada/shop/n.md","content":"a\nb""#), SOME_USAGE, "tool_use"), a_result(8, "t2", "")])
+    let second = hear_all([shared, answer_in(5, "m2", SAID_TEXT, SOME_USAGE, "tool_use"), answer_in(9, "m3", SAID_TEXT, SOME_USAGE.replace("50", "70"), "end_turn")])
+    let time = main.clock.times
+    main.add_helper(first)
+    main.add_helper(second)
+    assert main.usage().output == 170 && main.models[0].priced == 3
+    assert main.helped.count == 2 && main.helped.usage.output == 120 && main.helped.worked == 15_000
+    assert main.files.len() == 1 && (main.tools.get("helper") ?? 0) == 1 && (main.tools.get("edit") ?? 0) == 1
+    assert main.clock.times == time
+}
+
+test "what helpers inside a session do doesn't fill its memory" {
+    let inner = answer_in(3, "h1", SAID_TEXT, r#""input_tokens":7,"output_tokens":1"#, "end_turn").replace(r#""isSidechain":false"#, r#""isSidechain":true"#)
+    let t = hear_all([a_person(0, "Tidy up"), answer_in(1, "m1", SAID_TEXT, SOME_USAGE, "tool_use"), inner.clone()])
+    assert t.context.used == .Some(1_110) && t.usage().input == 1_117 && t.clock.busy
+    assert hear_all([inner]).context.used == .Some(7)
+}
+
+fn an_event(second: u64, rest: str) -> str { r#"{"timestamp":"@AT","type":"event_msg","payload":{"type":@REST}}"#.replace("@AT", a_stamp(second)).replace("@REST", rest) }
+fn count_of(name: str, n: u64) -> str { r#""@NAME":{"input_tokens":@ALL,"cached_input_tokens":@HALF,"output_tokens":@TENTH}"#.replace("@NAME", name).replace("@ALL", "$n").replace("@HALF", "${n / 2}").replace("@TENTH", "${n / 10}") }
+fn a_counter(second: u64, total: u64, last: u64) -> str { an_event(second, r#""token_count","info":{@TOTAL,@LAST,"model_context_window":5000}"#.replace("@TOTAL", count_of("total_token_usage", total)).replace("@LAST", count_of("last_token_usage", last))) }
+fn works_with(model: str) -> str { r#"{"timestamp":"2026-08-20T10:00:00.000Z","type":"turn_context","payload":{"model":"@MODEL"}}"#.replace("@MODEL", model) }
+fn told(second: u64, id: str, input: u64) -> str { r#"{"timestamp":"@AT","type":"token_usage_record","payload":{"response_id":"@ID","usage":{"input_tokens":@INPUT,"cached_input_tokens":0,"output_tokens":10}}}"#.replace("@AT", a_stamp(second)).replace("@ID", id).replace("@INPUT", "$input") }
+
+test "a counter that's told again and again only counts what's new" {
+    let t = hear_all([works_with("gpt-5.4"), a_counter(1, 100, 100), a_counter(2, 100, 100), a_counter(3, 300, 100)])
+    assert t.teller == .Codex && t.usage() == Usage { input: 300, cached: 150, output: 30 }
+    assert t.context.used == .Some(100) && t.context.room == .Some(5_000)
+}
+
+test "a counter that starts again is added to what was before" {
+    let t = hear_all([works_with("gpt-5.4"), a_counter(1, 1_000, 100), a_counter(2, 0, 100), a_counter(3, 300, 100), works_with("gpt-5.5"), a_counter(4, 40, 40)])
+    assert t.models.len() == 2
+    assert t.models[0].usage.input == 1_300 && t.models[1].usage.input == 40
+}
+
+test "a counter that begins high isn't one long request" {
+    let t = hear_all([works_with("gpt-5.4"), a_counter(1, 1_000_000, 100_000)])
+    // Half of it from the cache: 500000 * 2.5 + 500000 * 0.25 + 100000 * 15 dollars for a million.
+    assert t.cost() == .Whole(2_875_000_000)
+}
+
+test "when each answer is told by itself the counter doesn't matter" {
+    let t = hear_all([works_with("gpt-5.4"), told(1, "r1", 100), a_counter(1, 100, 100), told(2, "r2", 200), a_counter(2, 300, 200), told(2, "r2", 200)])
+    assert t.usage().input == 300 && t.usage().output == 20 && t.context.used == .Some(200)
+}
+
+test "answers without a name of their own go by the counter" {
+    let one = r#"{"type":"token_usage_record","payload":{"usage":{"input_tokens":100,"output_tokens":10},"thread_token_usage":{"input_tokens":1000,"output_tokens":100}}}"#
+    let two = one.replace("1000", "1100").replace(r#":100}}}"#, r#":110}}}"#)
+    assert hear_all([one, two.clone(), two]).usage() == Usage { input: 200, output: 20 }
+}
+
+test "the size right after making room is known, and costs nothing" {
+    let small = an_event(5, r#""token_count","info":{"last_token_usage":{"input_tokens":0,"output_tokens":0,"total_tokens":77},"total_token_usage":{"input_tokens":100,"output_tokens":10}}"#)
+    let t = hear_all([works_with("gpt-5.4"), a_counter(1, 100, 100), r#"{"timestamp":"2026-08-20T10:00:04.000Z","type":"compacted","payload":{"message":""}}"#])
+    assert t.context.compactions == 1 && t.context.used.is_none()
+    t.hear(std.bytes.of_str(small))
+    assert t.context.used == .Some(77) && t.usage().input == 100
+}
+
+test "a helper of Codex leaves out what it was given at the start" {
+    let lines: Vec<str> = [
+        r#"{"timestamp":"2026-08-20T10:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"h1","forked_from_id":"s1","subagent_history_start_ordinal":4}}"#
+        r#"{"timestamp":"2026-08-20T10:00:00.000Z","ordinal":1,"type":"session_meta","payload":{"id":"s1"}}"#
+        works_with("gpt-5.4").replace(r#""type":"turn"#, r#""ordinal":2,"type":"turn"#)
+        r#"{"timestamp":"2026-08-20T10:00:00.000Z","ordinal":3,"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c1"}}"#
+        r#"{"timestamp":"2026-08-20T10:00:01.000Z","ordinal":4,"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c2"}}"#
+        told(2, "r1", 100)
+    ]
+    let t = hear_all(lines)
+    assert t.id == "h1" && (t.tools.get("run") ?? 0) == 1 && t.usage().input == 100 && t.models[0].name == "gpt-5.4"
+}
+
+test "turns of Codex tell when it worked, and who began them" {
+    let t = hear_all([
+        an_event(0, r#""task_started""#), an_event(0, r#""item_completed","item":{"type":"UserMessage","id":"u1"}"#), told(10, "r1", 100), an_event(20, r#""task_complete""#)
+        an_event(50, r#""task_started""#), an_event(50, r#""item_completed","item":{"type":"UserMessage","id":"u2"}"#), told(55, "r2", 100)
+        an_event(56, r#""item_completed","item":{"type":"UserMessage","id":"u3"}"#), an_event(60, r#""task_complete""#)
+        an_event(100, r#""task_started""#), told(101, "r3", 100), an_event(105, r#""task_complete""#)
+    ])
+    assert t.asked == 3
+    let c = t.clock.times
+    assert c.worked == 35_000 && c.waited == 30_000 && c.idle == 40_000 && !t.clock.busy
+}
+
+test "a call and what came of it are one use of a tool" {
+    let t = hear_all([
+        r#"{"timestamp":"2026-08-20T10:00:01.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"{}"}}"#
+        an_event(2, r#""item_completed","item":{"type":"CommandExecution","id":"c1","parsed_cmd":[{"type":"read"}]}"#)
+        r#"{"timestamp":"2026-08-20T10:00:04.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}"#
+        r#"{"timestamp":"2026-08-20T10:00:05.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c2","input":""}}"#
+        an_event(6, r#""item_completed","item":{"type":"CommandExecution","id":"exec-1","parsed_cmd":[{"type":"read"},{"type":"search"}]}"#)
+        an_event(7, r#""item_completed","item":{"type":"CommandExecution","id":"exec-2","parsed_cmd":[{"type":"unknown"}]}"#)
+    ])
+    assert (t.tools.get("run") ?? 0) == 2 && (t.tools.get("read") ?? 0) == 1 && t.tools.len() == 2
+    assert t.clock.times.in_tools == 5_000
+}
+
+test "Codex tells its changes as a diff" {
+    let changes = r#""changes":{"/Users/ada/shop/a.ts":{"type":"update","unified_diff":"--- a\n+++ b\n@@ -1,2 +1,3 @@\n one\n-two\n+three\n+++four\n","move_path":null},"/Users/ada/shop/b.ts":{"type":"add","content":"x\ny\n"},"/Users/ada/shop/c.ts":{"type":"delete","content":"x"}}"#
+    let item = an_event(2, r#""item_completed","item":{"type":"FileChange","id":"c1","status":"completed",@CHANGES}"#.replace("@CHANGES", changes))
+    let t = hear_all([an_event(1, r#""patch_apply_end","call_id":"c1","success":true,@CHANGES"#.replace("@CHANGES", changes)), item, item.replace("c1", "c2").replace("completed\",\"changes", "failed\",\"changes")])
+    assert t.files == [
+        FileEdit { path: "/Users/ada/shop/a.ts", plus: .Some(2), minus: .Some(1) }
+        FileEdit { path: "/Users/ada/shop/b.ts", change: .Added, plus: .Some(2), minus: .Some(0) }
+        FileEdit { path: "/Users/ada/shop/c.ts", change: .Deleted, plus: .Some(0), minus: .Some(1) }
+    ]
+}
+
+test "broken lines are left out and never stop it" {
+    let lines = [
+        a_person(0, "Tidy \\u12 \\ud83d up"), answer_in(5, "m1", a_tool("t1", "Edit", r#""file_path":"/Users/ada/shop/a.ts","old_string":"a\\","new_string":"b""#), SOME_USAGE, "tool_use")
+        a_result(9, "t1", r#","toolUseResult":{"structuredPatch":[{"lines":["+a"]}],"agentId":"h"}"#), a_counter(1, 100, 100), told(2, "r", 5)
+        an_event(2, r#""item_completed","item":{"type":"FileChange","id":"c1","changes":{"a":{"type":"update","unified_diff":"@@\n+\\"}}}"#)
+        r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens":-5}}"#
+        r#"{"type":"assistant","message":{"content":[}]],"usage":{"input_tokens":99999999999999999999999999,"output_tokens":1e9}}}"#
+        r#"{"type":"assistant","message":7,"timestamp":"9999-99-99T99:99:99.999Z"}"#, "{", "{}", "[]", "", "null"
+    ]
+    for l in lines {
+        let raw = std.bytes.of_str(l)
+        let t = Totals {}
+        for end in 0..(raw.len() + 1) { t.hear(raw[0..end]) }
+        for from in 0..raw.len() { t.hear(raw[from..raw.len()]) }
+        // The same with one byte that doesn't belong there.
+        for i in 0..raw.len() { for odd in [0u8, 255u8, '"', '\\', '{', ']', '-'] { let bent = raw.clone(); bent[i] = odd; t.hear(bent) } }
+        assert t.json().starts_with("{")
+    }
+}

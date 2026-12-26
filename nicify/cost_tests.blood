@@ -1,0 +1,99 @@
+/// Tests for what tokens cost.
+namespace nicify
+
+fn day(text: str) -> i64 { time_in_line(std.bytes.of_str(text)) }
+fn price_for(model: str, at: str) -> Price { price_of(prices(), model, day(at)) ?? Price { model: "", maker: "", rates: Rates {} } }
+
+test "what comes from the cache and what's written to it is part of what was sent" {
+    let p = price_for("openai/gpt-5.6-sol-2026-08-01", "2026-09-06T10:00:00.000Z")
+    assert p.model == "gpt-5.6-sol"
+    let u = Usage { input: 200_000, cached: 100_000, written: 20_000, output: 10_000, reasoning: 4_000 }
+    assert p.cost(u, u.input) == 660_000_000
+}
+
+test "what's kept for an hour costs more" {
+    let p = price_for("claude-opus-5", "2026-08-20T06:05:45.485Z")
+    let u = Usage { input: 34_086, cached: 24_018, written: 10_066, written_hour: 10_066, output: 306, reasoning: 143 }
+    assert dollars(p.cost(u, u.input)) == "0.120329"
+    assert p.cost(Usage { written_hour: 0, ..u }, u.input) < p.cost(u, u.input)
+}
+
+test "old sessions keep the price of their day" {
+    assert price_for("gpt-5.6-terra", "2026-07-29T23:59:59.999Z").rates == Rates { input: 2_500, cached: 250, write: 3_125, write_hour: 3_125, output: 15_000 }
+    assert price_for("gpt-5.6-terra", "2026-07-30T00:00:00.000Z").rates == Rates { input: 2_000, cached: 200, write: 2_500, write_hour: 2_500, output: 12_000 }
+    assert price_for("gpt-5.6", "2026-08-20T23:59:59.999Z").rates.output == 30_000
+    assert price_for("gpt-5.6", "2026-08-21T00:00:00.000Z").rates.output == 20_000
+}
+
+test "a long request costs more, and only that one" {
+    let p = price_for("gpt-5.6-terra", "2026-09-06T10:00:00.000Z")
+    let u = Usage { input: 300_000, cached: 250_000, written: 10_000, output: 10_000, reasoning: 3_000 }
+    assert p.cost(u, u.input) == 490_000_000
+    // Several requests that are only long together.
+    assert p.cost(Usage { input: 1_000_000 }, 100_000) == 2_000_000_000
+    assert p.cost(Usage { input: 272_000 }, 272_000) == 544_000_000
+    assert p.cost(Usage { input: 272_001 }, 272_001) == 1_088_004_000
+}
+
+test "models are known by their names from every place that offers them" {
+    for name in ["claude-opus-4-5", "anthropic/claude-opus-4-5", "us.anthropic.claude-opus-4-5-20251101-v1:0", "claude-opus-4-5@20251101", " Claude-Opus-4-5-20251101 "] { assert model_name(name) == "claude-opus-4-5" }
+    assert model_name("gpt-5.4-2026-03-05") == "gpt-5.4"
+    assert model_name("") == "" && model_name("-") == "-" && model_name("ü-v:") == "ü-v:"
+}
+
+test "a model that isn't listed has no price, even when an older one or a part of its name is" {
+    for name in ["claude-opus-5-9", "gpt-5.5-pro", "gpt-6", "claude-opus", "someone-else", ""] { assert price_of(prices(), name, day("2026-09-06T10:00:00.000Z")).is_none() }
+}
+
+test "without a time there's only a price when it never changed" {
+    assert price_of(prices(), "gpt-5.6-luna", 0).is_none()
+    assert (price_of(prices(), "claude-sonnet-5", 0) ?? price_for("", "")).rates.input == 2_000
+}
+
+test "today's models have a price of their own" {
+    let now = "2026-12-26T12:00:00.000Z"
+    assert price_for("claude-opus-5-6", now).rates == Rates { input: 4_000, cached: 200, write: 5_000, write_hour: 8_000, output: 20_000 }
+    assert price_for("claude-opus-5", now).rates.output == 25_000 && price_for("gpt-6.3-astra", now).rates.cached == 400
+    // The small one costs five times as much from a certain length on.
+    let p = price_for("claude-haiku-5-5", now)
+    assert p.cost(Usage { input: 100_000 }, 100_000) == 10_000_000 && p.cost(Usage { input: 100_001 }, 100_001) == 50_000_500
+}
+
+test "between two known prices there's none" {
+    assert price_for("gpt-5.6-sol", "2026-11-21T12:00:00.000Z").rates.input == 4_000
+    assert price_of(prices(), "gpt-5.6-sol", day("2026-12-01T00:00:00.000Z")).is_none()
+    assert price_for("gpt-5.6-sol", "2026-12-26T12:00:00.000Z").rates.input == 5_000
+}
+
+test "every price is listed once for each time" {
+    let all = prices()
+    for p in all { for at in [day("2026-01-01T00:00:00.000Z"), day("2026-08-01T00:00:00.000Z"), day("2027-01-01T00:00:00.000Z")] {
+        let n: u64 = 0
+        for q in all { if q.model == p.model && at >= q.from && (q.before == 0 || at < q.before) { n += 1 } }
+        assert n == 1
+    } }
+}
+
+test "dollars are written without rounding" {
+    assert dollars(0) == "0.0"
+    assert dollars(1) == "0.000000001"
+    assert dollars(12_340_000_000) == "12.34"
+}
+
+test "huge numbers don't run over" {
+    let p = price_for("claude-opus-5", "2026-08-20T06:05:45.485Z")
+    let most: u64 = 0xffff_ffff_ffff_ffff
+    let u = Usage { input: most, cached: most, written: most, written_hour: most, output: most, reasoning: most }
+    assert p.cost(u, most) > 0
+    assert u.plus(u) == u
+}
+
+test "how much a model can take in is only told when it's known" {
+    assert context_room("claude-opus-4-5-20251101") == .Some(200_000)
+    assert context_room("claude-opus-4-6") == .Some(1_000_000)
+    assert context_room("claude-sonnet-5") == .Some(1_000_000)
+    assert context_room("claude-haiku-4-5") == .Some(200_000)
+    assert context_room("claude-haiku-5-5") == .Some(1_000_000)
+    assert context_room("claude-sonnet-4-5[1m]") == .Some(1_000_000)
+    assert context_room("gpt-5.4").is_none() && context_room("claude-opus-x").is_none() && context_room("").is_none()
+}

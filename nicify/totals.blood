@@ -1,0 +1,264 @@
+/// What a session took: time, tokens, money, tools and files. It hears a transcript of Claude Code or
+/// Codex line by line, so it can go on while the session does. What's written down twice counts once.
+namespace nicify
+
+@derive(Copy, Eq)
+pub enum Teller { Unknown, Claude, Codex }
+
+/// What one model used. `spent` is in billionths of a dollar, and covers `priced` of its answers.
+@derive(Eq)
+pub struct ModelUse {
+    pub name: str
+    pub usage: Usage = Usage {}
+    pub spent: u64 = 0
+    pub priced: u64 = 0
+    pub unpriced: u64 = 0
+}
+
+/// How full its memory is. `used` is missing when nothing told yet, `room` when it isn't known.
+@derive(Copy, Eq)
+pub struct Context {
+    pub used: Option<u64> = .None
+    pub room: Option<u64> = .None
+    /// How often it was summed up to make room.
+    pub compactions: u64 = 0
+}
+
+/// The share of helpers in the totals. They work side by side, so their time isn't part of the session's.
+@derive(Copy, Eq)
+pub struct Helped { pub count: u64 = 0, pub worked: i64 = 0, pub usage: Usage = Usage {} }
+
+/// What it cost. Some answers may have no known price, or all of them.
+@derive(Copy, Eq)
+pub enum Cost { Unknown, AtLeast(u64), Whole(u64) }
+
+/// One answer of a model. It can be written down again, with more in it.
+@derive(Copy)
+priv struct Answer { model: u64, usage: Usage, spent: u64, priced: bool }
+
+/// A tool that runs. When it changes a file, `file` says what it was asked to do.
+priv struct Running { asks: bool, helper: bool, file: Option<FileEdit> }
+
+priv struct Edited { by: u64, file: FileEdit }
+
+pub struct Totals {
+    pub teller: Teller = .Unknown
+    pub id: str = ""
+    pub clock: Clock = Clock {}
+    /// How often someone asked for something.
+    pub asked: u64 = 0
+    pub models: Vec<ModelUse> = []
+    pub context: Context = Context {}
+    /// How many tools of each sort it used, in the order they came up.
+    pub tools: Map<str, u64> = Map.new<str, u64>()
+    /// Each changed file once.
+    pub files: Vec<FileEdit> = []
+    /// The ids of the helpers it started. Their transcripts are files of their own.
+    pub helpers: Vec<str> = []
+    pub helped: Helped = Helped {}
+    priv known_prices: Vec<Price> = prices()
+    priv answers: Map<u64, Answer> = Map.new<u64, Answer>()
+    /// The sort of each use of a tool, by its id.
+    priv uses: Map<u64, str> = Map.new<u64, str>()
+    priv running: Map<u64, Running> = Map.new<u64, Running>()
+    priv edits: Vec<Edited> = []
+    priv file_at: Map<str, u64> = Map.new<str, u64>()
+    /// What else was heard already.
+    priv heard: Set<u64> = Set.new<u64>()
+    /// Lines of the session itself came, not only those of helpers inside it.
+    priv own: bool = false
+    /// The model that Codex works with now, and its counter.
+    priv model: str = ""
+    priv counted: Option<Usage> = .None
+    priv by_answer: bool = false
+    priv by_turn: bool = false
+    /// Where a Codex session that carries on from another one begins itself.
+    priv first: u64 = 0
+    priv since: i64 = 0
+}
+
+/// Where the parts of a line are, or 0.
+@derive(Copy)
+priv struct Head { kind: u64 = 0, payload: u64 = 0, message: u64 = 0, time: u64 = 0, id: u64 = 0, session: u64 = 0, side: bool = false, meta: bool = false, summary: bool = false, origin: u64 = 0, result: u64 = 0, compact: u64 = 0, subtype: u64 = 0, ordinal: u64 = 0 }
+
+priv fn head_of(line: [u8]) -> Head {
+    let h = Head {}
+    let i: u64 = 1
+    loop {
+        let .Some((a, b)) = line_next(line, mut i) else { break }
+        let name = line[a..b]
+        if std.bytes.eq(name, b"type") {
+            h.kind = i
+            // Most of what's written down besides the talk itself is long and says nothing here.
+            if h.payload == 0 && line_opens(line, i, b"api-request") { return Head {} }
+        }
+        else if std.bytes.eq(name, b"payload") { h.payload = i; if h.kind != 0 { return h } }
+        else if std.bytes.eq(name, b"message") { h.message = i }
+        else if std.bytes.eq(name, b"timestamp") { h.time = i }
+        else if std.bytes.eq(name, b"uuid") { h.id = i }
+        else if std.bytes.eq(name, b"sessionId") { h.session = i }
+        else if std.bytes.eq(name, b"isSidechain") { h.side = line_true(line, i) }
+        else if std.bytes.eq(name, b"isMeta") { h.meta = line_true(line, i) }
+        else if std.bytes.eq(name, b"isCompactSummary") { h.summary = line_true(line, i) }
+        else if std.bytes.eq(name, b"origin") { h.origin = i }
+        else if std.bytes.eq(name, b"toolUseResult") { h.result = i }
+        else if std.bytes.eq(name, b"compactMetadata") { h.compact = i }
+        else if std.bytes.eq(name, b"subtype") { h.subtype = i }
+        else if std.bytes.eq(name, b"ordinal") { h.ordinal = i }
+        i = line_value_end(line, i)
+    }
+    h
+}
+
+/// Hears one line, with or without its end. Whatever isn't understood is left out.
+pub fn Totals.hear(mut t: Totals, line: [u8]) {
+    if line.len() < 2 || line[0] != '{' { return }
+    let h = head_of(line)
+    if h.kind == 0 { return }
+    if h.payload != 0 { t.hear_codex(line, h) } else { t.hear_claude(line, h) }
+}
+
+/// Hears all whole lines of `raw` and gives where the next one begins, which may still be on its way.
+pub fn Totals.hear_lines(mut t: Totals, raw: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 10)
+        if end >= raw.len() { break }
+        t.hear(raw[at..end])
+        at = end + 1
+    }
+    at
+}
+
+fn Totals.is_new(mut t: Totals, mark: u64) -> bool { t.heard.insert(mark) }
+
+/// Counts an answer. `request` is how much was sent at once.
+fn Totals.answer(mut t: Totals, key: u64, model: str, at: i64, usage: Usage, request: u64, listed: bool) {
+    if usage.is_nothing() { return }
+    let price: Option<Price> = if listed { price_of(t.known_prices, model, at) } else { .None }
+    let (spent, priced) = if price is .Some(p) { (p.cost(usage, request), true) } else { (0u64, false) }
+    let k = t.model_at(if model == "" { "unknown" } else { model })
+    t.put(key, Answer { model: k, usage, spent, priced })
+}
+
+fn Totals.model_at(mut t: Totals, name: str) -> u64 {
+    for i in 0..t.models.len() { if t.models[i].name == name { return i } }
+    t.models.push(ModelUse { name: name.clone() })
+    t.models.len() - 1
+}
+
+fn Totals.put(mut t: Totals, key: u64, a: Answer) {
+    if t.answers.lookup(key) is .Some(old) {
+        // The last word on it counts, unless it says less.
+        if old.usage.fresh() >= a.usage.fresh() && old.usage.input >= a.usage.input { return }
+        let k = old.model
+        t.models[k].usage = t.models[k].usage.minus(old.usage)
+        t.models[k].spent = less(t.models[k].spent, old.spent)
+        if old.priced { t.models[k].priced -= 1 } else { t.models[k].unpriced -= 1 }
+    }
+    let k = a.model
+    t.models[k].usage = t.models[k].usage.plus(a.usage)
+    t.models[k].spent = sum_of(t.models[k].spent, a.spent)
+    if a.priced { t.models[k].priced += 1 } else { t.models[k].unpriced += 1 }
+    t.answers.insert(key, a)
+}
+
+/// Counts the use of a tool, unless it's known already.
+fn Totals.use_(mut t: Totals, id: u64, sort: str) -> bool {
+    if t.uses.contains(id) { return false }
+    t.uses.insert(id, sort.clone())
+    t.tools.insert(sort.clone(), (t.tools.get_str(sort) ?? 0) + 1)
+    true
+}
+
+fn Totals.run(mut t: Totals, id: u64, move r: Running) {
+    if t.running.contains(id) { return }
+    if r.asks { t.clock.asking += 1 } else { t.clock.running += 1 }
+    t.running.insert(id, move r)
+}
+
+/// The tool with that id is done. Gives what it was.
+fn Totals.ran(mut t: Totals, id: u64) -> Option<Running> {
+    let .Some(r) = t.running.remove(id) else { return .None }
+    // They may have been forgotten in between.
+    if r.asks { t.clock.asking = less(t.clock.asking, 1) } else { t.clock.running = less(t.clock.running, 1) }
+    .Some(move r)
+}
+
+fn Totals.drop_tools(mut t: Totals) { t.running.clear(); t.clock.running = 0; t.clock.asking = 0 }
+
+priv fn both(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) { if b is .Some(y) { .Some(sum_of(x, y)) } else { .Some(x) } } else { b } }
+
+/// Notes that a tool changed a file. `by` stands for the use of the tool.
+pub fn Totals.edit(mut t: Totals, by: u64, move file: FileEdit) {
+    if file.path == "" { return }
+    if t.file_at.get_cloned_str(file.path) is .Some(k) {
+        t.files[k].plus = both(t.files[k].plus, file.plus)
+        t.files[k].minus = both(t.files[k].minus, file.minus)
+        // A file that's new stays new, however often it's changed after that.
+        if file.change == .Deleted || t.files[k].change != .Added { t.files[k].change = file.change }
+    } else {
+        t.file_at.insert(file.path.clone(), t.files.len())
+        t.files.push(file.clone())
+    }
+    t.edits.push(Edited { by, file: move file })
+}
+
+fn Totals.helper(mut t: Totals, id: str) { if id != "" && !t.helpers.contains(id) { t.helpers.push(id.clone()) } }
+
+/// Adds what a helper took. What it was given of this session when it started, or shares with another
+/// helper, counts once.
+pub fn Totals.add_helper(mut t: Totals, h: Totals) {
+    let before = t.usage()
+    let keys = h.answers.keys_view()
+    let answers = h.answers.values_view()
+    for i in 0..keys.len() {
+        let a = answers[i]
+        let k = t.model_at(h.models[a.model].name)
+        t.put(keys[i], Answer { model: k, ..a })
+    }
+    for e in h.edits { if !t.uses.contains(e.by) { t.edit(e.by, e.file.clone()) } }
+    let ids = h.uses.keys_view()
+    let sorts = h.uses.values_view()
+    for i in 0..ids.len() { t.use_(ids[i], sorts[i]) }
+    for id in h.helpers { if id != t.id { t.helper(id) } }
+    t.helped.count += 1 + h.helped.count
+    t.helped.worked += h.clock.times.worked + h.helped.worked
+    t.helped.usage = t.helped.usage.plus(t.usage().minus(before))
+}
+
+pub fn Totals.usage(t: Totals) -> Usage { let out = Usage {}; for m in t.models { out = out.plus(m.usage) }; out }
+
+pub fn ModelUse.cost(m: ModelUse) -> Cost { if m.priced == 0 { .Unknown } else if m.unpriced > 0 { .AtLeast(m.spent) } else { .Whole(m.spent) } }
+
+/// What it all cost at list prices, helpers that were added too.
+pub fn Totals.cost(t: Totals) -> Cost {
+    let all = ModelUse { name: "" }
+    for m in t.models { all.spent = sum_of(all.spent, m.spent); all.priced += m.priced; all.unpriced += m.unpriced }
+    all.cost()
+}
+
+/// The models whose price isn't known.
+pub fn Totals.unpriced(t: Totals) -> Vec<str> { [m.name.clone() for m in t.models if m.unpriced > 0] }
+
+priv fn json_count(n: Option<u64>) -> str { if n is .Some(x) { "$x" } else { "null" } }
+priv fn json_usage(u: Usage) -> str { "\"input\":${u.input},\"cached\":${u.cached},\"written\":${u.written},\"written_hour\":${u.written_hour},\"output\":${u.output},\"reasoning\":${u.reasoning}" }
+priv fn json_cost(c: Cost) -> str { match c { .Unknown => "\"usd\":null,\"whole\":false", .AtLeast(n) => "\"usd\":${dollars(n)},\"whole\":false", .Whole(n) => "\"usd\":${dollars(n)},\"whole\":true" } }
+
+/// Everything as one JSON object, with times in milliseconds.
+pub fn Totals.json(t: Totals) -> str {
+    let c = t.clock.times
+    let models = [ "{\"name\":${std.json.encode(m.name)},${json_usage(m.usage)},${json_cost(m.cost())}}" for m in t.models ]
+    let files = [ "{\"path\":${std.json.encode(f.path)},\"change\":\"${change_word(f.change)}\",\"plus\":${json_count(f.plus)},\"minus\":${json_count(f.minus)}}" for f in t.files ]
+    let tools: Vec<str> = []
+    t.tools.for_each({ (k, n) -> () => tools.push("${std.json.encode(k)}:$n") })
+    let teller = match t.teller { .Unknown => "unknown", .Claude => "claude", .Codex => "codex" }
+    let out = "{\"teller\":\"$teller\",\"id\":${std.json.encode(t.id)},\"asked\":${t.asked},\"busy\":${t.clock.busy}"
+    out = "$out,\"time\":{\"began\":${c.began},\"ended\":${c.ended},\"worked\":${c.worked},\"waited\":${c.waited},\"in_tools\":${c.in_tools},\"idle\":${c.idle}}"
+    out = "$out,\"tokens\":{${json_usage(t.usage())}},\"cost\":{${json_cost(t.cost())},\"unpriced\":${std.json.encode(t.unpriced())}},\"models\":[${std.text.join(models, ",")}]"
+    out = "$out,\"context\":{\"used\":${json_count(t.context.used)},\"room\":${json_count(t.context.room)},\"compactions\":${t.context.compactions}}"
+    out = "$out,\"tools\":{${std.text.join(tools, ",")}},\"files\":[${std.text.join(files, ",")}],\"helpers\":${std.json.encode(t.helpers)}"
+    "$out,\"helped\":{\"count\":${t.helped.count},\"worked\":${t.helped.worked},${json_usage(t.helped.usage)}}}"
+}
+
+priv fn change_word(c: Change) -> str { match c { .Added => "added", .Edited => "edited", .Written => "written", .Deleted => "deleted" } }

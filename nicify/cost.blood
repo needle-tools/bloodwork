@@ -1,0 +1,208 @@
+/// What tokens cost at list prices. Prices change, so each has the time it was asked for, and old
+/// sessions keep the price of their day. A model that isn't listed has no price: nothing is guessed.
+namespace nicify
+
+/// Thousandths of a dollar for a million tokens, which is the same as billionths of a dollar for one.
+@derive(Copy, Eq)
+pub struct Rates {
+    pub input: u64 = 0
+    pub cached: u64 = 0
+    /// For what's written to the cache, and for what's kept there for an hour.
+    pub write: u64 = 0
+    pub write_hour: u64 = 0
+    pub output: u64 = 0
+}
+
+/// What a model costs for a while. `from` and `before` are in milliseconds since 1970, or 0.
+@derive(Eq)
+pub struct Price {
+    pub model: str
+    pub maker: str
+    pub from: i64 = 0
+    pub before: i64 = 0
+    pub rates: Rates
+    /// Requests with more tokens than this cost `long`. 0 when there's no such border.
+    pub border: u64 = 0
+    pub long: Rates = Rates {}
+    pub source: str = ""
+    pub note: str = ""
+}
+
+/// The tokens of one request. `input` has everything that was sent, `cached` and `written` too.
+@derive(Copy, Eq)
+pub struct Usage {
+    pub input: u64 = 0
+    pub cached: u64 = 0
+    pub written: u64 = 0
+    /// The part of `written` that's kept for an hour.
+    pub written_hour: u64 = 0
+    pub output: u64 = 0
+    /// The part of `output` that was thinking.
+    pub reasoning: u64 = 0
+}
+
+/// A sum that stops at the end of the numbers instead of running over.
+priv fn sum_of(a: u64, b: u64) -> u64 { if a > 0xffff_ffff_ffff_ffffu64 - b { 0xffff_ffff_ffff_ffffu64 } else { a + b } }
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn Usage.plus(a: Usage, b: Usage) -> Usage {
+    Usage { input: sum_of(a.input, b.input), cached: sum_of(a.cached, b.cached), written: sum_of(a.written, b.written), written_hour: sum_of(a.written_hour, b.written_hour), output: sum_of(a.output, b.output), reasoning: sum_of(a.reasoning, b.reasoning) }
+}
+
+pub fn Usage.minus(a: Usage, b: Usage) -> Usage {
+    Usage { input: less(a.input, b.input), cached: less(a.cached, b.cached), written: less(a.written, b.written), written_hour: less(a.written_hour, b.written_hour), output: less(a.output, b.output), reasoning: less(a.reasoning, b.reasoning) }
+}
+
+/// What was sent for the first time and what came back.
+pub fn Usage.fresh(u: Usage) -> u64 { sum_of(less(u.input, u.cached), u.output) }
+fn Usage.is_nothing(u: Usage) -> bool { u.input == 0 && u.output == 0 && u.cached == 0 && u.written == 0 && u.reasoning == 0 }
+
+const OPENAI_NOW: str = "https://developers.openai.com/api/docs/pricing"
+const OPENAI_LAUNCH: str = "https://openai.com/index/gpt-5-6/"
+const OPENAI_CHEAPER: str = "https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/"
+const OPENAI_OLD: str = "Historical OpenAI API pricing"
+const CLAUDE_NOW: str = "https://platform.claude.com/docs/en/about-claude/pricing"
+
+/// A price where long requests cost double to send and half as much again to answer.
+priv fn openai_long(model: str, input: u64, cached: u64, output: u64, write: u64, from: str, before: str, source: str, note: str) -> Price {
+    Price {
+        model: model.clone(), maker: "OpenAI", from: time_in_line(std.bytes.of_str(from)), before: time_in_line(std.bytes.of_str(before))
+        rates: Rates { input, cached, write, write_hour: write, output }
+        border: 272_000, long: Rates { input: input * 2, cached: cached * 2, write: write * 2, write_hour: write * 2, output: output * 3 / 2 }
+        source: source.clone(), note: note.clone()
+    }
+}
+
+/// Every price that's known.
+pub fn prices() -> Vec<Price> {
+    let (sol, small) = ("2026-08-21T00:00:00.000Z", "2026-07-30T00:00:00.000Z")
+    let out: Vec<Price> = [
+        openai_long("gpt-6.3-astra", 8_000, 400, 40_000, 10_000, "", "", OPENAI_NOW, "")
+        openai_long("gpt-6.2-astra", 8_000, 400, 40_000, 10_000, "", "", OPENAI_NOW, "")
+        openai_long("gpt-6.2-sol", 2_000, 100, 10_000, 2_500, "", "", OPENAI_NOW, "")
+        openai_long("gpt-6.1-sol", 2_000, 100, 10_000, 2_500, "", "", OPENAI_NOW, "")
+        openai_long("gpt-6-sol", 2_000, 200, 10_000, 2_500, "", "", OPENAI_NOW, "")
+        openai_long("gpt-6.1-terra", 1_000, 50, 5_000, 1_250, "", "", OPENAI_NOW, "")
+        openai_long("gpt-6-luna", 100, 10, 500, 125, "", "", OPENAI_NOW, "")
+        openai_long("gpt-6-astra", 10_000, 1_000, 50_000, 12_500, "", "", OPENAI_NOW, "")
+        openai_long("gpt-5.6-sol", 5_000, 500, 30_000, 6_250, "", sol, OPENAI_LAUNCH, "")
+        openai_long("gpt-5.6-sol", 4_000, 400, 20_000, 5_000, sol, "2026-11-22T00:00:00.000Z", "https://developers.openai.com/api/docs/models/gpt-5.6-sol", "Promotional pricing announced through at least 2026-11-21")
+        // Back at its old price. When that began wasn't said, so the days between have none.
+        openai_long("gpt-5.6-sol", 5_000, 500, 30_000, 6_250, "2026-12-26T00:00:00.000Z", "", OPENAI_NOW, "")
+        openai_long("gpt-5.6-terra", 2_500, 250, 15_000, 3_125, "", small, OPENAI_LAUNCH, "")
+        openai_long("gpt-5.6-terra", 2_000, 200, 12_000, 2_500, small, "", OPENAI_CHEAPER, "")
+        openai_long("gpt-5.6-luna", 1_000, 100, 6_000, 1_250, "", small, OPENAI_LAUNCH, "")
+        openai_long("gpt-5.6-luna", 200, 20, 1_200, 250, small, "", OPENAI_CHEAPER, "")
+        openai_long("gpt-5.5", 5_000, 500, 30_000, 5_000, "", "", OPENAI_OLD, "")
+        openai_long("gpt-5.4", 2_500, 250, 15_000, 2_500, "", "", OPENAI_OLD, "")
+    ]
+    let flat: Vec<(str, u64, u64, u64)> = [
+        ("gpt-5.4-mini", 750, 75, 4_500), ("gpt-5.4-nano", 200, 20, 1_250), ("gpt-5.3-codex", 1_750, 175, 14_000)
+        ("gpt-5.2-codex", 1_750, 175, 14_000), ("gpt-5.1-codex", 1_250, 125, 10_000), ("gpt-5.1-codex-max", 1_250, 125, 10_000)
+        ("gpt-5.1-codex-mini", 250, 25, 2_000), ("gpt-5-codex", 1_250, 125, 10_000), ("codex-mini-latest", 1_500, 375, 6_000)
+    ]
+    for (model, input, cached, output) in flat { out.push(Price { model: model.clone(), maker: "OpenAI", rates: Rates { input, cached, write: input, write_hour: input, output }, source: OPENAI_OLD }) }
+    out.push(Price { model: "gpt-5.3-codex-spark", maker: "OpenAI", rates: Rates {}, source: "OpenAI research preview" })
+    let claude: Vec<(str, u64, u64, u64, u64, u64)> = [
+        ("claude-fable-5-2", 8_000, 200, 10_000, 16_000, 40_000), ("claude-mythos-5-2", 8_000, 200, 10_000, 16_000, 40_000)
+        ("claude-fable-5-1", 10_000, 250, 12_500, 20_000, 50_000), ("claude-mythos-5-1", 10_000, 250, 12_500, 20_000, 50_000)
+        ("claude-opus-5-6", 4_000, 200, 5_000, 8_000, 20_000), ("claude-opus-5-5", 4_000, 200, 5_000, 8_000, 20_000)
+        ("claude-sonnet-5-6", 2_000, 100, 2_500, 4_000, 10_000), ("claude-sonnet-5-5", 2_000, 100, 2_500, 4_000, 10_000)
+        ("claude-opus-4-1", 15_000, 1_500, 18_750, 30_000, 75_000), ("claude-opus-4", 15_000, 1_500, 18_750, 30_000, 75_000), ("claude-sonnet-4", 3_000, 300, 3_750, 6_000, 15_000)
+        ("claude-fable-5", 10_000, 1_000, 12_500, 20_000, 50_000), ("claude-mythos-5", 10_000, 1_000, 12_500, 20_000, 50_000)
+        ("claude-opus-5", 5_000, 500, 6_250, 10_000, 25_000), ("claude-opus-4-8", 5_000, 500, 6_250, 10_000, 25_000)
+        ("claude-opus-4-7", 5_000, 500, 6_250, 10_000, 25_000), ("claude-opus-4-6", 5_000, 500, 6_250, 10_000, 25_000)
+        ("claude-opus-4-5", 5_000, 500, 6_250, 10_000, 25_000), ("claude-sonnet-5", 2_000, 200, 2_500, 4_000, 10_000)
+        ("claude-sonnet-4-6", 3_000, 300, 3_750, 6_000, 15_000), ("claude-sonnet-4-5", 3_000, 300, 3_750, 6_000, 15_000)
+        ("claude-haiku-4-5", 1_000, 100, 1_250, 2_000, 5_000)
+    ]
+    for (model, input, cached, write, write_hour, output) in claude { out.push(Price { model: model.clone(), maker: "Anthropic", rates: Rates { input, cached, write, write_hour, output }, source: CLAUDE_NOW }) }
+    out.push(Price {
+        model: "claude-haiku-5-5", maker: "Anthropic", source: CLAUDE_NOW, rates: Rates { input: 100, cached: 10, write: 125, write_hour: 200, output: 500 }
+        border: 100_000, long: Rates { input: 500, cached: 50, write: 625, write_hour: 1_000, output: 2_500 }
+    })
+    out
+}
+
+priv fn just_digits(raw: [u8]) -> bool { for b in raw { if b < '0' || b > '9' { return false } }; raw.len() > 0 }
+
+/// The name a model is listed under: without who offers it, and without the day of its version.
+pub fn model_name(given: str) -> str {
+    let low: Vec<u8> = []
+    for b in std.bytes.trim_ascii(std.bytes.of_str(given)) { low.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    let from: u64 = 0
+    for maker in ["openai/", "anthropic/"] { if std.bytes.starts_with(low, std.bytes.of_str(maker)) { from = maker.len(); break } }
+    let claude = std.bytes.find(low, from, low.len(), b"claude-")
+    if claude < low.len() { from = claude }
+    let raw: [u8] = low[from..low.len()]
+    let n = raw.len()
+    // @20260801
+    if n > 9 { if raw[n - 9] == '@' && just_digits(raw[(n - 8)..n]) { n -= 9 } }
+    // -v1:0
+    if std.bytes.rfind(raw[0..n], b"-v") is .Some(v) {
+        let colon = std.bytes.find_byte(raw, v, n, ':')
+        if colon < n { if just_digits(raw[(v + 2)..colon]) && just_digits(raw[(colon + 1)..n]) { n = v } }
+    }
+    // -2026-08-01
+    if n > 11 { if raw[n - 11] == '-' && raw[n - 6] == '-' && raw[n - 3] == '-' && just_digits(raw[(n - 10)..(n - 6)]) && just_digits(raw[(n - 5)..(n - 3)]) && just_digits(raw[(n - 2)..n]) { n -= 11 } }
+    // -20260801
+    if n > 9 { if raw[n - 9] == '-' && just_digits(raw[(n - 8)..n]) { n -= 9 } }
+    let name = std.text.from_utf8_lossy(raw[0..n])
+    if name == "gpt-5.6" { "gpt-5.6-sol" } else { name }
+}
+
+/// What `model` cost at `at`, in milliseconds since 1970. Without a time there's only an answer when
+/// its price never changed. A newer version of a listed model isn't that model, and costs something else.
+pub fn price_of(all: Vec<Price>, model: str, at: i64) -> Option<Price> {
+    let name = model_name(model)
+    let (found, many): (Option<u64>, bool) = (.None, false)
+    for i in 0..all.len() {
+        let p = all[i]
+        if p.model != name { continue }
+        if at <= 0 { if found.is_some() { many = true }; found = .Some(i) }
+        else if at >= p.from && (p.before == 0 || at < p.before) { return .Some(p.clone()) }
+    }
+    if many { return .None }
+    if found is .Some(i) { .Some(all[i].clone()) } else { .None }
+}
+
+priv fn times(n: u64, rate: u64) -> u64 { std.num.min(n, LINE_MOST) * rate }
+
+/// What `u` costs, in billionths of a dollar. `request` is how many tokens a single request sent, which
+/// decides whether it's a long one: `u` can be several of them together.
+pub fn Price.cost(p: Price, u: Usage, request: u64) -> u64 {
+    let r = if p.border > 0 && request > p.border { p.long } else { p.rates }
+    let cached = std.num.min(u.input, u.cached)
+    let written = std.num.min(u.input - cached, u.written)
+    let hour = std.num.min(written, u.written_hour)
+    let sent = sum_of(times(u.input - cached - written, r.input), times(cached, r.cached))
+    let kept = sum_of(times(written - hour, r.write), times(hour, r.write_hour))
+    sum_of(sum_of(sent, kept), times(u.output, r.output))
+}
+
+/// Billionths of a dollar as dollars, such as 0.120329.
+pub fn dollars(billionths: u64) -> str {
+    let rest = "${billionths % 1_000_000_000}"
+    let zeros = "000000000"
+    let digits = "${zeros[0..(9 - rest.len())]}$rest"
+    let n = digits.len()
+    while n > 1 && digits.byte(n - 1) == '0' { n -= 1 }
+    "${billionths / 1_000_000_000}.${digits[0..n]}"
+}
+
+/// How many tokens a model can take in at once, when that's known.
+pub fn context_room(model: str) -> Option<u64> {
+    let name = model_name(model)
+    if name.contains("[1m]") { return .Some(1_000_000) }
+    let parts = name.split("-")
+    if parts.len() < 3 || parts.len() > 4 || parts[0] != "claude" { return .None }
+    let (family, major) = (parts[1].clone(), small_number(parts[2]))
+    let minor: Option<u64> = if parts.len() == 4 { small_number(parts[3]) } else { .Some(0u64) }
+    let (.Some(a), .Some(b)) = (major, minor) else { return .None }
+    if family == "fable" || family == "mythos" { return .Some(1_000_000) }
+    if family == "haiku" { return .Some(if a >= 5 { 1_000_000 } else { 200_000 }) }
+    if family != "opus" && family != "sonnet" { return .None }
+    .Some(if a > 4 || (a == 4 && b >= 6) { 1_000_000 } else { 200_000 })
+}
+
+priv fn small_number(text: str) -> Option<u64> { let raw = std.bytes.of_str(text); if raw.len() > 4 || !just_digits(raw) { .None } else { line_number(raw, 0) } }

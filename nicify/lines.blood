@@ -1,0 +1,278 @@
+/// Looks things up in a line of JSON without taking it apart: it jumps from quote to quote and only
+/// reads what's asked for. A line that's broken or cut off gives nothing instead of failing.
+namespace nicify
+
+/// The end of the JSON string whose quote is at `at`: just past its other quote, or the end of `raw`.
+priv fn line_string_end(raw: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let n = raw.len()
+    while i < n {
+        i = std.bytes.find_byte2(raw, i, n, '"', '\\')
+        if i >= n { return n }
+        if raw[i] == '"' { return i + 1 }
+        i += 2
+    }
+    n
+}
+
+priv fn line_blank(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+priv fn line_past_blanks(raw: [u8], at: u64) -> u64 { let i = at; while i < raw.len() && line_blank(raw[i]) { i += 1 }; i }
+
+/// The end of the JSON value at `at`.
+priv fn line_value_end(raw: [u8], at: u64) -> u64 {
+    let n = raw.len()
+    if at >= n { return n }
+    if raw[at] == '"' { return line_string_end(raw, at) }
+    let i = at
+    if raw[at] != '{' && raw[at] != '[' {
+        while i < n && raw[i] != ',' && raw[i] != '}' && raw[i] != ']' && !line_blank(raw[i]) { i += 1 }
+        return i
+    }
+    let deep: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if b == '"' { i = line_string_end(raw, i); continue }
+        if b == '{' || b == '[' { deep += 1 }
+        if b == '}' || b == ']' { deep -= 1; if deep == 0 { return i + 1 } }
+        i += 1
+    }
+    n
+}
+
+/// The next field of an object, from just past its brace or the value before. Leaves `at` on the
+/// value, and gives where the name is. The caller moves past the value.
+priv fn line_next(raw: [u8], mut at: u64) -> Option<(u64, u64)> {
+    let i = line_past_blanks(raw, at)
+    if i < raw.len() && raw[i] == ',' { i = line_past_blanks(raw, i + 1) }
+    if i >= raw.len() || raw[i] != '"' { return .None }
+    let end = line_string_end(raw, i)
+    let v = line_past_blanks(raw, end)
+    if v >= raw.len() || raw[v] != ':' || end < i + 2 { return .None }
+    at = line_past_blanks(raw, v + 1)
+    if at >= raw.len() { return .None }
+    .Some((i + 1, end - 1))
+}
+
+/// Where the value of field `name` is in the object at `at`.
+priv fn line_field(raw: [u8], at: u64, name: [u8]) -> Option<u64> {
+    if at >= raw.len() || raw[at] != '{' { return .None }
+    let i = at + 1
+    loop {
+        let .Some((a, b)) = line_next(raw, mut i) else { return .None }
+        if std.bytes.eq(raw[a..b], name) { return .Some(i) }
+        i = line_value_end(raw, i)
+    }
+}
+
+/// Where each value of the array at `at` is.
+priv fn line_values(raw: [u8], at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at >= raw.len() || raw[at] != '[' { return out }
+    let i = line_past_blanks(raw, at + 1)
+    while i < raw.len() && raw[i] != ']' {
+        out.push(i)
+        let end = line_value_end(raw, i)
+        // Something that isn't JSON would keep it here forever.
+        if end == i { break }
+        i = line_past_blanks(raw, end)
+        if i < raw.len() && raw[i] == ',' { i = line_past_blanks(raw, i + 1) }
+    }
+    out
+}
+
+priv fn line_hex4(raw: [u8], at: u64) -> u32 {
+    let out: u32 = 0
+    for i in at..(at + 4) {
+        if i >= raw.len() { return 0xFFFDu32 }
+        let b = raw[i]
+        let d = if b >= '0' && b <= '9' { b - 48 } else if b >= 'a' && b <= 'f' { b - 87 } else if b >= 'A' && b <= 'F' { b - 55 } else { return 0xFFFDu32 }
+        out = out * 16 + d.to_u32()
+    }
+    out
+}
+
+priv fn line_put(mut out: Vec<u8>, c: u32) {
+    if c < 0x80u32 { out.push(c.to_u8()); return }
+    if c < 0x800u32 { out.push((0xC0u32 | (c >> 6u32)).to_u8()) }
+    else {
+        if c < 0x10000u32 { out.push((0xE0u32 | (c >> 12u32)).to_u8()) }
+        else { out.push((0xF0u32 | (c >> 18u32)).to_u8()); out.push((0x80u32 | ((c >> 12u32) & 63u32)).to_u8()) }
+        out.push((0x80u32 | ((c >> 6u32) & 63u32)).to_u8())
+    }
+    out.push((0x80u32 | (c & 63u32)).to_u8())
+}
+
+/// What `raw[from..to]`, the inside of a JSON string, says. At most about `most` bytes of it.
+priv fn line_plain(raw: [u8], from: u64, to: u64, most: u64) -> str {
+    let out: Vec<u8> = []
+    let i = from
+    while i < to && out.len() < most {
+        let b = raw[i]
+        if b != '\\' || i + 1 >= to { out.push(b); i += 1; continue }
+        let c = raw[i + 1]
+        i += 2
+        if c == 'n' { out.push(10u8) } else if c == 't' { out.push(9u8) } else if c == 'r' { out.push(13u8) }
+        else if c == 'b' || c == 'f' { out.push(32u8) }
+        else if c == 'u' {
+            let k = line_hex4(raw, i)
+            i += 4
+            if k >= 0xD800u32 && k < 0xDC00u32 && i + 6 <= to && raw[i] == '\\' && raw[i + 1] == 'u' {
+                let low = line_hex4(raw, i + 2)
+                if low >= 0xDC00u32 && low < 0xE000u32 { k = 0x10000u32 + ((k - 0xD800u32) << 10u32) + (low - 0xDC00u32); i += 6 }
+            }
+            line_put(mut out, if k >= 0xD800u32 && k < 0xE000u32 { 0xFFFDu32 } else { k })
+        }
+        else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The string at `at`, or nothing when it's something else.
+priv fn line_text(raw: [u8], at: u64, most: u64) -> str {
+    if at >= raw.len() || raw[at] != '"' { return "" }
+    let end = line_string_end(raw, at)
+    if end < at + 2 { "" } else { line_plain(raw, at + 1, end - 1, most) }
+}
+
+priv fn line_text_in(raw: [u8], at: u64, name: [u8], most: u64) -> str { if line_field(raw, at, name) is .Some(v) { line_text(raw, v, most) } else { "" } }
+
+/// Whether the string at `at` is `word`.
+priv fn line_says(raw: [u8], at: u64, word: [u8]) -> bool {
+    at + word.len() + 2 <= raw.len() && raw[at] == '"' && raw[at + word.len() + 1] == '"' && std.bytes.eq(raw[(at + 1)..(at + 1 + word.len())], word)
+}
+
+/// Whether the string at `at` starts with `word`.
+priv fn line_opens(raw: [u8], at: u64, word: [u8]) -> bool {
+    at + word.len() + 1 <= raw.len() && raw[at] == '"' && std.bytes.eq(raw[(at + 1)..(at + 1 + word.len())], word)
+}
+
+priv fn line_true(raw: [u8], at: u64) -> bool { at > 0 && at < raw.len() && raw[at] == 't' }
+
+/// More than anything that's really counted. It keeps sums from running over.
+priv const LINE_MOST: u64 = 100_000_000_000
+
+/// The number at `at`, without what follows its point. Less than nothing counts as nothing.
+priv fn line_number(raw: [u8], at: u64) -> Option<u64> {
+    if at >= raw.len() { return .None }
+    if raw[at] == '-' { return .Some(0) }
+    if raw[at] < '0' || raw[at] > '9' { return .None }
+    let out: u64 = 0
+    let i = at
+    while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' { out = std.num.min(LINE_MOST, out * 10 + (raw[i] - 48).to_u64()); i += 1 }
+    .Some(out)
+}
+
+priv fn line_number_in(raw: [u8], at: u64, name: [u8]) -> Option<u64> { if line_field(raw, at, name) is .Some(v) { line_number(raw, v) } else { .None } }
+
+/// The same, where nothing counts as 0.
+priv fn line_count_in(raw: [u8], at: u64, name: [u8]) -> u64 { line_number_in(raw, at, name) ?? 0 }
+
+priv fn line_digits(raw: [u8], at: u64, n: u64) -> i64 {
+    let out: i64 = 0
+    for i in at..(at + n) { if i >= raw.len() || raw[i] < '0' || raw[i] > '9' { return -1 }; out = out * 10 + (raw[i] - 48).to_i64() }
+    out
+}
+
+/// A time like 2026-01-01T00:00:00.000Z in milliseconds since 1970, or 0.
+pub fn time_in_line(raw: [u8]) -> i64 {
+    if raw.len() < 19 { return 0 }
+    let (y, m, d) = (line_digits(raw, 0, 4), line_digits(raw, 5, 2), line_digits(raw, 8, 2))
+    let (h, min, s) = (line_digits(raw, 11, 2), line_digits(raw, 14, 2), line_digits(raw, 17, 2))
+    if y < 1970 || m < 1 || m > 12 || d < 1 || h < 0 || min < 0 || s < 0 { return 0 }
+    let ms = if raw.len() >= 23 && raw[19] == '.' { std.num.max(0i64, line_digits(raw, 20, 3)) } else { 0i64 }
+    // Days since 1970, counting years from March so a leap day comes last.
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+    ((days * 24 + h) * 60 + min) * 60000 + s * 1000 + ms
+}
+
+/// The time that the string at `at` tells, or 0.
+priv fn line_time(raw: [u8], at: u64) -> i64 {
+    if at == 0 || at >= raw.len() || raw[at] != '"' { return 0 }
+    let end = line_string_end(raw, at)
+    if end < at + 2 { 0 } else { time_in_line(raw[(at + 1)..(end - 1)]) }
+}
+
+/// A number that stands for some text, to know it again.
+priv fn line_mark(raw: [u8]) -> u64 { let h: u64 = 0xcbf29ce484222325; for b in raw { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }; h }
+
+/// The same for the value at `at`, or 0 when there's none.
+priv fn line_mark_at(raw: [u8], at: u64) -> u64 { if at == 0 || at >= raw.len() || raw[at] != '"' { 0 } else { line_mark(raw[at..line_string_end(raw, at)]) } }
+priv fn line_mark_in(raw: [u8], at: u64, name: [u8]) -> u64 { if line_field(raw, at, name) is .Some(v) { line_mark_at(raw, v) } else { 0 } }
+
+/// How many lines the text at `at` has, counted without unpacking it.
+priv fn line_rows(raw: [u8], at: u64) -> u64 {
+    if at >= raw.len() || raw[at] != '"' { return 0 }
+    let end = line_string_end(raw, at)
+    let out: u64 = 0
+    let open = false
+    let i = at + 1
+    while i + 1 < end {
+        let next = std.bytes.find_byte(raw, i, end - 1, '\\')
+        if next > i { open = true }
+        if next + 1 >= end { break }
+        if raw[next + 1] == 'n' { out += 1; open = false } else { open = true }
+        i = next + 2
+    }
+    if open { out + 1 } else { out }
+}
+
+priv fn line_rows_in(raw: [u8], at: u64, name: [u8]) -> u64 { if line_field(raw, at, name) is .Some(v) { line_rows(raw, v) } else { 0 } }
+
+/// Where each line of the text at `at` begins and ends, still packed.
+priv fn line_pieces(raw: [u8], at: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if at >= raw.len() || raw[at] != '"' { return out }
+    let end = line_string_end(raw, at)
+    let (from, i): (u64, u64) = (at + 1, at + 1)
+    while i + 1 < end {
+        i = std.bytes.find_byte(raw, i, end - 1, '\\')
+        if i + 1 >= end { break }
+        if raw[i + 1] == 'n' { out.push((from, i)); from = i + 2 }
+        i += 2
+    }
+    if from + 1 < end { out.push((from, end - 1)) }
+    out
+}
+
+/// How many lines come and go when the text at `old` becomes the one at `new`, leaving out those that
+/// both begin and end with.
+priv fn line_swap(raw: [u8], old: u64, new: u64) -> (u64, u64) {
+    let (a, b) = (line_pieces(raw, old), line_pieces(raw, new))
+    let same: u64 = 0
+    let least = std.num.min(a.len(), b.len())
+    while same < least { if !std.bytes.eq(raw[a[same].0..a[same].1], raw[b[same].0..b[same].1]) { break }; same += 1 }
+    let tail: u64 = 0
+    while same + tail < least {
+        let (x, y) = (a[a.len() - 1 - tail], b[b.len() - 1 - tail])
+        if !std.bytes.eq(raw[x.0..x.1], raw[y.0..y.1]) { break }
+        tail += 1
+    }
+    (b.len() - same - tail, a.len() - same - tail)
+}
+
+/// How many lines the change at `at` adds and removes. It's written as a diff: only what follows a line
+/// with `@@` counts, since the names of the files above it start with the same signs.
+priv fn line_diff(raw: [u8], at: u64) -> (u64, u64) {
+    let (plus, minus): (u64, u64) = (0, 0)
+    if at >= raw.len() || raw[at] != '"' { return (0, 0) }
+    let end = line_string_end(raw, at)
+    let inside = false
+    let i = at + 1
+    while i + 1 < end {
+        if raw[i] == '@' { inside = true }
+        else if inside && raw[i] == '+' { plus += 1 }
+        else if inside && raw[i] == '-' { minus += 1 }
+        // To the start of the next line.
+        while i + 1 < end {
+            i = std.bytes.find_byte(raw, i, end - 1, '\\')
+            if i + 1 >= end { break }
+            i += 2
+            if raw[i - 1] == 'n' { break }
+        }
+    }
+    (plus, minus)
+}

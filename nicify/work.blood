@@ -1,0 +1,102 @@
+/// How long an agent worked, and how long it waited for someone.
+namespace nicify
+
+/// All in milliseconds. `began` and `ended` are since 1970, or 0.
+@derive(Copy, Eq)
+pub struct Times {
+    pub began: i64 = 0
+    pub ended: i64 = 0
+    /// From each question to the last thing that was done about it.
+    pub worked: i64 = 0
+    /// From there to the next question, and while it had asked something itself.
+    pub waited: i64 = 0
+    /// The part of `worked` in which a tool was running.
+    pub in_tools: i64 = 0
+    /// It had stopped, and something else than a person made it go on.
+    pub idle: i64 = 0
+}
+
+/// Goes along with a session. It's told what happens in the order it was written down, and what's
+/// repeated from before doesn't count, because no time passes.
+@derive(Copy)
+pub struct Clock {
+    pub times: Times = Times {}
+    /// It's at work, so more may come.
+    pub busy: bool = false
+    /// How many tools are running, and how many questions of its own are open.
+    pub running: u64 = 0
+    pub asking: u64 = 0
+    /// How long it had stopped before the turn that's going on, until it's known who started that.
+    priv unsure: i64 = 0
+}
+
+/// How much time passed until `at`.
+priv fn Clock.pass(mut c: Clock, at: i64) -> i64 {
+    if at <= 0 { return 0 }
+    if c.times.began == 0 { c.times.began = at; c.times.ended = at; return 0 }
+    let d = at - c.times.ended
+    if d <= 0 { return 0 }
+    c.times.ended = at
+    d
+}
+
+/// The agent did something, or a tool did.
+pub fn Clock.work(mut c: Clock, at: i64) {
+    let d = c.pass(at)
+    if !c.busy { c.times.idle += d; c.busy = true; return }
+    if c.asking > 0 && c.running == 0 { c.times.waited += d; return }
+    c.times.worked += d
+    if c.running > 0 { c.times.in_tools += d }
+}
+
+/// Someone asked for something.
+pub fn Clock.ask(mut c: Clock, at: i64) {
+    c.times.waited += c.pass(at)
+    c.rest()
+    c.busy = true
+}
+
+/// Someone asked for something in a turn that has begun. If that's what began it, it had waited for that.
+pub fn Clock.ask_more(mut c: Clock, at: i64) {
+    c.times.idle -= c.unsure
+    c.times.waited += c.unsure
+    c.unsure = 0
+    c.work(at)
+}
+
+/// A turn begins, and it isn't known yet whether someone asked for it.
+pub fn Clock.start(mut c: Clock, at: i64) {
+    let d = c.pass(at)
+    c.times.idle += d
+    c.unsure = d
+    c.rest()
+    c.busy = true
+}
+
+/// It answers, so whoever started the turn has been heard by now.
+pub fn Clock.answer(mut c: Clock, at: i64) { c.unsure = 0; c.work(at) }
+
+/// It's done, and waits.
+pub fn Clock.stop(mut c: Clock, at: i64) { if c.busy { c.work(at) }; c.rest(); c.unsure = 0; c.busy = false }
+
+/// Tools that never answered don't run on.
+priv fn Clock.rest(mut c: Clock) { c.running = 0; c.asking = 0 }
+
+/// A simple word for what a tool does.
+pub fn tool_sort(name: str) -> str {
+    match name {
+        "Read" | "NotebookRead" | "LS" | "view_image" | "ImageView" | "ReadMcpResourceTool" => "read"
+        "Grep" | "Glob" | "ToolSearch" => "search"
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "apply_patch" | "FileChange" => "edit"
+        "Bash" | "PowerShell" | "exec_command" | "shell" | "shell_command" | "local_shell_call" | "CommandExecution" => "run"
+        "WebFetch" | "WebSearch" | "web_search" | "web_fetch" | "web_search_call" | "web.search" => "web"
+        "Task" | "Agent" | "SendMessage" | "SubagentHandback" | "spawn_agent" | "send_message" | "send_input" | "followup_task" | "list_agents" | "close_agent" => "helper"
+        "AskUserQuestion" | "ExitPlanMode" | "request_user_input" | "request_user_input_async" => "ask"
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "EnterPlanMode" | "update_plan" => "plan"
+        "wait" | "wait_agent" | "sleep" | "write_stdin" | "Monitor" | "BashOutput" | "TaskOutput" | "clock.sleep" => "wait"
+        _ => "other"
+    }
+}
+
+/// The tools with which it waits for an answer from someone.
+priv fn tool_asks(name: str) -> bool { name == "AskUserQuestion" || name == "ExitPlanMode" || name == "request_user_input" }

@@ -1,0 +1,148 @@
+/// What the lines of Claude Code say about a session. It writes an answer as several lines, one for each
+/// part, and each of them tells the tokens of the whole answer.
+namespace nicify
+
+fn Totals.hear_claude(mut t: Totals, line: [u8], h: Head) {
+    let (theirs, mine, system) = (line_says(line, h.kind, b"assistant"), line_says(line, h.kind, b"user"), line_says(line, h.kind, b"system"))
+    if !theirs && !mine && !system { return }
+    t.teller = .Claude
+    if t.id == "" && h.session != 0 { t.id = line_text(line, h.session, 200) }
+    if !h.side { t.own = true }
+    let at = line_time(line, h.time)
+    if system {
+        if line_says(line, h.subtype, b"turn_duration") && !h.side { t.drop_tools(); t.clock.stop(at) }
+        if line_says(line, h.subtype, b"compact_boundary") && (!h.side || !t.own) && t.is_new(if h.id != 0 { line_mark_at(line, h.id) } else { line_mark(line) }) {
+            t.context.compactions += 1
+            t.context.used = if h.compact != 0 { line_number_in(line, h.compact, b"postTokens") } else { .None }
+        }
+        return
+    }
+    if h.message == 0 { return }
+    if theirs { t.claude_said(line, h, at) } else { t.claude_was_told(line, h, at) }
+}
+
+/// The tokens of an answer, if any.
+priv fn claude_usage(line: [u8], at: u64) -> Usage {
+    let (fresh, cached, written) = (line_count_in(line, at, b"input_tokens"), line_count_in(line, at, b"cache_read_input_tokens"), line_count_in(line, at, b"cache_creation_input_tokens"))
+    let hour = if line_field(line, at, b"cache_creation") is .Some(c) { line_count_in(line, c, b"ephemeral_1h_input_tokens") } else { 0 }
+    let thought = if line_field(line, at, b"output_tokens_details") is .Some(d) { line_count_in(line, d, b"thinking_tokens") } else { 0 }
+    Usage { input: fresh + cached + written, cached, written, written_hour: std.num.min(written, hour), output: line_count_in(line, at, b"output_tokens"), reasoning: thought }
+}
+
+/// Faster answers and those from a chosen part of the world cost more, and no list here says how much.
+priv fn claude_listed(line: [u8], usage: u64) -> bool {
+    if line_field(line, usage, b"speed") is .Some(v) { if line_says(line, v, b"fast") { return false } }
+    if line_field(line, usage, b"inference_geo") is .Some(v) { if line_says(line, v, b"us") { return false } }
+    true
+}
+
+fn Totals.claude_said(mut t: Totals, line: [u8], h: Head, at: i64) {
+    t.clock.work(at)
+    let m = h.message
+    if line_field(line, m, b"usage") is .Some(u) {
+        let usage = claude_usage(line, u)
+        let model = line_text_in(line, m, b"model", 200)
+        let id = line_mark_in(line, m, b"id")
+        if id == 0 { id = if h.id != 0 { line_mark_at(line, h.id) } else { line_mark(line) } }
+        t.answer(id, model, at, usage, usage.input, claude_listed(line, u))
+        // What a helper inside the session is up to doesn't fill the session's own memory.
+        if usage.input > 0 && (!h.side || !t.own) { t.context.used = .Some(usage.input); t.context.room = context_room(model) }
+    }
+    if line_field(line, m, b"content") is .Some(c) { for v in line_values(line, c) {
+        let .Some(k) = line_field(line, v, b"type") else { continue }
+        let asked = line_says(line, k, b"tool_use")
+        if !asked && !line_says(line, k, b"server_tool_use") { continue }
+        let id = line_mark_in(line, v, b"id")
+        let name = line_text_in(line, v, b"name", 200)
+        if !t.use_(id, tool_sort(name)) || !asked { continue }
+        let file: Option<FileEdit> = if line_field(line, v, b"input") is .Some(i) { claude_edit(line, name, i) } else { .None }
+        t.run(id, Running { asks: tool_asks(name), helper: name == "Task" || name == "Agent", file: move file })
+    } }
+    if h.side { return }
+    if line_field(line, m, b"stop_reason") is .Some(s) { if line_says(line, s, b"end_turn") || line_says(line, s, b"stop_sequence") || line_says(line, s, b"refusal") { t.drop_tools(); t.clock.stop(at) } }
+}
+
+priv fn claude_swap(line: [u8], at: u64) -> (u64, u64) {
+    let (old, new) = (line_field(line, at, b"old_string"), line_field(line, at, b"new_string"))
+    let (.Some(a), .Some(b)) = (old, new) else { return (0, 0) }
+    line_swap(line, a, b)
+}
+
+/// What a tool was asked to change.
+priv fn claude_edit(line: [u8], name: str, input: u64) -> Option<FileEdit> {
+    let path = line_text_in(line, input, b"file_path", 4000)
+    match name {
+        "Edit" => { let (plus, minus) = claude_swap(line, input); .Some(FileEdit { path, plus: .Some(plus), minus: .Some(minus) }) }
+        "Write" => .Some(FileEdit { path, change: .Written, plus: .Some(line_rows_in(line, input, b"content")) })
+        "NotebookEdit" => .Some(FileEdit { path: line_text_in(line, input, b"notebook_path", 4000), plus: .Some(line_rows_in(line, input, b"new_source")) })
+        "MultiEdit" => {
+            let (plus, minus): (u64, u64) = (0, 0)
+            if line_field(line, input, b"edits") is .Some(all) { for e in line_values(line, all) { let (more, gone) = claude_swap(line, e); plus += more; minus += gone } }
+            .Some(FileEdit { path, plus: .Some(plus), minus: .Some(minus) })
+        }
+        _ => .None
+    }
+}
+
+/// What really changed, when the tool wrote that down.
+priv fn claude_changed(line: [u8], result: u64, move file: FileEdit) -> FileEdit {
+    let .Some(patch) = line_field(line, result, b"structuredPatch") else { return file }
+    if line_field(line, result, b"type") is .Some(k) { if line_says(line, k, b"create") {
+        file.change = .Added
+        if line_field(line, result, b"content") is .Some(c) { file.plus = .Some(line_rows(line, c)) }
+        file.minus = .Some(0)
+        return file
+    } }
+    let (plus, minus): (u64, u64) = (0, 0)
+    for hunk in line_values(line, patch) {
+        let .Some(rows) = line_field(line, hunk, b"lines") else { continue }
+        for r in line_values(line, rows) { if line_opens(line, r, b"+") { plus += 1 } else if line_opens(line, r, b"-") { minus += 1 } }
+    }
+    file.plus = .Some(plus)
+    file.minus = .Some(minus)
+    file
+}
+
+/// Something came in: a question, or what a tool said.
+fn Totals.claude_was_told(mut t: Totals, line: [u8], h: Head, at: i64) {
+    let .Some(c) = line_field(line, h.message, b"content") else { return }
+    let (said, answers, cut): (bool, u64, bool) = (line[c] == '"', 0, line_opens(line, c, b"[Request interrupted"))
+    let results: Vec<u64> = []
+    for v in line_values(line, c) {
+        let .Some(k) = line_field(line, v, b"type") else { continue }
+        if line_says(line, k, b"tool_result") { results.push(v); answers += 1; continue }
+        said = true
+        if line_field(line, v, b"text") is .Some(x) { if line_opens(line, x, b"[Request interrupted") { cut = true } }
+    }
+    if answers == 0 && said && !cut && t.claude_person(line, h, c) {
+        if !line_opens(line, c, b"<bash-input") && (at > t.clock.times.ended || at == 0) { t.asked += 1 }
+        t.drop_tools()
+        t.clock.ask(at)
+        return
+    }
+    // Notes it's given while it rests don't mean that it goes on.
+    if answers == 0 && !t.clock.busy && (h.summary || (h.meta && h.origin == 0)) { return }
+    // What a command of the person's own printed. The agent has no part in that.
+    if line_opens(line, c, b"<local-command-") || line_opens(line, c, b"<bash-std") { if !h.side { t.clock.stop(at) }; return }
+    t.clock.work(at)
+    if cut && !h.side { t.drop_tools(); t.clock.stop(at) }
+    for v in results {
+        let id = line_mark_in(line, v, b"tool_use_id")
+        let .Some(r) = t.ran(id) else { continue }
+        let bad = if line_field(line, v, b"is_error") is .Some(e) { line_true(line, e) } else { false }
+        // There's one report for the line, so it's only clear whose it is when there's one answer.
+        let told = h.result != 0 && answers == 1
+        if r.helper && told { t.helper(line_text_in(line, h.result, b"agentId", 200)) }
+        if bad { continue }
+        let Running { file, .. } = move r
+        if file is .Some(f) { t.edit(id, if told { claude_changed(line, h.result, f.clone()) } else { f.clone() }) }
+    }
+}
+
+/// Whether someone wrote this themselves. Its own notes, and news from helpers, come in the same way.
+fn Totals.claude_person(t: Totals, line: [u8], h: Head, c: u64) -> bool {
+    if line_opens(line, c, b"<local-command-") || line_opens(line, c, b"<bash-std") { return false }
+    if h.side || h.meta || h.summary { return false }
+    if h.origin != 0 { if line_field(line, h.origin, b"kind") is .Some(k) { return line_says(line, k, b"human") } }
+    true
+}
