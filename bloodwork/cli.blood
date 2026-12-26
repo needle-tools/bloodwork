@@ -14,7 +14,6 @@ It only reads. Nothing is ever deleted or changed.
   bloodwork left --all         Temporary folders of all sessions, the biggest first
   bloodwork disk               Free space, how fast it goes, and what grew
   bloodwork size [PATH]        How big a folder is now, what's in it, and what grew
-  bloodwork size PATH --all    The same with what the settings leave out
   bloodwork spare              Packages, build files and caches that can be made again, and ~/.cache
   bloodwork project NAME       A project: size, what it uses, what uses it, its sessions
 
@@ -758,14 +757,9 @@ priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys
         return 0u8
     }
     let .Some(ix) = Index.open(std.bytes.of_str(path)) else { return refuse(a, "Can't read $path") }
-    // What the settings leave out isn't counted here either, except when it's what was asked for.
-    let rules = Sieve.of(read_cover(dir).rules, home)
-    // The baseline has nothing of what's left out, so it says nothing about all of it.
-    let before: Option<(Tree, i64, str)> = if a.all && !rules.idle() { .None } else { index_now(dir, home) }
-    if !a.all { ix.sieve = move rules }
+    let before = index_now(dir, home)
     ix.drain()
     let t = ix.tree
-    let skipped_ = ix.left_out()
     let most = if a.limit > 0 { a.limit } else { 12 }
     // Down to where it splits up, so one long chain of folders isn't the whole answer.
     let rows: Vec<(u32, i64)> = []
@@ -789,10 +783,10 @@ priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys
         let (out, fs): (Vec<str>, Vec<str>) = ([], [])
         for k in 0..std.num.min(most, rows.len()) { let p = path_str(t, rows[k].0); let o = was_then(before, p); out.push(object([("path", jtext(p)), ("bytes", "${rows[k].1}"), ("grew", if o < 0 { "null" } else { "${t.dirs[rows[k].0.to_u64()].total - o}" })])) }
         for k in 0..std.num.min(most, files.len()) { fs.push(object([("path", jtext("$path/${files[k].name}")), ("bytes", "${files[k].bytes}")])) }
-        put(object([("path", jtext(path)), ("bytes", "${t.dirs[0].total}"), ("frees", "$frees"), ("folders", "${t.live}"), ("files", "${t.files}"), ("unreadable", "${t.blocked}"), ("left_out", "$skipped_"), ("grew", if old < 0 { "null" } else { "${t.dirs[0].total - old}" }), ("inside", array(out)), ("own_files", array(fs))]))
+        put(object([("path", jtext(path)), ("bytes", "${t.dirs[0].total}"), ("frees", "$frees"), ("folders", "${t.live}"), ("files", "${t.files}"), ("unreadable", "${t.blocked}"), ("grew", if old < 0 { "null" } else { "${t.dirs[0].total - old}" }), ("inside", array(out)), ("own_files", array(fs))]))
         return 0u8
     }
-    put("${size_text(t.dirs[0].total)}  $path\n${t.files} files in ${t.live} folders${if old >= 0 && t.dirs[0].total != old { ", ${growth_text(t.dirs[0].total - old)} since Bloodwork started counting" } else { "" }}${if t.blocked > 0 { ", ${t.blocked} can't be read" } else { "" }}${if skipped_ > 0 { ", $skipped_ left out by your rules" } else { "" }}\n")
+    put("${size_text(t.dirs[0].total)}  $path\n${t.files} files in ${t.live} folders${if old >= 0 && t.dirs[0].total != old { ", ${growth_text(t.dirs[0].total - old)} since Bloodwork started counting" } else { "" }}${if t.blocked > 0 { ", ${t.blocked} can't be read" } else { "" }}\n")
     for k in 0..std.num.min(most, rows.len()) {
         if rows[k].1 == 0 { break }
         let p = path_str(t, rows[k].0)

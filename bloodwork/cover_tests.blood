@@ -9,62 +9,62 @@ priv fn sieve_of(rules: [(str, bool)]) -> Sieve {
 /// The verdict for a whole path, folder by folder from `/`.
 priv fn verdict(s: Sieve, path: str) -> u8 {
     let (at, above): (str, bool) = ("", false)
-    let last = COUNTED
+    let last = SHOWN
     for part in path.split("/") {
         if part == "" { continue }
-        if last == LEFT_OUT { return LEFT_OUT }
+        if last == HIDDEN { return HIDDEN }
         last = s.kid(std.bytes.of_str(at), std.bytes.of_str(part), above)
-        above = last != COUNTED
+        above = last != SHOWN
         at = "$at/$part"
     }
     last
 }
 
-test "a pattern leaves out every folder it names, and a path only its own" {
+test "a pattern hides every folder it names, and a path only its own" {
     let s = sieve_of([("**/node_modules/**", false), ("~/Movies", false), ("*.photoslibrary", false), ("/opt/*/logs", false)])
-    assert verdict(s, "/Users/ada/shop/node_modules") == LEFT_OUT
-    assert verdict(s, "/Users/ada/shop/node_modules/left-pad") == LEFT_OUT
-    assert verdict(s, "/Users/ada/shop/node_modules2") == COUNTED
-    assert verdict(s, "/Users/ada/Movies/2020") == LEFT_OUT
-    assert verdict(s, "/Users/bob/Movies") == COUNTED
-    assert verdict(s, "/Users/ada/Pictures/Old.photoslibrary") == LEFT_OUT
-    assert verdict(s, "/opt/web/logs") == LEFT_OUT
-    assert verdict(s, "/opt/web/more/logs") == COUNTED
+    assert verdict(s, "/Users/ada/shop/node_modules") == HIDDEN
+    assert verdict(s, "/Users/ada/shop/node_modules/left-pad") == HIDDEN
+    assert verdict(s, "/Users/ada/shop/node_modules2") == SHOWN
+    assert verdict(s, "/Users/ada/Movies/2020") == HIDDEN
+    assert verdict(s, "/Users/bob/Movies") == SHOWN
+    assert verdict(s, "/Users/ada/Pictures/Old.photoslibrary") == HIDDEN
+    assert verdict(s, "/opt/web/logs") == HIDDEN
+    assert verdict(s, "/opt/web/more/logs") == SHOWN
     // Disks on a Mac don't tell big letters from small ones.
-    assert verdict(s, "/users/ADA/movies") == LEFT_OUT
+    assert verdict(s, "/users/ADA/movies") == HIDDEN
 }
 
 test "the more specific rule wins" {
     let s = sieve_of([("**/node_modules", false), ("/Users/ada/shop/node_modules", true)])
-    assert verdict(s, "/Users/ada/shop/node_modules") == COUNTED
-    assert verdict(s, "/Users/ada/blog/node_modules") == LEFT_OUT
+    assert verdict(s, "/Users/ada/shop/node_modules") == SHOWN
+    assert verdict(s, "/Users/ada/blog/node_modules") == HIDDEN
     // Whatever order they're in.
     let t = sieve_of([("/Users/ada/shop/node_modules", true), ("**/node_modules", false)])
-    assert verdict(t, "/Users/ada/shop/node_modules") == COUNTED
+    assert verdict(t, "/Users/ada/shop/node_modules") == SHOWN
     // A pattern inside a kept folder is closer than the path that keeps it.
-    assert verdict(t, "/Users/ada/shop/node_modules/a/node_modules") == LEFT_OUT
+    assert verdict(t, "/Users/ada/shop/node_modules/a/node_modules") == HIDDEN
     let u = sieve_of([("**/build", true), ("**/web/build", false)])
-    assert verdict(u, "/x/web/build") == LEFT_OUT && verdict(u, "/x/app/build") == COUNTED
+    assert verdict(u, "/x/web/build") == HIDDEN && verdict(u, "/x/app/build") == SHOWN
 }
 
-test "a kept folder inside one that's left out is reached, and nothing beside it" {
+test "a kept folder inside one that's hidden is reached, and nothing beside it" {
     let s = sieve_of([("/Users/ada/Library", false), ("/Users/ada/Library/Caches/shop", true)])
     assert verdict(s, "/Users/ada/Library") == ON_THE_WAY
     assert verdict(s, "/Users/ada/Library/Caches") == ON_THE_WAY
-    assert verdict(s, "/Users/ada/Library/Caches/shop") == COUNTED
-    assert verdict(s, "/Users/ada/Library/Caches/shop/images") == COUNTED
-    assert verdict(s, "/Users/ada/Library/Caches/blog") == LEFT_OUT
-    assert verdict(s, "/Users/ada/Library/Mail") == LEFT_OUT
-    // A pattern would have to look everywhere, so it doesn't reach into what's left out.
+    assert verdict(s, "/Users/ada/Library/Caches/shop") == SHOWN
+    assert verdict(s, "/Users/ada/Library/Caches/shop/images") == SHOWN
+    assert verdict(s, "/Users/ada/Library/Caches/blog") == HIDDEN
+    assert verdict(s, "/Users/ada/Library/Mail") == HIDDEN
+    // A pattern would have to look everywhere, so it doesn't reach into what's hidden.
     let t = sieve_of([("/Users/ada/Library", false), ("**/shop", true)])
-    assert verdict(t, "/Users/ada/Library") == LEFT_OUT
+    assert verdict(t, "/Users/ada/Library") == HIDDEN
 }
 
 test "a pattern can have any folders in the middle" {
     let s = sieve_of([("/Users/**/target", false)])
-    assert verdict(s, "/Users/target") == LEFT_OUT
-    assert verdict(s, "/Users/ada/a/b/target") == LEFT_OUT
-    assert verdict(s, "/opt/target") == COUNTED
+    assert verdict(s, "/Users/target") == HIDDEN
+    assert verdict(s, "/Users/ada/a/b/target") == HIDDEN
+    assert verdict(s, "/opt/target") == SHOWN
 }
 
 test "rules that say nothing are no rules" {

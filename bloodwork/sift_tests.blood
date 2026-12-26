@@ -27,103 +27,126 @@ priv fn size_at(ix: Index, path: str) -> i64 {
     if !whole { -1i64 } else { ix.tree.dirs[id.to_u64()].total }
 }
 
-/// Every total is the sum of what's in it, and the counts are right.
-priv fn sound(t: Tree) -> bool {
-    let (live, files, blocked) = (0u64, 0u64, 0u64)
+/// The counts are right, and what's hidden adds up in every way there is to add it up.
+priv fn sound(ix: Index, rules: u64) -> bool {
+    let t = ix.tree
+    let (live, files, blocked, hidden, told) = (0u64, 0u64, 0u64, 0i64, 0i64)
     for i in 0..t.dirs.len() {
         let d = t.dirs[i]
         if (d.flags & FREE) != 0u8 { continue }
         live += 1
-        files += d.counted()
+        files += d.files.to_u64()
         if (d.flags & BLOCKED) != 0u8 { blocked += 1 }
-        if t.shut(i.to_u32()) && (d.total != 0 || d.first != NONE) { return false }
-        if (d.flags & OUT) != 0u8 && t.own(i.to_u32()) != 0 { return false }
+        if (d.flags & OUT) != 0u8 { hidden += t.own(i.to_u32()) }
     }
-    live == t.live && files == t.files && blocked == t.blocked
+    for k in ix.tally(rules) { told += k }
+    // On the map every cell has room for what's in it, and nothing hidden has a cell.
+    let seen: i64 = 0
+    let todo: Vec<u32> = [0u32]
+    while todo.len() > 0 {
+        let id = todo.pop() ?? break
+        let sum = t.hidden_in(id)
+        for k in contents(t, id).0 {
+            if k.0 == FILES { seen += k.1 } else { if t.shut(k.0) { return false }; todo.push(k.0) }
+            sum += k.1
+        }
+        if sum != t.dirs[id.to_u64()].total { return false }
+    }
+    live == t.live && files == t.files && blocked == t.blocked && hidden == t.hidden && told == hidden && seen + hidden == t.dirs[0].total
 }
 
-test "what's left out isn't counted, and what's kept in it is" {
+test "hidden folders count like any other, and only have no cell" {
     provide { std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
         make_files(dir)
         let all = read_all(dir, Sieve {})
         let ix = read_all(dir, rules_of([("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]))
-        assert sound(ix.tree)
-        assert size_at(ix, "$dir/shop/node_modules") == 0
-        assert size_at(ix, "$dir/films/new/best") == size_at(all, "$dir/films/new/best")
-        assert size_at(ix, "$dir/films") == size_at(all, "$dir/films/new/best")
-        let gone = size_at(all, "$dir/shop/node_modules") + size_at(all, "$dir/blog/node_modules") + size_at(all, "$dir/films") - size_at(all, "$dir/films/new/best")
-        assert ix.tree.dirs[0].total == all.tree.dirs[0].total - gone
+        assert sound(all, 3) && all.tree.hidden == 0
+        assert sound(ix, 3)
+        assert ix.tree.dirs[0].total == all.tree.dirs[0].total && ix.tree.files == all.tree.files && ix.tree.live == all.tree.live
+        for p in ["shop", "shop/node_modules", "shop/node_modules/pad", "films", "films/new", "films/new/best"] { assert size_at(ix, "$dir/$p") == size_at(all, "$dir/$p") }
+        let away = size_at(all, "$dir/shop/node_modules") + size_at(all, "$dir/blog/node_modules") + size_at(all, "$dir/films") - size_at(all, "$dir/films/new/best")
+        assert away > 0 && ix.tree.hidden == away
+        assert ix.tally(3) == [size_at(all, "$dir/shop/node_modules") + size_at(all, "$dir/blog/node_modules"), size_at(all, "$dir/films") - size_at(all, "$dir/films/new/best"), 0]
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
-test "another rule reads only what it brings back" {
+test "other rules take no reading, and change no size and no growth" {
     provide { std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
         make_files(dir)
         let ix = read_all(dir, Sieve {})
         ix.tree.rebase()
         let whole = ix.tree.dirs[0].total
-        let films = size_at(ix, "$dir/films")
         ix.listed = 0
-        assert ix.sift(rules_of([("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]))
-        ix.drain()
-        assert ix.listed == 0 && sound(ix.tree)
-        // It isn't there any more, which is no shrinking.
-        assert ix.tree.dirs[0].total == ix.tree.dirs[0].base
-        let told = ix.tally(3)
-        assert told == [2, 1, 0]
-        // The same rules once more change nothing.
-        assert !ix.sift(rules_of([("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]))
-        // Without the first one, two folders are read and what's in them, and nothing else.
-        assert ix.sift(rules_of([("$dir/films", false)]))
-        ix.drain()
-        ix.greet()
-        assert ix.listed == 3 && sound(ix.tree)
-        assert ix.tree.dirs[0].total == whole - films && ix.tree.dirs[0].total == ix.tree.dirs[0].base
+        for rules in [[("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)], [("$dir/films", false), ("$dir/films", false), ("shop", false)]] {
+            assert ix.sift(rules_of(rules))
+            assert !ix.busy() && sound(ix, 3) && ix.tree.hidden > 0
+            assert ix.tree.dirs[0].total == whole && ix.tree.dirs[0].base == whole
+            // The same rules once more change nothing.
+            assert !ix.sift(rules_of(rules))
+        }
         assert ix.sift(Sieve {})
-        ix.drain()
-        ix.greet()
-        assert sound(ix.tree) && ix.tree.dirs[0].total == whole && ix.tree.dirs[0].base == whole
-        assert ix.tree.files == read_all(dir, Sieve {}).tree.files
+        assert !ix.busy() && ix.listed == 0 && sound(ix, 3) && ix.tree.hidden == 0
+        assert ix.tree.dirs[0].total == whole && ix.tree.dirs[0].base == whole
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
-test "a snapshot keeps what's left out" {
+test "a snapshot has everything, whatever is hidden" {
     provide { std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
         make_files(dir)
-        let ix = read_all(dir, Sieve {})
-        let _ = ix.sift(rules_of([("**/node_modules", false)]))
-        let before = ix.tally(1)
+        let ix = read_all(dir, rules_of([("**/node_modules", false)]))
         let .Some((back, _place)) = Tree.load(ix.tree.save(Place {}).view_of()) else { assert false; return }
-        assert sound(back) && back.files == ix.tree.files && back.dirs[0].total == ix.tree.dirs[0].total
         let again = Index { tree: move back, dev: ix.dev }
-        assert !again.sift(rules_of([("**/node_modules", false)]))
-        assert again.tally(1) == before
+        assert sound(again, 1) && again.tree.hidden == 0 && again.tree.dirs[0].total == ix.tree.dirs[0].total
+        assert again.sift(rules_of([("**/node_modules", false)]))
+        assert sound(again, 1) && again.tree.hidden == ix.tree.hidden && again.tally(1) == ix.tally(1)
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
-test "nothing that's left out is listened to, and new folders in it aren't found" {
+test "a hidden folder that grows, shrinks or goes away is noticed" {
     provide { std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
         make_files(dir)
-        let ix = read_all(dir, rules_of([("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]))
-        let total = ix.tree.dirs[0].total
-        try { std.sys.Fs.create_dir("$dir/films/other")?; std.sys.Fs.write("$dir/films/other/x", Vec.filled(60000, 1u8))?; std.sys.Fs.write("$dir/films/y", Vec.filled(60000, 1u8))?; std.sys.Fs.write("$dir/shop/node_modules/z", Vec.filled(60000, 1u8))? } catch { std.sys.IoError { .. } => assert false }
+        let rules: [(str, bool)] = [("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]
+        let ix = read_all(dir, rules_of(rules))
+        ix.tree.rebase()
+        let (total, hidden) = (ix.tree.dirs[0].total, ix.tree.hidden)
+        try { std.sys.Fs.create_dir("$dir/films/other")?; std.sys.Fs.write("$dir/films/other/x", Vec.filled(60000, 1u8))?; std.sys.Fs.write("$dir/shop/node_modules/pad/y", Vec.filled(60000, 1u8))? } catch { std.sys.IoError { .. } => assert false }
+        // A project made later has its packages hidden as well.
+        try { std.sys.Fs.create_dir("$dir/new")?; std.sys.Fs.create_dir("$dir/new/node_modules")?; std.sys.Fs.write("$dir/new/node_modules/x", Vec.filled(60000, 1u8))? } catch { std.sys.IoError { .. } => assert false }
         let raw = std.bytes.Bytes.new()
         event(mut raw, 1, 0u32, "$dir/shop/node_modules/pad")
-        event(mut raw, 2, 0u32, "$dir/shop/node_modules")
-        let _ = ix.hear(raw.view_of())
-        assert !ix.busy()
-        event(mut raw, 3, 0u32, "$dir/films")
-        event(mut raw, 4, 0u32, "$dir/films/other")
+        event(mut raw, 2, 0u32, "$dir/films")
+        event(mut raw, 3, 0u32, dir)
         let _ = ix.hear(raw.view_of())
         ix.drain()
-        assert sound(ix.tree) && ix.tree.dirs[0].total == total
-        // A project made later in a place that counts has its packages left out as well.
-        try { std.sys.Fs.create_dir("$dir/new")?; std.sys.Fs.create_dir("$dir/new/node_modules")?; std.sys.Fs.write("$dir/new/node_modules/x", Vec.filled(60000, 1u8))? } catch { std.sys.IoError { .. } => assert false }
-        let more = std.bytes.Bytes.new()
-        event(mut more, 5, 0u32, dir)
-        let _ = ix.hear(more.view_of())
+        assert sound(ix, 3)
+        let more = ix.tree.dirs[0].total - total
+        assert more >= 180000 && ix.tree.hidden - hidden == more && ix.tree.dirs[0].total - ix.tree.dirs[0].base == more
+        // The same as reading it all anew.
+        let anew = read_all(dir, rules_of(rules))
+        assert anew.tree.dirs[0].total == ix.tree.dirs[0].total && anew.tree.hidden == ix.tree.hidden
+        try { std.sys.Fs.rename("$dir/films", "$dir/shop/node_modules/films")? } catch { std.sys.IoError { .. } => assert false }
+        let less = std.bytes.Bytes.new()
+        event(mut less, 4, 0u32, dir)
+        event(mut less, 5, 0u32, "$dir/shop/node_modules")
+        let _ = ix.hear(less.view_of())
         ix.drain()
-        assert sound(ix.tree) && ix.tree.dirs[0].total == total && size_at(ix, "$dir/new/node_modules") == 0
-        assert ix.tally(3)[0] == 3
+        let left = read_all(dir, rules_of(rules))
+        assert sound(ix, 3) && ix.tree.hidden == left.tree.hidden && ix.tree.dirs[0].total == left.tree.dirs[0].total && ix.tree.hidden > 0
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "what's in a hidden folder is found at the closest one on the map" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        make_files(dir)
+        try { for p in ["shop", "blog", "films/new"] { std.sys.Fs.create_dir("$dir/$p/.git")?; std.sys.Fs.write("$dir/$p/.git/HEAD", Vec.filled(20, 1u8))? } } catch { std.sys.IoError { .. } => assert false }
+        let ix = read_all(dir, rules_of([("**/node_modules", false), ("$dir/films", false)]))
+        let t = ix.tree
+        let shop = t.locate(std.bytes.of_str("$dir/shop")).0
+        assert t.on_map(std.bytes.of_str("$dir/shop")) == (shop, true)
+        for p in ["$dir/shop/node_modules", "$dir/shop/node_modules/pad"] { assert t.on_map(std.bytes.of_str(p)) == (shop, false) && t.locate(std.bytes.of_str(p)).1 }
+        assert t.cell(shop, b"node_modules") == NONE && t.cell(shop, b"src") != NONE
+        // Projects in it aren't on the map either.
+        let names = find_projects(t).map({ p => p.name.clone() })
+        assert names.len() == 2 && names.contains("shop") && names.contains("blog")
     })? } catch { std.sys.IoError { .. } => assert false } }
 }

@@ -89,7 +89,6 @@ bloodwork left                  # what this agent session left on the disk
 bloodwork left --all            # temporary folders of all sessions, the biggest first
 bloodwork spare                 # packages, build files and caches that can be made again
 bloodwork size ~/shop           # how big a folder is, what's in it, and what grew
-bloodwork size ~/shop --all     # the same with what the settings leave out
 bloodwork find "the session where we moved the shop to another host"
 bloodwork keys                  # keys, tokens and passwords that ended up in sessions, and where
 bloodwork session ID            # what happened in a session: questions, answers, files, commits

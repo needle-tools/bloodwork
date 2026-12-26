@@ -1072,6 +1072,8 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         let color = if g > 1_000_000 { GREW } else if g < -1_000_000 { SHRANK } else { 0x7dd7edu32 }
         p.rows.push(Row { name: std.text.from_utf8_lossy(t.name(k.0)), value, share: share(k.1, most), color, go: .Some(.GoTo(k.0)) })
     }
+    let hidden = t.hidden_in(id)
+    if hidden > 0 { p.rows.push(Row { name: "Hidden", value: size_text(hidden), share: share(hidden, most), color: MUTED }) }
     p
 }
 
@@ -1144,6 +1146,7 @@ pub fn App.sentence(mut s: App, l: Live) needs { DiskSys } {
     }
     // One of several is read while the others are there.
     if l.phase == .CatchingUp { for k in s.prefs.standing { if k.reading { s.status = "Scanning ${s.prefs.title_of(k.path, s.home).0}: ${count_text(l.index.listed)} folders"; break } } }
+    if t.hidden > 0 { total = "$total, ${size_text(t.hidden)} hidden" }
     let g = t.dirs[0].total - t.dirs[0].base
     s.detail = if t.dirs[0].base > 0 && g != 0 { "$total, ${since_text(g, s.based, s.now_s)}" } else { total }
 }
@@ -1800,8 +1803,9 @@ pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
     true
 }
 
-/// Selects a folder and flies to it.
-pub fn App.go(mut s: App, t: Tree, id: u32, version: u64) {
+/// Selects a folder and flies to it. For a hidden one that's the folder it's in.
+pub fn App.go(mut s: App, t: Tree, to_: u32, version: u64) {
+    let id = t.in_sight(to_)
     s.selected = id
     s.shut = .None; s.trail.clear()
     s.tied = .None
@@ -2358,7 +2362,7 @@ pub fn App.menu(mut s: App, what: u8, live: Mutex<Live>) needs { DesktopSys, Eve
             let raw = std.bytes.Bytes.zeroed(4096)
             let n = DesktopSys.picked_session(mut raw.slice_mut(0, 4096))
             let path = std.text.from_utf8_lossy(raw.view_of()[0..n])
-            let at = live.with { mut l => l.index.tree.locate(std.bytes.of_str(path)) }
+            let at = live.with { mut l => l.index.tree.on_map(std.bytes.of_str(path)) }
             // The map only has what's in its folder. The Finder has everything.
             if !at.1 { DesktopSys.show_in_finder(std.bytes.of_str(path)); return }
             s.menu('o', live)
