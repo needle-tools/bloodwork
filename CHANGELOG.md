@@ -13,10 +13,16 @@
 - See which sessions contain keys, tokens or passwords: they have a key symbol in the Sessions list, and Keys shows only those. Click it to go to the place. Bloodwork knows the keys of 23 services, and finds random values in anything called a password, token or secret. It doesn't store or send them. In the terminal, use `bloodwork keys`.
 - Sessions of opencode and pi, next to those of Claude Code and Codex.
 - Bloodwork in the terminal, for you and your agents: find sessions, projects and files, see where the space went, which sessions changed a file, what a session left on the disk, and what can be made again. Every command has `--json`, and none changes anything. See the README.
+- See only the projects that some sessions worked in: pick one or several sessions in the list. It goes the other way too: pick a folder to get all sessions that worked in it. You can narrow them down to live ones or by age.
+- Replay sessions in Projects too, not only in Disk.
+- Settings have their own window. Choose which disks and folders to measure, also several at once and external ones, and what the command line may do.
+- Hide folders from the map with rules, such as `**/node_modules` or a folder's path. Hidden folders still count, so totals and growth agree with the disk. The window says how much is hidden, and the settings how much each rule hides.
+- Connections that go the same way are bundled. Point at a tie to see what's in it.
 - Bloodwork runs on Windows 11, on NTFS drives. Started as administrator it reads a drive with 1.4 million files in about a second, otherwise in about two. There's no download yet: see "Build it yourself" in the README.
 
 ### Improved
 
+- Replays are easier to follow: the view moves steadily while you drag the timeline, trails are longer, and what changed stays lit for a while.
 - Point at the diagram in the menu to see what changed at that time: the list below shows which places grew or shrank. Click to keep it there. The diagram has times and free space at its sides, and is easier to read.
 - The menu knows within minutes what filled the disk, instead of after up to three hours. Places outside of the scanned folder, such as caches and temporary files, are read once, and then only where something changed.
 - Starting takes much less work: git is only asked about projects in which something changed since the last time, and about submodules.
