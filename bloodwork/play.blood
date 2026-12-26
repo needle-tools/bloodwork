@@ -53,112 +53,6 @@ priv fn stand_of(t: Tree, m: DiskMap, at: Map<u64, u64>, folder: u32, file: str)
     s
 }
 
-/// Works out this frame of the reel.
-pub fn App.reel_on(s: App, t: Tree, m: DiskMap) -> Scene_ {
-    let out = Scene_ {}
-    let r = s.reel
-    if s.reeled <= 0.0 || r.beats.len() == 0 || r.spots.len() != r.places.len() { return out }
-    let at: Map<u64, u64> = Map.new<u64, u64>()
-    for i in 0..m.cells.len() { at.insert(m.cells[i].key(), i) }
-    out.heat = Vec.filled(m.cells.len(), 0.0f64)
-    if r.what is .Past(_) {
-        for d in m.cells {
-            let key = if d.id == LEAF { if m.leaf(d) is .Some(f) { born_key(d.up, f.name) } else { 0 } } else if d.id == FILES || d.id == REST { 0 } else { born_key(d.id, "") }
-            out.there.push(if key == 0 { 1.0 } else { r.there(key) })
-        }
-    }
-    let known: Map<u32, u64> = Map.new<u32, u64>()
-    let stands: Vec<Stand> = []
-    let last = r.in_trail()
-    for i in last {
-        let light = r.light(i)
-        if light <= 0.004 || !r.counts(i) { continue }
-        let b = r.beats[i]
-        let (x, y, n) = (0.0f64, 0.0f64, 0.0f64)
-        let kind = r.touches[b.first.to_u64()].kind
-        let many = std.num.min(b.end - b.first, 60u32)
-        for k in b.first..(b.first + many) {
-            let c = r.touches[k.to_u64()]
-            if (c.kind == READ && !r.reads) || (is_write(c.kind) && !r.writes) { continue }
-            let j = known.get(c.place) ?? NOWHERE
-            if j == NOWHERE {
-                j = stands.len()
-                known.insert(c.place, j)
-                stands.push(stand_of(t, m, at, r.spots[c.place.to_u64()].0, r.spots[c.place.to_u64()].1))
-            }
-            let d = stands[j]
-            if d.sum < 0.05 { continue }
-            x += d.x; y += d.y; n += 1.0
-            if c.kind == PROMPT || c.kind == HANDOFF { continue }
-            let sign = if c.kind == READ || c.kind == REMOVED { -1.0 } else { 1.0 }
-            for q in 0..d.n {
-                let had = out.heat[d.cells[q]]
-                let now = sign * light * d.parts[q]
-                // The stronger one shows.
-                if std.f64.abs(now) > std.f64.abs(had) { out.heat[d.cells[q]] = now }
-            }
-        }
-        if n == 0.0 { continue }
-        let to = Pt { x: x / n, y: y / n }
-        let tint = kind_tint(kind)
-        let fresh = smooth(1.0 - std.f64.abs(r.cursor - i.to_f64()) / 1.5)
-        if r.before(i) is .Some(p) {
-            let from = place_now(t, m, at, r, p, mut known, mut stands)
-            if from is .Some(a) { fly_line(mut out.wires, a, to, smooth(r.cursor - i.to_f64() + 1.0), light * s.reeled * 0.85, fresh, tint, i, m) }
-        }
-        // Where it touches more than one place, a thin line to each.
-        if many > 1u32 && many <= 24u32 {
-            for k in b.first..(b.first + many) {
-                let j = known.get(r.touches[k.to_u64()].place) ?? NOWHERE
-                if j == NOWHERE { continue }
-                if stands[j].sum >= 0.05 { push_line(mut out.wires, to, Pt { x: stands[j].x, y: stands[j].y }, 0.8, light * 0.5 * s.reeled, kind_tint(r.touches[k.to_u64()].kind), m) }
-            }
-        }
-    }
-    out
-}
-
-/// Where the beat before is, whether it's lit or not.
-priv fn place_now(t: Tree, m: DiskMap, at: Map<u64, u64>, r: Reel, i: u64, mut known: Map<u32, u64>, mut stands: Vec<Stand>) -> Option<Pt> {
-    let b = r.beats[i]
-    let (x, y, n) = (0.0f64, 0.0f64, 0.0f64)
-    for k in b.first..(b.first + std.num.min(b.end - b.first, 60u32)) {
-        let c = r.touches[k.to_u64()]
-        if (c.kind == READ && !r.reads) || (is_write(c.kind) && !r.writes) { continue }
-        let j = known.get(c.place) ?? NOWHERE
-        if j == NOWHERE { j = stands.len(); known.insert(c.place, j); stands.push(stand_of(t, m, at, r.spots[c.place.to_u64()].0, r.spots[c.place.to_u64()].1)) }
-        if stands[j].sum < 0.05 { continue }
-        x += stands[j].x; y += stands[j].y; n += 1.0
-    }
-    if n == 0.0 { .None } else { .Some(Pt { x: x / n, y: y / n }) }
-}
-
-/// A curve from `a` to `b`, drawn up to `part` of the way, with a light at its tip while it's new.
-priv fn fly_line(mut out: Vec<Wire>, a: Pt, b: Pt, part: f64, alpha: f64, fresh: f64, tint: u32, seed: u64, m: DiskMap) {
-    let (dx, dy) = (b.x - a.x, b.y - a.y)
-    let far = std.f64.hypot(dx, dy)
-    let side = if seed % 2 == 0 { 0.17 } else { -0.17 }
-    let tip = b
-    if far > 3.0 && part > 0.0 {
-        let p: [Pt; 4] = [a, Pt { x: a.x + dx / 3.0 - dy * side, y: a.y + dy / 3.0 + dx * side }, Pt { x: a.x + dx / 1.5 - dy * side, y: a.y + dy / 1.5 + dx * side }, b]
-        // The first part of a curve is a curve too.
-        let ab = mix_pt(p[0], p[1], part)
-        let bc = mix_pt(p[1], p[2], part)
-        let cd = mix_pt(p[2], p[3], part)
-        let abc = mix_pt(ab, bc, part)
-        tip = mix_pt(abc, mix_pt(bc, cd, part), part)
-        let (x0, x1) = (std.f64.min(a.x, b.x) - far * 0.2, std.f64.max(a.x, b.x) + far * 0.2)
-        let (y0, y1) = (std.f64.min(a.y, b.y) - far * 0.2, std.f64.max(a.y, b.y) + far * 0.2)
-        if x1 > 0.0 && y1 > 0.0 && x0 < m.w && y0 < m.h {
-            out.push(Wire { x0: a.x.to_f32(), y0: a.y.to_f32(), x1: ab.x.to_f32(), y1: ab.y.to_f32(), x2: abc.x.to_f32(), y2: abc.y.to_f32(), x3: tip.x.to_f32(), y3: tip.y.to_f32(), width: (1.0 + 0.9 * fresh).to_f32(), alpha: alpha.to_f32(), from: blend(tint, 0x0a0e11u32, 0.45, 1.0), to: tint, glow: (0.35 * fresh).to_f32() })
-        }
-    }
-    if fresh > 0.02 {
-        push_line(mut out, tip, tip, 5.5 * fresh + 1.0, alpha * 0.28 * fresh, tint, m)
-        push_line(mut out, tip, tip, 2.2 * fresh + 0.8, alpha * fresh, 0xffffffu32, m)
-    }
-}
-
 priv fn mix_pt(a: Pt, b: Pt, part: f64) -> Pt { Pt { x: a.x + (b.x - a.x) * part, y: a.y + (b.y - a.y) * part } }
 
 /// Moves the reel, its light and the view on by a frame.
@@ -166,7 +60,7 @@ pub fn App.play_on(mut s: App, t: Tree, version: u64, ms: f64) needs { DesktopSy
     let on: f64 = if s.reel.what != .Nothing { 1.0 } else { 0.0 }
     s.reeled = glide(s.reeled, on, ms, 110.0)
     if s.reeled != on { s.fading = true }
-    if on == 0.0 { if s.reeled == 0.0 && s.reel.beats.len() > 0 { s.reel = Reel {} }; return }
+    if on == 0.0 { if s.reeled == 0.0 && s.reel.beats.len() > 0 { s.reel = Reel {}; s.chase = Chase {} }; return }
     let was = s.reel.playing
     if s.reel.run(if s.headless { 0.0 } else { ms }) { s.fading = true }
     // Caught up with what's going on now.
@@ -177,21 +71,7 @@ pub fn App.play_on(mut s: App, t: Tree, version: u64, ms: f64) needs { DesktopSy
         // Faster than this it would only be noise.
         if s.settings.sound > 0.0 && !s.headless && s.reel.pace <= 20.0 { DesktopSys.play_pulse(0.3 + 0.4 * (i % 7).to_f64() / 7.0, if s.reel.beats[i].end > s.reel.beats[i].first && is_write(s.reel.touches[s.reel.beats[i].first.to_u64()].kind) { 0.25 } else { 0.7 }) }
     }
-    if !s.reel.follow || s.reel.pace > 50.0 || s.flying || s.pressed || (!s.reel.playing && s.reel.cursor == s.reel.aim && !s.headless) { return }
-    let b = s.reel.beats[i]
-    if b.first == b.end { return }
-    let folder = s.reel.spots[s.reel.touches[b.first.to_u64()].place.to_u64()].0
-    if folder == NONE || t.is_free(folder) { return }
-    let home = if s.mode == .Disk { s.disk.home() } else { s.graph.home() }
-    let to = if s.mode == .Disk { s.disk.frame(t, folder, version) } else { s.graph.frame(t, folder, version) }
-    // Close enough to see what's touched, with enough around it to see where that is.
-    to.zoom = std.f64.max(home.zoom, std.f64.min(to.zoom * 0.34, home.zoom * 60.0))
-    let cam = if s.mode == .Disk { s.disk.cam } else { s.graph.cam }
-    let part = if s.headless { 1.0 } else { 1.0 - std.f64.exp(-ms / std.f64.max(420.0, 1400.0 / s.reel.pace)) }
-    // Straight there in both, since where it's going keeps changing.
-    let next = Camera { zoom: cam.zoom * std.f64.pow(to.zoom / cam.zoom, part), x: cam.x + (to.x - cam.x) * part, y: cam.y + (to.y - cam.y) * part }
-    if s.mode == .Disk { s.disk.cam = next } else { s.graph.cam = next }
-    s.fading = true
+    if s.chase_on(t, version, ms) { s.fading = true }
 }
 
 /// Starts to play something. `from` is the line of the transcript to start at, or 0.
@@ -261,6 +141,7 @@ pub fn App.start(mut s: App, move r: Reel, live: Mutex<Live>) {
     s.peek = r.live == 0
     let past = r.what
     s.reel = move r
+    s.chase = Chase {}
     let was = if s.flying { s.to } else { s.map().cam }
     s.untold = .None
     s.rearrange()
@@ -281,7 +162,7 @@ pub fn Reel.set_tempo(mut r: Reel) {
     r.pace = PACES[0]
     for p in PACES { if p <= std.f64.max(2.0, whole * 1.3) { r.pace = p } }
     if r.what is .One(_) { r.pace = std.f64.min(r.pace, 5.0) }
-    r.trail = std.f64.max(25.0, r.pace * 1.6)
+    r.trail = std.f64.max(60.0, r.pace * 1.6)
 }
 
 /// Shows another part of the past, and plays it from its start.

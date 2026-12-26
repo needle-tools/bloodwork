@@ -1,0 +1,590 @@
+/// What makes a replay easy to follow: how fast it goes, the wake behind it, places that flash when
+/// something changes and stay lit while its round lasts, and a view that holds what's going on.
+namespace bloodwork
+
+/// What the view should hold, and how much that matters.
+@derive(Copy)
+pub struct Pull { pub spot: Spot, pub much: f64 }
+
+/// The part of the map that holds what matters: around its middle, as far as it's spread.
+pub fn reach(all: Vec<Pull>) -> Area {
+    let (sum, x, y, r): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for p in all { sum += p.much; x += p.spot.x * p.much; y += p.spot.y * p.much; r += p.spot.r * p.much }
+    if sum <= 0.0 { return Area {} }
+    x /= sum; y /= sum; r /= sum
+    let (dx, dy): (f64, f64) = (0.0, 0.0)
+    for p in all { dx += (p.spot.x - x) * (p.spot.x - x) * p.much; dy += (p.spot.y - y) * (p.spot.y - y) * p.much }
+    Area { x, y, w: r + 1.6 * std.f64.sqrt(dx / sum), h: r + 1.6 * std.f64.sqrt(dy / sum) }
+}
+
+/// Moves the view. It has weight: it sets off and stops gently whatever it's told, and rests while all
+/// it should show is well inside.
+pub struct Rig {
+    /// In points a millisecond, and for the zoom in 300ths of its logarithm.
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+    vz: f64 = 0.0
+    /// Goes to the middle first, wherever it was.
+    pub fresh: bool = true
+    pub moving: bool = false
+    /// How little it needs to go closer: 0 while a lot happens, 1 once it rests.
+    pub calm: f64 = 0.0
+    /// How far from the middle things may be, as a part of the view.
+    pub slack: f64 = 0.13
+}
+
+priv const RIG_MS: f64 = 230.0
+
+pub fn Rig.steer(mut g: Rig, m: DiskMap, need: Area, home: Camera, ms: f64) -> Camera {
+    if need.w <= 0.0 && need.h <= 0.0 { g.moving = false; return m.cam }
+    let z = m.cam.zoom
+    // The middle of what the panels leave free.
+    let (x, y) = (m.cam.x - (m.right - m.left) / 2.0 / z, m.cam.y - (m.bottom - m.top) / 2.0 / z)
+    let fit = std.f64.min(m.free_w() / 2.0 / std.f64.max(need.w, 1.0e-9), m.free_h() / 2.0 / std.f64.max(need.h, 1.0e-9)) * 0.88
+    let close = std.f64.max(home.zoom, std.f64.min(fit, home.zoom * 60.0))
+    let zoom = if g.fresh { std.f64.max(home.zoom, close * 0.8) } else { std.f64.max(std.f64.max(home.zoom, close * (0.42 + 0.5 * g.calm)), std.f64.min(z, close)) }
+    let (free_x, free_y): (f64, f64) = if g.fresh { (0.0, 0.0) } else { (std.f64.max(m.free_w() * 0.05 / zoom, m.free_w() * g.slack / zoom - need.w * 0.5), std.f64.max(m.free_h() * 0.05 / zoom, m.free_h() * g.slack / zoom - need.h * 0.5)) }
+    let to_x = (std.f64.max(need.x - free_x, std.f64.min(x, need.x + free_x)) - x) * z
+    let to_y = (std.f64.max(need.y - free_y, std.f64.min(y, need.y + free_y)) - y) * z
+    let to_z = std.f64.ln(zoom / z) * 300.0
+    // A long way takes longer.
+    let tau = RIG_MS * (1.0 + 0.35 * std.f64.ln(1.0 + std.f64.hypot(to_x, to_y) / 900.0))
+    let a = spring(0.0, g.vx, to_x, ms, tau)
+    let b = spring(0.0, g.vy, to_y, ms, tau)
+    let c = spring(0.0, g.vz, to_z, ms, tau)
+    g.vx = a.1; g.vy = b.1; g.vz = c.1
+    g.moving = a.0 != 0.0 || b.0 != 0.0 || c.0 != 0.0
+    if std.f64.hypot(to_x, to_y) < 3.0 && std.f64.abs(to_z) < 3.0 { g.fresh = false }
+    if !g.moving { return m.cam }
+    m.centred(x + a.0 / z, y + b.0 / z, z * std.f64.exp(c.0 / 300.0))
+}
+
+/// A place's light: up at once when something happens, down to what stays, and slowly out.
+@derive(Copy)
+pub struct Glow {
+    /// What stays while it's in the trail or its round lasts.
+    pub level: f64 = 0.0
+    kick: f64 = 0.0
+    pub flash: f64 = 0.0
+    /// Since it was last hit, in milliseconds.
+    pub age: f64 = 1.0e9
+    /// How strong that was.
+    pub force: f64 = 0.0
+    pub read: bool = false
+    /// Where it is on the map, once that's known.
+    pub seat: Spot = Spot {}
+    pub known: bool = false
+    /// Where its project was then.
+    base: Spot = Spot {}
+    /// How far its name is there.
+    pub named: f64 = 0.0
+    /// How many lines further down its name is, so that it stays there.
+    line: u64 = 0
+}
+
+pub fn Glow.hit(mut g: Glow, force: f64, read: bool) {
+    g.kick = std.f64.max(g.kick, force)
+    // A change is still one after it's looked at again.
+    g.read = read && (g.read || g.level < 0.05)
+    if !read || g.age > 400.0 { g.age = 0.0; g.force = force }
+}
+
+/// True while it still changes.
+pub fn Glow.step(mut g: Glow, want: f64, ms: f64) -> bool {
+    let was = (g.level, g.flash)
+    g.flash = glide(g.flash, g.kick, ms, 38.0)
+    g.kick = glide(g.kick, 0.0, ms, 420.0)
+    g.level = glide(g.level, want, ms, if want > g.level { 90.0 } else { 900.0 })
+    if g.age < 1.0e8 { g.age += ms }
+    was.0 != g.level || was.1 != g.flash || g.kick > 0.0
+}
+
+/// How bright, from 0 to 1, and below 0 for what was only looked at.
+pub fn Glow.light(g: Glow) -> f64 {
+    let much = std.f64.min(1.0, g.level * 0.6 + g.flash * 0.75)
+    if g.read { much * -0.72 } else { much }
+}
+
+/// The replay as one watches it.
+pub struct Chase {
+    /// Steps a second, going on or back.
+    pub rate: f64 = 0.0
+    /// Follows where the replay is, and lies behind when that's quick.
+    pub wake: f64 = 0.0
+    was: f64 = -1.0
+    passed: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    pub glows: Vec<Glow> = []
+    ready: Vec<bool> = []
+    /// Files that are no longer there.
+    lost: Vec<bool> = []
+    /// For those in no project, the closest one, once it was looked for.
+    near: Vec<u32> = []
+    sought: Vec<bool> = []
+    /// What the round changed so far, for each place, and at which beat that was counted.
+    pub done: Vec<u32> = []
+    counted: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    pub rig: Rig = Rig {}
+    /// The mark that goes from place to place.
+    pub head: Spot = Spot {}
+    head_x: f64 = 0.0
+    head_y: f64 = 0.0
+    pub there: bool = false
+    /// The project the view stays with.
+    home: u32 = NONE
+    /// And where the one is that the mark stays with.
+    camp: Spot = Spot {}
+    /// What it says is happening. A change stays for a moment, or nobody could read it.
+    pub shown: Option<Touch> = .None
+    shown_at: u64 = 0
+    left: f64 = 0.0
+    /// Names on the map: where it is, and what the round changed most.
+    pub tags: Vec<Tag_> = []
+    /// Places the round changed, the most changed first.
+    pub list: Vec<u64> = []
+}
+
+/// Which project the view is with, given how much each matters. It takes clearly more to leave than to stay.
+pub fn Chase.stay_with(mut c: Chase, all: Vec<(u32, f64)>) -> u32 {
+    let (best, most, mine): (u32, f64, f64) = (NONE, 0.0, 0.0)
+    for a in all { if a.1 > most { best = a.0; most = a.1 }; if a.0 == c.home { mine = a.1 } }
+    if mine <= 0.0 || most > mine * 1.6 { c.home = best }
+    c.home
+}
+
+priv const HOLD_MS: f64 = 900.0
+
+/// Picks what's said to be happening: what it's at, unless there was a change a moment ago.
+fn Chase.hold(mut c: Chase, r: Reel, ms: f64) {
+    c.left = std.f64.max(0.0, c.left - ms)
+    let now = r.now()
+    let here = r.main_of(now)
+    let wrote = if here is .Some(q) { is_write(q.kind) } else { false }
+    if wrote { if now != c.shown_at || c.left > 0.0 || c.shown is .None { if now != c.shown_at { c.left = HOLD_MS }; c.shown = here; c.shown_at = now }; return }
+    // It holds while playing on from there, not when it went elsewhere.
+    let near = now > c.shown_at && now - c.shown_at < 40 && c.rate < 30.0
+    if c.left > 0.0 && near { return }
+    c.left = 0.0; c.shown = here; c.shown_at = now
+}
+
+pub fn Reel.most_changed(r: Reel, done: Vec<u32>, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..std.num.min(done.len(), r.places.len()) { if done[i] > 0u32 { out.push(i) } }
+    out.sort_by_key({ i => 0i64 - done[i].to_i64() })
+    out.truncate(most)
+    out
+}
+
+/// Works out how fast it goes and where the wake is. True while either changes.
+pub fn Chase.pace_on(mut c: Chase, r: Reel, ms: f64) -> bool {
+    if c.was < 0.0 { c.was = r.cursor; c.wake = r.cursor }
+    let now = std.f64.abs(r.cursor - c.was) / std.f64.max(1.0, ms) * 1000.0
+    c.was = r.cursor
+    let was = (c.rate, c.wake)
+    c.rate += (now - c.rate) * (1.0 - std.f64.exp(-ms / (if now > c.rate { 60.0 } else { 380.0 })))
+    if c.rate < 0.05 && now == 0.0 { c.rate = 0.0 }
+    c.wake = r.cursor + (c.wake - r.cursor) * std.f64.exp(-ms / 620.0)
+    if std.f64.abs(c.wake - r.cursor) < 0.1 { c.wake = r.cursor }
+    was.0 != c.rate || was.1 != c.wake
+}
+
+/// How much is left of the line to beat `i`.
+pub fn Chase.line_light(c: Chase, r: Reel, i: u64) -> f64 {
+    let at = i.to_f64()
+    // Ahead of where it is: what it came back from fades, the furthest first.
+    if at > r.cursor + 1.0 { return if c.wake <= at { 0.0 } else { 0.7 * smooth((c.wake - at) / std.f64.max(1.0, c.wake - r.cursor)) } }
+    let behind = std.f64.min(r.cursor, c.wake) - at
+    if behind <= 0.0 { return 1.0 }
+    let left = 1.0 - behind / std.f64.max(1.0, r.trail)
+    if left <= 0.0 { 0.0 } else { std.f64.pow(left, 1.4) }
+}
+
+/// How often each place was changed in the round that beat `i` is in, up to there.
+pub fn Reel.done_in_round(r: Reel, i: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(r.places.len(), 0u32)
+    let .Some(k) = r.chapter_at(i) else { return out }
+    for b in r.chapters[k].beat..(i + 1) { for q in r.beats[b].first..r.beats[b].end {
+        let t = r.touches[q.to_u64()]
+        if t.kind == EDIT || t.kind == ADDED || t.kind == REMOVED { out[t.place.to_u64()] += 1u32 }
+    } }
+    out
+}
+
+/// The place a beat is about: what it changed, or else what it looked at. None for what was said and for commits,
+/// which belong to all of a project.
+pub fn Reel.main_of(r: Reel, i: u64) -> Option<Touch> {
+    let b = r.beats[i]
+    let out: Option<Touch> = .None
+    for q in b.first..b.end {
+        let t = r.touches[q.to_u64()]
+        if t.kind == READ && r.reads && out is .None { out = .Some(t) }
+        if (t.kind == EDIT || t.kind == ADDED || t.kind == REMOVED) && r.writes { return .Some(t) }
+    }
+    out
+}
+
+/// Moves the replay's light, its mark and the view on by a frame. True while any of it moves.
+pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
+    let r = std.mem.replace(mut s.reel, Reel {})
+    let c = std.mem.replace(mut s.chase, Chase {})
+    let moving = c.pace_on(r, ms)
+    let n = r.places.len()
+    if c.glows.len() != n { c.glows = Vec.filled(n, Glow {}); c.ready = Vec.filled(n, false); c.done = Vec.filled(n, 0u32); c.counted = u64.MAX
+        c.lost.clear(); c.near = Vec.filled(n, NONE); c.sought = Vec.filled(n, false)
+        for p in 0..n { c.lost.push(p < r.spots.len() && r.spots[p].1 == "" && !t.locate(std.bytes.of_str(r.places[p])).1) }
+    }
+    c.hold(r, ms)
+    if c.left > 0.0 { moving = true }
+    let now = r.now()
+    // What it just went past.
+    let before = c.passed
+    c.passed = now
+    if before != now && before != u64.MAX && r.spots.len() == n {
+        let (a, b) = if now > before { (std.num.max(before + 1, if now > 40 { now - 40 } else { 0 }), now) } else { (now, now) }
+        let force = std.f64.max(0.22, 1.0 / std.f64.sqrt((b + 1 - a).to_f64())) * (if now > before { 1.0 } else { 0.6 })
+        for i in a..(b + 1) { if r.counts(i) { c.hit_all(r, i, force) } }
+    }
+    if c.counted != now { c.counted = now; c.done = r.done_in_round(now); c.list = r.most_changed(c.done, 200) }
+    // How bright each place should be: from the trail, and from what its round has changed.
+    let want: Vec<f64> = Vec.filled(n, 0.0f64)
+    for i in r.in_trail() {
+        let light = r.light(i)
+        if light <= 0.004 || !r.counts(i) { continue }
+        let b = r.beats[i]
+        for k in b.first..std.num.min(b.end, b.first + 60u32) {
+            let q = r.touches[k.to_u64()]
+            if (q.kind == READ && !r.reads) || (is_write(q.kind) && !r.writes) || q.kind == PROMPT || q.kind == HANDOFF || q.kind == COMMIT || q.kind == PUSH { continue }
+            let p = q.place.to_u64()
+            want[p] = std.f64.max(want[p], light)
+            // Where a trail begins there was no hit.
+            if c.glows[p].age > 1.0e8 { c.glows[p].read = q.kind == READ && c.done[p] == 0u32 }
+        }
+    }
+    for p in 0..n {
+        if c.done[p] > 0u32 && r.writes { want[p] = std.f64.max(want[p], 0.45 + 0.08 * std.f64.min(5.0, c.done[p].to_f64())); if c.glows[p].level > 0.0 { c.glows[p].read = false } }
+        if want[p] == 0.0 && c.glows[p].level == 0.0 && c.glows[p].kick == 0.0 && c.glows[p].flash == 0.0 { continue }
+        if c.glows[p].step(want[p], ms) { moving = true }
+    }
+    // Where everything is. What's needed soon is arranged first, a few places in each frame.
+    let around = std.f64.min(220.0, 2.5 + c.rate * 0.5)
+    let first = std.f64.max(r.low.to_f64(), r.cursor - around * 2.5).to_u64()
+    let last = std.f64.min(r.last().to_f64(), r.cursor + around * 2.5 + 1.0).to_u64()
+    let left: u64 = 5
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let mode = s.mode
+    let seats: Vec<u64> = []
+    for i in first..(last + 1) { for k in r.beats[i].first..std.num.min(r.beats[i].end, r.beats[i].first + 12u32) { let p = r.touches[k.to_u64()].place.to_u64(); if !seen[p] { seen[p] = true; seats.push(p) } } }
+    for i in r.in_trail() { if r.main_of(i) is .Some(q) { if !seen[q.place.to_u64()] { seen[q.place.to_u64()] = true; seats.push(q.place.to_u64()) } } }
+    for p in 0..n { if !seen[p] && c.glows[p].level + c.glows[p].flash > 0.0 { seats.push(p) } }
+    for p in seats {
+        let (folder, file) = (r.spots[p].0, r.spots[p].1.clone())
+        if folder == NONE || t.is_free(folder) { continue }
+        if !c.ready[p] && left > 0 { c.ready[p] = true; left -= 1; if mode == .Disk { s.disk.prepare(t, folder, version) } else { s.graph.prepare(t, folder, version) } }
+        let at = if mode == .Disk { s.disk.where_is(t, folder, file) } else { s.graph.where_is(t, folder, file) }
+        let away = c.lost[p]
+        if at is .None && file != "" { away = true; at = if mode == .Disk { s.disk.where_is(t, folder, "") } else { s.graph.where_is(t, folder, "") } }
+        // What's in no project is right beside the closest one.
+        let beside = false
+        if at is .None && mode == .Projects {
+            if !c.sought[p] { c.sought[p] = true; c.near[p] = closest_to(t, s.graph.tops, folder) }
+            if c.near[p] != NONE { folder = c.near[p]; at = s.graph.where_is(t, folder, ""); beside = true }
+        }
+        let .Some(spot) = at else { c.glows[p].known = false; continue }
+        if beside { spot = next_to(spot, r.places[p]) } else if away { spot = lost_in(spot, r.places[p]) }
+        let whole = s.home_of(t, folder)
+        let base = (if mode == .Disk { s.disk.where_is(t, whole, "") } else { s.graph.where_is(t, whole, "") }) ?? spot
+        // When the map is arranged anew, its places move with their projects.
+        if c.glows[p].known && c.glows[p].base.r > 0.0 { c.glows[p].seat = carried(c.glows[p].seat, c.glows[p].base, base) }
+        c.glows[p].base = base
+        if !c.glows[p].known || ms > 1000.0 { c.glows[p].seat = spot; c.glows[p].known = true; continue }
+        let was = c.glows[p].seat
+        if std.f64.hypot(spot.x - was.x, spot.y - was.y) + std.f64.abs(spot.r - was.r) < spot.r * 0.01 { c.glows[p].seat = spot; continue }
+        c.glows[p].seat = between(was, spot, 1.0 - std.f64.exp(-ms / 150.0))
+        moving = true
+    }
+    // Only projects where something happens now are in focus.
+    let lit: Vec<bool> = Vec.filled(s.projects.list.len(), false)
+    let any = false
+    for p in 0..n { if c.glows[p].level + c.glows[p].flash > 0.03 && r.spots[p].0 != NONE { if s.project_of(s.home_of(t, r.spots[p].0)) is .Some(k) { lit[k] = true; any = true } } }
+    if any && mode == .Projects { s.cast = move lit }
+    if c.move_head(r, s.map(), ms) { moving = true }
+    if r.follow && !s.flying && !s.pressed && s.zoom_left == 0.0 {
+        let pulls: Vec<Pull> = []
+        let whose: Vec<u32> = []
+        let sums: Vec<(u32, f64)> = []
+        // What's next counts as well: whoever looks ahead isn't surprised.
+        let mid = r.cursor + (if r.playing { std.f64.min(3.0, r.pace * 0.4) } else { 0.0 })
+        let step = std.num.max(1u64, (last - first) / 160)
+        let i = first / step * step
+        while i <= last {
+            let j = i
+            i += step
+            if j < first { continue }
+            let .Some(q) = r.main_of(j) else { continue }
+            let p = q.place.to_u64()
+            if !c.glows[p].known || r.spots[p].0 == NONE { continue }
+            let off = (j.to_f64() - mid) / around
+            let much = std.f64.exp(-off * off / 2.0) * (if is_write(q.kind) { 1.0 } else { 0.55 })
+            if much < 0.004 { continue }
+            let folder = r.spots[p].0
+            let home = s.home_of(t, folder)
+            let near = if mode == .Disk { s.disk.where_is(t, folder, "") } else { s.graph.where_is(t, folder, "") }
+            let whole = if mode == .Disk { s.disk.where_is(t, home, "") } else { s.graph.where_is(t, home, "") }
+            let f = near ?? c.glows[p].seat
+            // A folder with little in it still shows what it's in.
+            if whole is .Some(w) { f.r = std.f64.min(w.r, std.f64.max(f.r * 1.1, w.r * 0.22)) }
+            pulls.push(Pull { spot: f, much })
+            whose.push(home)
+            if sums.find_index({ a => a.0 == home }) is .Some(k) { sums[k].1 += much } else { sums.push((home, much)) }
+        }
+        // Slowly, it looks at one project. The faster it goes, the more it holds all of them.
+        let mine = c.stay_with(sums)
+        let others = std.f64.max(0.0, std.f64.min(1.0, (c.rate - 15.0) / 60.0))
+        for k in 0..pulls.len() { if whose[k] != mine { pulls[k].much *= others } }
+        if ms > 1000.0 { c.rig.fresh = true }
+        c.rig.slack = if s.scrubbing { 0.2 } else { 0.13 }
+        c.rig.calm = glide(c.rig.calm, 1.0 - std.f64.min(1.0, c.rate / 12.0), ms, 500.0)
+        if c.rig.calm > 0.0 && c.rig.calm < 1.0 { moving = true }
+        let m = s.map()
+        let cam = c.rig.steer(m, reach(pulls), m.home(), ms)
+        if c.rig.moving { moving = true }
+        if mode == .Disk { s.disk.cam = cam } else { s.graph.cam = cam }
+    } else { c.rig = Rig {} }
+    if c.name_places(r, s.map(), ms) { moving = true }
+    s.reel = move r
+    s.chase = move c
+    moving
+}
+
+/// A place of its own for a file that isn't there anymore, always the same one.
+fn lost_in(f: Spot, path: str) -> Spot {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in std.bytes.of_str(path) { h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    let turn = (h % 6283).to_f64() / 1000.0
+    let far = 0.2 + 0.5 * std.f64.sqrt(((h >> 24) % 1000).to_f64() / 1000.0)
+    Spot { x: f.x + std.f64.cos(turn) * far * f.r, y: f.y + std.f64.sin(turn) * far * f.r, r: f.r * 0.04 }
+}
+
+/// Where a place is once what it's in went from `was` to `now`.
+fn carried(p: Spot, was: Spot, now: Spot) -> Spot {
+    let k = now.r / was.r
+    Spot { x: now.x + (p.x - was.x) * k, y: now.y + (p.y - was.y) * k, r: p.r * k }
+}
+
+/// The project closest to a folder that's in none: the largest below it, or below the folder it's in, and so on.
+fn closest_to(t: Tree, tops: Vec<Kid>, folder: u32) -> u32 {
+    let from = folder
+    while from != NONE && from != 0u32 && !t.is_free(from) {
+        let (out, most): (u32, f64) = (NONE, 0.0)
+        for a in tops {
+            if a.spot.r <= most { continue }
+            let at = a.id
+            while at != NONE && at != from && !t.is_free(at) { at = t.dirs[at.to_u64()].up }
+            if at == from { most = a.spot.r; out = a.id }
+        }
+        if out != NONE { return out }
+        from = t.dirs[from.to_u64()].up
+    }
+    NONE
+}
+
+/// A place right outside a cell, always the same one for the same file.
+fn next_to(f: Spot, path: str) -> Spot {
+    let p = lost_in(f, path)
+    let far = std.f64.max(1.0e-12, std.f64.hypot(p.x - f.x, p.y - f.y))
+    let out = f.r * (1.1 + 0.12 * far / f.r)
+    Spot { x: f.x + (p.x - f.x) / far * out, y: f.y + (p.y - f.y) / far * out, r: p.r }
+}
+
+priv fn Chase.hit_all(mut c: Chase, r: Reel, i: u64, force: f64) {
+    let b = r.beats[i]
+    for k in b.first..std.num.min(b.end, b.first + 60u32) {
+        let q = r.touches[k.to_u64()]
+        if q.kind == PROMPT || q.kind == HANDOFF { continue }
+        c.glows[q.place.to_u64()].hit(force * (if q.kind == READ { 0.6 } else { 1.0 }), q.kind == READ)
+        if q.kind == COMMIT || q.kind == PUSH { c.glows[q.place.to_u64()].read = false }
+    }
+}
+
+/// The project most of what just went past is in. It takes clearly more to leave one than to stay.
+fn Chase.camp_of(mut c: Chase, r: Reel) -> Spot {
+    let sums: Vec<(Spot, f64)> = []
+    let i = r.now()
+    let wide = std.f64.max(6.0, std.f64.min(60.0, c.rate * 0.12)).to_u64()
+    for j in std.num.max(r.low, i - std.num.min(i, wide))..(i + 1) {
+        let .Some(q) = r.main_of(j) else { continue }
+        let g = c.glows[q.place.to_u64()]
+        if !g.known { continue }
+        if sums.find_index({ a => a.0.x == g.base.x && a.0.y == g.base.y }) is .Some(k) { sums[k].1 += 1.0 } else { sums.push((g.base, 1.0)) }
+    }
+    let (best, most, mine): (Spot, f64, f64) = (c.camp, 0.0, 0.0)
+    for a in sums { if a.1 > most { best = a.0; most = a.1 }; if a.0.x == c.camp.x && a.0.y == c.camp.y { mine = a.1 } }
+    if mine <= 0.0 || most > mine * 1.8 { c.camp = best }
+    c.camp
+}
+
+/// The mark glides from place to place and never rests between them.
+priv fn Chase.move_head(mut c: Chase, r: Reel, m: DiskMap, ms: f64) -> bool {
+    let to: Option<Touch> = .None
+    let i = if c.left > 0.0 && c.calm() > 0.5 { c.shown_at } else { r.now() }
+    // A question is still at what was done last.
+    // In a quick scrub the mark stays with the project it's in.
+    for _k in 0..40 { to = r.main_of(i); if to is .Some(_) || i <= r.low { break }; i -= 1 }
+    let .Some(q) = to else { return false }
+    let g = c.glows[q.place.to_u64()]
+    if !g.known { return false }
+    let part = c.calm()
+    let camp = if part < 1.0 { c.camp_of(r) } else { c.camp = g.base; g.base }
+    let (x, y) = (camp.x + (g.seat.x - camp.x) * part, camp.y + (g.seat.y - camp.y) * part)
+    let tau = 75.0 + 60.0 * (1.0 - part)
+    if !c.there || ms > 1000.0 { c.there = true; c.head = Spot { x, y, r: 0.0 }; c.head_x = 0.0; c.head_y = 0.0; return true }
+    let z = m.cam.zoom
+    let a = spring(0.0, c.head_x, (x - c.head.x) * z, ms, tau)
+    let b = spring(0.0, c.head_y, (y - c.head.y) * z, ms, tau)
+    c.head_x = a.1; c.head_y = b.1
+    c.head = Spot { x: c.head.x + a.0 / z, y: c.head.y + b.0 / z, r: 0.0 }
+    a.0 != 0.0 || b.0 != 0.0
+}
+
+/// How clearly the mark is seen. In a quick scrub it would only flicker about.
+pub fn Chase.calm(c: Chase) -> f64 { 1.0 - smooth(std.f64.max(0.0, std.f64.min(1.0, (c.rate - 30.0) / 70.0))) }
+
+/// Another name is there already.
+priv fn covered(taken: Vec<(f64, f64, f64)>, x: f64, y: f64, wide: f64) -> bool { taken.any({ o => x < o.0 + o.2 + 4.0 && o.0 < x + wide + 4.0 && std.f64.abs(y - o.1) < 18.0 }) }
+
+/// Says what's at the mark, and what the round changed most.
+priv fn Chase.name_places(mut c: Chase, r: Reel, m: DiskMap, ms: f64) -> bool {
+    let moving = false
+    let want: Vec<u64> = []
+    let here = NOWHERE
+    if c.shown is .Some(q) { here = q.place.to_u64(); if c.calm() > 0.5 { want.push(here) } }
+    // Names that change faster than one can read are only in the way.
+    if c.calm() > 0.5 { for k in 0..std.num.min(4u64, c.list.len()) { if !want.contains(c.list[k]) { want.push(c.list[k]) } } }
+    let all = want.clone()
+    for p in 0..c.glows.len() { if c.glows[p].named > 0.0 && !want.contains(p) { all.push(p) } }
+    c.tags = []
+    let taken: Vec<(f64, f64, f64)> = []
+    for n in 0..all.len() {
+        let p = all[n]
+        let g = c.glows[p]
+        let on: f64 = if n < want.len() && g.known { 1.0 } else { 0.0 }
+        let at = seen_at(m, if p == here { c.head } else { g.seat })
+        let kind = if p == here { if c.shown is .Some(q) { q.kind } else { EDIT } } else { EDIT }
+        let raw = std.bytes.of_str(r.places[p])
+        let name = std.text.from_utf8_lossy(raw[((std.bytes.rfind_byte(raw, '/') ?? 0) + 1)..raw.len()])
+        let text = if p == here { "${kind_verb(kind)} ${shorter(name, 34)}" } else { shorter(name, 34) }
+        let wide = text.char_count().to_f64() * 6.3 + 14.0
+        let (x, y) = (at.x - wide / 2.0, at.y + 15.0)
+        // It keeps its line when that's free, and otherwise takes the first one that is.
+        let first = y
+        y = first + g.line.to_f64() * 19.0
+        if n < want.len() && covered(taken, x, y, wide) { for k in 0..6 { y = first + k.to_f64() * 19.0; if !covered(taken, x, y, wide) { c.glows[p].line = k; break } } }
+        if (g.named == 0.0 || c.rig.moving) && !covered(taken, x, first, wide) { y = first; c.glows[p].line = 0 }
+        let fits = g.known && x > m.left && x + wide < m.w - m.right && y > m.top && y < m.h - m.bottom - 18.0 && !taken.any({ o => x < o.0 + o.2 && o.0 < x + wide && std.f64.abs(y - o.1) < 18.0 })
+        let to = if fits { on } else { 0.0 }
+        c.glows[p].named = glide(g.named, to, ms, if to > 0.0 { 110.0 } else { 70.0 })
+        if c.glows[p].named != to { moving = true }
+        if c.glows[p].named < 0.02 || !fits { continue }
+        taken.push((x, y, wide))
+        c.tags.push(Tag_ { key: p, x: x.to_f32(), y: y.to_f32(), w: wide.to_f32(), icon: "", text, tint: if p == here { 0xffffffu32 } else { blend(WROTE, 0xffffffu32, 0.45, 1.0) }, alpha: c.glows[p].named.to_f32() })
+    }
+    moving
+}
+
+/// The light of a cell that stands for several places. A change in it shows whatever else is read there.
+fn warmer(a: f64, b: f64) -> f64 { if a > 0.0 || b > 0.0 { std.f64.max(a, b) } else { std.f64.min(a, b) } }
+
+priv const RING_MS: f64 = 900.0
+pub const HEAD: u32 = 0x62e2d0
+
+/// Works out this frame of the replay: lit cells, the trail, rings where something changed, and the mark.
+pub fn App.reel_on(s: App, t: Tree, m: DiskMap) -> Scene_ {
+    let out = Scene_ {}
+    let r = s.reel
+    let c = s.chase
+    if s.reeled <= 0.0 || r.beats.len() == 0 || r.spots.len() != r.places.len() || c.glows.len() != r.places.len() { return out }
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..m.cells.len() { at.insert(m.cells[i].key(), i) }
+    out.heat = Vec.filled(m.cells.len(), 0.0f64)
+    if r.what is .Past(_) {
+        for d in m.cells {
+            let key = if d.id == LEAF { if m.leaf(d) is .Some(f) { born_key(d.up, f.name) } else { 0 } } else if d.id == FILES || d.id == REST { 0 } else { born_key(d.id, "") }
+            out.there.push(if key == 0 { 1.0 } else { r.there(key) })
+        }
+    }
+    let much = s.reeled
+    // The way it went, the latest on top. Going the same way again is still one line.
+    let drawn: Map<u64, bool> = Map.new<u64, bool>()
+    let ways: Vec<Wire> = []
+    let lines = r.in_trail()
+    // Coming back, the lines ahead are still on their way out.
+    let ahead = std.num.min(r.last(), std.num.min(std.f64.ceil(c.wake).to_u64(), std.f64.ceil(r.cursor).to_u64() + 200))
+    for i in (std.f64.ceil(r.cursor).to_u64() + 1)..(ahead + 1) { lines.push(i) }
+    // What a fast move went past is longer than the trail.
+    let low = std.f64.max(r.low.to_f64(), std.f64.min(c.wake, r.cursor) - r.trail).to_u64()
+    if lines.len() > 0 { if low < lines[0] { let all: Vec<u64> = []; for i in (if lines[0] - low > 400 { lines[0] - 400 } else { low })..lines[0] { all.push(i) }; for i in lines { all.push(i) }; lines = move all } }
+    for n in 0..lines.len() {
+        let i = lines[lines.len() - 1 - n]
+        let light = c.line_light(r, i) * much
+        if light < 0.012 { continue }
+        let .Some(q) = r.main_of(i) else { continue }
+        // Where it came from: the last beat before that was about a place too.
+        let back = r.before(i)
+        let from: Option<Touch> = .None
+        for _k in 0..12 { let .Some(b) = back else { break }; from = r.main_of(b); if from is .Some(_) { break }; back = r.before(b) }
+        let .Some(p) = from else { continue }
+        if p.place == q.place { continue }
+        let (a, b) = (c.glows[p.place.to_u64()], c.glows[q.place.to_u64()])
+        if !a.known || !b.known { continue }
+        let (x, y) = (seen_at(m, a.seat), seen_at(m, b.seat))
+        // Between the same two cells there's one line, however many files are in them.
+        let (h, k) = (s.home_of(t, r.spots[p.place.to_u64()].0), s.home_of(t, r.spots[q.place.to_u64()].0))
+        let key = if h != k { (h.to_u64() << 32) | k.to_u64() } else { (1u64 << 63) | (p.place.to_u64() << 32) | q.place.to_u64() }
+        if drawn.get(key) ?? false { continue }
+        drawn.insert(key, true)
+        if std.f64.hypot(x.x - y.x, x.y - y.y) < 4.0 { continue }
+        if h == k { light = light * light * light }
+        if light < 0.012 { continue }
+        let part = smooth(r.cursor - i.to_f64() + 1.0)
+        let way = bend(x, y)
+        let tint = if q.kind == READ { LOOKED } else { WROTE }
+        push_bend(mut ways, if part < 1.0 && r.cursor < i.to_f64() && c.wake <= r.cursor { cut_bend(way, part) } else { way }, 0.7 + 1.9 * light, light * (if q.kind == READ { 0.55 } else { 0.85 }), blend(tint, 0x0a0e11u32, 0.7, 1.0), blend(tint, 0xffffffu32, 0.08 * light, 1.0), m)
+    }
+    for n in 0..ways.len() { out.wires.push(ways[ways.len() - 1 - n]) }
+    let rings: Vec<(Pt, f64)> = []
+    for p in 0..c.glows.len() {
+        let g = c.glows[p]
+        let light = g.light()
+        if light == 0.0 && g.age > RING_MS { continue }
+        if r.spots[p].0 == NONE { continue }
+        let healed = r.spots[p].1 == "" && !c.lost[p] && c.done[p] == 0u32
+        // What was committed gets a ring, and nothing in it changes.
+        let d = if healed { Stand {} } else { stand_of(t, m, at, r.spots[p].0, r.spots[p].1) }
+        for q in 0..d.n {
+            let cell = m.cells[d.cells[q]]
+            let now = light * d.parts[q] * hush(cell.key() >> 32 == NONE.to_u64(), cell.r)
+            out.heat[d.cells[q]] = warmer(out.heat[d.cells[q]], now)
+        }
+        if !g.known { continue }
+        let o = seen_at(m, g.seat)
+        let edge = std.f64.min(60.0, g.seat.r * m.cam.zoom)
+        // Seen from far away a file has no size, so a change is a dot, bigger the more often it was changed.
+        if !g.read && !healed { let size = 3.4 + 1.9 * std.f64.ln(1.0 + c.done[p].to_f64()) + 6.0 * g.flash; push_line(mut out.wires, o, o, size + 7.0 * g.flash + 3.0, light * 0.3 * much, WROTE, m); push_line(mut out.wires, o, o, size, light * much, blend(WROTE, 0xffffffu32, 0.15 + 0.7 * g.flash, 1.0), m) }
+        else if g.read && g.flash > 0.02 { push_line(mut out.wires, o, o, 3.0 + 3.0 * g.flash, g.flash * much, LOOKED, m) }
+        let lasts = if healed { 560.0 } else { RING_MS }
+        if g.age < lasts && !g.read && !rings.any({ a => std.f64.hypot(a.0.x - o.x, a.0.y - o.y) < 40.0 && std.f64.abs(a.1 - g.age) < 260.0 }) {
+            rings.push((o, g.age))
+            let part = g.age / lasts
+            let far = 1.0 - (1.0 - part) * (1.0 - part) * (1.0 - part)
+            let tint = if healed { KEPT_ } else { WROTE }
+            push_arc(mut out.wires, o, edge + 4.0 + (if healed { 26.0 } else { 34.0 }) * far * g.force, 0.0, 6.2832, 2.6 - 2.0 * part, (1.0 - part) * (1.0 - part) * g.force * much, tint, m)
+        }
+    }
+    if c.there && r.what != .All {
+        let o = seen_at(m, c.head)
+        push_line(mut out.wires, o, o, 21.0, much * 0.55, 0x071013u32, m)
+        push_line(mut out.wires, o, o, 30.0, much * 0.16, HEAD, m)
+        push_arc(mut out.wires, o, 8.5, 0.0, 6.2832, 1.7, much, HEAD, m)
+        push_line(mut out.wires, o, o, 5.0, much, 0xffffffu32, m)
+    }
+    out
+}

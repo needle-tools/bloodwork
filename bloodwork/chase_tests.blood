@@ -1,0 +1,238 @@
+namespace bloodwork
+
+priv fn wide() -> DiskMap { DiskMap { w: 1200.0, h: 800.0, half: Pt { x: 1.0, y: 1.0 } } }
+
+priv fn same_view(a: Camera, b: Camera) -> bool { a.x == b.x && a.y == b.y && a.zoom == b.zoom }
+
+test "the view never jolts or shakes while the places to see jump back and forth" {
+    let m = wide()
+    m.cam = m.home()
+    let g = Rig {}
+    let last: [f64; 3] = [0.0; 3]
+    let turns = 0u64
+    for i in 0..600 {
+        // Somewhere else every frame, as when scrubbing quickly between two projects.
+        let need = Area { x: if i % 2 == 0 { -0.6 } else { 0.6 }, y: 0.0, w: 0.05, h: 0.05 }
+        let was = m.cam
+        m.cam = g.steer(m, need, m.home(), 8.0)
+        let now: [f64; 3] = [(m.cam.x - was.x) * m.cam.zoom, (m.cam.y - was.y) * m.cam.zoom, std.f64.ln(m.cam.zoom / was.zoom) * 300.0]
+        let jolt = std.f64.hypot(now[0] - last[0], std.f64.hypot(now[1] - last[1], now[2] - last[2]))
+        assert jolt < 6.0
+        if now[0] * last[0] < -1.0 { turns += 1 }
+        last = now
+    }
+    assert turns == 0
+}
+
+test "the view arrives at a place, close enough to see it, and then rests" {
+    let m = wide()
+    m.cam = m.home()
+    let g = Rig {}
+    let need = Area { x: 0.5, y: -0.3, w: 0.04, h: 0.04 }
+    for _i in 0..600 { m.cam = g.steer(m, need, m.home(), 8.0) }
+    let at = seen_at(m, Spot { x: 0.5, y: -0.3, r: 0.0 })
+    assert std.f64.hypot(at.x - 600.0, at.y - 400.0) < 300.0 && m.cam.zoom > m.home().zoom * 3.0
+    let was = m.cam
+    m.cam = g.steer(m, need, m.home(), 8.0)
+    assert same_view(m.cam, was) && !g.moving
+    // Something close by is no reason to move.
+    m.cam = g.steer(m, Area { x: 0.505, y: -0.3, w: 0.04, h: 0.04 }, m.home(), 8.0)
+    assert same_view(m.cam, was)
+}
+
+test "one step or several, the view gets to the same place" {
+    let m = wide()
+    m.cam = m.home()
+    let need = Area { x: 0.4, y: 0.2, w: 0.1, h: 0.1 }
+    let (a, b) = (Rig {}, Rig {})
+    let (one, two) = (wide(), wide())
+    one.cam = m.home(); two.cam = m.home()
+    for _i in 0..40 { one.cam = a.steer(one, need, m.home(), 16.0) }
+    for _i in 0..80 { two.cam = b.steer(two, need, m.home(), 8.0) }
+    assert std.f64.abs(one.cam.x - two.cam.x) * m.cam.zoom < 6.0
+}
+
+test "places close to the playhead count most, and all of them are held when it's fast" {
+    let slow = reach([Pull { spot: Spot { x: 0.0, y: 0.0, r: 0.1 }, much: 1.0 }, Pull { spot: Spot { x: 10.0, y: 0.0, r: 0.1 }, much: 0.01 }])
+    assert slow.x < 0.2 && slow.w < 2.5
+    let fast = reach([Pull { spot: Spot { x: 0.0, y: 0.0, r: 0.1 }, much: 1.0 }, Pull { spot: Spot { x: 10.0, y: 0.0, r: 0.1 }, much: 1.0 }])
+    assert fast.x == 5.0 && fast.w > 5.0
+    assert reach([]).w == 0.0
+}
+
+test "a change flashes at once, falls to a glow that stays, and lets go slowly" {
+    let g = Glow {}
+    g.hit(1.0, false)
+    let most: f64 = 0.0
+    let at_: u64 = 0
+    for i in 0..40 { g.step(1.0, 8.0); if g.light() > most { most = g.light(); at_ = i } }
+    // Up within a tenth of a second or so.
+    assert most > 0.8 && at_ < 20
+    for _i in 0..200 { g.step(1.0, 8.0) }
+    let held = g.light()
+    assert held < most * 0.85 && held > 0.4
+    g.step(0.0, 200.0)
+    assert g.light() > held * 0.6
+    for _i in 0..1000 { g.step(0.0, 8.0) }
+    assert g.light() == 0.0
+}
+
+test "what's looked at lights up less than what's changed" {
+    let (a, b) = (Glow {}, Glow {})
+    a.hit(1.0, true); b.hit(1.0, false)
+    for _i in 0..8 { a.step(1.0, 8.0); b.step(1.0, 8.0) }
+    assert a.light() < 0.0 && b.light() > 0.0 && b.light() > -a.light()
+}
+
+test "the wake trails behind a quick move and catches up" {
+    let c = Chase {}
+    let r = Reel { trail: 10.0, cursor: 0.0 }
+    r.beats = Vec.filled(400, Beat { at: 0i64, lane: 0u32, first: 0u32, end: 0u32, source: 0u64 })
+    let _ = c.pace_on(r, 8.0)
+    r.cursor = 200.0
+    let _ = c.pace_on(r, 8.0)
+    assert c.rate > 100.0 && c.wake < 20.0
+    // Everything it just went past is still there to see.
+    assert c.line_light(r, 100) > 0.6
+    for _i in 0..800 { let _ = c.pace_on(r, 8.0) }
+    assert c.wake == 200.0 && c.rate == 0.0 && c.line_light(r, 100) == 0.0 && c.line_light(r, 199) > 0.8
+}
+
+test "going back takes the lines ahead away one after the other" {
+    let c = Chase {}
+    let r = Reel { trail: 10.0, cursor: 100.0 }
+    r.beats = Vec.filled(400, Beat { at: 0i64, lane: 0u32, first: 0u32, end: 0u32, source: 0u64 })
+    let _ = c.pace_on(r, 8.0)
+    r.cursor = 50.0
+    let _ = c.pace_on(r, 8.0)
+    assert c.line_light(r, 60) > c.line_light(r, 90) && c.line_light(r, 60) > 0.1
+    for _i in 0..500 { let _ = c.pace_on(r, 8.0) }
+    assert c.line_light(r, 60) == 0.0
+}
+
+test "files that are gone keep a place of their own in the folder they were in" {
+    let f = Spot { x: 2.0, y: 3.0, r: 0.5 }
+    let (a, b) = (lost_in(f, "/work/a.ts"), lost_in(f, "/work/b.ts"))
+    assert std.f64.hypot(a.x - b.x, a.y - b.y) > 0.01
+    assert lost_in(f, "/work/a.ts").x == a.x
+    for i in 0..200 { let s = lost_in(f, "/work/$i.ts"); assert std.f64.hypot(s.x - f.x, s.y - f.y) + s.r < f.r }
+}
+
+test "a place goes along with its project" {
+    let p = carried(Spot { x: 1.5, y: 1.0, r: 0.1 }, Spot { x: 1.0, y: 1.0, r: 1.0 }, Spot { x: 5.0, y: 2.0, r: 2.0 })
+    assert p.x == 6.0 && p.y == 2.0 && p.r == 0.2
+}
+
+test "the view stays with one project until another matters clearly more" {
+    let c = Chase {}
+    assert c.stay_with([(7u32, 1.0), (9u32, 0.4)]) == 7u32
+    assert c.stay_with([(7u32, 1.0), (9u32, 1.2)]) == 7u32
+    assert c.stay_with([(7u32, 0.5), (9u32, 1.2)]) == 9u32
+    assert c.stay_with([(3u32, 0.1)]) == 3u32
+}
+
+test "the files a round changed, the most changed first" {
+    let r = Reel {}
+    r.places = ["/w/a.ts", "/w/b.ts", "/w/c.ts", "/w/d.ts"]
+    assert r.most_changed([1u32, 0u32, 5u32, 2u32], 2) == [2u64, 3u64].to_vec()
+    assert r.most_changed([0u32, 0u32, 0u32, 0u32], 2).len() == 0
+}
+
+test "what a round changed stays lit, with how often" {
+    let r = Reel {}
+    let s = Session { file: "/t", id: "a" }
+    s.places = ["/work", "/work/a.ts", "/work/b.ts"]
+    s.steps = [
+        Step { at: 1i64, line: 0, place: 0u32, kind: PROMPT }, Step { at: 2i64, line: 1, place: 1u32, kind: EDIT },
+        Step { at: 3i64, line: 2, place: 1u32, kind: EDIT }, Step { at: 4i64, line: 3, place: 2u32, kind: READ },
+        Step { at: 5i64, line: 4, place: 0u32, kind: PROMPT }, Step { at: 6i64, line: 5, place: 2u32, kind: EDIT },
+    ]
+    r.add_session(s, 0u32, "/work")
+    r.order(); r.find_chapters()
+    assert r.done_in_round(3) == [0u32, 2u32, 0u32].to_vec()
+    assert r.done_in_round(5) == [0u32, 0u32, 1u32].to_vec()
+}
+
+test "in a quick scrub the mark stays with the project most of it is in" {
+    let r = Reel { trail: 60.0, cursor: 50.0 }
+    r.places = ["/w/a", "/w/b"]
+    for i in 0..100 { r.touches.push(Touch { place: if i % 3 == 0 { 1u32 } else { 0u32 }, kind: READ }); r.beats.push(Beat { at: 0i64, lane: 0u32, first: i.to_u32(), end: i.to_u32() + 1u32, source: 0u64 }) }
+    let c = Chase { rate: 300.0 }
+    c.glows = [Glow { known: true, base: Spot { x: 1.0, y: 0.0, r: 0.1 } }, Glow { known: true, base: Spot { x: 9.0, y: 0.0, r: 0.1 } }]
+    for i in 50..60 { r.cursor = i.to_f64(); assert c.camp_of(r).x == 1.0 }
+}
+
+priv fn forty_steps() -> Reel {
+    let r = Reel {}
+    let s = Session { file: "/t", id: "a" }
+    s.places = ["/work", "/work/a.ts", "/work/b.ts"]
+    for i in 0..40 { s.steps.push(Step { at: i.to_i64() * 1000 + 1, line: i, place: if i == 7 || i == 30 { 1u32 } else { 2u32 }, kind: if i == 7 || i == 30 || i == 31 { EDIT } else { READ } }) }
+    r.add_session(s, 0u32, "/work")
+    r.order()
+    r
+}
+
+test "bars show where things changed, not where there was much to read" {
+    let bars = forty_steps().changes(4)
+    assert bars[0] > 0.0 && bars[1] == 0.0 && bars[2] == 0.0 && bars[3] == 1.0
+}
+
+test "a file's changes are found one after the other, and around the end" {
+    let r = forty_steps()
+    assert r.change_from(1, 0, false) == .Some(7u64) && r.change_from(1, 7, false) == .Some(30u64)
+    assert r.change_from(1, 30, false) == .Some(7u64) && r.change_from(1, 30, true) == .Some(7u64)
+    assert r.change_from(0, 3, false) is .None
+}
+
+test "a cell with a change in it stays the colour of a change while others in it are read" {
+    assert warmer(0.4, -0.7) == 0.4 && warmer(-0.7, 0.4) == 0.4 && warmer(-0.2, -0.5) == -0.5 && warmer(0.0, 0.0) == 0.0
+}
+
+test "projects are found again in a new list, whatever came before them" {
+    let s = App {}
+    s.projects.list = [Project { id: 5u32, path: "/w/a", name: "a", of: 0 }, Project { id: 8u32, path: "/w/b", name: "b", of: 1 }]
+    s.by_id = Map.new<u32, u64>()
+    s.by_id.insert(3u32, 0); s.by_id.insert(5u32, 1)
+    assert s.places_now() == [1u64, NOWHERE].to_vec()
+}
+
+test "a file beside a project is right outside of its cell" {
+    let f = Spot { x: 2.0, y: 3.0, r: 0.5 }
+    for i in 0..100 { let s = next_to(f, "/work/out/$i.png"); let d = std.f64.hypot(s.x - f.x, s.y - f.y); assert d > f.r && d < f.r * 1.3 }
+}
+
+test "with a file picked, the buttons go from change to change, and picking it again lets go" {
+    let s = App {}
+    s.reel = forty_steps()
+    s.reel.what = .All
+    s.reel.picked = .Some(1u64)
+    s.reel.aim = 0.0
+    assert s.reel.change_from(1, s.reel.aim.to_u64(), false) == .Some(7u64)
+    s.seek_beat(7)
+    assert s.reel.aim == 7.0 && !s.reel.playing
+    let marks = s.reel.marks_of(1, 4)
+    assert marks == [true, false, false, true].to_vec()
+}
+
+priv fn told_kind(c: Chase) -> u8 { if c.shown is .Some(q) { q.kind } else { 99u8 } }
+
+test "a change is shown long enough to read it, and reads wait" {
+    let r = forty_steps()
+    let c = Chase {}
+    r.cursor = 7.0
+    c.hold(r, 8.0)
+    assert told_kind(c) == EDIT
+    // Two reads later it's still the change.
+    r.cursor = 9.0
+    for _i in 0..50 { c.hold(r, 8.0) }
+    assert told_kind(c) == EDIT
+    for _i in 0..100 { c.hold(r, 8.0) }
+    assert told_kind(c) == READ
+    // The next change doesn't wait.
+    r.cursor = 30.0; c.hold(r, 8.0)
+    r.cursor = 31.0; c.hold(r, 8.0)
+    assert c.shown is .Some(q) && q.place == 2u32
+    // Going back shows what's there.
+    r.cursor = 12.0; c.hold(r, 8.0)
+    assert told_kind(c) == READ
+}

@@ -29,15 +29,26 @@ pub fn git_marks(g: Git) -> u32 {
     mark_strength(g.local()) | (mark_strength(ahead) << 8u32) | (mark_strength(g.behind) << 16u32)
 }
 
+/// Where each project that's shown is in the full list now. That may be a new list, with others before it.
+pub fn App.places_now(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in s.projects.list { out.push(s.by_id.get(p.id) ?? NOWHERE) }
+    out
+}
+
 /// Shows `all` instead of what's there. Projects on both maps move over, the others grow.
 pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool) needs { DesktopSys } {
     let old: Vec<Spot> = Vec.filled(s.full.list.len(), Spot {})
     let any = false
     s.wire = .None
+    let placed = s.places_now()
+    // Whatever was dark stays dark.
+    let light: Vec<f64> = Vec.filled(s.full.list.len(), 1.0f64)
+    for i in 0..std.num.min(placed.len(), s.lit.len()) { if placed[i] < light.len() { light[placed[i]] = s.lit[i] } }
     if s.mode == .Projects && !s.headless {
         for i in 0..s.graph.tops.len() {
             let k = s.graph.tops[i].spot
-            let of = s.projects.list[s.projects.order[i]].of
+            let of = placed[s.projects.order[i]]
             if of >= old.len() { continue }
             any = true
             old[of] = Spot { x: s.graph.cx() + (k.x - s.graph.cam.x) * s.graph.cam.zoom, y: s.graph.cy() + (k.y - s.graph.cam.y) * s.graph.cam.zoom, r: k.r * s.graph.cam.zoom }
@@ -46,7 +57,7 @@ pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool) need
     if any { s.linger() }
     let was: Vec<Spot> = Vec.filled(s.full.list.len(), Spot {})
     let now: Vec<Spot> = Vec.filled(s.full.list.len(), Spot {})
-    for i in 0..s.projects.spots.len() { let of = s.projects.list[s.projects.order[i]].of; if of < was.len() { was[of] = s.projects.spots[i].spot } }
+    for i in 0..s.projects.spots.len() { let of = placed[s.projects.order[i]]; if of < was.len() { was[of] = s.projects.spots[i].spot } }
     for i in 0..all.spots.len() { let of = all.list[all.order[i]].of; if of < now.len() { now[of] = all.spots[i].spot } }
     s.projects = move all
     if s.scope_ != scope_ && scope_ == .All { s.wide = .None }
@@ -69,7 +80,9 @@ pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool) need
     s.welcome = !s.welcomed && !s.headless && s.mode == .Projects && s.projects.list.len() > 0
     if s.welcome { s.welcomed = true }
     s.offs.clear(); s.pace.clear(); s.aims.clear(); s.keeps.clear(); s.groups_now.clear()
-    s.lit.clear(); s.clear_.clear(); s.crisp.clear(); s.seen.clear(); s.link_dip.clear(); s.signs.clear(); s.link_on.clear(); s.link_own.clear(); s.link_tint.clear()
+    s.lit.clear()
+    for p in s.projects.list { s.lit.push(light[p.of]) }
+    s.clear_.clear(); s.crisp.clear(); s.seen.clear(); s.link_dip.clear(); s.signs.clear(); s.link_on.clear(); s.link_own.clear(); s.link_tint.clear()
     // Only the very first time do git's signs start out dark.
     if !s.welcome { for i in 0..s.projects.list.len() { let g = git_marks(s.git_of(i)); s.signs.push(((g & 255u32).to_f64(), ((g >> 8u32) & 255u32).to_f64(), ((g >> 16u32) & 255u32).to_f64())) } }
     s.turn = if any || s.welcome { 0.0 } else { 1.0 }

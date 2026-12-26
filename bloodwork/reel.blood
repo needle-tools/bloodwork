@@ -59,6 +59,10 @@ pub struct Reel {
     pub only: u8 = 255
     /// When the ruler starts and ends, and its bars.
     pub bars: Vec<f64> = []
+    /// The same for changes alone.
+    pub wrote: Vec<f64> = []
+    /// A file whose changes are marked on the ruler.
+    pub picked: Option<u64> = .None
     pub commits: Vec<Commit> = []
     /// Of a session: where its rounds begin.
     pub chapters: Vec<Chapter> = []
@@ -206,6 +210,7 @@ priv fn Reel.bar_of(r: Reel, i: u64, n: u64) -> u64 { std.num.min(n - 1, (i - r.
 /// Works out the bars for the part that's shown.
 pub fn Reel.rule(mut r: Reel) {
     r.bars = r.ruler(BARS)
+    r.wrote = r.changes(BARS)
     r.beside = Vec.filled(BARS, 0u8)
     if r.beats.len() == 0 { return }
     for a in r.along { for h in a.hits {
@@ -229,6 +234,41 @@ pub fn Reel.ruler(r: Reel, n: u64) -> Vec<f64> {
     let most: f64 = 0.0
     for x in out { most = std.f64.max(most, x) }
     if most > 0.0 { for x in mut out { x = std.f64.sqrt(x / most) } }
+    out
+}
+
+/// How much was changed in each of `n` equal parts.
+pub fn Reel.changes(r: Reel, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(n, 0.0f64)
+    if r.beats.len() == 0 { return out }
+    for i in r.low..(r.last() + 1) { for k in r.beats[i].first..r.beats[i].end { let q = r.touches[k.to_u64()].kind; if q == EDIT || q == ADDED || q == REMOVED { out[r.bar_of(i, n)] += 1.0 } } }
+    let most: f64 = 0.0
+    for x in out { most = std.f64.max(most, x) }
+    if most > 0.0 { for x in mut out { x = std.f64.pow(x / most, 0.7) } }
+    out
+}
+
+/// True when a beat changed the file.
+priv fn Reel.changed_at(r: Reel, place: u64, i: u64) -> bool {
+    for k in r.beats[i].first..r.beats[i].end { let q = r.touches[k.to_u64()]; if q.place.to_u64() == place && (q.kind == EDIT || q.kind == ADDED || q.kind == REMOVED) { return true } }
+    false
+}
+
+/// The next change of a file after a beat, or the one before. After the last comes the first.
+pub fn Reel.change_from(r: Reel, place: u64, beat: u64, back: bool) -> Option<u64> {
+    let n = r.many()
+    for k in 1..(n + 1) {
+        let i = r.low + (if back { beat - r.low + n * 2 - k } else { beat - r.low + k }) % n
+        if r.changed_at(place, i) { return .Some(i) }
+    }
+    .None
+}
+
+/// Which of `n` equal parts changed the file.
+pub fn Reel.marks_of(r: Reel, place: u64, n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(n, false)
+    if r.beats.len() == 0 { return out }
+    for i in r.low..(r.last() + 1) { if r.changed_at(place, i) { out[r.bar_of(i, n)] = true } }
     out
 }
 

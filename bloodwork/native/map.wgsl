@@ -353,7 +353,9 @@ fn defocused(at: vec2f, r: f32) -> vec3f {
   let p = at.xy / frame.scale; let chrome = glass.mix_.z;
   let side = max(glass.side.y * (1.0 - steps(glass.side.x * 0.45, glass.side.x * 1.45, p.x)), glass.side.w * (1.0 - steps(glass.side.z * 0.45, glass.side.z * 1.45, frame.map.x - p.x)));
   let below = frame.map.y - p.y;
-  let ends = max(chrome * max(0.62 * (1.0 - steps(26.0, 96.0, p.y)), 0.52 * (1.0 - steps(14.0, 58.0, below))), 0.86 * glass.mix_.w * (1.0 - steps(62.0, 128.0, below)));
+  // With a question over the controls it reaches higher.
+  let tall = 84.0 * max(glass.mix_.w - 1.0, 0.0);
+  let ends = max(chrome * max(0.62 * (1.0 - steps(26.0, 96.0, p.y)), 0.52 * (1.0 - steps(14.0, 58.0, below))), 0.86 * min(glass.mix_.w, 1.0) * (1.0 - steps(62.0 + tall * 0.7, 128.0 + tall, below)));
   let away = max(max(side, ends), glass.mix_.y);
   if (away > 0.002) { raw = mix(raw, defocused(at.xy, away * away * 26.0 + away * 4.0), steps(0.0, 0.16, away)); }
   // The card at the pointer is a cover slip: what's below it is out of focus.

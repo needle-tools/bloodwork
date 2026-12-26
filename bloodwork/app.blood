@@ -151,6 +151,8 @@ pub enum Msg {
     GoRound(bool)
     /// To a beat of what's played or followed.
     GoBeat(u64)
+    /// Marks a file's changes on the ruler, or stops that.
+    PickFile(u64)
     BackLive
     Play
     /// Goes to a beat, or some beats on.
@@ -304,6 +306,7 @@ pub struct App {
     /// What's being played on the map, how much of it is there, and which projects are in it.
     reel: Reel = Reel {}
     reeled: f64 = 0.0
+    pub chase: Chase = Chase {}
     /// The sessions that are followed while they're at work.
     pub watch: Watch = Watch {}
     cast: Vec<bool> = []
@@ -464,6 +467,8 @@ pub struct App {
     /// How far the map is out of focus, and how much of the captions around it is there.
     away: f64 = 0.0
     captions: f64 = 1.0
+    /// How much of the question over a replay's controls is there.
+    asked_: f64 = 0.0
     /// Zoom from the wheel that's still to come, and the point it goes to.
     zoom_left: f64 = 0.0
     zoom_x: f64 = 0.0
@@ -1252,7 +1257,9 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.labels = labels.filter({ l => l.alpha > 0.012 })
     s.paint(l.index.tree, s.map())
     // Letters stay in the plane that's in focus.
-    for l in mut s.labels { l.alpha *= (1.0 - l.sunk) * s.watch.leaves(l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
+    for l in mut s.labels { l.alpha *= (1.0 - l.sunk) * leaves(if s.reel.what != .Nothing { s.chase.tags } else { s.watch.tags }, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
+    // Nor do they run into what's written below.
+    if s.reel.what != .Nothing { let low = (s.h.to_f64() - s.map().bottom).to_f32(); for l in mut s.labels { l.alpha *= std.f32.max(0.0, std.f32.min(1.0, (low - l.y) / 26.0)) } }
     s.card = s.card_for(l.index.tree)
     let there: f64 = if s.card.title != "" { 1.0 } else { 0.0 }
     if there > 0.0 { s.lens = Quad { a: s.card.x, b: s.card.y, c: s.card.w, d: CARD_H } }
@@ -1357,8 +1364,11 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
     let captions: f64 = if s.map_only { 0.0 } else { 1.0 }
     s.away = glide(s.away, away, ms, 95.0)
     s.captions = glide(s.captions, captions, ms, 95.0)
+    let told: f64 = if s.reel.what != .Nothing && s.reel.chapters.len() > 0 { 1.0 } else { 0.0 }
+    s.asked_ = glide(s.asked_, told, ms, 95.0)
+    if s.asked_ != told { s.fading = true }
     if s.shade_l != l || s.shade_r != r || s.away != away || s.captions != captions { s.fading = true }
-    DesktopSys.set_focus(s.away.to_f32(), s.captions.to_f32(), std.f64.max(s.reeled, s.watch.much).to_f32())
+    DesktopSys.set_focus(s.away.to_f32(), s.captions.to_f32(), (std.f64.max(s.reeled, s.watch.much) + (if s.reeled >= 1.0 { s.asked_ } else { 0.0 })).to_f32())
     // For the first picture the lamp comes up and somebody turns the focus until it's sharp.
     let turned = if s.welcome { s.turn } else { 1.0 }
     DesktopSys.set_lamp((1.0 - smooth(turned / 0.3)).to_f32(), (2.7 - 2.15 * smooth(turned * 1.05)).to_f32(), s.welcome)
@@ -1373,7 +1383,7 @@ pub fn App.make_room(mut s: App) {
     let left = if s.browse && !s.map_only { BROWSE_W.to_f64() } else { 0.0 }
     let right = if s.has_panel() { PANEL_W.to_f64() } else { 0.0 }
     let top: f64 = if s.map_only { 30.0 } else { TOP_H.to_f64() + 6.0 }
-    let bottom: f64 = if s.reel.what != .Nothing { REEL_H.to_f64() } else if s.watch.on { s.watch_h().to_f64() } else if s.map_only { 14.0 } else { 34.0 }
+    let bottom: f64 = if s.reel.what != .Nothing { REEL_H.to_f64() + (if s.reel.chapters.len() > 0 { 72.0 } else { 0.0 }) } else if s.watch.on { s.watch_h().to_f64() } else if s.map_only { 14.0 } else { 34.0 }
     s.disk.make_room(left, right, top, bottom)
     s.graph.make_room(left, right, top, bottom)
 }
@@ -1947,7 +1957,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 live.with { mut l => s.go(l.index.tree, id, l.version) }
             }
         }
-        .Move { x, y: _ } if s.scrubbing => s.scrub(x)
+        .Move { x, y: _ } if s.scrubbing => { s.scrub(x); s.over_ruler = x }
         .Up { x: _, y: _ } if s.scrubbing => {
             s.scrubbing = false
             // All the way to the end is now.
@@ -2136,6 +2146,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .WatchOnly(key) => { s.jump = false; s.watch_only(key, study) }
         .WatchThis(key) => s.watch_this(key, study)
         .GoRound(back) => s.go_round(back, live, study)
+        .PickFile(p) => s.reel.picked = if s.reel.picked == .Some(p) { .None } else { .Some(p) }
         .GoBeat(i) => { s.past_open = false; if s.reel.what == .Nothing { s.rewind(i, live, study); s.reel.playing = !s.headless } else { s.seek_beat(i) } }
         .BackLive => s.back_live(study)
         .Mind(get) => { study.with { mut t => if get { t.mind.get = true } else { t.mind.drop = true } }; s.mind.state = if get { .Loading } else { .Missing }; s.mind.part = 0.0 }

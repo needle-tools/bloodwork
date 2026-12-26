@@ -106,6 +106,8 @@ pub fn App.back_live(mut s: App, study: Mutex<Study>) needs { EventSys } {
 pub fn App.go_round(mut s: App, back: bool, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys } {
     if s.reel.what != .Nothing {
         let r = s.reel
+        // With a file picked, it goes from change to change.
+        if r.picked is .Some(p) { if r.change_from(p, std.f64.min(r.last().to_f64(), r.aim).to_u64(), back) is .Some(b) { s.seek_beat(b); return } }
         if r.round_from(r.aim.to_u64(), back) is .Some(b) { let on = s.reel.playing; s.seek_beat(b); s.reel.then = on; return }
         if !back && r.live != 0 { s.back_live(study) }
         return
@@ -125,6 +127,14 @@ pub fn App.round_below(s: App) -> Option<(f32, str)> {
     if r.chapters[i].text == "" { .None } else { .Some((s.over_ruler, "${clock_time(r.beats[std.num.min(beat, r.last())].at, s.zone_s)}  ${r.chapters[i].text}")) }
 }
 
+/// The pointer is over the round that's shown anyway.
+priv fn App.over_same_round(s: App) -> bool {
+    let r = s.reel
+    let (a, wide) = s.ruler_at()
+    let beat = (r.low.to_f64() + ((s.over_ruler - a) / wide).to_f64() * (r.many() - 1).to_f64()).to_u64()
+    r.chapter_at(beat) == r.chapter_at(r.now())
+}
+
 /// The time of day.
 pub fn clock_time(ms: i64, zone_s: i64) -> str {
     let m = (ms / 1000 + zone_s) / 60 % 1440
@@ -136,6 +146,8 @@ priv fn draw_ruler(mut v: ui.View<Msg>, r: Reel, wide: f32, live: bool, much: f3
     v.stack("ruler", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H) }) { mut v =>
         let n = r.bars.len()
         let step = wide / std.f32.max(1.0, n.to_f32())
+        let past = r.what is .Past(_)
+        let marked = if r.picked is .Some(p) { r.marks_of(p, n) } else { [] }
         let at = if live { wide } else if r.many() > 1 { ((r.cursor - r.low.to_f64()) / (r.many() - 1).to_f64()).to_f32() * wide } else { 0.0 }
         v.row("bars", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H), align: .End }) { mut v => for i in 0..n {
             let x = i.to_f32() * step
@@ -147,7 +159,13 @@ priv fn draw_ruler(mut v: ui.View<Msg>, r: Reel, wide: f32, live: bool, much: f3
                     v.rect("beside", ui.Box { w: .Fixed(step + 0.5), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(pane(SAID, if r.beside[i] == 2u8 { 0.95 } else { 0.4 })) }) })
                     v.spacer("over", .Fixed(1.0), .Fill)
                 } }
-                v.rect("b", ui.Box { w: .Fixed(std.f32.max(1.0, step * 0.34)), h: .Fixed(2.0 + r.bars[i].to_f32() * (RULER_H - 12.0)), style: v.style(ui.Style { bg: .Some(pane(0xdfe6e7u32, 0.2 + 0.62 * lit)) }) })
+                let w = std.f32.max(1.0, step * (if past { 0.34 } else { 0.5 }))
+                if past || i >= r.wrote.len() { v.rect("b", ui.Box { w: .Fixed(w), h: .Fixed(2.0 + r.bars[i].to_f32() * (RULER_H - 12.0)), style: v.style(ui.Style { bg: .Some(pane(0xdfe6e7u32, 0.2 + 0.62 * lit)) }) }); return }
+                // Changes stand on what was read.
+                let on = marked.len() > 0 && marked[i]
+                let dim: f32 = if marked.len() > 0 && !on { 0.35 } else { 1.0 }
+                if r.wrote[i] > 0.0 { v.rect("w", ui.Box { w: .Fixed(w), h: .Fixed(2.0 + r.wrote[i].to_f32() * (RULER_H - 17.0)), style: v.style(ui.Style { bg: .Some(pane(if on { 0xffe2c4u32 } else { WROTE }, (0.42 + 0.53 * lit) * dim)) }) }) }
+                v.rect("b", ui.Box { w: .Fixed(w), h: .Fixed(1.5 + r.bars[i].to_f32() * 3.0), style: v.style(ui.Style { bg: .Some(pane(LOOKED, (0.2 + 0.45 * lit) * dim)) }) })
             }
         } }
         // Where a round begins. When there are too many, they'd be a line.
@@ -173,13 +191,49 @@ pub const ON_AIR: u32 = 0xff5d5d
 
 /// What was asked in the round below the pointer.
 priv fn draw_round_below(s: App, mut v: ui.View<Msg>) {
+    // While it plays or is dragged, the question is written above the buttons.
+    if s.scrubbing { return }
     let .Some(b) = s.round_below() else { return }
+    if s.reel.what != .Nothing && !s.past_open && s.over_same_round() { return }
     let (left, wide) = s.ruler_at()
     let text = shorter(b.1, 90)
     let w = std.f32.min(wide, text.char_count().to_f32() * 6.5 + 20.0)
     let x = std.f32.max(left, std.f32.min(b.0 - w / 2.0, left + wide - w))
-    v.col("below", ui.Box { w: .Fixed(x + w), h: .Fill, justify: .End, pad: ui.Insets { left: x, bottom: RULER_H + 14.0 } }) { mut v =>
+    v.col("below", ui.Box { w: .Fixed(x + w), h: .Fill, justify: .End, pad: ui.Insets { left: x, bottom: if s.reel.what != .Nothing { RULER_H + (if s.past_open { 46.0 } else { 122.0 }) } else { RULER_H + 14.0 } } }) { mut v =>
         v.row("words", ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(pane(0x0a1014u32, 0.92)), radius: 7.0, fade_enter: true }) }) { mut v => v.text_box("t", text, .Fixed(w - 14.0), .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT)) }
+    }
+}
+
+/// What was asked in the round it's at, and what that changed so far.
+priv fn draw_asked(s: App, mut v: ui.View<Msg>, wide: f32) {
+    let r = s.reel
+    let .Some(i) = r.chapter_at(r.now()) else { return }
+    let c = r.chapters[i]
+    let list = s.chase.list
+    let room = std.f32.min(wide, 1180.0)
+    let shown: Vec<u64> = []
+    for k in 0..std.num.min(6u64, list.len()) { shown.push(list[k]) }
+    if r.picked is .Some(p) { if !shown.contains(p) { if shown.len() == 6 { shown[5] = p } else { shown.push(p) } } }
+    v.col("asked", ui.Box { w: .Fixed(room), h: .Hug, gap: 5.0, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+        caption(mut v, "at", "${clock_time(r.beats[r.now()].at, s.zone_s)}  ${i + 1} of ${r.chapters.len()}")
+        v.text_box("t", if c.text == "" { "Round ${i + 1}" } else { shorter(c.text, (room / 7.6).to_u64()) }, .Fixed(room), .Fixed(20.0), words(mut v, 15.0, ui.FACE_REGULAR, TEXT))
+        v.row("files", ui.Box { w: .Fixed(room), h: .Fixed(20.0), align: .Center, gap: 6.0 }) { mut v =>
+            caption(mut v, "n", if list.len() == 0 { "Nothing changed yet" } else if list.len() == 1 { "1 file changed" } else { "${count_text(list.len())} files changed" })
+            let left = room - 176.0
+            for k in 0..shown.len() {
+                let p = shown[k]
+                let on = r.picked == .Some(p)
+                let raw = std.bytes.of_str(r.places[p])
+                let name = shorter(std.text.from_utf8_lossy(raw[((std.bytes.rfind_byte(raw, '/') ?? 0) + 1)..raw.len()]), 26)
+                let text = if s.chase.done[p] > 1u32 { "$name, ${s.chase.done[p]} edits" } else { name }
+                let w = text.char_count().to_f32() * 6.2 + 14.0
+                if w > left { break }
+                left -= w + 6.0
+                let lit = s.chase.glows[p].flash.to_f32()
+                v.row_ix(k, ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(pane(WROTE, (if on { 0.42 } else { 0.13 }) + 0.45 * lit)), hover_bg: .Some(pane(WROTE, 0.34)), radius: 9.0 }) }) { mut v => v.on_click(.PickFile(p)); v.text_box("t", text, .Fixed(w - 10.0), .Fixed(14.0), v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_MONO, .Center), color: .Some(ink(blend(WROTE, 0xffffffu32, 0.4, 1.0))) })) }
+            }
+            if list.len() > shown.len() { caption(mut v, "more", "+${count_text(list.len() - shown.len())}") }
+        }
     }
 }
 
