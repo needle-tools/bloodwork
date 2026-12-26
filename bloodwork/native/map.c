@@ -19,11 +19,11 @@ void win_together(void (*one)(void *none, size_t i), size_t count);
 
 // These match the structs in map.blood and `Quad` in projects.blood.
 typedef struct { float x, y, r, open, phase, turn, base, alpha; uint32_t fill, flags, port, ports, blob, blobs; float heat; uint32_t git; } Cell;
-typedef struct { float p[8], bow[2], width, alpha; uint32_t from, to; float glow, grow; } Wire;
+typedef struct { float p[8], bow[2], width, alpha; uint32_t from, to; float glow, grow, begin, span, whole, pad; } Wire;
 typedef struct { float x, y, size, alpha; uint32_t icon, tint; float wide, sunk; } Mark;
 typedef struct { float low[2], high[2], mid[2], span[2]; uint32_t first, count, tint, pad; } Tile;
 typedef struct { float v[4]; } Quad;
-_Static_assert(sizeof(Cell) == 64 && sizeof(Wire) == 64 && sizeof(Mark) == 32 && sizeof(Tile) == 48, "layout shared with Blood and the shader");
+_Static_assert(sizeof(Cell) == 64 && sizeof(Wire) == 80 && sizeof(Mark) == 32 && sizeof(Tile) == 48, "layout shared with Blood and the shader");
 
 enum { FRAME = 64 };              // bytes of `Frame` in the shader
 enum { CELLS, WIRES, MARKS, SHAPES, KERNELS, TILES, IDS, LISTS };

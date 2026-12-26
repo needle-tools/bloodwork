@@ -426,6 +426,14 @@ pub struct App {
     strung: f64 = 0.0
     strung_from: Spot = Spot {}
     strand: Option<u64> = .None
+    /// The lines between clusters and those to files as they're bundled, and the bundle whose tie is under
+    /// the pointer.
+    cables: Harness = Harness {}
+    ropes: Harness = Harness {}
+    tie: u64 = 0
+    /// The lines of the tie somebody clicked, as both ends in the full list, and what was selected then.
+    bunch: Vec<(u64, u64)> = []
+    bunch_of: u32 = 0
     /// What the open menu does, line by line.
     choices: Vec<Choice> = []
     /// The commit that others are compared with, how much each file changed between the two, and for which.
@@ -682,7 +690,7 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     let whose: Vec<u64> = []
     if s.mode == .Projects { under = s.wires(m, mut wires, mut whose) }
     let _ends: Vec<u64> = []
-    s.strand_wires(m, mut wires, mut _ends)
+    s.rope_wires(m, mut wires, mut _ends)
     for w in play.wires { wires.push(w) }
     s.skin(m)
     DesktopSys.set_look((s.settings.optics / 100.0).to_f32(), if s.settings.rims { 1.0 } else { 0.0 }, s.grown.to_f32())
@@ -722,7 +730,7 @@ pub fn App.focus_of(s: App, i: u64) -> f64 { if i < s.clear_.len() { s.clear_[i]
 pub fn App.sunk(s: App, i: u64) -> f64 { 1.0 - (1.0 - sunk_of(s.presence_of(i), s.focus_of(i))) * (if i < s.crisp.len() { s.crisp[i] } else { 1.0 }) }
 
 /// How much of a project's light is there, with what filters leave of it.
-priv fn App.light_of(s: App, i: u64) -> f64 { smooth(s.presence_of(i) * 2.0 - 1.0) * (if i < s.seen.len() { s.seen[i] } else { 1.0 }) }
+pub fn App.light_of(s: App, i: u64) -> f64 { smooth(s.presence_of(i) * 2.0 - 1.0) * (if i < s.seen.len() { s.seen[i] } else { 1.0 }) }
 
 /// Where a point of the layout is on screen that belongs to the cell at `place`, wherever that is now.
 priv fn App.carried(s: App, m: DiskMap, place: u64, p: Pt) -> Pt {
@@ -736,7 +744,7 @@ priv fn App.carried(s: App, m: DiskMap, place: u64, p: Pt) -> Pt {
 }
 
 /// Where a point of the layout is on screen.
-priv fn on_screen(all: Projects, m: DiskMap, p: Pt) -> Pt {
+pub fn on_screen(all: Projects, m: DiskMap, p: Pt) -> Pt {
     Pt {
         x: m.cx() + ((p.x - all.mid.x) * all.scale - m.cam.x) * m.cam.zoom
         y: m.cy() + ((all.mid.y - p.y) * all.scale - m.cam.y) * m.cam.zoom
@@ -795,17 +803,8 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) ->
         if out.len() > whose.len() { whose.push(link) }
     }
     // Wires to other clusters only show for a selected project. They run from skin to skin.
-    for i in 0..all.links.len() {
-        if s.links_in[i] || s.link_on[i] < 0.01 { continue }
-        let l = all.links[i]
-        let there = s.link_on[i] * std.f64.min(s.light_of(l.user.to_u64()), s.light_of(l.used.to_u64()))
-        if there < 0.01 { continue }
-        let (a, b) = (s.seat[l.user.to_u64()], s.seat[l.used.to_u64()])
-        let c = curve(rim_port(all, m, a, b, true), rim_port(all, m, b, a, false), i)
-        let p: [Pt; 4] = [on_screen(all, m, c.p[0]), on_screen(all, m, c.p[1]), on_screen(all, m, c.p[2]), on_screen(all, m, c.p[3])]
-        push_wire(mut out, p, c.bow, k, m, s.link_tint[i], s.link_tint[i], std.f64.max(s.wire_glow.of(i), s.link_own[i]), 1.0, 1.0, there, s.grow[i], std.f64.max(s.sunk(l.user.to_u64()), s.sunk(l.used.to_u64())), s.link_dip[i])
-        if out.len() > whose.len() { whose.push(i) }
-    }
+    s.cable_wires(m, mut out, mut whose)
+    s.cable_bands(m, mut out)
     let under = out.len()
     if k < 0.45 { return under }
     let seen = std.f64.min(1.0, (k - 0.45) / 0.35)
@@ -829,7 +828,7 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) ->
 }
 
 /// A place on the skin of `me` that faces `other`.
-priv fn rim_port(all: Projects, m: DiskMap, me: u64, other: u64, out: bool) -> Port {
+pub fn rim_port(all: Projects, m: DiskMap, me: u64, other: u64, out: bool) -> Port {
     let (a, b) = (m.tops[me], m.tops[other])
     let angle = std.f64.atan2(a.spot.y - b.spot.y, b.spot.x - a.spot.x)
     let at = Pt { x: a.spot.x / all.scale + all.mid.x, y: all.mid.y - a.spot.y / all.scale }
@@ -837,7 +836,7 @@ priv fn rim_port(all: Projects, m: DiskMap, me: u64, other: u64, out: bool) -> P
     Port { node: me, out, angle, gap: 0.1, hull: along(at, angle, r) }
 }
 
-priv fn push_line(mut out: Vec<Wire>, a: Pt, b: Pt, width: f64, alpha: f64, tint: u32, m: DiskMap) {
+pub fn push_line(mut out: Vec<Wire>, a: Pt, b: Pt, width: f64, alpha: f64, tint: u32, m: DiskMap) {
     if (a.x < 0.0 && b.x < 0.0) || (a.y < 0.0 && b.y < 0.0) || (a.x > m.w && b.x > m.w) || (a.y > m.h && b.y > m.h) { return }
     out.push(Wire {
         x0: a.x.to_f32(), y0: a.y.to_f32(), x1: (a.x + (b.x - a.x) / 3.0).to_f32(), y1: (a.y + (b.y - a.y) / 3.0).to_f32()
@@ -971,6 +970,7 @@ pub fn App.name_groups(s: App, m: DiskMap, mut names: Fader, mut out: Vec<Label>
 pub fn App.describe(s: App, t: Tree) -> Panel {
     let p = Panel {}
     if s.selected == 0u32 && s.reel.what != .Nothing { return s.describe_reel() }
+    if s.bunch.len() > 0 && s.bunch_of == s.selected { return s.describe_bunch() }
     if s.mode == .Projects && s.selected == 0u32 { if s.tied is .Some(ends) { if ends.0 < s.full.list.len() && ends.1 < s.full.list.len() { return s.describe_wire(ends) } } }
     let project: Option<u64> = if s.mode == .Projects { s.project_of(s.selected) } else { .None }
     if s.mode == .Projects && project is .None && s.selected == 0u32 && s.scope_ is .Package(k) {
@@ -1247,6 +1247,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     let far = s.aim.path.clone()
     if s.take_aim(l.index.tree) && far != "" { s.read_full(far, study) }
     s.light(ms)
+    if s.tie_up(ms) { s.fading = true }
     s.set_marks(ms)
     let names = std.mem.replace(mut s.names, Fader {})
     let labels = s.labels_for(l.index.tree, s.map(), mut names)
@@ -1308,15 +1309,21 @@ priv fn App.fetch_files(mut s: App, t: Tree, study: Mutex<Study>) needs { EventS
 priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
     let m = s.map()
     if s.pressed || s.flying || s.jump || s.reader.open { return Card {} }
+    if s.tie != 0 {
+        let (title, signs, uses) = s.tie_words()
+        if title != "" { return s.set_down(Card { title, icon: if uses { "uses" } else { "used-by" }, tint: if uses { USES } else { USED_BY }, signs }) }
+    }
     if s.strand is .Some(n) {
         let e = s.ties[s.strands[n].tie].clone()
         let signs: Vec<Sign> = [Sign { text: if e.uses { "used on line ${e.line}" } else { "uses it on line ${e.line}" }, color: 0xb4c6d8u32 }]
         if e.project != (s.project_at(s.tied_to) ?? NOWHERE) { signs.push(Sign { text: s.full.list[e.project].name.clone(), color: 0xb4c6d8u32 }) }
+        if s.lane_of() is .Some(k) { signs.push(Sign { text: "↑↓ ${k.0}/${k.1}", color: 0xb4c6d8u32 }) }
         return s.set_down(Card { title: name_part(e.path), icon: if e.uses { "uses" } else { "used-by" }, tint: if e.uses { USES } else { USED_BY }, signs })
     }
     if s.hover == NONE {
         let .Some(k) = s.wire else { return Card {} }
         let (title, signs) = wire_words(s.full, s.ends_of(k))
+        if s.lane_of() is .Some(n) { signs.push(Sign { text: "↑↓ ${n.0}/${n.1}", color: 0xb4c6d8u32 }) }
         return s.set_down(Card { title, icon: "uses", tint: USES, signs })
     }
     let .Some(i) = m.hit(s.px.to_f64(), s.py.to_f64()) else { return Card {} }
@@ -1414,7 +1421,7 @@ pub fn App.turn_to(mut s: App, mode: Mode) needs { DesktopSys } {
     if mode == s.mode { return }
     s.mode = mode
     s.held = Held {}
-    s.wire = .None; s.tied = .None
+    s.wire = .None; s.tied = .None; s.tie = 0
     s.zoom_left = 0.0
     s.names = Fader {}; s.hot = Fader {}; s.chosen_ = Fader {}
     s.linger()
@@ -1877,8 +1884,9 @@ pub fn App.point(mut s: App, x: f32, y: f32) {
     let m = s.map()
     let hit = m.hit(x.to_f64(), y.to_f64())
     if hit is .Some(i) { let d = m.cells[i]; s.hover = d.id; s.hover_up = d.up; s.hover_leaf = d.leaf }
-    s.strand = s.strand_at(x.to_f64(), y.to_f64())
-    s.wire = if s.hover == NONE && s.strand is .None { s.wire_at(x.to_f64(), y.to_f64()) } else { .None }
+    s.tie = s.tie_near(x.to_f64(), y.to_f64())
+    s.strand = if s.tie == 0 { s.strand_at(x.to_f64(), y.to_f64()) } else { .None }
+    s.wire = if s.hover == NONE && s.strand is .None && s.tie == 0 { s.wire_at(x.to_f64(), y.to_f64()) } else { .None }
 }
 
 /// The name of the file at a point, or nothing.
@@ -1976,12 +1984,12 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 }
                 s.px = x; s.py = y
             } else {
-                let (a, b, c, wire, strand) = (s.hover, s.hover_up, s.hover_leaf, s.wire, s.strand)
-                if s.on_map(x, y) { s.point(x, y) } else { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None }
+                let (a, b, c, wire, strand, tie) = (s.hover, s.hover_up, s.hover_leaf, s.wire, s.strand, s.tie)
+                if s.on_map(x, y) { s.point(x, y) } else { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }
                 s.px = x; s.py = y
                 let over = if s.on_ruler(x, y) { x } else { -1.0 }
                 if over != s.over_ruler { s.over_ruler = over; return }
-                if a == s.hover && b == s.hover_up && c == s.hover_leaf && wire == s.wire && strand == s.strand && s.card.title == "" { return }
+                if a == s.hover && b == s.hover_up && c == s.hover_leaf && wire == s.wire && strand == s.strand && tie == s.tie && s.card.title == "" { return }
             }
         }
         .Up { x, y } => {
@@ -1989,11 +1997,12 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.pressed = false
             if s.moved <= 4.0 && !s.flying { let k = s.mark_at(x.to_f64(), y.to_f64()); if k != 0 { s.watch_this(k, study); return } }
             if s.moved <= 4.0 && !s.flying && s.follow_tag(x.to_f64(), y.to_f64()) { return }
+            if s.moved <= 4.0 && !s.flying && s.tie != 0 { s.open_tie(); return }
             if s.moved <= 4.0 && !s.flying { if s.strand is .Some(n) { s.on(s.ties[s.strands[n].tie].go(), live, study, model); return } }
             if s.moved <= 4.0 && !s.flying && s.hover == NONE { if s.wire is .Some(k) { s.tied = .Some(s.ends_of(k)); s.selected = 0u32; s.listed += 1; s.make_room(); return } }
-            if s.moved <= 4.0 && !s.flying { s.tied = .None; s.shut = .None; s.trail.clear(); s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
+            if s.moved <= 4.0 && !s.flying { if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 }; s.tied = .None; s.shut = .None; s.trail.clear(); s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
         }
-        .Leave => { s.over_ruler = -1.0; s.hover = NONE; s.hover_up = NONE; s.wire = .None }
+        .Leave => { s.over_ruler = -1.0; s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }
         .Wheel { x, y, dx, dy, zoom } => {
             if !s.on_map(x, y) { return }
             s.flying = false; s.reel.follow = false; s.watch.view = false; s.aim = Aim {}
@@ -2011,7 +2020,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             // A project that isn't on this map brings back the map of all of them.
             if s.mode == .Projects && s.scope_ != .All && s.whole_of(id) is .Some(_) && s.project_of(id) is .None { s.rescope(.All, true); s.turn = 1.0 }
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.rescope(.All, true) } else { live.with { mut l =>
+        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.rescope(.All, true) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
             // Leaving a project's own cell goes back to all of them.
             let top = s.mode == .Projects && s.project_of(s.selected) is .Some(_)
@@ -2161,7 +2170,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if way == .In || way == .Out { return }
             if s.reader.beside(if way == .Next { 1 } else { -1 }) is .Some(path) { s.reader.read(path); s.reader.reveal(s.reader_h() - 40.0) }
         }
-        .Walk(way) => { s.reel.follow = false; live.with { mut l => s.walk(l.index.tree, l.version, way) } }
+        // The lines of a bundle are too close to point at each.
+        .Walk(way) => { if way == .Next || way == .Back { if s.step_lane(if way == .Next { 1 } else { -1 }) { return } }; s.reel.follow = false; live.with { mut l => s.walk(l.index.tree, l.version, way) } }
         // With nothing selected, what's in focus are the ones that are followed.
         .Focus if s.watch.on && !s.reader.open && s.selected == 0u32 && s.tied is .None && s.cluster is .None => { s.watch.view = true; s.watch.fresh = true }
         .Focus => { if s.reader.open { return }; s.reel.follow = false; live.with { mut l => s.focus_on(l.index.tree, l.version) } }

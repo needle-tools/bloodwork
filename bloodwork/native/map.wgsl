@@ -8,7 +8,9 @@ struct Frame { size: vec2f, scale: f32, srgb: f32, map: vec2f, zoom: f32, detail
   shut: f32, pad1: f32, pad2: f32 }
 struct Cell { at: vec2f, r: f32, open: f32, phase: f32, turn: f32, base: f32, alpha: f32, fill: u32, flags: u32,
   port: u32, ports: u32, blob: u32, blobs: u32, heat: f32, git: u32 }
-struct Wire { a: vec2f, b: vec2f, c: vec2f, d: vec2f, bow: vec2f, width: f32, alpha: f32, tint0: u32, tint1: u32, glow: f32, grow: f32 }
+struct Wire { a: vec2f, b: vec2f, c: vec2f, d: vec2f, bow: vec2f, width: f32, alpha: f32, tint0: u32, tint1: u32, glow: f32, grow: f32,
+  // For a piece of a longer line: where on it that starts, how much of it that is, and how long all of it is.
+  begin: f32, span: f32, whole: f32, pad: f32 }
 struct Mark { at: vec2f, size: f32, alpha: f32, icon: u32, tint: u32, wide: f32, sunk: f32 }
 struct Tile { low: vec2f, high: vec2f, mid: vec2f, span: vec2f, first: u32, count: u32, tint: u32, pad: u32 }
 // How much of the picture from before is left, how far all of it is out of focus, and whether there are
@@ -255,14 +257,15 @@ fn on_curve(w: Wire, t: f32) -> vec2f {
 @fragment fn wire_f(in: WireOut) -> @location(0) vec4f {
   let w = wires[in.i];
   var there = 1.0; var tip = 0.0;
+  let at = select(in.t, (w.begin + in.t * w.span) / max(w.whole, 0.001), w.whole > 0.0);
   if (w.grow >= 0.0 && frame.grown < 1.0) {
     // Growing lines cross about one screen in the first half of their time and speed up after that,
     // with a bright tip in front.
     let back = w.grow >= 2.0; let delay = select(w.grow, w.grow - 2.0, back);
     let part = clamp((frame.grown - delay) / (1.0 - delay), 0.0, 1.0);
-    let far = (length(w.d - w.a) + length(w.b - w.a) + length(w.c - w.b) + length(w.d - w.c)) * 0.5;
+    let far = select((length(w.d - w.a) + length(w.b - w.a) + length(w.c - w.b) + length(w.d - w.c)) * 0.5, w.whole, w.whole > 0.0);
     let travel = part / (part + (1.0 - part) * max(1.0, far / 460.0));
-    let left = (travel - select(in.t, 1.0 - in.t, back)) * far;
+    let left = (travel - select(at, 1.0 - at, back)) * far;
     there = steps(-1.0, 1.0, left) * steps(0.0, 0.07, part);
     tip = there * (1.0 - steps(2.0, 13.0, left)) * (1.0 - steps(0.8, 1.0, travel));
     there *= mix(0.52, 1.0, steps(0.08, 0.7, part));
@@ -270,7 +273,8 @@ fn on_curve(w: Wire, t: f32) -> vec2f {
   let a = clamp((w.width * 0.5 + tip * 0.95 - length(in.side)) * frame.scale + 0.5, 0.0, 1.0);
   // Away from its ends it may hang below the plane that's in focus.
   let here = in.pos.xy / frame.scale;
-  let dip = steps(10.0, 46.0, min(distance(here, w.a), distance(here, w.d))) * top(w.tint1) * 0.94;
+  let ends = select(min(distance(here, w.a), distance(here, w.d)), min(at, 1.0 - at) * w.whole, w.whole > 0.0);
+  let dip = steps(10.0, 46.0, ends) * top(w.tint1) * 0.94;
   let c = mix(mix(hex(w.tint0), hex(w.tint1), in.t), hex(0xbdeafbu), w.glow);
   return vec4f(mix(c, vec3f(1.0), tip * 0.55) + vec3f(0.16, 0.61, 0.76) * frame.optics * tip, plane(a * w.alpha * there, top(w.tint0), top(w.tint0), dip)); }
 

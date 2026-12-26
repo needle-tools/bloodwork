@@ -1,0 +1,749 @@
+/// Many lines from one place that go the same way run side by side, like cables, with a tie at each
+/// end of that part. They part where the first of them has to leave.
+namespace bloodwork
+
+/// The place the lines share. `unit` is what a length of 1 is there: cells of 48 units look best.
+@derive(Copy)
+pub struct Hub {
+    pub at: Pt
+    pub r: f64
+    pub unit: f64 = 1.0
+    /// How its edge is waved and turned. Without waves it's a circle.
+    pub waves: bool = false
+    pub phase: f64 = 0.0
+    pub turn: f64 = 0.0
+    /// Down is up, as on screen.
+    pub flipped: bool = false
+}
+
+/// A line that isn't bundled yet, from the place it shares to where it goes.
+@derive(Copy)
+pub struct Lead {
+    pub key: u64
+    /// Its curve from the hub, where the cell at its far end is, and how big that is.
+    pub p: [Pt; 4]
+    pub bow: Pt = Pt {}
+    pub to: Pt = Pt {}
+    pub r: f64 = 0.0
+    /// The way it leaves the cell at its far end.
+    pub angle: f64 = 0.0
+    /// The hub uses what's at the far end. The two directions never share a tie.
+    pub out: bool = true
+    /// It may share a tie. One that may not only goes along.
+    pub joins: bool = true
+    /// It was drawn before it came here, so it has to move over.
+    pub shown: bool = false
+    /// It starts at its far end, not at the hub.
+    pub back: bool = false
+    /// It's on its way out and keeps the shape it has.
+    pub stays: bool = false
+}
+
+/// The way a line takes: three curves that go on from each other. In a bundle these are the way into the
+/// first tie, the way to the second, and the rest on its own.
+@derive(Copy, Eq)
+pub struct Run {
+    pub p: [Pt; 10]
+    /// Bends each third of a line that's on its own.
+    pub bow: Pt = Pt {}
+    /// Which bundle it's in, or 0, its place there, from the top or the left, and how many there are.
+    pub tie: u64 = 0
+    pub lane: u64 = 0
+    pub count: u64 = 1
+    /// Where along it the first and the second tie are, and how long it is. Lines in a bundle grow in step.
+    pub join: f64 = 0.33333333333333333
+    pub split: f64 = 0.66666666666666667
+    pub len: f64 = 0.0
+    /// How much room there is for its width, in points.
+    pub pitch: f64 = 99.0
+    pub back: bool = false
+}
+
+/// The nth of the three curves.
+pub fn Run.part(r: Run, n: u64) -> [Pt; 4] { [r.p[n * 3], r.p[n * 3 + 1], r.p[n * 3 + 2], r.p[n * 3 + 3]] }
+
+/// Where the nth curve starts, as a share of the whole.
+pub fn Run.starts(r: Run, n: u64) -> f64 { if n == 0 { 0.0 } else if n == 1 { r.join } else if n == 2 { r.split } else { 1.0 } }
+
+priv fn plus(a: Pt, b: Pt, k: f64) -> Pt { Pt { x: a.x + b.x * k, y: a.y + b.y * k } }
+priv fn less(a: Pt, b: Pt) -> Pt { Pt { x: a.x - b.x, y: a.y - b.y } }
+priv fn far_from(a: Pt, b: Pt) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+priv fn signed(a: f64) -> f64 { a - TAU * std.f64.floor(a / TAU + 0.5) }
+
+/// Where a bent curve is, and which way it goes there.
+priv fn bent_at(p: [Pt; 4], bow: Pt, t: f64) -> (Pt, Pt) {
+    let u = 1.0 - t
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    let (e, f, g) = (3.0 * u * u, 6.0 * u * t, 3.0 * t * t)
+    let (arc, pull) = (16.0 * u * t * u * t, 32.0 * u * t * (u - t))
+    (Pt { x: a * p[0].x + b * p[1].x + c * p[2].x + d * p[3].x + arc * bow.x, y: a * p[0].y + b * p[1].y + c * p[2].y + d * p[3].y + arc * bow.y },
+     Pt { x: e * (p[1].x - p[0].x) + f * (p[2].x - p[1].x) + g * (p[3].x - p[2].x) + pull * bow.x, y: e * (p[1].y - p[0].y) + f * (p[2].y - p[1].y) + g * (p[3].y - p[2].y) + pull * bow.y })
+}
+
+/// The part of a bent curve between two places on it. It's exact: the piece has a bend of its own.
+pub fn piece_of(p: [Pt; 4], bow: Pt, from: f64, to: f64) -> ([Pt; 4], Pt) {
+    let h = to - from
+    let (a, b) = (bent_at(p, bow, from), bent_at(p, bow, to))
+    ([a.0, plus(a.0, a.1, h / 3.0), plus(b.0, b.1, -h / 3.0), b.0], Pt { x: bow.x * h * h * h * h, y: bow.y * h * h * h * h })
+}
+
+priv fn hull_len(p: [Pt; 4]) -> f64 { (far_from(p[0], p[3]) + far_from(p[0], p[1]) + far_from(p[1], p[2]) + far_from(p[2], p[3])) * 0.5 }
+
+/// The way of a line on its own, in thirds.
+pub fn lone(l: Lead) -> Run {
+    let (a, b, c) = (piece_of(l.p, l.bow, 0.0, 1.0 / 3.0), piece_of(l.p, l.bow, 1.0 / 3.0, 2.0 / 3.0), piece_of(l.p, l.bow, 2.0 / 3.0, 1.0))
+    Run { p: [a.0[0], a.0[1], a.0[2], b.0[0], b.0[1], b.0[2], c.0[0], c.0[1], c.0[2], c.0[3]], bow: a.1, len: hull_len(l.p), back: l.back }
+}
+
+/// The controls of a curve that runs beside another one, `off` to its left.
+priv fn beside(p: [Pt; 4], off: f64) -> [Pt; 4] {
+    let (h, k) = (less(p[1], p[0]), less(p[3], p[2]))
+    let (hl, kl) = (std.f64.max(1.0e-12, std.f64.hypot(h.x, h.y)), std.f64.max(1.0e-12, std.f64.hypot(k.x, k.y)))
+    let mid = less(p[2], p[1])
+    // How sharply it turns at its ends: there the inner lane is shorter and the outer one longer.
+    let (ta, tb) = ((h.x * mid.y - h.y * mid.x) / (hl * hl * hl) * 0.66666666666666667, (mid.x * k.y - mid.y * k.x) / (kl * kl * kl) * 0.66666666666666667)
+    let (a, b) = (plus(p[0], Pt { x: -h.y / hl, y: h.x / hl }, off), plus(p[3], Pt { x: -k.y / kl, y: k.x / kl }, off))
+    [a, plus(a, h, std.f64.max(0.1, 1.0 - off * ta)), plus(b, k, -std.f64.max(0.1, 1.0 - off * tb)), b]
+}
+
+priv fn mixed(key: u64) -> u64 { let k = (key + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15u64); (k ^ (k >> 29u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64) }
+
+/// Lines that leave the hub about the same way and go about as far, as their places in `lines`. One
+/// that's near would end the shared part for all the others.
+priv fn bunches(hub: Hub, lines: Vec<Lead>, mut ports: Vec<Port>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for uses in [true, false] {
+        let gap = port_gap(hub.r / hub.unit, uses)
+        let span = std.f64.min(PI / 6.0, std.f64.max(PI / 8.0, gap * 2.4))
+        let near: Vec<(u64, f64)> = []
+        for i in 0..lines.len() { if lines[i].joins && lines[i].out == uses { near.push((i, far_from(lines[i].to, hub.at) / hub.unit)) } }
+        near.sort_by_key({ e => (e.1 * 4096.0).to_i64() })
+        let from: u64 = 0
+        while from < near.len() {
+            let to = from
+            let ring: Vec<(u64, f64)> = []
+            while to < near.len() && near[to].1 <= near[from].1 * 1.45 {
+                let l = lines[near[to].0]
+                ring.push((near[to].0, std.f64.atan2(l.to.y - hub.at.y, l.to.x - hub.at.x)))
+                to += 1
+            }
+            from = to
+            let seam = around(mut ring, { e => e.1 })
+            let one: Vec<u64> = []
+            let (first, sx, sy, weight) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            for s in 0..(ring.len() + 1) {
+                let last = s == ring.len()
+                let e = ring[(s + seam) % ring.len()]
+                if one.len() > 0 && (last || positive(e.1 - first) > span) {
+                    if one.len() > 1 {
+                        ports.push(Port { node: out.len(), out: uses, angle: std.f64.atan2(sy, sx), gap, weight })
+                        out.push(std.mem.take(mut one))
+                    }
+                    one.clear(); sx = 0.0; sy = 0.0; weight = 0.0
+                }
+                if last { break }
+                if one.len() == 0 { first = e.1 }
+                let l = lines[e.0]
+                let reach = (hub.r + l.r) / hub.unit
+                let w = 1.0 + std.f64.min(3.0, reach / std.f64.max(14.0, far_from(l.to, hub.at) / hub.unit - reach))
+                sx += std.f64.cos(e.1) * w; sy += std.f64.sin(e.1) * w; weight += w
+                one.push(e.0)
+            }
+        }
+    }
+    out
+}
+
+/// The ways of all `lines`, in their order. `px` is how long a point on screen is.
+pub fn zip_up(hub: Hub, lines: Vec<Lead>, px: f64) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    for l in lines { runs.push(lone(l)) }
+    let ports: Vec<Port> = []
+    let sets = bunches(hub, lines, mut ports)
+    let seam = around(mut ports, { p => positive(p.angle) })
+    let ring: Vec<Port> = []
+    for i in 0..ports.len() { ring.push(ports[(i + seam) % ports.len()]) }
+    spread(mut ring)
+    for port in ring { zip_one(hub, port.angle, lines, sets[port.node], px, mut runs) }
+    runs
+}
+
+/// Bundles the lines in `set`, which leave the hub at `angle`, if there's room for it.
+priv fn zip_one(hub: Hub, angle: f64, lines: Vec<Lead>, set: Vec<u64>, px: f64, mut runs: Vec<Run>) {
+    let one = hub.unit
+    let hull = along(hub.at, angle, if hub.waves { hull_radius(hub.r, angle - hub.turn, hub.phase) } else { hub.r })
+    let (nearest, hx, hy) = (std.f64.INFINITY, 0.0f64, 0.0f64)
+    for i in set {
+        let e = lines[i].p[3]
+        nearest = std.f64.min(nearest, far_from(e, hull))
+        hx += e.x - hub.at.x; hy += e.y - hub.at.y
+    }
+    if nearest <= 18.0 * one { return }
+    // Every line has its usual room while there's enough. A big bundle grows slower than its number.
+    let gaps = (set.len() - 1).to_f64()
+    let width = std.f64.min(std.f64.min(2.2 * gaps * px, 10.0 * std.f64.sqrt(gaps) * px), nearest * 0.2)
+    let throat = std.f64.min(std.f64.max(9.0 * one, width * 0.85), nearest * 0.18)
+    let entry = along(hull, angle, throat)
+    let bearing = std.f64.atan2(hy, hx)
+    let (dx, dy) = (std.f64.cos(bearing), std.f64.sin(bearing))
+    // They stay together until the first one needs room to turn off.
+    let reach = std.f64.INFINITY
+    for i in set {
+        let e = less(lines[i].p[3], entry)
+        let ahead = e.x * dx + e.y * dy
+        reach = std.f64.min(reach, ahead - std.f64.max(std.f64.max(8.0 * one, ahead * 0.15), std.f64.abs(e.y * dx - e.x * dy) * 1.25))
+    }
+    if reach < 5.0 * one { return }
+    let span = std.f64.min(width, reach * 0.36)
+    let fork_ = along(entry, bearing, reach)
+    // It curves a little, always to the same side, so that neighbouring bundles stay side by side.
+    let leave = bearing - 0.3
+    let rail: [Pt; 4] = [entry, along(entry, angle, reach * 0.38), along(fork_, leave + PI, reach * 0.38), fork_]
+    let order: Vec<(u64, f64)> = []
+    let (sign, fan) = (0u64, 0.0f64)
+    for i in set {
+        let e = lines[i].p[3]
+        order.push((i, signed(std.f64.atan2(e.y - fork_.y, e.x - fork_.x) - leave)))
+        sign = sign.wrapping_add(mixed(lines[i].key))
+        fan += far_from(e, fork_)
+    }
+    // Lines that go the same way stay in the order they came in.
+    order.sort_by_key({ e => (e.1 * 1.0e9).to_i64() })
+    let whole = throat + reach + fan / set.len().to_f64()
+    let (lx, ly) = (std.f64.cos(leave), std.f64.sin(leave))
+    let turned = if std.f64.abs(lx) >= std.f64.abs(ly) { (lx > 0.0) != hub.flipped } else { ly > 0.0 }
+    for k in 0..order.len() {
+        let l = lines[order[k].0]
+        let off = span * (k.to_f64() / gaps - 0.5)
+        let r = beside(rail, off)
+        let side = Pt { x: -std.f64.sin(angle) * off, y: std.f64.cos(angle) * off }
+        let lead = far_from(r[3], l.p[3]) * 0.38
+        runs[order[k].0] = Run {
+            p: [hull, along(hull, angle, throat / 3.0), plus(along(hull, angle, throat / 1.5), side, 1.0), r[0], r[1], r[2], r[3], along(r[3], leave, lead), along(l.p[3], l.angle, lead), l.p[3]]
+            tie: if sign == 0 { 1 } else { sign }, lane: if turned { order.len() - 1 - k } else { k }, count: order.len()
+            join: throat / whole, split: (throat + reach) / whole, len: whole, pitch: span / gaps / px, back: l.back
+        }
+    }
+}
+
+/// A line as it's drawn: where it goes, and how far it still is from there.
+@derive(Copy)
+pub struct Cable {
+    pub key: u64
+    pub run: Run
+    off: [Pt; 10] = [Pt {}; 10]
+    off_bow: Pt = Pt {}
+    off_pitch: f64 = 0.0
+    left: f64 = 0.0
+    /// How much the pointer is on it or its tie, and on another line of its bundle.
+    pub lit: f64 = 0.0
+    pub dim: f64 = 0.0
+    leaves: bool = false
+}
+
+/// A tie around a bundle: across all of its lines, at one end of the part they share.
+@derive(Copy)
+pub struct Band {
+    pub tie: u64
+    pub second: bool
+    pub a: Pt
+    pub b: Pt
+    pub on: f64 = 0.0
+    /// Where its outer lines are in the list, while they're there.
+    low: u64 = NOWHERE
+    high: u64 = NOWHERE
+}
+
+/// What a line was laid between.
+@derive(Copy, Eq)
+priv struct Ends { key: u64, a: Spot, b: Spot, joins: bool, stays: bool }
+
+/// All bundles of one hub, and the lines that go alone.
+pub struct Harness {
+    pub all: Vec<Cable> = []
+    pub bands: Vec<Band> = []
+    /// How long a point was when the lines were last laid.
+    pub px: f64 = 0.0
+    hub: Spot = Spot {}
+    ends: Vec<Ends> = []
+}
+
+pub fn Cable.now(c: Cable) -> Run {
+    let r = c.run
+    if c.left == 0.0 { return r }
+    for i in 0..10 { r.p[i] = plus(r.p[i], c.off[i], c.left) }
+    r.bow = plus(r.bow, c.off_bow, c.left)
+    r.pitch += c.off_pitch * c.left
+    r
+}
+
+/// The same line, from its other end.
+priv fn Run.reversed(r: Run) -> Run {
+    let q = r
+    for i in 0..10 { q.p[i] = r.p[9 - i] }
+    q.back = !r.back
+    q
+}
+
+/// Whether the zoom has changed so much that bundles have to get wider or narrower.
+pub fn Harness.outgrown(h: Harness, px: f64) -> bool { px > h.px * 1.15 || px < h.px / 1.15 }
+
+/// Lays `lines` in `runs`. Both go by key, upwards. A line that joins or leaves a bundle moves over,
+/// and one whose ends just moved goes with them. `jump` is how far an end can go without that.
+pub fn Harness.lay(mut h: Harness, lines: Vec<Lead>, runs: Vec<Run>, px: f64, jump: f64) {
+    let resized = h.px != 0.0 && h.px != px
+    h.px = px
+    let old = std.mem.take(mut h.all)
+    let k: u64 = 0
+    for i in 0..lines.len() {
+        while k < old.len() && old[k].key < lines[i].key { k += 1 }
+        let want = runs[i]
+        let c = Cable { key: lines[i].key, run: want }
+        let from: Option<Run> = .None
+        if k < old.len() && old[k].key == c.key {
+            let was = old[k]
+            if lines[i].stays { was.leaves = true; h.all.push(was); continue }
+            c.lit = was.lit; c.dim = was.dim
+            if was.run.tie != want.tie || was.run.back != want.back || resized || was.leaves || far_from(was.run.p[9], want.p[9]) > jump || far_from(was.run.p[0], want.p[0]) > jump { from = .Some(was.now()) }
+            else { c.off = was.off; c.off_bow = was.off_bow; c.off_pitch = was.off_pitch; c.left = was.left }
+        } else if lines[i].shown { from = .Some(lone(lines[i])) }
+        if from is .Some(f) {
+            let g = if f.back != want.back { f.reversed() } else { f }
+            for j in 0..10 { c.off[j] = less(g.p[j], want.p[j]) }
+            c.off_bow = less(g.bow, want.bow); c.off_pitch = std.f64.min(8.0, g.pitch) - std.f64.min(8.0, want.pitch)
+            c.left = 1.0
+        }
+        h.all.push(c)
+    }
+    h.tie_bands()
+}
+
+/// Finds the outer lines of every bundle. A tie that has no bundle anymore stays until it's faded.
+fn Harness.tie_bands(mut h: Harness) {
+    let at = Map.new<u64, u64>()
+    for i in 0..h.bands.len() { h.bands[i].low = NOWHERE; h.bands[i].high = NOWHERE; if !h.bands[i].second { at.insert(h.bands[i].tie, i) } }
+    for i in 0..h.all.len() {
+        let r = h.all[i].run
+        if r.tie == 0 || (r.lane != 0 && r.lane + 1 != r.count) { continue }
+        let k = at.get(r.tie) ?? NOWHERE
+        if k == NOWHERE {
+            k = h.bands.len()
+            at.insert(r.tie, k)
+            for second in [false, true] { h.bands.push(Band { tie: r.tie, second, a: Pt {}, b: Pt {} }) }
+        }
+        // Both ties of a bundle follow each other.
+        for j in [k, k + 1] { if r.lane == 0 { h.bands[j].low = i } else { h.bands[j].high = i } }
+    }
+    h.set_bands()
+}
+
+priv fn Harness.set_bands(mut h: Harness) {
+    for b in mut h.bands {
+        if b.low == NOWHERE || b.high == NOWHERE { continue }
+        let n: u64 = if b.second { 6 } else { 3 }
+        let (p, q) = (h.all[b.low].now().p[n], h.all[b.high].now().p[n])
+        let far = std.f64.max(1.0e-12, far_from(p, q))
+        // A point wider than the bundle on both sides.
+        b.a = plus(p, less(p, q), h.px / far); b.b = plus(q, less(q, p), h.px / far)
+    }
+}
+
+/// Moves everything on by `ms`. `wire` is the line under the pointer, `tie` the bundle whose tie is.
+/// True while something is still on its way.
+pub fn Harness.step(mut h: Harness, ms: f64, wire: Option<u64>, tie: u64) -> bool {
+    let (moving, laid) = (false, false)
+    let mine: u64 = 0
+    if wire is .Some(k) { if h.find(k) is .Some(i) { mine = h.all[i].run.tie } }
+    for c in mut h.all {
+        if c.left != 0.0 { c.left = glide(c.left, 0.0, ms, 110.0); laid = true }
+        let on = wire == .Some(c.key)
+        let (lit, dim): (f64, f64) = (if on || (tie != 0 && c.run.tie == tie) { 1.0 } else { 0.0 }, if mine != 0 && c.run.tie == mine && !on { 1.0 } else { 0.0 })
+        if c.lit != lit { c.lit = glide(c.lit, lit, ms, 70.0) }
+        if c.dim != dim { c.dim = glide(c.dim, dim, ms, 70.0) }
+        if c.left != 0.0 || c.lit != lit || c.dim != dim { moving = true }
+    }
+    if laid { h.set_bands() }
+    let n: u64 = 0
+    for i in 0..h.bands.len() {
+        let b = h.bands[i]
+        let on = if b.low != NOWHERE && b.high != NOWHERE && !h.all[b.low].leaves { 1.0 } else { 0.0 }
+        b.on = glide(b.on, on, ms, 90.0)
+        if b.on != on { moving = true }
+        if b.on == 0.0 && on == 0.0 { continue }
+        h.bands[n] = b
+        n += 1
+    }
+    h.bands.truncate(n)
+    moving
+}
+
+/// The place of a line in the list, which goes by key.
+pub fn Harness.find(h: Harness, key: u64) -> Option<u64> {
+    let (low, high) = (0u64, h.all.len())
+    while low < high { let mid = (low + high) / 2; if h.all[mid].key < key { low = mid + 1 } else { high = mid } }
+    if low < h.all.len() && h.all[low].key == key { .Some(low) } else { .None }
+}
+
+/// The keys of the lines in a bundle, from the top or the left.
+pub fn Harness.members(h: Harness, tie: u64) -> Vec<u64> {
+    let out: Vec<(u64, u64)> = []
+    for c in h.all { if tie != 0 && c.run.tie == tie { out.push((c.run.lane, c.key)) } }
+    out.sort_by_key({ e => e.0.to_i64() })
+    out.map({ e => e.1 })
+}
+
+/// The line `by` places further in the same bundle, around its ends.
+pub fn Harness.beside(h: Harness, key: u64, by: i64) -> Option<u64> {
+    let .Some(i) = h.find(key) else { return .None }
+    let all = h.members(h.all[i].run.tie)
+    let .Some(at) = all.find_index({ k => k == key }) else { return .None }
+    let n = all.len().to_i64()
+    .Some(all[((at.to_i64() + by + n) % n).to_u64()])
+}
+
+/// How close to a tie the pointer has to be, in points.
+priv const TIE_REACH: f64 = 4.0
+
+/// The bundle whose tie is at `p`, or 0. A tie belongs to all lines in it.
+pub fn Harness.tie_at(h: Harness, p: Pt) -> u64 {
+    let (best, tie) = (TIE_REACH * h.px, 0u64)
+    for b in h.bands {
+        if b.on < 0.3 || b.low == NOWHERE || b.high == NOWHERE { continue }
+        let d = off_piece(p.x, p.y, b.a, b.b)
+        if d < best { best = d; tie = b.tie }
+    }
+    tie
+}
+
+/// Whether the lines have to be laid again: there are others, or an end is somewhere else.
+priv fn Harness.stale(h: Harness, hub: Spot, ends: Vec<Ends>, px: f64) -> bool {
+    if hub != h.hub || ends.len() != h.ends.len() || h.outgrown(px) { return true }
+    for i in 0..ends.len() { if ends[i] != h.ends[i] { return true } }
+    false
+}
+
+/// Draws a line whose way is given on screen, up to `until` of it. `look` has its width and colours.
+priv fn push_run(mut out: Vec<Wire>, mut whose: Vec<u64>, key: u64, r: Run, single: bool, until: f64, look: Wire, m: DiskMap) {
+    for n in 0..(if single { 1u64 } else { 3u64 }) {
+        let (from, to): (f64, f64) = if single { (0.0, 1.0) } else { (r.starts(n), r.starts(n + 1)) }
+        if until <= from { return }
+        let (p, bow) = (r.part(n), r.bow)
+        if single {
+            // Its three parts are one curve.
+            p = [r.p[0], plus(r.p[0], less(r.p[1], r.p[0]), 3.0), plus(r.p[9], less(r.p[8], r.p[9]), 3.0), r.p[9]]
+            bow = Pt { x: bow.x * 81.0, y: bow.y * 81.0 }
+        }
+        if until < to { let cut = piece_of(p, bow, 0.0, (until - from) / (to - from)); p = cut.0; bow = cut.1; to = until }
+        let (x0, x1, y0, y1) = (p[0].x, p[0].x, p[0].y, p[0].y)
+        for q in p { x0 = std.f64.min(x0, q.x); x1 = std.f64.max(x1, q.x); y0 = std.f64.min(y0, q.y); y1 = std.f64.max(y1, q.y) }
+        let slack = std.f64.hypot(bow.x, bow.y) + 4.0
+        if x1 < -slack || y1 < -slack || x0 > m.w + slack || y0 > m.h + slack { continue }
+        let w = look
+        w.x0 = p[0].x.to_f32(); w.y0 = p[0].y.to_f32(); w.x1 = p[1].x.to_f32(); w.y1 = p[1].y.to_f32()
+        w.x2 = p[2].x.to_f32(); w.y2 = p[2].y.to_f32(); w.x3 = p[3].x.to_f32(); w.y3 = p[3].y.to_f32()
+        w.bow_x = bow.x.to_f32(); w.bow_y = bow.y.to_f32()
+        if !single { w.begin = (from * r.len).to_f32(); w.span = ((to - from) * r.len).to_f32(); w.whole = r.len.to_f32() }
+        out.push(w)
+        whose.push(key)
+    }
+}
+
+/// How wide a line of a bundle can be, so that there's a gap to the next one, and how much of its light
+/// is left when even that isn't enough. The one under the pointer has its full width.
+priv fn fitted(width: f64, pitch: f64, lit: f64) -> (f64, f64) {
+    let (w, a) = (std.f64.min(width, pitch * 0.58), std.f64.min(1.0, pitch))
+    (w + (width + 0.9 - w) * lit, a + (1.0 - a) * lit)
+}
+
+priv const BAND: u32 = 0xdff4fb
+/// What's around a tie, so that it stands out from the lines it holds.
+priv const BAND_RIM: u32 = 0x0b151b
+
+/// Draws a tie across its lines. `grow`, `begin` and `whole` say when it's there, as for a piece of a line.
+priv fn push_band(mut out: Vec<Wire>, a: Pt, b: Pt, tint: u32, on: f64, lit: f64, timing: (f64, f64, f64), m: DiskMap) {
+    for (width, light, color) in [(6.0 + lit, on * 0.8, BAND_RIM), (2.6 + 0.8 * lit, on, blend(BAND, tint, 0.45 * (1.0 - lit), 0.8 + 0.2 * lit))] {
+        let n = out.len()
+        push_line(mut out, a, b, width, light, color, m)
+        if out.len() > n { out[n].grow = timing.0.to_f32(); out[n].begin = timing.1.to_f32(); out[n].whole = timing.2.to_f32() }
+    }
+}
+
+/// Lays the lines between clusters, when something about them changed. True while they still move.
+pub fn App.tie_up(mut s: App, ms: f64) -> bool {
+    let n = s.projects.links.len()
+    if s.bunch.len() > 0 && s.bunch_of != s.selected { s.bunch = []; s.listed += 1 }
+    if s.mode != .Projects || s.link_on.len() != n || s.links_in.len() != n || s.graph.tops.len() == 0 { if s.cables.all.len() + s.cables.bands.len() > 0 { s.cables = Harness {} }; return false }
+    let picked = if s.tied is .Some(ends) { s.link_of(ends) ?? NOWHERE } else { NOWHERE }
+    let me = s.focus ?? NOWHERE
+    let ends: Vec<Ends> = []
+    for i in 0..n {
+        if s.links_in[i] || !(s.links_on[i] || s.link_on[i] >= 0.01 || i == picked) { continue }
+        let l = s.projects.links[i]
+        let (a, b) = (l.user.to_u64(), l.used.to_u64())
+        let kept = s.keeps.len() <= std.num.max(a, b) || (s.keeps[a] && s.keeps[b])
+        ends.push(Ends { key: i, a: s.graph.tops[s.seat[a]].spot, b: s.graph.tops[s.seat[b]].spot, joins: s.links_on[i] && (a == me || b == me) && kept, stays: !s.links_on[i] && i != picked })
+    }
+    let hub = if me < s.seat.len() { s.graph.tops[s.seat[me]].spot } else { Spot {} }
+    let px = 1.0 / (s.projects.scale * s.graph.cam.zoom)
+    if s.cables.stale(hub, ends, px) {
+        let lines: Vec<Lead> = []
+        for e in ends { lines.push(s.lead(e, me)) }
+        let k = s.projects.scale
+        let at = Hub { at: s.projects.on_slide(hub), r: std.f64.max(1.0, hub.r / k), waves: true }
+        if me < s.seat.len() { let look = s.graph.tops[s.seat[me]].look; at.phase = look.phase.to_f64(); at.turn = look.turn.to_f64() }
+        // Between two steps of the zoom bundles keep the width they have.
+        let wide = if s.cables.px == 0.0 || s.cables.outgrown(px) { px } else { s.cables.px }
+        s.cables.lay(lines, zip_up(at, lines, wide), wide, std.f64.INFINITY)
+        s.cables.hub = hub
+        s.cables.ends = move ends
+    }
+    s.cables.step(ms, s.wire, s.tie)
+}
+
+/// Where a place on the map is in the layout.
+priv fn Projects.on_slide(all: Projects, p: Spot) -> Pt { Pt { x: p.x / all.scale + all.mid.x, y: all.mid.y - p.y / all.scale } }
+
+/// A line between clusters, from skin to skin. One of `me` starts there, whoever uses whom.
+priv fn App.lead(s: App, e: Ends, me: u64) -> Lead {
+    let l = s.projects.links[e.key]
+    let (a, b) = (s.seat[l.user.to_u64()], s.seat[l.used.to_u64()])
+    let (from, to) = (rim_port(s.projects, s.graph, a, b, true), rim_port(s.projects, s.graph, b, a, false))
+    let c = curve(from, to, e.key)
+    let back = l.used.to_u64() == me
+    Lead {
+        key: e.key, p: if back { [c.p[3], c.p[2], c.p[1], c.p[0]] } else { c.p }, bow: c.bow, out: !back, back, joins: e.joins, stays: e.stays
+        to: s.projects.on_slide(if back { e.a } else { e.b }), r: (if back { e.a.r } else { e.b.r }) / s.projects.scale, angle: if back { from.angle } else { to.angle }
+        shown: s.link_on[e.key] > 0.3 && (s.grow[e.key] < 0.0 || s.grown >= 1.0)
+    }
+}
+
+/// When a line starts to grow, for one that's drawn from its other end.
+priv fn grown_from(grow: f64, back: bool) -> f64 { if grow < 0.0 || !back { grow } else if grow >= 2.0 { grow - 2.0 } else { grow + 2.0 } }
+
+/// The lines between clusters and their ties. What the pointer is on goes on top.
+pub fn App.cable_wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) {
+    let all = s.projects
+    let k = all.scale * m.cam.zoom
+    if s.link_on.len() != all.links.len() { return }
+    for top in [false, true] { for c in s.cables.all {
+        let i = c.key
+        let glow = s.wire_glow.of(i)
+        let near = std.f64.max(glow, c.lit)
+        if (near > 0.0) != top { continue }
+        let l = all.links[i]
+        let (a, b) = (l.user.to_u64(), l.used.to_u64())
+        let there = std.f64.max(s.link_on[i], glow) * std.f64.min(s.light_of(a), s.light_of(b))
+        if there < 0.01 { continue }
+        let r = c.now()
+        for j in 0..10 { r.p[j] = on_screen(all, m, r.p[j]) }
+        r.bow = Pt { x: r.bow.x * k, y: -r.bow.y * k }
+        r.len *= k
+        let own = std.f64.max(near, s.link_own[i])
+        let (width, light) = fitted(1.0 + 0.5 * own, r.pitch, near)
+        push_run(mut out, mut whose, i, r, r.tie == 0 && c.left == 0.0, 1.0, Wire {
+            x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: 0.0, y3: 0.0, width: width.to_f32()
+            alpha: ((0.42 + 0.48 * own + 0.1 * near) * light * there * (1.0 - 0.55 * c.dim)).to_f32()
+            from: s.link_tint[i] | top_byte(std.f64.max(s.sunk(a), s.sunk(b))), to: s.link_tint[i] | top_byte(s.link_dip[i])
+            glow: (0.46 - 0.31 * own + 0.5 * near).to_f32(), grow: grown_from(s.grow[i], r.back).to_f32()
+        }, m)
+    } }
+}
+
+/// The ties around them. They come after all lines, as no line is theirs alone.
+pub fn App.cable_bands(s: App, m: DiskMap, mut out: Vec<Wire>) {
+    let k = s.projects.scale * m.cam.zoom
+    for b in s.cables.bands {
+        let held = b.low != NOWHERE && b.high != NOWHERE
+        let (tint, lit): (u32, f64) = if held { (s.link_tint[s.cables.all[b.low].key], if s.cables.all[b.high].lit > 0.0 { s.cables.all[b.low].lit } else { 0.0 }) } else { (USES, 0.0) }
+        let timing: (f64, f64, f64) = (-1.0, 0.0, 0.0)
+        if held {
+            let r = s.cables.all[b.low].run
+            timing = (grown_from(s.grow[s.cables.all[b.low].key], r.back), (if b.second { r.split } else { r.join }) * r.len * k, r.len * k)
+        }
+        push_band(mut out, on_screen(s.projects, m, b.a), on_screen(s.projects, m, b.b), tint, b.on, lit, timing, m)
+    }
+}
+
+/// Lays the lines to the connected files. True while they still move.
+pub fn App.rope_up(mut s: App, ms: f64) -> bool {
+    let hub = s.strung_from
+    let ends: Vec<Ends> = []
+    if hub.r > 0.0 { for i in 0..s.strands.len() {
+        let n = s.strands[i]
+        let far = std.f64.hypot(n.spot.x - hub.x, n.spot.y - hub.y)
+        // It's in the same small cell, or around it.
+        if !n.seen || far <= 0.0 || far + hub.r < n.spot.r { continue }
+        ends.push(Ends { key: i, a: hub, b: n.spot, joins: true, stays: false })
+    } }
+    let px = 1.0 / s.map().cam.zoom
+    if s.ropes.stale(hub, ends, px) {
+        // Cells of 48 units look best, so that's how big the file's is.
+        let one = std.f64.max(1.0e-12, hub.r / 48.0)
+        let at = Pt { x: hub.x, y: hub.y }
+        let lines: Vec<Lead> = []
+        for e in ends {
+            let to = Pt { x: e.b.x, y: e.b.y }
+            let angle = std.f64.atan2(to.y - at.y, to.x - at.x)
+            let gap = std.f64.max(0.0, far_from(to, at) - hub.r - e.b.r)
+            let (a, b) = (along(at, angle, hub.r), along(at, angle, hub.r + gap))
+            let bend = std.f64.min(100.0 * one, gap * 0.12) * (if e.key % 2 == 0 { 1.0 } else { -1.0 })
+            lines.push(Lead { key: e.key, p: [a, along(a, angle, gap / 3.0), along(a, angle, gap / 1.5), b], bow: along(Pt {}, angle + PI / 2.0, bend), to, r: e.b.r, angle: angle + PI, out: s.ties[s.strands[e.key].tie].uses })
+        }
+        let wide = if s.ropes.px == 0.0 || s.ropes.outgrown(px) { px } else { s.ropes.px }
+        s.ropes.lay(lines, zip_up(Hub { at, r: hub.r, unit: one, flipped: true }, lines, wide), wide, one * 2.0)
+        s.ropes.hub = hub
+        s.ropes.ends = move ends
+    }
+    s.ropes.step(ms, s.strand, s.tie)
+}
+
+/// The lines to the connected files, then the ties around them.
+pub fn App.rope_wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) {
+    if s.strands.len() == 0 { return }
+    let k = m.cam.zoom
+    for top in [false, true] { for c in s.ropes.all {
+        if (c.lit > 0.0) != top { continue }
+        let r = c.now()
+        for j in 0..10 { r.p[j] = spotted(m, r.p[j]) }
+        r.bow = Pt { x: r.bow.x * k, y: r.bow.y * k }
+        r.len *= k
+        let tint = if s.ties[s.strands[c.key].tie].uses { USES } else { USED_BY }
+        let (width, light) = fitted(1.3, r.pitch, c.lit)
+        push_run(mut out, mut whose, c.key, r, r.tie == 0 && c.left == 0.0, s.strung, Wire {
+            x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: 0.0, y3: 0.0, width: width.to_f32()
+            alpha: ((0.72 + c.lit * 0.28) * light * (1.0 - 0.55 * c.dim)).to_f32(), from: tint, to: tint, glow: (0.2 + c.lit * 0.4).to_f32()
+        }, m)
+    } }
+    for b in s.ropes.bands {
+        if b.low == NOWHERE || b.high == NOWHERE { continue }
+        let c = s.ropes.all[b.low]
+        let part = smooth((s.strung - (if b.second { c.run.split } else { c.run.join })) * 12.0)
+        let lit = if s.ropes.all[b.high].lit > 0.0 { c.lit } else { 0.0 }
+        push_band(mut out, spotted(m, b.a), spotted(m, b.b), if s.ties[s.strands[c.key].tie].uses { USES } else { USED_BY }, b.on * part, lit, (-1.0, 0.0, 0.0), m)
+    }
+}
+
+priv fn spotted(m: DiskMap, p: Pt) -> Pt { Pt { x: m.cx() + (p.x - m.cam.x) * m.cam.zoom, y: m.cy() + (p.y - m.cam.y) * m.cam.zoom } }
+
+/// The bundle whose tie is at a point on screen, or 0. Those of a file are above the cells.
+pub fn App.tie_near(s: App, x: f64, y: f64) -> u64 {
+    if s.reader.open || s.jump { return 0 }
+    let m = s.map()
+    let (wx, wy) = (m.cam.x + (x - m.cx()) / m.cam.zoom, m.cam.y + (y - m.cy()) / m.cam.zoom)
+    if s.strands.len() > 0 { let t = s.ropes.tie_at(Pt { x: wx, y: wy }); if t != 0 { return t } }
+    if s.mode != .Projects || s.hover != NONE || s.reel.what != .Nothing || s.projects.spots.len() == 0 { return 0 }
+    s.cables.tie_at(s.projects.on_slide(Spot { x: wx, y: wy }))
+}
+
+/// The start of a name, so that a few fit next to each other.
+pub fn nickname(name: str) -> str {
+    let raw = std.bytes.of_str(name)
+    if raw.len() <= 18 { return name.clone() }
+    let end: u64 = 16
+    while end > 0 && raw[end] & 192u8 == 128u8 { end -= 1 }
+    "${std.text.from_utf8_lossy(raw[0..end])}…"
+}
+
+/// What's said beside the pointer about a tie: how many lines it holds, and where the first ones go.
+pub fn App.tie_words(s: App) -> (str, Vec<Sign>, bool) {
+    let signs: Vec<Sign> = []
+    let files = if s.strands.len() > 0 { s.ropes.members(s.tie) } else { [] }
+    if files.len() > 0 {
+        for k in files { if signs.len() < 3 { signs.push(Sign { text: nickname(s.strands[k].name), color: 0xb4c6d8u32 }) } }
+        if files.len() > 3 { signs.push(Sign { text: "+${files.len() - 3}", color: 0xb4c6d8u32 }) }
+        let uses = s.ties[s.strands[files[0]].tie].uses
+        return (if uses { "Uses ${files.len()} files" } else { "Used by ${files.len()} files" }, signs, uses)
+    }
+    let all = s.cables.members(s.tie)
+    if all.len() == 0 { return ("", signs, true) }
+    let uses = s.projects.links[all[0]].user.to_u64() == (s.focus ?? NOWHERE)
+    for k in all { if signs.len() < 3 { let e = s.ends_of(k); signs.push(Sign { text: nickname(s.full.list[if uses { e.1 } else { e.0 }].name), color: 0xb4c6d8u32 }) } }
+    if all.len() > 3 { signs.push(Sign { text: "+${all.len() - 3}", color: 0xb4c6d8u32 }) }
+    (if uses { "Uses ${all.len()} projects" } else { "Used by ${all.len()} projects" }, signs, uses)
+}
+
+/// A click on a tie: the details list what it holds. A file's have all of its connections already.
+pub fn App.open_tie(mut s: App) {
+    s.bunch = []
+    for k in s.cables.members(s.tie) { s.bunch.push(s.ends_of(k)) }
+    s.bunch_of = s.selected
+    s.shut = .None
+    s.listed += 1
+    s.make_room()
+}
+
+/// The details of a bundle: every project at its other end.
+pub fn App.describe_bunch(s: App) -> Panel {
+    let p = Panel {}
+    let uses = s.bunch.len() > 1 && s.bunch[0].0 == s.bunch[1].0
+    let me = s.full.list[if uses { s.bunch[0].0 } else { s.bunch[0].1 }]
+    p.title = if uses { "${me.name} → ${s.bunch.len()} projects" } else { "${s.bunch.len()} projects → ${me.name}" }
+    p.heads.push((0, if uses { "Uses" } else { "Used by" }))
+    for e in s.bunch {
+        let o = s.full.list[if uses { e.1 } else { e.0 }]
+        p.rows.push(Row { name: o.name.clone(), value: s.full.has_of(e.0, e.1), color: if uses { USES } else { USED_BY }, go: .Some(.Tie(e.0, e.1)) })
+    }
+    p
+}
+
+priv fn Harness.lane_of(h: Harness, key: u64) -> Option<(u64, u64)> {
+    let .Some(i) = h.find(key) else { return .None }
+    let r = h.all[i].run
+    if r.tie == 0 { .None } else { .Some((r.lane + 1, r.count)) }
+}
+
+/// Which line of its bundle the one under the pointer is, from 1, and of how many.
+pub fn App.lane_of(s: App) -> Option<(u64, u64)> {
+    if s.strand is .Some(k) { return s.ropes.lane_of(k) }
+    if s.wire is .Some(k) { return s.cables.lane_of(k) }
+    .None
+}
+
+/// Goes to the next line of the bundle under the pointer, which are too close to point at each.
+pub fn App.step_lane(mut s: App, by: i64) -> bool {
+    if s.strand is .Some(k) { if s.ropes.beside(k, by) is .Some(n) { s.strand = .Some(n); return true } }
+    if s.wire is .Some(k) { if s.cables.beside(k, by) is .Some(n) { s.wire = .Some(n); return true } }
+    false
+}
+
+/// The second tie of the nth bundle that's in view with no cell above it, or the middle of a line in it,
+/// for pictures.
+pub fn App.bundle_middle(s: App, n: u64, tie: bool) -> Pt {
+    let m = s.map()
+    let files = s.strands.len() > 0
+    let left = n
+    for b in (if files { s.ropes.bands } else { s.cables.bands }) {
+        if !b.second || b.low == NOWHERE || b.high == NOWHERE { continue }
+        let p = Pt { x: (b.a.x + b.b.x) / 2.0, y: (b.a.y + b.b.y) / 2.0 }
+        if !tie { let q = (if files { s.ropes.all[b.low] } else { s.cables.all[b.low] }).now().part(1); p = bent_at(q, Pt {}, 0.8).0 }
+        let at = if files { spotted(m, p) } else { on_screen(s.projects, m, p) }
+        if at.x < m.left || at.y < 60.0 || at.x > m.w - m.right || at.y > m.h - 30.0 || (!files && m.hit(at.x, at.y) is .Some(_)) { continue }
+        if left == 0 { return at }
+        left -= 1
+    }
+    Pt {}
+}
+
+/// How long the lines take, in microseconds, the quickest and the middle one of many tries: laying them
+/// again, a frame in which nothing changed, and finding the one under the pointer.
+pub fn App.measure_lines(mut s: App) -> str {
+    let (lay, draw, find): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    let many: u64 = 0
+    for i in 0..300u64 {
+        let (wires, whose): (Vec<Wire>, Vec<u64>) = ([], [])
+        let a = std.perf.now_ns()
+        let was = s.cables.px
+        s.cables.px = was * 2.0
+        let _laid = s.tie_up(8.0)
+        let b = std.perf.now_ns()
+        let _still = s.tie_up(8.0)
+        let _under = s.wires(s.graph, mut wires, mut whose)
+        let c = std.perf.now_ns()
+        let _wire = s.wire_at(200.0 + (i * 2).to_f64(), 300.0)
+        find.push(std.perf.now_ns() - c); draw.push(c - b); lay.push(b - a)
+        many = whose.len()
+    }
+    let told = "$many pieces of lines"
+    lay.sort_by_key({ t => t.to_i64() }); draw.sort_by_key({ t => t.to_i64() }); find.sort_by_key({ t => t.to_i64() })
+    "$told, laid in ${lay[0] / 1000} to ${lay[150] / 1000} us, a frame ${draw[0] / 1000} to ${draw[150] / 1000} us, found in ${find[0] / 1000} to ${find[150] / 1000} us"
+}

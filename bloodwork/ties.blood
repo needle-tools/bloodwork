@@ -763,6 +763,7 @@ pub fn App.take_ties(mut s: App, path: str, move ties: Vec<FileTie>) { if path =
 pub fn App.string_up(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
     if s.ties.len() == 0 || !s.has_file() || s.reel.what != .Nothing { return false }
     if s.strands.len() == 0 {
+        s.ropes = Harness {}
         for i in 0..s.ties.len() {
             if s.strands.len() >= MOST_STRANDS { break }
             let e = s.ties[i]
@@ -776,7 +777,8 @@ pub fn App.string_up(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
     s.strung_from = if s.mode == .Disk { place_strands(mut s.disk, t, version, here, file, mut all) } else { place_strands(mut s.graph, t, version, here, file, mut all) }
     s.strands = move all
     s.strung = glide(s.strung, 1.0, ms, 140.0)
-    s.strung != 1.0
+    let moving = s.rope_up(ms)
+    s.strung != 1.0 || moving
 }
 
 priv fn place_strands(mut m: DiskMap, t: Tree, version: u64, here: u32, file: str, mut all: Vec<Strand>) -> Spot {
@@ -796,41 +798,12 @@ priv fn place_strands(mut m: DiskMap, t: Tree, version: u64, here: u32, file: st
     own ?? Spot {}
 }
 
-/// The lines to the connected files, each from edge to edge.
-pub fn App.strand_wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) {
-    let a = s.strung_from
-    let k = m.cam.zoom
-    let (ax, ay, ar) = (m.cx() + (a.x - m.cam.x) * k, m.cy() + (a.y - m.cam.y) * k, a.r * k)
-    for i in 0..s.strands.len() {
-        let n = s.strands[i]
-        if !n.seen { continue }
-        let (bx, by, br) = (m.cx() + (n.spot.x - m.cam.x) * k, m.cy() + (n.spot.y - m.cam.y) * k, n.spot.r * k)
-        let far = std.f64.hypot(bx - ax, by - ay)
-        // It's in the same small cell, or around it.
-        if far < 1.0 || far + ar < br { continue }
-        let (ux, uy) = ((bx - ax) / far, (by - ay) / far)
-        let gap = std.f64.max(0.0, far - ar - br)
-        let (x0, y0) = (ax + ux * ar, ay + uy * ar)
-        let to = ar + gap * s.strung
-        let (x3, y3) = (ax + ux * to, ay + uy * to)
-        if (x0 < 0.0 && x3 < 0.0) || (y0 < 0.0 && y3 < 0.0) || (x0 > m.w && x3 > m.w) || (y0 > m.h && y3 > m.h) { continue }
-        let bend = std.f64.min(42.0, gap * 0.12) * (if i % 2 == 0 { 1.0 } else { -1.0 })
-        let hot: f64 = if s.strand == .Some(i) { 1.0 } else { 0.0 }
-        let tint = if s.ties[n.tie].uses { USES } else { USED_BY }
-        out.push(Wire {
-            x0: x0.to_f32(), y0: y0.to_f32(), x1: (x0 + (x3 - x0) / 3.0).to_f32(), y1: (y0 + (y3 - y0) / 3.0).to_f32()
-            x2: (x0 + (x3 - x0) / 1.5).to_f32(), y2: (y0 + (y3 - y0) / 1.5).to_f32(), x3: x3.to_f32(), y3: y3.to_f32()
-            bow_x: (-uy * bend).to_f32(), bow_y: (ux * bend).to_f32(), width: (1.3 + hot * 0.7).to_f32(), alpha: (0.72 + hot * 0.28).to_f32(), from: tint, to: tint, glow: (0.2 + hot * 0.4).to_f32()
-        })
-        whose.push(i)
-    }
-}
-
 /// The line to a connected file under a point.
 pub fn App.strand_at(s: App, x: f64, y: f64) -> Option<u64> {
     if s.strands.len() == 0 || s.reader.open || s.jump { return .None }
     let (wires, whose): (Vec<Wire>, Vec<u64>) = ([], [])
-    s.strand_wires(s.map(), mut wires, mut whose)
+    s.rope_wires(s.map(), mut wires, mut whose)
+    wires.truncate(whose.len())
     let .Some(i) = wire_near(wires, x, y) else { return .None }
     .Some(whose[i])
 }

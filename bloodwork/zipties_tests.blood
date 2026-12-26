@@ -1,0 +1,389 @@
+namespace bloodwork
+
+/// A hub in the middle, and a line to every place in `far`.
+priv fn from_hub(far: Vec<Pt>, r: f64, out: bool) -> (Hub, Vec<Lead>) {
+    let hub = Hub { at: Pt {}, r }
+    let lines: Vec<Lead> = []
+    for i in 0..far.len() {
+        let to = far[i]
+        let angle = std.f64.atan2(to.y, to.x)
+        let a = Port { node: 0, out, angle, gap: 0.1, hull: along(hub.at, angle, r) }
+        let b = Port { node: 1, out: !out, angle: angle + PI, gap: 0.1, hull: along(to, angle + PI, 10.0) }
+        let c = curve(a, b, i)
+        lines.push(Lead { key: i, p: c.p, bow: c.bow, to, r: 10.0, angle: angle + PI, out })
+    }
+    (hub, lines)
+}
+
+priv fn on_cubic(p: [Pt; 4], t: f64) -> Pt {
+    let u = 1.0 - t
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    Pt { x: a * p[0].x + b * p[1].x + c * p[2].x + d * p[3].x, y: a * p[0].y + b * p[1].y + c * p[2].y + d * p[3].y }
+}
+
+priv fn between_(a: Pt, b: Pt) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+priv fn bearing_(a: Pt, b: Pt) -> f64 { std.f64.atan2(b.y - a.y, b.x - a.x) }
+priv fn turned_by(a: f64, b: f64) -> f64 { let d = a - b; std.f64.abs(d - TAU * std.f64.floor(d / TAU + 0.5)) }
+priv fn six() -> Vec<Pt> { [Pt { x: 490.0, y: 65.0 }, Pt { x: 520.0, y: -60.0 }, Pt { x: 665.0, y: 15.0 }, Pt { x: 680.0, y: 0.0 }, Pt { x: 695.0, y: 90.0 }, Pt { x: 660.0, y: -80.0 }] }
+
+priv fn column(n: u64) -> Vec<Pt> {
+    let out: Vec<Pt> = []
+    for i in 0..n { out.push(Pt { x: 760.0, y: (i.to_f64() - 2.0) * 10.0 }) }
+    out
+}
+
+/// What's drawn after everything has arrived.
+priv fn laid(far: Vec<Pt>, px: f64) -> Harness {
+    let (hub, lines) = from_hub(far, 20.0, true)
+    let h = Harness {}
+    h.lay(lines, zip_up(hub, lines, px), px, 1.0e9)
+    let _moving = h.step(1.0e9, .None, 0)
+    h
+}
+
+test "long lines stay side by side until their ends part" {
+    for out in [true, false] {
+        let (hub, lines) = from_hub([Pt { x: 720.0, y: 0.0 }, Pt { x: 760.0, y: 31.0 }], 32.0, out)
+        let runs = zip_up(hub, lines, 1.0)
+        let (a, b) = (runs[0], runs[1])
+        assert a.tie != 0 && a.tie == b.tie && a.count == 2
+        // The shared part takes most of the way.
+        assert between_(a.p[3], a.p[6]) > std.f64.min(between_(lines[0].p[0], lines[0].p[3]), between_(lines[1].p[0], lines[1].p[3])) * 0.8
+        for i in 0..2 { assert between_(runs[i].p[9], lines[i].p[3]) < 0.000001 && between_(runs[i].p[0], along(Pt {}, bearing_(Pt {}, runs[i].p[0]), 32.0)) < 0.000001 }
+        for i in 0..21 {
+            let t = i.to_f64() / 20.0
+            assert std.f64.abs(between_(on_cubic(a.part(1), t), on_cubic(b.part(1), t)) - 2.2) < 0.05
+        }
+    }
+}
+
+test "every lane keeps its distance along a wide bundle" {
+    let (hub, lines) = from_hub(column(40), 20.0, true)
+    let runs = zip_up(hub, lines, 1.0)
+    let by_lane: Vec<Run> = Vec.filled(40, runs[0])
+    for r in runs { assert r.count == 40; by_lane[r.lane] = r }
+    let wide = between_(by_lane[0].p[3], by_lane[39].p[3])
+    assert wide > 50.0
+    for i in 0..21 {
+        let t = i.to_f64() / 20.0
+        // From the lane in the middle to the outer ones.
+        let mid = on_cubic(by_lane[20].part(1), t)
+        for (lane, off) in [(0u64, wide * 20.0 / 39.0), (39u64, wide * 19.0 / 39.0)] {
+            let near = std.f64.INFINITY
+            for k in 0..401 { near = std.f64.min(near, between_(mid, on_cubic(by_lane[lane].part(1), k.to_f64() / 400.0))) }
+            assert std.f64.abs(near - off) < 0.5
+        }
+    }
+}
+
+test "the bundle curves, and its lines leave it without a corner" {
+    for out in [true, false] {
+        let (hub, lines) = from_hub(six(), 20.0, out)
+        for r in zip_up(hub, lines, 1.0) {
+            assert r.count == 6
+            let bow: f64 = 0.0
+            let chord = bearing_(r.p[3], r.p[6])
+            for i in 0..21 {
+                let p = on_cubic(r.part(1), i.to_f64() / 20.0)
+                bow = std.f64.max(bow, std.f64.abs((p.y - r.p[3].y) * std.f64.cos(chord) - (p.x - r.p[3].x) * std.f64.sin(chord)))
+            }
+            assert bow > 10.0
+            for joint in [3u64, 6u64] { assert turned_by(bearing_(r.p[joint - 1], r.p[joint]), bearing_(r.p[joint], r.p[joint + 1])) < 0.001 }
+            // What's left of the way is a curve, too.
+            let q = on_cubic(r.part(2), 0.25)
+            let line = bearing_(r.p[6], r.p[9])
+            assert std.f64.abs((q.y - r.p[6].y) * std.f64.cos(line) - (q.x - r.p[6].x) * std.f64.sin(line)) > 1.0
+        }
+    }
+}
+
+test "lanes are in the order of where the lines go" {
+    let h = laid(column(6), 1.0)
+    let all = h.members(h.all[0].run.tie)
+    // Upwards is up here, so the first one is at the top.
+    assert all == [5, 4, 3, 2, 1, 0]
+    assert h.beside(5, 1) == .Some(4u64) && h.beside(0, 1) == .Some(5u64) && h.beside(5, -1) == .Some(0u64)
+    // The one at the top is on top all along.
+    for k in 0..5 {
+        let (a, b) = (h.all[all[k]].run, h.all[all[k + 1]].run)
+        assert a.p[3].y > b.p[3].y && a.p[6].y > b.p[6].y
+    }
+}
+
+test "the first lane is at the top on screen, too" {
+    let (hub, lines) = from_hub(column(6), 20.0, true)
+    hub.flipped = true
+    for r in zip_up(hub, lines, 1.0) { for q in zip_up(hub, lines, 1.0) { if r.lane < q.lane { assert r.p[3].y < q.p[3].y } } }
+}
+
+test "a near one doesn't end the bundle for those that go further" {
+    let far: Vec<Pt> = []
+    for i in 0..18u64 { far.push(Pt { x: 200.0 + (i % 2).to_f64() * 55.0, y: (i.to_f64() - 9.0) * 4.0 }) }
+    far.push(Pt { x: 115.0, y: 0.0 })
+    for px in [1.0f64, 0.25, 0.08] {
+        let (hub, lines) = from_hub(far, 48.0, true)
+        let runs = zip_up(hub, lines, px)
+        assert runs[18].tie == 0
+        for i in 0..18 {
+            assert runs[i].tie != 0 && runs[i].tie == runs[0].tie && runs[i].count == 18
+            assert runs[i].p[6].x > 115.0
+            assert runs[i].pitch > 1.3 && runs[i].pitch < 3.0
+        }
+    }
+}
+
+test "many lines to one place still have a lane each" {
+    // As for files in a folder that's too small to show them.
+    for px in [2.0f64, 1.0, 0.25] {
+        let (hub, lines) = from_hub(Vec.filled(128, Pt { x: -900.0, y: 0.0 }), 48.0, false)
+        let h = Harness {}
+        h.lay(lines, zip_up(hub, lines, px), px, 1.0e9)
+        let _moving = h.step(1.0e9, .None, 0)
+        let seen: Vec<bool> = Vec.filled(128, false)
+        for c in h.all { assert c.run.count == 128 && c.run.tie == h.all[0].run.tie && !seen[c.run.lane]; seen[c.run.lane] = true }
+        let key: u64 = 0
+        for _i in 0..128 { key = h.beside(key, 1) ?? NOWHERE }
+        assert key == 0
+        // All of the tie belongs to the bundle, up to its tips.
+        for b in h.bands { for p in [b.a, b.b] { assert h.tie_at(p) == b.tie } }
+    }
+}
+
+test "lines both ways don't share a tie, and neither do lines that go elsewhere" {
+    let (hub, lines) = from_hub([Pt { x: 500.0, y: 0.0 }, Pt { x: 500.0, y: 20.0 }, Pt { x: 500.0, y: -20.0 }, Pt { x: -500.0, y: 0.0 }], 20.0, true)
+    lines[2].out = false
+    let runs = zip_up(hub, lines, 1.0)
+    assert runs[0].tie != 0 && runs[0].tie == runs[1].tie
+    assert runs[2].tie == 0 && runs[3].tie == 0
+    // One that may not join leaves the other on its own.
+    lines[1].joins = false
+    for r in zip_up(hub, lines, 1.0) { assert r.tie == 0 }
+}
+
+test "a line on its own goes exactly where it did" {
+    let (_hub, lines) = from_hub([Pt { x: 500.0, y: 90.0 }], 20.0, true)
+    let l = lines[0]
+    assert std.f64.hypot(l.bow.x, l.bow.y) > 1.0
+    let whole = Wire { x0: l.p[0].x.to_f32(), y0: l.p[0].y.to_f32(), x1: l.p[1].x.to_f32(), y1: l.p[1].y.to_f32(), x2: l.p[2].x.to_f32(), y2: l.p[2].y.to_f32(), x3: l.p[3].x.to_f32(), y3: l.p[3].y.to_f32(), bow_x: l.bow.x.to_f32(), bow_y: l.bow.y.to_f32(), width: 1.0, alpha: 1.0, from: 0u32, to: 0u32 }
+    let r = lone(l)
+    for n in 0..3 {
+        let p = r.part(n)
+        let third = Wire { x0: p[0].x.to_f32(), y0: p[0].y.to_f32(), x1: p[1].x.to_f32(), y1: p[1].y.to_f32(), x2: p[2].x.to_f32(), y2: p[2].y.to_f32(), x3: p[3].x.to_f32(), y3: p[3].y.to_f32(), bow_x: r.bow.x.to_f32(), bow_y: r.bow.y.to_f32(), width: 1.0, alpha: 1.0, from: 0u32, to: 0u32 }
+        for k in 0..11 {
+            let t = k.to_f64() / 10.0
+            assert between_(third.at(t), whole.at((n.to_f64() + t) / 3.0)) < 0.001
+        }
+    }
+}
+
+test "lines move over when they join or leave, and then it's still" {
+    let (hub, lines) = from_hub(six(), 20.0, true)
+    for l in mut lines { l.shown = true }
+    let h = Harness {}
+    h.lay(lines, zip_up(hub, lines, 1.0), 1.0, 1.0e9)
+    // Drawn before as single lines, that's where they start.
+    for i in 0..6 { let (r, l) = (h.all[i].now(), lone(lines[i])); for k in 0..10 { assert between_(r.p[k], l.p[k]) < 0.000001 } }
+    let steps: u64 = 0
+    let last = h.all[2].now()
+    while h.step(8.0, .None, 0) {
+        let now = h.all[2].now()
+        for k in 0..10 { assert between_(now.p[k], last.p[k]) < 40.0 }
+        last = now
+        steps += 1
+        assert steps < 400
+    }
+    assert steps > 20 && h.all[2].left == 0.0
+    // One of them goes: the others don't jump, and neither does that one.
+    lines[2].joins = false
+    let was: Vec<Run> = []
+    for c in h.all { was.push(c.now()) }
+    h.lay(lines, zip_up(hub, lines, 1.0), 1.0, 1.0e9)
+    for i in 0..6 { for k in 0..10 { assert between_(h.all[i].now().p[k], was[i].p[k]) < 0.000001 } }
+    for _i in 0..400 { let _m = h.step(8.0, .None, 0) }
+    assert !h.step(8.0, .None, 0)
+    assert h.all[2].run.tie == 0 && h.all[1].run.count == 5 && h.bands.len() == 2
+}
+
+test "ends that move take their lines along at once" {
+    let h = laid(six(), 1.0)
+    let far = six()
+    for p in mut far { p.x += 3.0 }
+    let (hub, lines) = from_hub(far, 20.0, true)
+    h.lay(lines, zip_up(hub, lines, 1.0), 1.0, 1.0e9)
+    for i in 0..6 { assert between_(h.all[i].now().p[9], lines[i].p[3]) < 0.000001 }
+    assert !h.step(8.0, .None, 0)
+}
+
+test "another zoom makes a bundle wider step by step" {
+    let h = laid(six(), 1.0)
+    assert !h.outgrown(1.1) && !h.outgrown(0.9) && h.outgrown(1.2) && h.outgrown(0.8)
+    let before = between_(h.bands[0].a, h.bands[0].b)
+    let (hub, lines) = from_hub(six(), 20.0, true)
+    h.lay(lines, zip_up(hub, lines, 2.0), 2.0, 1.0e9)
+    assert h.step(8.0, .None, 0)
+    let first = between_(h.bands[0].a, h.bands[0].b)
+    for _i in 0..400 { let _m = h.step(8.0, .None, 0) }
+    let after = between_(h.bands[0].a, h.bands[0].b)
+    assert after > before * 1.8 && first < before + (after - before) * 0.4
+}
+
+test "a line that comes from the other end moves over the short way" {
+    let (hub, lines) = from_hub(six(), 20.0, true)
+    let h = Harness {}
+    let back = lines.clone()
+    for l in mut back { l.joins = false; l.back = true; l.p = [l.p[3], l.p[2], l.p[1], l.p[0]] }
+    h.lay(back, zip_up(hub, back, 1.0), 1.0, 1.0e9)
+    h.lay(lines, zip_up(hub, lines, 1.0), 1.0, 1.0e9)
+    for i in 0..6 { assert between_(h.all[i].now().p[0], lines[i].p[0]) < 0.000001 && between_(h.all[i].now().p[9], lines[i].p[3]) < 0.000001 }
+}
+
+test "a line that's leaving keeps its shape, and its tie fades" {
+    let h = laid(six(), 1.0)
+    let (hub, lines) = from_hub(six(), 20.0, true)
+    for l in mut lines { l.joins = false; l.stays = true }
+    h.lay(lines, zip_up(hub, lines, 1.0), 1.0, 1.0e9)
+    let was = h.all[0].now()
+    assert h.step(1.0, .None, 0) && h.all[0].now() == was && was.tie != 0
+    h.lay([], [], 1.0, 1.0e9)
+    assert h.step(7.0, .None, 0) && h.bands.len() == 2 && h.bands[0].on < 1.0 && h.bands[0].on > 0.8
+    // Nobody can point at it anymore.
+    assert h.tie_at(h.bands[0].a) == 0
+    for _i in 0..400 { let _m = h.step(8.0, .None, 0) }
+    assert h.bands.len() == 0
+}
+
+test "the pointer finds a tie, and one line of a bundle stands out" {
+    let h = laid(six(), 1.0)
+    let tie = h.all[0].run.tie
+    for b in h.bands { for p in [b.a, b.b, Pt { x: (b.a.x + b.b.x) / 2.0, y: (b.a.y + b.b.y) / 2.0 }] { assert h.tie_at(p) == tie } }
+    let r = h.all[0].run
+    assert h.tie_at(on_cubic(r.part(1), 0.5)) == 0
+    assert h.step(8.0, .Some(3u64), 0)
+    assert h.all[3].lit > 0.0 && h.all[3].lit < 1.0 && h.all[3].dim == 0.0 && h.all[0].dim > 0.0
+    for _i in 0..400 { let _m = h.step(8.0, .Some(3u64), 0) }
+    assert !h.step(8.0, .Some(3u64), 0) && h.all[3].lit == 1.0 && h.all[0].dim == 1.0 && h.all[0].lit == 0.0
+    // Its tie lights up all of them.
+    for _i in 0..400 { let _m = h.step(8.0, .None, tie) }
+    for c in h.all { assert c.lit == 1.0 && c.dim == 0.0 }
+}
+
+/// A map where many projects use the first one, which is selected. Nothing is drawn yet.
+priv fn busy_map(users: u64) -> App {
+    let all = Projects {}
+    for i in 0..(users + 1) { all.list.push(Project { id: (i + 1).to_u32(), path: "/made-up/p$i", name: if i == 0 { "hub" } else { "user-$i" }, of: i, phase: i.to_f64() * 0.7 }) }
+    for i in 0..users { all.links.push(Link { user: (i + 1).to_u32(), used: 0u32, weight: 5.0, cost: 1.0 }) }
+    let s = App { mode: .Projects, selected: 1u32, focus: .Some(0) }
+    for i in 0..(users + 1) {
+        let at = if i == 0 { Pt {} } else { along(Pt {}, (i % 4).to_f64() * 1.5 + (i / 4).to_f64() * 0.04, 600.0 + (i % 7).to_f64() * 20.0) }
+        s.graph.tops.push(Kid { id: (i + 1).to_u32(), weight: 1, spot: Spot { x: at.x * 0.001, y: at.y * 0.001, r: 0.02 }, look: Look {} })
+        all.spots.push(s.graph.tops[i]); all.order.push(i); s.seat.push(i)
+        s.there.push(1.0); s.seen.push(1.0); s.crisp.push(1.0); s.clear_.push(1.0)
+    }
+    all.scale = 0.001
+    for _i in 0..users { s.links_in.push(false); s.links_on.push(true); s.links_own.push(true); s.link_on.push(1.0); s.link_own.push(1.0); s.link_dip.push(0.0); s.link_tint.push(USED_BY); s.grow.push(-1.0) }
+    s.full = Projects { list: all.list.clone(), links: all.links.clone() }
+    s.projects = move all
+    s.graph.w = 1200.0; s.graph.h = 1200.0
+    s.graph.cam = Camera { x: 0.0, y: 0.0, zoom: 700.0 }
+    s.grown = 1.0; s.focused = 1.0
+    s
+}
+
+test "a project that many use gets its lines in bundles, and at rest nothing happens" {
+    let s = busy_map(40)
+    let _first = s.tie_up(1.0e9)
+    assert !s.tie_up(8.0)
+    assert s.cables.all.len() == 40 && s.cables.bands.len() == 8
+    let (wires, whose): (Vec<Wire>, Vec<u64>) = ([], [])
+    s.cable_wires(s.graph, mut wires, mut whose)
+    // Three pieces each, and they say how far along they are.
+    assert wires.len() == whose.len() && wires.len() == 120
+    for i in 0..wires.len() {
+        assert std.f32.abs(wires[i].begin + wires[i].span - (if i % 3 == 2 { wires[i].whole } else { wires[i + 1].begin })) < 0.01
+        if i % 3 != 2 { assert std.f32.abs(wires[i].x3 - wires[i + 1].x0) + std.f32.abs(wires[i].y3 - wires[i + 1].y0) < 0.01 }
+    }
+    // Panning doesn't move them in the layout, a filter that hides one takes it out of its bundle.
+    s.graph.cam.x = 0.1
+    assert !s.tie_up(8.0)
+    s.keeps = Vec.filled(41, true); s.keeps[1] = false
+    assert s.tie_up(8.0) && s.cables.all[0].run.tie == 0 && s.cables.all[4].run.count == 9
+}
+
+test "a tie tells how many it holds, and a click lists them" {
+    let s = busy_map(40)
+    let _first = s.tie_up(1.0e9)
+    let at = s.bundle_middle(0, true)
+    assert at.x > 0.0
+    s.hover = NONE
+    s.tie = s.tie_near(at.x, at.y)
+    assert s.tie != 0
+    let (title, signs, uses) = s.tie_words()
+    assert title == "Used by 10 projects" && signs.len() == 4 && signs[3].text == "+7" && !uses
+    s.open_tie()
+    let p = s.describe_bunch()
+    assert p.title == "10 projects → hub" && p.rows.len() == 10
+    // It's about what was selected then.
+    s.selected = 3u32
+    let _next = s.tie_up(8.0)
+    assert s.bunch.len() == 0
+}
+
+test "the arrow keys go through a bundle and come back to where they started" {
+    let s = busy_map(40)
+    let _first = s.tie_up(1.0e9)
+    assert !s.step_lane(1)
+    s.wire = .Some(0u64)
+    let seen: Vec<u64> = []
+    for _i in 0..10 { assert s.step_lane(1); if s.wire is .Some(k) { assert !seen.contains(k); seen.push(k) } }
+    assert s.wire == .Some(0u64) && seen.len() == 10
+}
+
+test "long names are cut between letters" {
+    assert nickname("short.ts") == "short.ts"
+    assert nickname("a-very-long-name-of-a-file.ts") == "a-very-long-name…"
+    assert nickname("aaaaaaaaaaaaaaaüüüüü") == "aaaaaaaaaaaaaaa…"
+}
+
+test "thousands of lines are laid in one frame" {
+    provide { std.sys.Host } {
+        let far: Vec<Pt> = []
+        for i in 0..5000u64 { let a = i.to_f64() * 0.7548776662; far.push(along(Pt {}, a * TAU, 200.0 + (i % 97).to_f64() * 21.0)) }
+        let (hub, lines) = from_hub(far, 40.0, true)
+        let h = Harness {}
+        let (lay, step, still) = (u64.MAX, u64.MAX, u64.MAX)
+        for i in 0..12u64 {
+            let px = if i % 2 == 0 { 1.0 } else { 1.3 }
+            let a = std.perf.now_ns()
+            h.lay(lines, zip_up(hub, lines, px), px, 1.0e9)
+            let b = std.perf.now_ns()
+            let _m = h.step(8.0, .None, 0)
+            let c = std.perf.now_ns()
+            lay = std.num.min(lay, b - a); step = std.num.min(step, c - b)
+            let _n = h.step(1.0e9, .None, 0)
+            let d = std.perf.now_ns()
+            assert !h.step(8.0, .None, 0)
+            still = std.num.min(still, std.perf.now_ns() - d)
+        }
+        let tied: u64 = 0
+        for c in h.all { if c.run.tie != 0 { tied += 1 } }
+        assert tied > 4500
+        std.sys.Stdio.eprintln("5000 lines, $tied in ${h.bands.len() / 2} bundles: laid in ${lay / 1000} us, a frame while they move ${step / 1000} us, at rest ${still / 1000} us")
+        assert lay < 40_000_000
+    }
+}
+
+test "a tie fades out when only one of its lines is left" {
+    for first in [true, false] {
+        let s = busy_map(40)
+        let _first = s.tie_up(1.0e9)
+        let kept: Vec<Cable> = []
+        for c in s.cables.all { if (c.run.lane == 0) == first { kept.push(c) } }
+        s.cables.all = move kept
+        s.cables.tie_bands()
+        let bands: Vec<Wire> = []
+        s.cable_bands(s.graph, mut bands)
+        // A tie still has two sides unless its first or all of its other lines are gone.
+        for b in s.cables.bands { assert b.low == NOWHERE || b.high == NOWHERE }
+        for w in bands { assert w.grow == -1.0 }
+    }
+}
