@@ -236,7 +236,7 @@ test "what's around a command isn't said" {
 
 test "what isn't understood is shown next to what is" {
     let cases: Vec<(str, str)> = [
-        ("git status --short && frobnicate --all", "Check git status · frobnicate --all"),
+        ("git status --short && frobnicate --all", "Check git status · Run frobnicate"),
         ("frobnicate --all", ""),
         ("umask -S; git status", "Check default file permissions · Check git status"),
         ("git status; umask 027", "Check git status · Set default file permissions (umask 027)"),
@@ -259,7 +259,7 @@ test "where a command reads from and writes to isn't what it works on" {
 
 test "commands in the background, in ( ) and after a comment are said one by one" {
     let cases: Vec<(str, str)> = [
-        ("(npm test | tail -3) & (npx tsc --noEmit; git status) & wait", "Run npm tests · Run TypeScript check · Check git status · wait"),
+        ("(npm test | tail -3) & (npx tsc --noEmit; git status) & wait", "Run npm tests · Run TypeScript check · Check git status"),
         ("git status # what's new\ngit diff --stat", "Check git status · Review diff stats"),
         ("ssh build-win 'cd /d E:\\shop && git status --short && git log --oneline -1'", "Check git status · Show recent commits"),
     ]
@@ -271,7 +271,7 @@ test "a loop is what it does, and how often" {
     let cases: Vec<(str, str)> = [
         ("for i in 1 2 3; do git status; done", "Check git status · 3 runs"),
         ("for i in $$(seq 2 6); do git status; done", "Check git status · 5 runs"),
-        ("for u in a b; do curl -s https://example.com/$$u; done; git status", "for u in a b · do curl -s https://example.com/$$u · done · Check git status"),
+        ("for u in a b; do curl -s https://example.com/$$u; done; git status", "Fetch example.com/$$u · Check git status"),
     ]
     let bad = wrong(cases)
     assert bad == ""
@@ -348,4 +348,43 @@ test "a long line of the same thing is read in little time" {
         let n = nicify(line)
         assert n.text == plain(n.parts)
     }
+}
+
+test "commands inside of loops, conditions and other programs are understood" {
+    let cases: Vec<(str, str)> = [
+        ("git status; for f in a.ts b.ts; do cat $$f; echo; done; ls -la src", "Check git status · Read $$f · Read src"),
+        ("cd shop; if [ -f a.txt ]; then cat a.txt; else touch a.txt; fi", "Read a.txt · Create file a.txt"),
+        ("git status; timeout 60 npm test 2>&1 | tail -4", "Check git status · Run npm tests"),
+        ("nohup npm run dev > dev.log 2>&1 & sleep 1; git status", "npm run dev · Check git status"),
+        ("git status; echo \"left: $$(git diff --stat)\"", "Check git status · Review diff stats"),
+        ("OUT=$$(npm test 2>&1); echo done; git status", "Run npm tests · Check git status"),
+        ("B=/opt/bin/blood; $$B test shop; $$B build shop.main", "Run Blood tests shop · Build shop.main"),
+        ("bake() { cat oven.txt; }; bake one; git status", "Read oven.txt · Check git status"),
+        ("cat a.json | node -e 'console.log(1)'; git status", "Read a.json · Check git status"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "more programs are understood" {
+    let cases: Vec<(str, str)> = [
+        ("sed -i '' 's/a>b/c/' src/oven.ts", "Change oven.ts"),
+        ("sed -n '/^bake/,/^}/p' oven.ts", "Read parts of oven.ts"),
+        ("tar xzf bread.tgz", "Unpack bread.tgz"),
+        ("diff a.txt b.txt", "Compare a.txt, b.txt"),
+        ("pkill -f oven", "Stop processes matching oven"),
+        ("chmod +x bake.sh", "Change permissions of bake.sh"),
+        ("adb logcat -d | tail -5", "Read Android log"),
+        ("make test", "Run Make tests"),
+        ("brew install flour", "Install flour"),
+        ("xattr -p com.example.tag a.txt; uptime", "Check attributes of a.txt · Check load"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "only programs that nothing is known about are left" {
+    let n = nicify("git status; frobnicate --all | tail -3")
+    assert !n.whole && n.unknown == ["frobnicate --all | tail -3"] && n.did.len() == 2 && n.kinds == ["git", "program"]
+    assert nicify("git status; ls -la | tail -3").unknown == []
 }

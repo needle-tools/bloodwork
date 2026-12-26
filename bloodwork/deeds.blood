@@ -32,150 +32,6 @@ pub struct Deed {
     pub script: bool = false
 }
 
-/// The commands that a line for the shell is made of, as their words. What's typed into a program and
-/// what's written into a file isn't among them.
-pub fn commands_in(line: str) -> Vec<Vec<str>> {
-    let raw = std.bytes.of_str(line)
-    let most = std.num.min(raw.len(), 20_000)
-    let out: Vec<Vec<str>> = []
-    let now: Vec<str> = []
-    let typed: str = ""
-    let i: u64 = 0
-    while i < most && out.len() < 60 {
-        let b = raw[i]
-        if b == 32 || b == 9 { i += 1; continue }
-        if b == '\\' && i + 1 < most && raw[i + 1] == 10 { i += 2; continue }
-        if b == '#' { i = std.bytes.find_byte(raw, i, most, 10); continue }
-        if b == ';' || b == '|' || b == '&' || b == 10 || b == '(' || b == ')' {
-            if now.len() > 0 { out.push(std.mem.take(mut now)) }
-            i += 1
-            if b == 10 && typed != "" {
-                let end = std.bytes.find(raw, i - 1, most, std.bytes.of_str("\n$typed"))
-                if end >= most { break }
-                i = end + 1 + typed.len(); typed = ""
-            }
-            continue
-        }
-        if b == '<' && i + 1 < most && raw[i + 1] == '<' {
-            i += 2
-            while i < most && (raw[i] == '<' || raw[i] == '-' || raw[i] == 32 || raw[i] == 39 || raw[i] == 34) { i += 1 }
-            let from = i
-            while i < most && raw_word(raw[i]) { i += 1 }
-            typed = std.text.from_utf8_lossy(raw[from..i])
-            if i < most && (raw[i] == 39 || raw[i] == 34) { i += 1 }
-            continue
-        }
-        // Where something is written to or read from.
-        let aside = b == '>' || b == '<' || (b >= '0' && b <= '9' && i + 1 < most && raw[i + 1] == '>')
-        if aside {
-            while i < most && (raw[i] == '>' || raw[i] == '<' || raw[i] == '&' || (raw[i] >= '0' && raw[i] <= '9') || raw[i] == 32) { i += 1 }
-            if i > 0 && raw[i - 1] >= '0' && raw[i - 1] <= '9' { continue }
-        }
-        let word: Vec<u8> = []
-        while i < most {
-            let c = raw[i]
-            if c == 39 || c == 34 {
-                let end = i + 1
-                while end < most && raw[end] != c { if c == 34 && raw[end] == '\\' { end += 1 }; if end < most { word.push(raw[end]) }; end += 1 }
-                i = end + 1
-                continue
-            }
-            if c == 32 || c == 9 || c == 10 || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '>' || c == '<' { break }
-            word.push(c); i += 1
-        }
-        if !aside { now.push(std.text.from_utf8_lossy(word)) }
-        if word.len() == 0 && i < most && raw[i] != 10 && raw[i] != ';' && raw[i] != '|' && raw[i] != '&' && raw[i] != '(' && raw[i] != ')' && raw[i] != 32 && raw[i] != '>' && raw[i] != '<' { i += 1 }
-    }
-    if now.len() > 0 { out.push(move now) }
-    out
-}
-
-priv fn is_count(w: str) -> bool { for c in std.bytes.of_str(w) { if c < '0' || c > '9' { return false } }; w != "" }
-
-/// Words before a command that don't say what it does.
-priv const BEFORE: str = " sudo env nohup nice time command exec caffeinate timeout xargs then do else if while ! { stdbuf npx bunx pnpx uvx "
-priv const RUNNERS: str = " npm pnpm yarn bun cargo go blood deno swift dotnet zig make just gradle mvn rake mix uv poetry "
-
-/// What one command does, about what, and how much that says about the whole line.
-priv fn act_of_words(all: Vec<str>) -> (Act, str, u64) {
-    let i: u64 = 0
-    while i < all.len() {
-        let w = all[i]
-        let eq = std.bytes.find_byte(std.bytes.of_str(w), 0, w.len(), '=')
-        let sets = eq > 0 && eq < w.len() && is_name(std.bytes.of_str(w)[0..eq])
-        if sets || BEFORE.contains(" $w ") || (i > 0 && (w.starts_with("-") || is_count(w))) { i += 1 } else { break }
-    }
-    if i >= all.len() { return (.Run, "", 0) }
-    let p = lower(name_part(all[i]))
-    let rest: Vec<str> = []
-    let flags: Vec<str> = []
-    for k in (i + 1)..all.len() { if all[k].starts_with("-") && all[k].len() > 1 { flags.push(all[k].clone()) } else { rest.push(all[k].clone()) } }
-    let x = if rest.len() > 0 { rest[0].clone() } else { "" }
-    let y = if rest.len() > 1 { rest[1].clone() } else { "" }
-    let end = if rest.len() > 0 { shorter(name_part(rest[rest.len() - 1]), 30) } else { "" }
-    if p == "git" {
-        let k: u64 = 0
-        // -C and -c have a word of their own.
-        for f in flags { if f == "-C" || f == "-c" { k += 1 } }
-        let verb = if k < rest.len() { rest[k].clone() } else { "" }
-        if verb == "commit" { return (.Commit, "Committing", 90) }
-        if verb == "push" { return (.Push, "Pushing", 95) }
-        if verb == "clone" { return (.Install, "Cloning $end", 70) }
-        return (.Git, "git $verb", if " status diff log show rev-parse branch fetch ls-files config remote ".contains(" $verb ") { 20 } else { 35 })
-    }
-    if p == "rm" || p == "trash" || p == "rmdir" || p == "unlink" { return (.Gone, "Deleting $end", 60) }
-    let runs = RUNNERS.contains(" $p ")
-    let verb = if runs && (x == "run" || x == "task") && y != "" { y.clone() } else { x.clone() }
-    if runs {
-        let about = if verb == y && x != verb { if rest.len() > 2 { rest[2].clone() } else { "" } } else { y.clone() }
-        if verb.starts_with("test") || verb == "nextest" || verb == "e2e" { return (.Test, "Testing ${if about != "" { shorter(name_part(about), 30) } else { "with $p" }}", 85) }
-        if verb.starts_with("build") || verb == "check" || verb == "compile" || verb == "clippy" || verb == "bundle" || verb.starts_with("typecheck") || verb.starts_with("lint") || verb == "vet" || ((p == "make" || p == "just") && verb != "install") { return (.Build, "Building ${if about != "" { shorter(name_part(about), 30) } else { "" }}", 80) }
-        if verb == "install" || verb == "add" || verb == "i" || verb == "ci" || verb == "update" || verb == "upgrade" || verb == "sync" || verb == "get" || (p == "yarn" && verb == "") { return (.Install, "Installing ${if about != "" { shorter(about, 30) } else { "packages" }}", 75) }
-        return (.Run, "Running ${if verb != "" { shorter(name_part(verb), 30) } else { p }}", 45)
-    }
-    if " pytest jest vitest playwright phpunit rspec ctest tox mocha ava ".contains(" $p ") { return (.Test, "Testing $end", 85) }
-    if " tsc cmake ninja xcodebuild gcc g++ clang clang++ rustc webpack rollup esbuild vite svelte-check eslint msbuild javac ld ".contains(" $p ") { return (.Build, "Building $end", 80) }
-    if " pip pip3 brew apt apt-get gem composer pod ".contains(" $p ") { return (.Install, "Installing ${if y != "" { shorter(y, 30) } else { "packages" }}", 75) }
-    if " psql mysql mariadb sqlite3 mongosh redis-cli duckdb clickhouse ".contains(" $p ") { return (.Data, "Asking a database", 65) }
-    if p == "gh" || p == "glab" { return (.Web, "GitHub ${if x != "" { "$x $y" } else { "" }}", 55) }
-    if " curl wget http ssh scp rsync ".contains(" $p ") { return (.Web, if p == "curl" || p == "wget" || p == "http" { "Fetching ${host_in(rest)}" } else { "$p ${shorter(x, 24)}" }, 50) }
-    if p.starts_with("python") || " node ruby perl bash sh zsh php osascript lua tsx ts-node ".contains(" $p ") {
-        for q in 0..flags.len() { if flags[q] == "-m" && (x == "pytest" || x == "unittest") { return (.Test, "Testing $end", 85) } }
-        let script = x != "" && x != "-" && !flags.any({ f => f == "-c" || f == "-e" }) && !x.contains(" ") && !x.contains("\n")
-        return (.Run, if script { "Running ${shorter(name_part(x), 30)}" } else { "Running a script" }, 45)
-    }
-    if p == "sed" && flags.any({ f => f.starts_with("-i") }) { return (.Edit, "Changing $end", 57) }
-    if " rg grep egrep find fd ag ack mdfind ".contains(" $p ") { return (.Search, if (p == "find" || p == "fd") || x == "" { "Looking for files" } else { "Looking for ${shorter(x, 28)}" }, 30) }
-    if " cat sed head tail less bat nl wc ls tree stat file du df jq awk diff cmp strings xxd shasum plutil which open cut sort uniq tr ".contains(" $p ") { return (.Read, if end == "" { "Looking around" } else { "Reading $end" }, 25) }
-    if p == "mv" { return (.Edit, "Moving $end", 40) }
-    if p == "cp" || p == "ln" { return (.New, "Copying $end", 40) }
-    if p == "mkdir" || p == "touch" || p == "tee" { return (.New, "Making $end", 22) }
-    if p == "sleep" || p == "wait" { return (.Wait, "Waiting", 10) }
-    if p == "kill" || p == "pkill" || p == "killall" { return (.Run, "Stopping a program", 40) }
-    if " docker podman kubectl ".contains(" $p ") { return if x == "build" { (.Build, "Building $end", 80) } else { (.Run, "$p $x", 45) } }
-    if " cd echo export set true false printf source . : local return fi done esac pwd exit trap test [ [[ unset alias umask date for case ".contains(" $p ") { return (.Run, "", 0) }
-    (.Run, "Running ${shorter(p, 30)}", 24)
-}
-
-priv fn host_in(words: Vec<str>) -> str {
-    for w in words {
-        let raw = std.bytes.of_str(w)
-        let at = std.bytes.find(raw, 0, raw.len(), b"://")
-        if at >= raw.len() { continue }
-        let end = at + 3
-        while end < raw.len() && raw[end] != '/' && raw[end] != ':' && raw[end] != '?' { end += 1 }
-        return std.text.from_utf8_lossy(raw[(at + 3)..end])
-    }
-    "a page"
-}
-
-/// What a line for the shell does. With several commands it's the one that matters most.
-pub fn act_of(line: str) -> (Act, str) {
-    let (act, what, most): (Act, str, u64) = (.Run, "", 0)
-    for c in commands_in(line) { let (a, w, much) = act_of_words(c); if much > most { act = a; what = std.text.trim(w).clone(); most = much } }
-    (act, what)
-}
-
 /// How many lines a change added and removed. What's the same at the start and at the end isn't counted.
 pub fn lines_changed(old: str, new: str) -> (u64, u64) {
     if old == new { return (0, 0) }
@@ -293,6 +149,10 @@ priv fn act_of_did(d: nicify.Did) -> (Act, u64) {
         .Search { .. } | .Find { .. } => (.Search, 28)
         .Wait { .. } | .WaitFor { .. } => (.Wait, 10)
         .Script { .. } | .Stop { .. } | .Runtime { .. } | .Umask { .. } | .Batch { .. } | .Wsl { .. } => (.Run, 42)
+        .Does { doing, .. } => match doing {
+            .Build => (.Build, 80), .Install => (.Install, 75), .Change => (.Edit, 57), .Pack | .Copy => (.New, 40), .Compare | .Look => (.Read, 20), .Read => (.Read, 25)
+            .Stop => (.Run, 40), .Device => (.Run, 46), .Web | .Repo => (.Web, 55), .Script => (.Run, 42), .Run => (.Run, 24)
+        }
         _ => (.Read, 25)
     }
 }
@@ -302,23 +162,26 @@ priv fn most_telling(all: Vec<nicify.Did>) -> u64 {
     for i in 0..all.len() { let n = act_of_did(all[i]).1; if n > much { best = i; much = n } }
     best
 }
-priv fn act_of_all(all: Vec<nicify.Did>) -> Option<Act> { let i = most_telling(all); if i < all.len() { .Some(act_of_did(all[i]).0) } else { .None } }
 
-/// What the use of a tool is as a deed. What isn't understood is said the simple way.
+/// What commands do. Of many at once, it's the one that matters most. `all` is what all of them do.
+priv fn what_did(did: Vec<nicify.Did>, all: str) -> (Act, str) {
+    let best = most_telling(did)
+    if best >= did.len() { return (.Run, "Prepare the shell") }
+    let typed = if did[best] is .Does { doing: .Script, .. } { true } else { false }
+    let one = !typed && all != "" && all.char_count() <= 60
+    (act_of_did(did[best]).0, if one { all.clone() } else { shorter(first_line(nicify.plain(did[best].say())), 80) })
+}
+
+/// What a line for the shell does.
+pub fn command_told(command: str) -> (Act, str) { let n = nicify.nicify(command); what_did(n.did, if n.whole { n.text } else { "" }) }
+
+/// What the use of a tool is as a deed. 
 fn deed_as(u: nicify.Use, cwd: str) -> Deed {
     let d = Deed { act: .Run, what: shorter(first_line(u.text), 80) }
     if u.command != "" {
-        let (act, what) = act_of(u.command)
+        let (act, what) = what_did(u.did, if u.whole { u.text } else { "" })
         d.act = act
-        // Of many commands at once, it's the one that matters most.
-        if u.whole || act == .Run { if act_of_all(u.did) is .Some(known) { d.act = known } }
-        if !u.whole || u.text.char_count() > 60 || u.text == "" {
-            let best = most_telling(u.did)
-            let said = if best < u.did.len() { nicify.plain(u.did[best].say()) } else { "" }
-            // What's known only in part is said by whichever part says more.
-            let ours = said != "" && said.char_count() <= 80 && (act == .Run || act_of_did(u.did[best]).0 == act)
-            d.what = if ours { said } else if what != "" { what } else { "Running ${short_command(u.command)}" }
-        }
+        d.what = what
     }
     let files = nicify.edits_of(u.calls)
     if files.len() > 0 && (d.act == .Run || d.act == .Read || d.act == .Search || d.act.changes()) {
@@ -347,7 +210,7 @@ priv fn went(u: nicify.Use, result: str) -> (str, bool) {
     if result == "" { return ("", false) }
     let all = nicify.badges(u, result)
     // Other programs run tests, too.
-    if all.len() == 0 && act_of(u.command).0 == .Test { all = nicify.tests_in(result) }
+    if all.len() == 0 && u.did.any({ x => act_of_did(x).0 == .Test }) { all = nicify.tests_in(result) }
     let bad = all.any({ b => b.tone == .Danger })
     (std.text.join(all.filter({ b => !b.label.starts_with("exit ") }).map({ b => b.label.clone() }), " "), bad)
 }
@@ -374,7 +237,7 @@ priv fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed {
     if name == "grep" || name == "glob" || name == "find" { return Deed { act: .Search, what: shorter(string_in(line, input, b"pattern", 200), 60) } }
     if name == "websearch" || name == "webfetch" {
         let q = string_in(line, input, b"query", 200)
-        return Deed { act: .Web, what: if q != "" { shorter(q, 60) } else { host_in([string_in(line, input, b"url", 2000)]) } }
+        return Deed { act: .Web, what: if q != "" { shorter(q, 60) } else { host_in(string_in(line, input, b"url", 2000)) } }
     }
     if name == "task" || name == "agent" { return Deed { act: .Helper, what: shorter(string_in(line, input, b"description", 200), 60) } }
     if name == "bash" || name == "shell" || name == "exec_command" || name == "shell_command" {
@@ -392,4 +255,14 @@ priv fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed {
     let last = tool.clone()
     for w in words { if w != "" { last = w.clone() } }
     Deed { act: .Run, what: shorter(last.replace("_", " "), 60) }
+}
+
+/// The computer that an address is on.
+priv fn host_in(address: str) -> str {
+    let raw = std.bytes.of_str(address)
+    let at = std.bytes.find(raw, 0, raw.len(), b"://")
+    if at >= raw.len() { return "a page" }
+    let end = at + 3
+    while end < raw.len() && raw[end] != '/' && raw[end] != ':' && raw[end] != '?' { end += 1 }
+    std.text.from_utf8_lossy(raw[(at + 3)..end])
 }

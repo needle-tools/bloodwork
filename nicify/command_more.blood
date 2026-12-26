@@ -1,0 +1,291 @@
+/// Commands that are inside of loops and conditions or behind other programs, and what more programs do.
+namespace nicify
+
+/// What a program is for, when no other kind of `Did` says it.
+@derive(Eq)
+pub enum Doing { Build, Install, Change, Pack, Compare, Stop, Device, Look, Read, Web, Repo, Copy, Script, Run }
+
+priv fn does(move doing: Doing, words: str, targets: Vec<str>) -> Option<Did> { .Some(.Does { doing, words: words.clone(), targets: targets.clone() }) }
+
+priv fn doing_kind(d: Doing) -> str {
+    match d {
+        .Build => "build", .Install => "install", .Change => "change", .Pack => "archive", .Compare => "compare", .Stop => "process-end", .Device => "device", .Look => "system-info"
+        .Read => "read", .Web => "web", .Repo => "repository", .Copy => "filesystem", .Script => "inline-script", .Run => "program"
+    }
+}
+
+/// Words of the shell that say nothing about what's done.
+priv const SILENT: str = "for case select done fi } esac ;; exit return break continue unset trap wait local read declare typeset readonly shift export alias unalias ulimit setopt unsetopt shopt [ [[ (( test : in jobs disown pushd popd date true false nvm fnm asdf function hash eval cd set . source pwd basename dirname seq realpath tput clear stty"
+
+/// What's left of a command without the loop, the condition or the program that it's behind. It's empty when nothing is.
+priv fn bared(command: str) -> str {
+    let now = std.text.trim(command)
+    for _ in 0..12 {
+        let at: Vec<u64> = []
+        let words = words_from(now, mut at, false)
+        if words.len() == 0 || now.starts_with("#") || now.starts_with("((") { return "" }
+        let first = words[0]
+        let name = after_slash(first)
+        let k: u64 = 0
+        if among(first, "do then else elif if while until { !") || name == "time" || (first.contains("()") && !first.contains("$")) { k = 1; if name == "time" { k = past_options(words, 1, "-o -f") } }
+        else if among(first, SILENT) { return "" }
+        else if name == "exec" {
+            let next: [u8] = word_at(words, 1)
+            if next.len() == 0 || next[0] == '<' || next[0] == '>' || next[past_digits(next, 0) % next.len()] == '>' { return "" }
+            k = past_options(words, 1, "-a")
+        }
+        else if among(name, "nohup caffeinate builtin setsid unbuffer chronic doas noglob") { k = past_options(words, 1, "-t -w -u") }
+        else if name == "command" && !word_at(words, 1).starts_with("-") { k = 1 }
+        else if among(name, "nice ionice stdbuf") { k = past_options(words, 1, "-n -c -i -o -e") }
+        else if among(name, "timeout gtimeout") { k = past_options(words, 1, "-k -s --signal --kill-after") + 1 }
+        else if name == "xargs" { k = past_options(words, 1, "-n -P -I -L -J -R -S -d -s -a -E") }
+        else if name == "perl" && word_at(words, 1) == "-e" && word_at(words, 2).contains("exec @ARGV") { k = 3 }
+        else if among(name, "echo printf") {
+            // What it prints may be what another command finds out.
+            return if substituted(now) is .Some(inner) { inner.clone() } else { "" }
+        }
+        if k == 0 { return now }
+        if k >= words.len() { return "" }
+        now = std.text.trim(now[at[k]..now.len()])
+    }
+    now
+}
+
+/// What's in the first $( ) of a line.
+priv fn substituted(line: str) -> Option<str> {
+    let b: [u8] = line
+    let at = std.bytes.find(b, 0, b.len(), b"$(")
+    if at + 2 >= b.len() || b[at + 2] == '(' { return .None }
+    let (depth, quote): (u64, u8) = (1, 0)
+    for i in (at + 2)..b.len() {
+        let c = b[i]
+        if quote != 0 { if c == quote { quote = 0 }; continue }
+        if c == 39 { quote = c } else if c == '(' { depth += 1 } else if c == ')' {
+            depth -= 1
+            if depth == 0 { return some_text(std.text.trim(line[(at + 2)..i])) }
+        }
+    }
+    .None
+}
+
+/// LineNames that a line gives to values and to functions of its own.
+priv struct LineNames { values: Vec<Setting> = [], functions: Vec<str> = [] }
+
+priv fn given_in(parts: Vec<str>) -> LineNames {
+    let r = LineNames {}
+    for p in parts {
+        for w in words_of(p) {
+            let at = std.bytes.find(std.bytes.of_str(w), 0, w.len(), b"()")
+            if at > 0 && at < w.len() { r.functions.push(w[0..at].clone()) }
+            if setting(w) is .Some(s) { r.values.push(s.clone()) } else if w != "export" { break }
+        }
+    }
+    r
+}
+
+/// A command with what its first word stands for, when the line says so.
+priv fn with_program(command: str, names: LineNames) -> str {
+    let b: [u8] = command
+    if b.len() < 2 || b[0] != '$' { return command.clone() }
+    let braced = b[1] == '{'
+    let from: u64 = if braced { 2 } else { 1 }
+    let to = past_name(b, from)
+    let name = command[from..to].clone()
+    let rest = if braced && to < b.len() && b[to] == '}' { to + 1 } else { to }
+    for s in names.values { if s.name == name && s.value != "" && !s.value.starts_with("$(") { return "${s.value}${command[rest..b.len()]}" } }
+    command.clone()
+}
+
+/// What commands do that nothing else knows. One that says nothing about it adds nothing.
+priv fn did_more(mut out: Vec<Did>, mut env: Vec<Setting>, command: str, names: LineNames, depth: u64) {
+    let plain = with_program(bared(command), names)
+    if plain == "" || depth > 6 { return }
+    if plain != command {
+        let now = Nice {}
+        let lines: Vec<str> = []
+        for p in commands_of(plain) { if !sets_up(p) { add_lines(mut now, mut lines, p, 0) } }
+        env.append_move(std.mem.take(mut now.env))
+        if lines.len() != 1 || lines[0] != command { for l in lines { did_most(mut out, mut env, l, names, depth + 1) }; return }
+    }
+    did_most(mut out, mut env, plain, names, depth)
+}
+
+priv fn did_most(mut out: Vec<Did>, mut env: Vec<Setting>, command: str, names: LineNames, depth: u64) {
+    if bared(command) != command || with_program(command, names) != command { did_more(mut out, mut env, command, names, depth + 1); return }
+    if command.contains("|") { if piped_did(command) is .Some(d) { out.push(d.clone()); return } }
+    if did_by(command) is .Some(d) { out.push(d.clone()); return }
+    if inline_in(command, true) is .Some(s) { out.push(.Does { doing: .Script, words: "Run inline ${language_label(s.language)} script", targets: [] }); return }
+    // Between pipes, the first command that does something is what it's about.
+    let pipes = pipes_of(command)
+    if pipes.len() > 1 {
+        let n = out.len()
+        for p in pipes { if !sets_up(p) { did_more(mut out, mut env, p, names, depth + 1); if out.len() > n { return } } }
+        return
+    }
+    let words = own_words(command, false)
+    if words.len() == 0 || names.functions.contains(words[0]) { return }
+    let known = tool_did(words)
+    if known.is_none() { known = program_did(words) }
+    if known is .Some(d) { out.push(d.clone()) }
+}
+
+/// What only passes on or cuts what another command says.
+priv const FILTERS: str = "tail head cut sort uniq tr cat tac awk sed grep egrep jq tee column nl wc less more fold paste rev xargs base64 iconv sleep"
+
+/// A program that nothing is known about.
+priv fn program_did(words: [str]) -> Option<Did> {
+    let name = after_slash(words[0])
+    if among(name, FILTERS) || !has_letters(name) || has_byte(name, '=') || has_byte(name, '"') || has_byte(name, '(') { return .None }
+    let next = word_at(words, 1)
+    let verb = next != "" && next.len() < 20 && !has_byte(next, '$') && std.bytes.of_str(next).all({ c => is_letter(c) || c == '-' }) && !next.starts_with("-")
+    does(.Run, if verb { "Run $name $next" } else { "Run $name" }, [])
+}
+
+priv const RUNNERS: str = "blood pnpm yarn bun go deno swift dotnet zig make just gradle gradlew mvn rake mix uv poetry"
+
+/// What a program with commands of its own does, such as `go build` or `make test`.
+priv fn runner_did(words: [str], name: str) -> Option<Did> {
+    let rest = plain_words(words, "-C -o -f -j --filter --cwd --dir --release --target")
+    let k: u64 = if among(word_at(rest, 0), "run task") && rest.len() > 1 && !like_path(rest[1]) { 1 } else { 0 }
+    let verb = word_at(rest, k)
+    let about = rest.slice(std.num.min(k + 1, rest.len()), rest.len())
+    let label = capital(name)
+    if verb.starts_with("test") || among(verb, "nextest e2e bench") { return .Some(.Test { runner: label, targets: about, check: false }) }
+    if verb.starts_with("build") || verb.starts_with("typecheck") || verb.starts_with("lint") || among(verb, "check compile clippy bundle vet fmt format") || (verb == "" && among(name, "make just gradle gradlew rake")) {
+        let checks = among(verb, "check clippy vet") || verb.starts_with("typecheck") || verb.starts_with("lint")
+        return does(.Build, "${if checks { "Check" } else if among(verb, "fmt format") { "Format" } else { "Build" }}${if about.len() == 0 { " with $name" } else { "" }}", about)
+    }
+    if among(verb, "install add i ci update upgrade sync get restore") || (name == "yarn" && verb == "") { return does(.Install, if about.len() == 0 { "Install packages with $name" } else { "Install" }, about) }
+    if name == "blood" && among(verb, "map docs help explain guide") { return does(.Look, "Look up in Blood", about) }
+    if name == "blood" && verb == "pkg" { return does(.Install, "Manage Blood packages:", about) }
+    .None
+}
+
+/// Paths and names, without where the output goes.
+priv fn subjects(words: [str], takes: str) -> Vec<str> { let out = plain_words(words, takes); out.retain({ w => w != "-" && !has_pipe_or_arrow(w) && !among(w, "&") }); out }
+
+/// What some more programs do. It's none for one that isn't known.
+priv fn tool_did(words: [str]) -> Option<Did> {
+    let name = program(after_slash(unwrapped(words[0])))
+    if among(name, RUNNERS) { return runner_did(words, name) }
+    let on = subjects(words, "")
+    let first = word_at(on, 0)
+    if is_script_path(name) || is_script_path(words[0]) { return .Some(script_did(language_label(match ending(words[0]) { "py" => "python", "js" | "mjs" | "cjs" | "ts" | "mts" => "js", _ => "shell" }), words, 0)) }
+    if (among(name, "tsx ts-node php lua") || among(name, "bash sh zsh")) && first != "" { let at = index_of_word(words, first) ?? 1; return .Some(script_did(if among(name, "tsx ts-node") { "TypeScript" } else { capital(name) }, words, at)) }
+    if among(name, "vitest jest playwright mocha ctest pytest phpunit rspec tox ava") { return .Some(.Test { runner: capital(name), targets: on, check: false }) }
+    match name {
+        "sed" => {
+            let changes = words[1..words.len()].any({ w => w.starts_with("-i") || w == "--in-place" || (is_flags_with(w, 'i') && w.len() < 5) })
+            // The first word is what to do, unless an option had it. A Mac wants a word after -i, which is mostly empty.
+            let has = words.any({ w => among(w, "-e -f --expression --file") })
+            let rest = plain_words(words, "-e -f --expression --file")
+            rest.retain({ w => w != "" })
+            let files = rest.slice(std.num.min(if has { 0 } else { 1 }, rest.len()), rest.len())
+            files.retain({ f => !has_pipe_or_arrow(f) && f != "-" })
+            if changes { return does(.Change, "Change", files) }
+            if files.len() == 0 { return .None }
+            does(.Read, if words.any({ w => is_flags_with(w, 'n') }) { "Read parts of" } else { "Process text in" }, files)
+        }
+        "perl" => {
+            let changes = words[1..words.len()].any({ w => is_flags_with(w, 'i') || w.starts_with("-0pi") || w.starts_with("-i") })
+            let code = words[1..words.len()].any({ w => w.starts_with("-") && w.ends_with("e") })
+            if !changes { return does(.Script, "Run inline Perl script", []) }
+            does(.Change, "Change", if code && on.len() > 0 { on.slice(1, on.len()) } else { on })
+        }
+        "tee" => does(.Change, "Write", on)
+        "patch" => does(.Change, "Apply patch", on)
+        "chmod" | "chown" => does(.Change, "Change permissions of", on.slice(std.num.min(1, on.len()), on.len()))
+        "xattr" => {
+            let changes = words.any({ w => among(w, "-w -d -c -cr -rd") })
+            does(if changes { .Change } else { .Look }, if changes { "Change attributes of" } else { "Check attributes of" }, on.slice(std.num.min(1, on.len()), on.len()))
+        }
+        "ln" => if on.len() < 2 { .None } else { does(.Copy, "Link", on) }
+        "rsync" | "ditto" => {
+            let ends = subjects(words, "-e --exclude --include --exclude-from --files-from --rsh")
+            if ends.len() < 2 { return .None }
+            let (a, z) = (ends[0].clone(), ends[ends.len() - 1].clone())
+            if far_end(z) is .Some(f) { return .Some(.Transfer { upload: true, host: f.0.clone(), near: a, far: f.1.clone() }) }
+            if far_end(a) is .Some(f) { return .Some(.Transfer { upload: false, host: f.0.clone(), near: z, far: f.1.clone() }) }
+            .Some(.Files { work: .Copy, target: .Path, targets: ends })
+        }
+        "trash" | "unlink" | "shred" => .Some(.Files { work: .Delete, target: .Path, targets: on })
+        "tar" | "bsdtar" => {
+            let how = word_at(words, 1)
+            let file = [w.clone() for w in on if among(ending(w), "tar tgz gz xz zst bz2 tbz txz")]
+            if file.len() == 0 { return does(.Pack, "Use an archive", []) }
+            does(.Pack, if has_byte(how, 'x') || has_word(words, "--extract") { "Unpack" } else if has_byte(how, 't') { "List archive" } else { "Pack" }, [file[0].clone()])
+        }
+        "unzip" | "gunzip" | "zcat" | "unxz" | "unzstd" => does(.Pack, if words.any({ w => w == "-l" }) { "List archive" } else { "Unpack" }, only_word(first))
+        "zip" | "gzip" | "xz" | "zstd" | "7z" | "brotli" => does(.Pack, "Pack", only_word(first))
+        "diff" | "cmp" | "comm" | "colordiff" => does(.Compare, "Compare", subjects(words, "-x -I -U --exclude --label"))
+        "kill" => { let who = [w.clone() for w in words[1..words.len()] if !w.starts_with("-") && !has_pipe_or_arrow(w)]; does(.Stop, if who.len() == 1 && has_byte(who[0], '(') { "Stop processes" } else { "Stop process" }, if who.any({ w => has_byte(w, '(') }) { [] } else { who }) }
+        "pkill" | "killall" => does(.Stop, "Stop processes matching", subjects(words, "-u -U -P -t"))
+        "adb" | "fastboot" => device_did(words, name)
+        "xcrun" => { if words.len() < 2 { return .None }; if first == "simctl" { does(.Device, with_word("Simulator:", word_at(on, 1)), []) } else { let inner = tool_did(words[1..words.len()]); if inner is .Some(d) { .Some(d.clone()) } else { does(.Run, with_word("Run", first), []) } } }
+        "gh" | "glab" => does(.Repo, with_word(with_word(if name == "gh" { "GitHub" } else { "GitLab" }, first), if among(first, "api") { short_url(word_at(on, 1)) } else { word_at(on, 1) }), [])
+        "git" => { let k = git_verb(words); let v = word_at(words, k); if v == "" || !is_plain_word(v) { .None } else { .Some(git(v, [])) } }
+        "npm" | "npx" => does(.Run, with_word("Run $name", first), [])
+        "brew" | "pip" | "pip3" | "apt" | "apt-get" | "gem" | "composer" | "pod" | "winget" | "choco" | "scoop" | "dnf" | "apk" => {
+            let about = on.slice(std.num.min(1, on.len()), on.len())
+            if among(first, "install upgrade update add reinstall") { does(.Install, if about.len() == 0 { "Install packages with $name" } else { "Install" }, about) } else { does(.Look, with_word(with_word("Check $name", first), joined(about, 0)), []) }
+        }
+        "tsc" | "svelte-check" | "eslint" | "biome" | "clippy-driver" | "ruff" | "mypy" | "pyright" | "shellcheck" | "prettier" => does(.Build, if on.len() == 0 { "Check with $name" } else { "Check" }, on)
+        "ninja" | "xcodebuild" | "gcc" | "g++" | "cc" | "clang" | "clang++" | "rustc" | "webpack" | "rollup" | "esbuild" | "vite" | "msbuild" | "javac" | "ld" | "emcc" | "wasm-pack" | "swiftc" => {
+            if name == "vite" && first != "build" { return does(.Run, with_word("Run vite", first), []) }
+            let files = subjects(words, "-o -framework -I -L -l -target -scheme -configuration -project -workspace -destination")
+            files.retain({ f => like_path(f) })
+            does(.Build, if files.len() == 0 { "Build with $name" } else { "Build" }, files)
+        }
+        "ffmpeg" | "sips" | "cwebp" | "avifenc" => {
+            let from = value_of(words, "-i")
+            does(.Change, if name == "ffmpeg" { "Convert media" } else { "Convert image" }, [w.clone() for w in [from] if w != ""])
+        }
+        "ffprobe" | "exiftool" | "identify" | "mediainfo" | "otool" | "nm" | "plutil" | "codesign" | "strings" | "xxd" | "hexdump" | "od" | "pdfinfo" | "tree" | "bat" | "less" | "more" | "cut" | "sort" | "uniq" | "nl" | "paste" | "column" | "fold" | "tac" | "rev" | "cat" | "head" | "tail" | "tr" | "ls" | "pdftotext" | "dwarfdump" | "defaults" => {
+            let files = subjects(words, "-c -d -f -k -t -n -s -N -enc -v -of -show_entries -select_streams -w")
+            files.retain({ f => like_path(f) || has_byte(f, '$') })
+            if name == "pdftotext" { files.truncate(1) }
+            if files.len() == 0 && !among(name, "ls tree defaults") { return .None }
+            does(.Read, if name == "ls" || name == "tree" { "List" } else if name == "codesign" { "Check signature of" } else if name == "defaults" { "Check settings" } else { "Read" }, files)
+        }
+        "uptime" | "top" | "vm_stat" | "sysctl" | "memory_pressure" | "sw_vers" | "system_profiler" | "ioreg" | "iostat" | "free" | "nproc" | "id" | "whoami" | "powermetrics" | "pmset" | "launchctl" | "log" | "dscl" | "arch" | "getconf" =>
+            does(.Look, match name { "uptime" | "top" | "iostat" | "powermetrics" => "Check load", "vm_stat" | "memory_pressure" | "free" => "Check memory", "ioreg" | "system_profiler" => "Check hardware", "log" => "Read system log", "id" | "whoami" => "Check user", "launchctl" => with_word("Services:", first), _ => "Check system settings" }, [])
+        "ps" | "pgrep" => does(.Look, "Check processes", [])
+        "lsof" => does(.Look, "Check open files", [])
+        "netstat" | "ifconfig" | "ping" | "dig" | "nslookup" | "host" | "traceroute" | "nc" | "ip" | "route" | "scutil" | "networksetup" => does(.Look, with_word("Check network", if among(name, "ping dig nslookup host nc") { first } else { "" }), [])
+        "diskutil" | "hdiutil" | "tmutil" | "mount" | "umount" | "df" => does(.Look, if name == "df" { "Check disk space" } else { with_word("Disks:", if first == "" { name } else { first }) }, [])
+        "mdfind" | "fd" | "locate" | "find" => .Some(.Find { root: if name == "fd" { let r = word_at(on, 1); if r == "" { "." } else { r } } else { "." }, patterns: only_word(first) })
+        "ag" | "ack" | "zgrep" => if first == "" { .None } else { .Some(.Search { pattern: first, paths: on.slice(1, on.len()), source: "" }) }
+        "curl" | "wget" | "http" | "xh" => {
+            let url = [w.clone() for w in on if w.contains("://") || w.contains("localhost") || w.contains("$")]
+            if url.len() == 0 { does(.Web, "Fetch a page", []) } else { .Some(.Fetch { url: url[0].clone(), output: "" }) }
+        }
+        "ssh" | "scp" | "sftp" | "mosh" => does(.Web, with_word(if name == "ssh" { "Connect to" } else { "Copy files over $name" }, if name == "ssh" { host_name(word_at(subjects(words, SSH_TAKES), 0)) } else { "" }), [])
+        "open" | "osascript" | "xdg-open" => if name == "osascript" { does(.Script, "Run inline AppleScript", []) } else { does(.Run, "Open", on) }
+        "powershell" | "pwsh" => does(.Script, "Run PowerShell script", [])
+        "tmux" | "screen" | "rex" => { let verbs = subjects(words, "-L -S -f -t -x -y -s -n -c"); does(.Run, with_word("Terminal: $name", word_at(verbs, 0)), []) }
+        "podman" | "kubectl" | "helm" | "docker" | "docker-compose" => does(if first == "build" { .Build } else { .Run }, with_word("Run $name", first), [])
+        "mongosh" | "redis-cli" | "duckdb" | "clickhouse" | "pg_dump" | "pg_restore" | "createdb" | "dropdb" => .Some(.Database { engine: capital(name), database: "", query: "" })
+        "mktemp" | "mkfifo" | "truncate" => .Some(.Files { work: .Create, target: .Path, targets: on })
+        "shasum" | "md5" | "md5sum" | "sha256sum" | "cksum" | "b2sum" => .Some(.Look { probe: .Checksum, targets: on })
+        "command" => does(.Look, "Find command", on)
+        _ => .None
+    }
+}
+
+priv fn only_word(w: str) -> Vec<str> { if w == "" { [] } else { [w.clone()] } }
+priv fn is_plain_word(w: str) -> bool { let b: [u8] = w; b.len() > 0 && b.all({ c => is_letter(c) || c == '-' }) }
+
+/// What's done with a phone.
+priv fn device_did(words: [str], name: str) -> Option<Did> {
+    let rest = subjects(words, "-s -t -H -P")
+    let (verb, more) = (word_at(rest, 0), rest.slice(std.num.min(1, rest.len()), rest.len()))
+    match verb {
+        "logcat" => does(.Device, "Read Android log", [])
+        "devices" => does(.Device, "List Android devices", [])
+        "install" => does(.Device, "Install on Android device", more)
+        "push" => does(.Device, "Copy to Android device", more)
+        "pull" => does(.Device, "Copy from Android device", more)
+        "shell" | "exec-out" => does(.Device, with_word("Run on Android device:", joined(more.slice(0, std.num.min(2, more.len())), 0)), [])
+        _ => does(.Device, with_word("Run $name", verb), [])
+    }
+}

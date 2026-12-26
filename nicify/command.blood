@@ -18,6 +18,8 @@ pub struct Nice {
     /// The language of a script that's written in the command, such as "python" or "js", and the script.
     pub language: str = ""
     pub script: str = ""
+    /// The commands in it that weren't understood.
+    pub unknown: Vec<str> = []
 }
 
 pub fn nicify(command: str) -> Nice {
@@ -25,6 +27,7 @@ pub fn nicify(command: str) -> Nice {
     let n = Nice { layers: layers_of(command), launcher: r.launcher.clone(), host: r.host.clone() }
     n.env.append_move(std.mem.take(mut r.env))
     n.whole = understand(mut n, r.command, r.host != "" && !r.several, 0) && n.did.len() > 0
+    if n.did.len() == 0 && n.unknown.len() == 0 { if prepares(r.command) is .Some(d) { n.whole = only(mut n, d) } }
     n.kinds = [d.kind() for d in n.did]
     if shown_script(command, r, n) is .Some(s) {
         n.language = s.language.clone()
@@ -36,6 +39,21 @@ pub fn nicify(command: str) -> Nice {
     }
     n.text = plain(n.parts)
     n
+}
+
+/// What a line does that only looks around or prepares.
+priv fn prepares(line: str) -> Option<Did> {
+    let last: Option<Did> = .None
+    for c in commands_of(line) {
+        let words = words_of(c)
+        let name = after_slash(word_at(words, 0))
+        if name == "ls" || name == "dir" { return does(.Read, "List files", paths_in(words, 1, LS_TAKES)) }
+        if name == "sleep" && words.len() == 2 { return .Some(.Wait { seconds: words[1].clone() }) }
+        if name == "pwd" { last = does(.Look, "Check current folder", []) }
+        else if name == "date" { last = does(.Look, "Check time", []) }
+        else if name == "cd" && words.len() > 1 && last.is_none() { last = does(.Look, "Go to", [words[1].clone()]) }
+    }
+    last
 }
 
 /// The script to show instead of what the commands do, when a script is what it's about.
@@ -103,9 +121,10 @@ priv fn understand_more(mut n: Nice, line: str, depth: u64) -> bool {
 }
 
 priv fn take_over(mut n: Nice, move later: Nice) {
-    let Nice { parts, did, env, launcher, host, .. } = move later
+    let Nice { parts, did, env, launcher, host, unknown, .. } = move later
     for p in parts { if p is .Text(t) { put(mut n.parts, t) } else { n.parts.push(p.clone()) } }
     n.did.append_move(move did)
+    n.unknown.append_move(move unknown)
     n.env.append_move(move env)
     if n.launcher == "" { n.launcher = move launcher }
     if n.host == "" { n.host = move host }
@@ -131,25 +150,45 @@ priv fn understand_each(mut n: Nice, parts: Vec<str>, folder: str) -> bool {
     if from >= found.len() || (from > 0 && found[from] is .Some(d) && d is .Umask { .. }) { from = 0 }
     let known: u64 = 0
     for i in from..found.len() { if found[i].is_some() { known += 1 } }
-    if known == 0 { return false }
     if known < found.len() - from {
+        // What isn't known is looked at closer. What's known in a line stays as it is.
+        let names = given_in(parts)
+        names.values.append_cloned(n.env)
+        let all: Vec<Did> = []
+        let whole = true
         for i in from..found.len() {
-            if i > from { put(mut n.parts, " · ") }
-            if found[i] is .Some(d) { say_did(mut n.parts, d); n.did.push(d.clone()) } else { put(mut n.parts, squeezed(lines[i])) }
+            let had = all.len()
+            if found[i] is .Some(d) { all.push(d.clone()); continue }
+            did_more(mut all, mut n.env, lines[i], names, 0)
+            for d in all.slice(had, all.len()) { if d is .Does { doing: .Run, .. } { whole = false; n.unknown.push(lines[i].clone()) } }
         }
+        if all.len() == 0 { return false }
+        if whole {
+            n.did.append_move(move all)
+            without_twice(mut n.did)
+            say_all(mut n.parts, n.did)
+            return true
+        }
+        n.did.append_move(move all)
+        if n.did.all({ d => is_program(d) }) { return false }
+        let any = false
+        for i in 0..n.did.len() { if any { put(mut n.parts, " · ") }; say_did(mut n.parts, n.did[i]); any = true }
         return false
     }
+    if known == 0 { return false }
     for i in from..found.len() { if found[i] is .Some(d) { n.did.push(d.clone()) } }
     without_twice(mut n.did)
     say_all(mut n.parts, n.did)
     true
 }
 
+priv fn is_program(d: Did) -> bool { if d is .Does { doing: .Run, .. } { true } else { false } }
+
 /// Adds a command, or those that are together in ( ), in a shell or on another computer.
 priv fn add_lines(mut n: Nice, mut lines: Vec<str>, command: str, depth: u64) {
     let r = inside(command)
     n.env.append_move(std.mem.take(mut r.env))
-    if r.command == "" { return }
+    if r.command == "" { if depth < 8 { if substituted(command) is .Some(s) { for p in commands_of(s) { if !sets_up(p) { add_lines(mut n, mut lines, p, depth + 1) } } } }; return }
     if depth < 8 && !r.typed {
         let all = commands_of(group_in(r.command) ?? r.command)
         if all.len() > 1 || (all.len() == 1 && all[0] != r.command) {
@@ -388,15 +427,18 @@ priv fn sets_up(command: str) -> bool {
     let words = words_of(command)
     if words.len() == 0 { return true }
     let name = after_slash(words[0])
-    if words.len() == 1 && setting(words[0]).is_some() { return true }
+    if words.len() == 1 && setting(words[0]).is_some() { return !finds_out(command) }
     if name == "ls" {
         if !ls_details(words) { return true }
         let t = paths_in(words, 1, LS_TAKES)
         return t.len() == 0 || (t.len() == 1 && (t[0] == "." || t[0] == "./"))
     }
-    if name == "echo" || name == "printf" { return says_only(command, words) }
+    if name == "echo" || name == "printf" { return says_only(command, words) && !finds_out(command) }
     among(low_case(name), "add-type source") || among(name, ". cd pwd true set")
 }
+
+/// Whether another command in it, in $( ), does more than preparing.
+priv fn finds_out(command: str) -> bool { if substituted(command) is .Some(s) { commands_of(s).any({ p => !sets_up(p) && bared(p) != "" }) } else { false } }
 
 /// Whether echo or printf prints a heading, and not a path.
 priv fn says_only(command: str, words: Vec<str>) -> bool {

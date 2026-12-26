@@ -114,22 +114,6 @@ pub fn question_in(text: str) -> str {
     shorter(std.text.trim(std.text.from_utf8_lossy(raw[from..(at + 1)]).replace("**", "").replace("`", "")), 120)
 }
 
-/// A command in a few words: without going to a folder first, and only its first line.
-pub fn short_command(command: str) -> str {
-    let c = std.text.trim(command).clone()
-    loop {
-        if !c.starts_with("cd ") && !c.starts_with("export ") { break }
-        let raw = std.bytes.of_str(c)
-        let cut = std.bytes.find(raw, 0, raw.len(), b"&&")
-        let line = std.num.min(std.bytes.find_byte(raw, 0, raw.len(), 10), std.bytes.find_byte(raw, 0, raw.len(), ';'))
-        let end = std.num.min(cut + 2, line + 1)
-        if end >= raw.len() { break }
-        c = std.text.trim(std.text.from_utf8_lossy(raw[end..raw.len()])).clone()
-    }
-    for l in c.split("\n") { return shorter(std.text.trim(l), 40) }
-    c
-}
-
 /// What someone sees of a tool that Claude uses.
 priv fn tool_words(line: [u8], name: str, input: u64) -> (Doing, str, bool) {
     let path = string_in(line, input, b"file_path", 4000)
@@ -144,9 +128,8 @@ priv fn tool_words(line: [u8], name: str, input: u64) -> (Doing, str, bool) {
     if name == "Bash" {
         let command = string_in(line, input, b"command", 4000)
         let about = string_in(line, input, b"description", 200)
-        let short = short_command(command)
-        // Its own words say more than the start of a long command.
-        return (.Running, if about != "" && (short.ends_with("…") || std.text.trim(command).contains("\n")) { shorter(about, 60) } else { "Running $short" }, false)
+        // Its own words say more than one part of a long command.
+        return (.Running, if about != "" && (command.char_count() > 60 || std.text.trim(command).contains("\n")) { shorter(about, 60) } else { command_told(command).1 }, false)
     }
     (.Running, "Working", false)
 }
@@ -245,7 +228,7 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
     let .Some(k) = field(line, i, b"type") else { return }
     if says(line, k, b"UserMessage") { a.now(.Thinking, "", at); return }
     if says(line, k, b"FileChange") { a.codex_changes(line, i, at) }
-    if says(line, k, b"CommandExecution") { if field(line, i, b"command") is .Some(c) { a.codex_ran(line, i, c, at) }; if field(line, i, b"command") is .Some(c) { let all = values(line, c); if all.len() > 0 { a.now(.Running, "Running ${short_command(text_at(line, all[all.len() - 1], 4000))}", at) } } }
+    if says(line, k, b"CommandExecution") { if field(line, i, b"command") is .Some(c) { a.codex_ran(line, i, c, at) }; if field(line, i, b"command") is .Some(c) { let all = values(line, c); if all.len() > 0 { a.now(.Running, command_told(text_at(line, all[all.len() - 1], 20_000)).1, at) } } }
 }
 
 /// The files that Codex changed, with how much.
@@ -274,8 +257,7 @@ priv fn Tail.codex_ran(mut a: Tail, line: [u8], item: u64, c: u64, at: i64) {
     let all = values(line, c)
     if all.len() == 0 { return }
     let command = text_at(line, all[all.len() - 1], 20_000)
-    let (act, what) = act_of(command)
-    if what == "" { what = "Running ${short_command(command)}" }
+    let (act, what) = command_told(command)
     let bad = if field(line, item, b"exit_code") is .Some(v) { line[v] != '0' && line[v] != 'n' } else { false }
     let i = a.deeds.find_index({ d => d.ended == 0 && (d.what == "" || d.script) }) ?? NOWHERE
     if i != NOWHERE { a.deeds[i].script = false; a.deeds[i].act = act; a.deeds[i].what = what; a.deeds[i].bad = bad; a.turns += 1; return }
@@ -294,7 +276,7 @@ priv fn small_words(line: [u8], tool: str, input: u64) -> (Doing, str) {
     if tool == "webfetch" || tool == "websearch" { return (.Reading, "Looking on the web") }
     if tool == "question" { return (.Asking, "") }
     if tool == "task" { return (.Running, "Handing over: ${shorter(string_in(line, input, b"description", 200), 40)}") }
-    if tool == "bash" { return (.Running, "Running ${short_command(string_in(line, input, b"command", 4000))}") }
+    if tool == "bash" { return (.Running, command_told(string_in(line, input, b"command", 4000)).1) }
     (.Running, "Working")
 }
 
