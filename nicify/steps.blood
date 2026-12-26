@@ -1,0 +1,347 @@
+/// A session as a list of steps: what someone said, what the agent answered, and what it did in between.
+/// A step holds only where it is and how much it took, so a long session stays small.
+namespace nicify
+
+@derive(Copy, Eq)
+pub enum StepKind { Asked, Answered, Worked }
+
+/// When something began and ended, and when tools ran in it. Tools side by side count once.
+@derive(Eq)
+pub struct Span {
+    pub began: i64 = 0
+    pub ended: i64 = 0
+    /// When tools ran, in order and without overlaps.
+    priv runs: Vec<(i64, i64)> = []
+}
+
+/// How long it took, in milliseconds. `alone` is the time without a tool, and `percent` the share with one.
+@derive(Copy, Eq)
+pub struct Took { pub whole: i64 = 0, pub in_tools: i64 = 0, pub alone: i64 = 0, pub percent: u64 = 0 }
+
+fn Span.saw(mut s: Span, at: i64) {
+    if at <= 0 { return }
+    if s.began == 0 || at < s.began { s.began = at }
+    if at > s.ended { s.ended = at }
+}
+
+/// A tool ran from here to there.
+fn Span.ran(mut s: Span, from: i64, to: i64) {
+    s.saw(from)
+    s.saw(to)
+    if from <= 0 || to <= from { return }
+    let (a, b) = (from, to)
+    // What comes after it stays, which is rare: answers come in order.
+    let later: Vec<(i64, i64)> = []
+    while s.runs.len() > 0 {
+        let last = s.runs[s.runs.len() - 1]
+        if last.1 < a { break }
+        if last.0 > b { later.push(last) } else { a = std.num.min(a, last.0); b = std.num.max(b, last.1) }
+        s.runs.truncate(s.runs.len() - 1)
+    }
+    s.runs.push((a, b))
+    while later.len() > 0 { let k = later.len() - 1; s.runs.push(later[k]); later.truncate(k) }
+}
+
+/// How long it took. With a tool that runs since `since`, it goes on until `now`. 0 when there's none.
+fn Span.took(s: Span, since: i64, now: i64) -> Took {
+    let open = since > 0 && now >= since
+    let end = if open { now } else { s.ended }
+    let whole = std.num.max(0i64, end - s.began)
+    let tools: i64 = if open { now - since } else { 0 }
+    for r in s.runs { if !open || r.0 < since { tools += (if open { std.num.min(r.1, since) } else { r.1 }) - r.0 } }
+    tools = std.num.min(tools, whole)
+    Took { whole, in_tools: tools, alone: whole - tools, percent: if whole == 0 { 0 } else { ((tools * 200 + whole) / (whole * 2)).to_u64() } }
+}
+
+@derive(Eq)
+pub struct Step {
+    pub kind: StepKind
+    /// Its first and last line, counted from 1.
+    pub first: u64
+    pub last: u64
+    /// Where it begins and ends in the file.
+    pub from: u64
+    pub to: u64
+    /// Where the last answer of its tools ends. That can be after the next step began.
+    pub until: u64
+    pub span: Span = Span {}
+    /// How often it used a tool. A script that uses several counts once.
+    pub tools: u64 = 0
+    pub thoughts: u64 = 0
+    /// How many of its tools still run.
+    pub running: u64 = 0
+    /// What the answers that began in it took.
+    pub models: Vec<ModelUse> = []
+    /// The ids of the helpers it started.
+    pub helpers: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct Begun { step: u64, since: i64 }
+
+/// What was counted of a model already.
+@derive(Copy)
+priv struct Tallied { usage: Usage = Usage {}, spent: u64 = 0, priced: u64 = 0, unpriced: u64 = 0 }
+
+/// Hears a session line by line, for its totals too.
+pub struct Steps {
+    pub totals: Totals = Totals {}
+    pub list: Vec<Step> = []
+    /// How many lines and bytes were heard.
+    pub line: u64 = 0
+    pub at: u64 = 0
+    /// What scripts of Codex keep for later ones.
+    pub kept: Map<str, str> = Map.new<str, str>()
+    priv running: Map<u64, Begun> = Map.new<u64, Begun>()
+    priv counted: Vec<Tallied> = []
+    /// The answer that's being written, and the step it began in.
+    priv answer: u64 = 0
+    priv answer_step: u64 = 0
+}
+
+/// Hears one line, with or without its end.
+pub fn Steps.hear(mut s: Steps, line: [u8]) {
+    let start = s.at
+    s.line += 1
+    s.at += if line.len() > 0 && line[line.len() - 1] == 10 { line.len() } else { line.len() + 1 }
+    if line.len() < 2 || line[0] != '{' { return }
+    let h = head_of(line)
+    if h.kind == 0 { return }
+    let at = line_time(line, h.time)
+    let known = s.totals.helpers.len()
+    let by = s.list.len()
+    if h.payload != 0 { s.totals.hear_codex(line, h); by = s.codex_step(line, h, at, start) }
+    else { s.totals.hear_claude(line, h); by = s.claude_step(line, h, at, start) }
+    s.count_tokens()
+    if s.list.len() > 0 { for i in known..s.totals.helpers.len() { let id = s.totals.helpers[i].clone(); let k = std.num.min(by, s.list.len() - 1); s.list[k].helpers.push(id) } }
+    // Those that never answered were given up.
+    if s.running.len() > 0 && s.totals.clock.running == 0 && s.totals.clock.asking == 0 { s.give_up() }
+}
+
+/// Hears all whole lines of `raw` and gives where the next one begins, which may still be on its way.
+pub fn Steps.hear_lines(mut s: Steps, raw: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 10)
+        if end >= raw.len() { break }
+        s.hear(raw[at..(end + 1)])
+        at = end + 1
+    }
+    at
+}
+
+fn Steps.give_up(mut s: Steps) { for b in s.running.values_view() { s.list[b.step].running = 0 }; s.running.clear() }
+
+/// How long step `i` took. `now` counts for one whose tools still run, or is 0.
+pub fn Steps.took(s: Steps, i: u64, now: i64) -> Took {
+    let since: i64 = 0
+    if now > 0 && s.list[i].running > 0 { for b in s.running.values_view() { if b.step == i && b.since > 0 && (since == 0 || b.since < since) { since = b.since } } }
+    s.list[i].span.took(since, now)
+}
+
+pub fn Step.usage(s: Step) -> Usage { usage_of(s.models) }
+pub fn Step.cost(s: Step) -> Cost { cost_of(s.models) }
+
+fn usage_of(models: Vec<ModelUse>) -> Usage { let out = Usage {}; for m in models { out = out.plus(m.usage) }; out }
+fn cost_of(models: Vec<ModelUse>) -> Cost {
+    let all = ModelUse { name: "" }
+    for m in models { all.spent = sum_of(all.spent, m.spent); all.priced += m.priced; all.unpriced += m.unpriced }
+    all.cost()
+}
+
+/// Adds what a model took to what's known of it.
+fn add_use(mut models: Vec<ModelUse>, m: ModelUse) {
+    for i in 0..models.len() {
+        if models[i].name != m.name { continue }
+        models[i].usage = models[i].usage.plus(m.usage)
+        models[i].spent = sum_of(models[i].spent, m.spent)
+        models[i].priced += m.priced
+        models[i].unpriced += m.unpriced
+        return
+    }
+    models.push(m.clone())
+}
+
+/// What the totals have more than was counted, for each model.
+fn news_of(t: Totals, mut counted: Vec<Tallied>) -> Vec<ModelUse> {
+    let out: Vec<ModelUse> = []
+    for i in 0..t.models.len() {
+        if counted.len() == i { counted.push(Tallied {}) }
+        let m = t.models[i]
+        let c = counted[i]
+        if m.usage == c.usage && m.priced == c.priced && m.unpriced == c.unpriced { continue }
+        out.push(ModelUse { name: m.name.clone(), usage: m.usage.minus(c.usage), spent: less(m.spent, c.spent), priced: less(m.priced, c.priced), unpriced: less(m.unpriced, c.unpriced) })
+        counted[i] = Tallied { usage: m.usage, spent: m.spent, priced: m.priced, unpriced: m.unpriced }
+    }
+    out
+}
+
+fn Steps.count_tokens(mut s: Steps) {
+    // What comes before the first step belongs to that.
+    if s.list.len() == 0 { return }
+    let k = if s.answer != 0 { s.answer_step } else { s.list.len() - 1 }
+    for m in news_of(s.totals, mut s.counted) { add_use(mut s.list[k].models, m) }
+}
+
+/// Puts this line in the step that's going on, or begins one. Gives which it is.
+fn Steps.goes_to(mut s: Steps, kind: StepKind, at: i64, start: u64) -> u64 {
+    let n = s.list.len()
+    let goes_on = if n > 0 { kind == .Worked && s.list[n - 1].kind == .Worked } else { false }
+    if !goes_on { s.list.push(Step { kind, first: s.line, last: s.line, from: start, to: s.at, until: s.at }); n += 1 }
+    s.list[n - 1].last = s.line
+    s.list[n - 1].to = s.at
+    s.list[n - 1].until = s.at
+    s.list[n - 1].span.saw(at)
+    n - 1
+}
+
+fn Steps.used(mut s: Steps, k: u64, id: u64, at: i64, answers: bool) {
+    s.list[k].tools += 1
+    if !answers || id == 0 || s.running.contains(id) { return }
+    s.list[k].running += 1
+    s.running.insert(id, Begun { step: k, since: at })
+}
+
+/// A tool answered. Gives the step that used it, or the last one.
+fn Steps.told(mut s: Steps, id: u64, at: i64) -> u64 {
+    let last = less(s.list.len(), 1)
+    let .Some(b) = s.running.remove(id) else { return last }
+    let k = b.step
+    s.list[k].running = less(s.list[k].running, 1)
+    s.list[k].span.ran(b.since, at)
+    s.list[k].until = s.at
+    if k == last { s.list[k].last = s.line; s.list[k].to = s.at }
+    k
+}
+
+/// Whether the text at `at` says anything.
+priv fn line_worded(raw: [u8], at: u64) -> bool { at < raw.len() && raw[at] == '"' && line_past_space(raw, at + 1) + 1 < line_string_end(raw, at) }
+
+/// Past the space at the start of a packed text.
+priv fn line_past_space(raw: [u8], at: u64) -> u64 {
+    let i = at
+    while i < raw.len() {
+        if raw[i] == 32 { i += 1 } else if raw[i] == '\\' && i + 1 < raw.len() && (raw[i + 1] == 'n' || raw[i + 1] == 't' || raw[i + 1] == 'r') { i += 2 } else { break }
+    }
+    i
+}
+
+fn Steps.claude_step(mut s: Steps, line: [u8], h: Head, at: i64, start: u64) -> u64 {
+    let last = less(s.list.len(), 1)
+    let theirs = line_says(line, h.kind, b"assistant")
+    if (h.side && s.totals.own) || h.message == 0 || !(theirs || line_says(line, h.kind, b"user")) { return last }
+    let .Some(c) = line_field(line, h.message, b"content") else { return last }
+    if !theirs {
+        let (told, said) = (false, line_worded(line, c))
+        for v in line_values(line, c) {
+            let .Some(k) = line_field(line, v, b"type") else { continue }
+            if line_says(line, k, b"tool_result") { last = s.told(line_mark_in(line, v, b"tool_use_id"), at); told = true; continue }
+            said = true
+            if line_field(line, v, b"text") is .Some(x) { if line_opens(line, x, b"[Request interrupted") { return last } }
+        }
+        if told || !said || line_opens(line, c, b"[Request interrupted") || !s.totals.claude_person(line, Head { side: false, ..h }, c) { return last }
+        return s.goes_to(.Asked, at, start)
+    }
+    let (thought, said, uses): (bool, bool, u64) = (false, line_worded(line, c), 0)
+    let parts = line_values(line, c)
+    for v in parts {
+        let .Some(k) = line_field(line, v, b"type") else { continue }
+        if line_says(line, k, b"tool_use") || line_says(line, k, b"server_tool_use") { uses += 1 }
+        else if line_says(line, k, b"thinking") || line_says(line, k, b"redacted_thinking") { thought = true }
+        else if line_says(line, k, b"text") { if line_field(line, v, b"text") is .Some(x) { if line_worded(line, x) { said = true } } }
+    }
+    if uses == 0 && !thought && !said { return last }
+    let k = s.goes_to(if uses > 0 || thought { .Worked } else { .Answered }, at, start)
+    let id = line_mark_in(line, h.message, b"id")
+    if id == 0 || id != s.answer { s.answer = id; s.answer_step = k }
+    if thought { s.list[k].thoughts += 1 }
+    if uses > 0 { for v in parts {
+        let .Some(kind) = line_field(line, v, b"type") else { continue }
+        let answers = line_says(line, kind, b"tool_use")
+        if answers || line_says(line, kind, b"server_tool_use") { s.used(k, line_mark_in(line, v, b"id"), at, answers) }
+    } }
+    k
+}
+
+/// Whether this line was copied from the session that this one carries on from.
+fn Totals.is_copy(t: Totals, line: [u8], h: Head, at: i64) -> bool { if t.first > 0 && h.ordinal != 0 { (line_number(line, h.ordinal) ?? t.first) < t.first } else { t.since > 0 && at > 0 && at < t.since } }
+
+fn Steps.codex_step(mut s: Steps, line: [u8], h: Head, at: i64, start: u64) -> u64 {
+    let last = less(s.list.len(), 1)
+    let p = h.payload
+    if !line_says(line, h.kind, b"response_item") || s.totals.is_copy(line, h, at) { return last }
+    let .Some(k) = line_field(line, p, b"type") else { return last }
+    if line_says(line, k, b"message") {
+        return match codex_said(line, p) { .Nobody => last, .Person => s.goes_to(.Asked, at, start), .Agent => s.goes_to(.Answered, at, start), .Helper => s.goes_to(.Worked, at, start) }
+    }
+    if line_says(line, k, b"agent_message") { return s.goes_to(.Worked, at, start) }
+    if line_says(line, k, b"function_call_output") || line_says(line, k, b"custom_tool_call_output") { return s.told(line_mark_in(line, p, b"call_id"), at) }
+    let answers = line_says(line, k, b"function_call") || line_says(line, k, b"custom_tool_call") || line_says(line, k, b"local_shell_call")
+    if !answers && !line_says(line, k, b"web_search_call") && !line_says(line, k, b"image_generation_call") { return last }
+    let n = s.goes_to(.Worked, at, start)
+    s.used(n, line_mark_in(line, p, b"call_id"), at, answers)
+    if line_says(line, k, b"custom_tool_call") { if line_field(line, p, b"input") is .Some(i) {
+        // Reading a script takes a while, and few keep something.
+        if std.bytes.find(line, i, line.len(), b"store(") < line.len() { calls_in(line_text(line, i, TEXT_MOST), mut s.kept) }
+    } }
+    n
+}
+
+/// Who a message of Codex is from.
+priv enum Voice { Nobody, Person, Agent, Helper }
+
+priv fn codex_said(line: [u8], p: u64) -> Voice {
+    let .Some(r) = line_field(line, p, b"role") else { return .Nobody }
+    let mine = line_says(line, r, b"user")
+    if !mine && !line_says(line, r, b"assistant") { return .Nobody }
+    let .Some(c) = line_field(line, p, b"content") else { return .Nobody }
+    let whole = line[c] == '"'
+    let texts: Vec<u64> = if whole { [c] } else { line_values(line, c) }
+    let first = true
+    let out = Voice.Nobody
+    for v in texts {
+        let x = v
+        if line[v] == '{' { x = line_field(line, v, b"text") ?? 0 }
+        // Something else than a text, such as a picture.
+        if x == 0 { if mine { return .Person }; continue }
+        if !line_worded(line, x) { continue }
+        if !mine { if !line_opens(line, x, b"::browser-complete{") { return .Agent }; continue }
+        if first && is_delivery(line, x) { return .Helper }
+        first = false
+        if is_persons(line, x) { out = .Person }
+    }
+    out
+}
+
+/// Whether it's a message that one helper sent to another.
+priv fn is_delivery(line: [u8], x: u64) -> bool {
+    let from = line_past_space(line, x + 1)
+    let end = line_string_end(line, x)
+    if !has_at(line, from, b"message type:") { return false }
+    let body = std.bytes.find(line, from, end, b"\\nPayload:")
+    body < end && std.bytes.find(line, from, body, b"\\nSender:") < body
+}
+
+/// Whether someone wrote this text themselves. Codex puts notes of its own in front of what they say, or alone.
+priv fn is_persons(line: [u8], x: u64) -> bool {
+    let end = less(line_string_end(line, x), 1)
+    let i = line_past_space(line, x + 1)
+    loop {
+        let after = i
+        for (open, close) in [("<goal_context", "</goal_context>"), ("<environment_context>", "</environment_context>"), ("<filesystem>", "</filesystem>"), ("<codex_internal_context", "</codex_internal_context>")] {
+            if !has_at(line, i, std.bytes.of_str(open)) { continue }
+            let shut = std.bytes.find(line, i, end, std.bytes.of_str(close))
+            if shut < end { after = line_past_space(line, shut + close.len()) }
+        }
+        if after == i { break }
+        i = after
+    }
+    if i >= end { return false }
+    for own in ["# agents.md instructions", "# claude.md instructions", "# instructions", "# context", "# system", "the following is the codex agent history", "<send_user_message_question_reply"] {
+        if has_at(line, i, std.bytes.of_str(own)) { let b = line[i + own.len()]; if !is_wordy(b) { return false } }
+    }
+    true
+}
+
+/// Before anything was heard.
+pub fn no_steps() -> Steps { Steps {} }

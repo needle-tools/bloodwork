@@ -1,0 +1,152 @@
+/// Tests for the steps of a session. The sessions are made up.
+namespace nicify
+
+fn step_all(lines: Vec<str>) -> Steps { let s = Steps {}; for l in lines { s.hear(std.bytes.of_str(l)) }; s }
+fn kinds_of(s: Steps) -> str { std.text.join([match p.kind { .Asked => "asked", .Answered => "answered", .Worked => "worked" } for p in s.list], " ") }
+fn places_of(s: Steps) -> str { std.text.join(["${p.first}-${p.last}" for p in s.list], " ") }
+
+const A_THOUGHT: str = r#"{"type":"thinking","thinking":"Where is it?"}"#
+
+/// A line of Codex at a second of a certain hour.
+fn a_codex(second: u64, kind: str, payload: str) -> str { r#"{"timestamp":"@AT","type":"@KIND","payload":{@REST}}"#.replace("@AT", a_stamp(second)).replace("@KIND", kind).replace("@REST", payload) }
+fn a_codex_says(second: u64, role: str, text: str) -> str { a_codex(second, "response_item", r#""type":"message","role":"@ROLE","content":[{"type":"input_text","text":"@TEXT"}]"#.replace("@ROLE", role).replace("@TEXT", text)) }
+fn a_codex_call(second: u64, id: str, command: str) -> str { a_codex(second, "response_item", r#""type":"function_call","name":"exec_command","call_id":"@ID","arguments":"{\"cmd\":\"@CMD\"}""#.replace("@ID", id).replace("@CMD", command)) }
+fn a_codex_result(second: u64, id: str, text: str) -> str { a_codex(second, "response_item", r#""type":"function_call_output","call_id":"@ID","output":"@TEXT""#.replace("@ID", id).replace("@TEXT", text)) }
+
+test "what it does between two answers is one step" {
+    let s = step_all([
+        answer_in(0, "m1", A_THOUGHT, SOME_USAGE, ""), answer_in(1, "m1", a_tool("t1", "Bash", r#""command":"ls""#), SOME_USAGE, "tool_use"), a_result(2, "t1", "")
+        answer_in(3, "m2", SAID_TEXT, SOME_USAGE, ""), answer_in(4, "m2", A_THOUGHT, SOME_USAGE, ""), answer_in(5, "m3", SAID_TEXT, SOME_USAGE, "end_turn")
+    ])
+    assert kinds_of(s) == "worked answered worked answered"
+    assert places_of(s) == "1-3 4-4 5-5 6-6"
+    assert s.list[0].tools == 1 && s.list[0].thoughts == 1 && s.list[2].tools == 0 && s.list[2].thoughts == 1
+}
+
+test "what someone says while it works is a step of its own" {
+    let s = step_all([answer_in(0, "m1", SAID_TEXT, "", ""), a_person(1, "Rather this"), answer_in(2, "m2", SAID_TEXT, "", ""), answer_in(3, "m2", A_THOUGHT, "", "")])
+    assert kinds_of(s) == "answered asked answered worked"
+}
+
+test "a step that grows stays the same step" {
+    let s = Steps {}
+    for i in 0..3 {
+        s.hear(std.bytes.of_str(answer_in(i, "m$i", A_THOUGHT, "", "")))
+        assert s.list.len() == 1 && s.list[0].first == 1 && s.list[0].last == i + 1
+    }
+}
+
+test "notes that nobody wrote aren't steps" {
+    let s = step_all([
+        r#"{"type":"user","isMeta":true,"timestamp":"2026-08-20T10:00:00.000Z","message":{"role":"user","content":"A note"}}"#
+        r#"{"type":"attachment","uuid":"a1","attachment":{"type":"file"}}"#, "not json", "", r#"{"type":"assistant","message":{"content":[{"type":"text","text":" \n "}]}}"#
+        a_person(1, "Tidy up")
+    ])
+    assert kinds_of(s) == "asked" && s.list[0].first == 6
+}
+
+test "bytes of a step can be read again" {
+    let raw = "${a_person(0, "Tidy up")}\n${answer_in(1, "m1", a_tool("t1", "Bash", r#""command":"ls""#), "", "")}\n${a_result(2, "t1", "")}\n${answer_in(3, "m2", SAID_TEXT, "", "")}\n"
+    let b: [u8] = raw
+    let s = Steps {}
+    assert s.hear_lines(b) == b.len() && s.line == 4 && s.at == b.len()
+    assert s.list.len() == 3 && s.list[0].from == 0 && s.list[1].from == s.list[0].to && s.list[2].to == b.len()
+    assert raw[s.list[1].from..s.list[1].to] == "${answer_in(1, "m1", a_tool("t1", "Bash", r#""command":"ls""#), "", "")}\n${a_result(2, "t1", "")}\n"
+}
+
+test "a session that's cut anywhere gives the same steps" {
+    let raw = "${a_person(0, "Tidy up")}\n${answer_in(1, "m1", a_tool("t1", "Bash", r#""command":"ls""#), SOME_USAGE, "")}\n${a_result(2, "t1", "")}\n"
+    let b: [u8] = raw
+    let whole = Steps {}
+    whole.hear_lines(b)
+    for cut in 0..b.len() {
+        let s = Steps {}
+        let done = s.hear_lines(b[0..cut])
+        s.hear_lines(b[done..b.len()])
+        assert s.list == whole.list && s.at == whole.at
+    }
+}
+
+test "tools that run side by side count once" {
+    let s = step_all([
+        answer_in(0, "m1", a_tool("t1", "Bash", ""), "", ""), answer_in(2, "m1", a_tool("t2", "Bash", ""), "", ""), a_result(10, "t1", ""), a_result(15, "t2", "")
+        answer_in(20, "m2", a_tool("t3", "Bash", ""), "", ""), a_result(25, "t3", "")
+    ])
+    assert s.took(0, 0) == Took { whole: 25_000, in_tools: 20_000, alone: 5_000, percent: 80 }
+}
+
+test "a tool that still runs counts until now" {
+    let s = step_all([answer_in(0, "m1", A_THOUGHT, "", ""), answer_in(5, "m1", a_tool("t1", "Bash", ""), "", "")])
+    let now = second_at(20)
+    assert s.list[0].running == 1
+    assert s.took(0, now) == Took { whole: 20_000, in_tools: 15_000, alone: 5_000, percent: 75 }
+    assert s.took(0, 0) == Took { whole: 5_000, in_tools: 0, alone: 5_000, percent: 0 }
+    s.hear(std.bytes.of_str(a_result(10, "t1", "")))
+    assert s.list[0].running == 0 && s.took(0, now).whole == 10_000 && s.took(0, now).percent == 50
+}
+
+test "a tool that never answers doesn't run forever" {
+    let s = step_all([answer_in(0, "m1", a_tool("t1", "Bash", ""), "", ""), a_person(60, "Never mind"), a_result(90, "t1", "")])
+    assert s.list[0].running == 0 && s.list[0].span.ended == second_at(0)
+}
+
+test "tokens go to the step where the answer began, and add up to those of the session" {
+    let s = step_all([
+        a_person(0, "Tidy up"), answer_in(1, "m1", A_THOUGHT, r#""input_tokens":10,"output_tokens":1"#, ""), answer_in(2, "m1", SAID_TEXT, r#""input_tokens":10,"output_tokens":40"#, "")
+        answer_in(3, "m1", a_tool("t1", "Bash", ""), r#""input_tokens":10,"output_tokens":90"#, ""), a_result(4, "t1", ""), answer_in(5, "m2", SAID_TEXT, SOME_USAGE, "end_turn")
+    ])
+    assert kinds_of(s) == "asked worked answered worked answered"
+    assert s.list[1].usage() == Usage { input: 10, output: 90 } && s.list[1].cost() == .Whole(2_300_000)
+    assert s.list[2].usage() == Usage {} && s.list[2].cost() == .Unknown
+    let all = Usage {}
+    for p in s.list { all = all.plus(p.usage()) }
+    assert all == s.totals.usage() && all.output == 140
+}
+
+test "an answer of a tool that comes late belongs to the step that used it" {
+    let s = step_all([a_codex_says(0, "user", "Tidy up"), a_codex_call(1, "c1", "make"), a_codex_says(2, "assistant", "Still going"), a_codex_result(9, "c1", "ok"), a_codex_says(10, "assistant", "Done")])
+    assert kinds_of(s) == "asked worked answered answered"
+    assert s.list[1].last == 2 && s.list[1].until > s.list[2].to && s.list[1].span.ended == second_at(9)
+    assert s.took(1, 0).in_tools == 8_000
+}
+
+test "steps of Codex leave out what it's told by its own program" {
+    let s = step_all([
+        a_codex(0, "session_meta", r#""id":"s1""#)
+        a_codex_says(0, "developer", "<permissions>none</permissions>"), a_codex_says(0, "user", r#"# AGENTS.md instructions for /home/ada/shop\n\nBe kind."#)
+        a_codex_says(0, "user", r#"<environment_context>\n<cwd>/home/ada/shop</cwd>\n</environment_context>"#)
+        a_codex_says(1, "user", r#"<environment_context>x</environment_context>\nTidy up"#), a_codex(2, "response_item", r#""type":"reasoning","encrypted_content":"abc""#)
+        a_codex(3, "response_item", r#""type":"custom_tool_call","name":"exec","call_id":"c1","input":"text(1)""#), a_codex(4, "response_item", r#""type":"custom_tool_call_output","call_id":"c1","output":"1""#)
+        a_codex_says(5, "assistant", "Done"), a_codex(6, "event_msg", r#""type":"task_complete""#)
+    ])
+    assert kinds_of(s) == "asked worked answered" && places_of(s) == "5-5 7-8 9-9"
+}
+
+test "a message of a helper isn't a question" {
+    let s = step_all([a_codex_says(0, "user", r#"Message Type: NEW_TASK\nTask name: /root/reviewer\nSender: /root\nPayload:\nReview it."#), a_codex_says(1, "user", r#"Explain this:\nMessage Type: MESSAGE\nSender: /root\nPayload:\nHi"#), a_codex(2, "response_item", r#""type":"agent_message","author":"/root/reviewer","content":[]"#)])
+    assert kinds_of(s) == "worked asked worked"
+}
+
+test "a copy of another session at the start has no steps" {
+    let s = step_all([
+        r#"{"timestamp":"2026-08-20T10:01:00.000Z","type":"session_meta","payload":{"id":"s2","timestamp":"2026-08-20T10:01:00.000Z"}}"#
+        a_codex_says(5, "user", "Before"), a_codex_says(6, "assistant", "Before"), a_codex_says(70, "user", "Now")
+    ])
+    assert places_of(s) == "4-4"
+}
+
+test "a picture alone is something said" {
+    let s = step_all([a_codex(0, "response_item", r#""type":"message","role":"user","content":[{"type":"input_image","image_url":"data:,"}]"#)])
+    assert kinds_of(s) == "asked"
+}
+
+test "a helper's own session has steps, and one inside another has none" {
+    let side = a_person(0, "Look").replace(r#""isSidechain":false"#, r#""isSidechain":true"#)
+    assert kinds_of(step_all([side.clone()])) == "asked"
+    assert kinds_of(step_all([a_person(0, "Go"), side])) == "asked"
+}
+
+test "helpers belong to the step that started them" {
+    let s = step_all([answer_in(0, "m1", a_tool("t1", "Agent", r#""prompt":"Look""#), "", ""), a_result(5, "t1", r#","toolUseResult":{"agentId":"h1"}"#), answer_in(6, "m2", SAID_TEXT, "", "")])
+    assert s.list[0].helpers == ["h1"] && s.list[1].helpers.len() == 0
+}

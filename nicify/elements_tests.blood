@@ -1,0 +1,48 @@
+/// Names for the elements of a page.
+namespace nicify
+
+fn on_page(snapshot_by: Use, snapshot: str, name: str, input: str) -> str {
+    let p = Page {}
+    p.see(snapshot_by, snapshot)
+    let u = tool(name, input, "")
+    p.tell(mut u)
+    u.text
+}
+
+fn on_shop(name: str, input: str) -> str {
+    on_page(tool("mcp__chrome-devtools__take_snapshot", "{}", ""), "## Latest page snapshot\nuid=3_0 RootWebArea \"Tea shop\"\n  uid=3_12 button \"Pay\" description=\"Buy it all\"\n  uid=3_13 tab \"Settings\" selectable\n  uid=3_14 textbox\n", name, input)
+}
+
+test "a click says which element it's for once a snapshot named it" {
+    assert tool("click", r#"{"uid":"3_12"}"#, "").text == "Click element 3_12"
+    assert on_shop("click", r#"{"uid":"3_12","includeSnapshot":true}"#) == "Click button Pay"
+    assert on_shop("click", r#"{"uid":"3_13","dblClick":true}"#) == "Double-click tab Settings"
+    assert on_shop("mcp__chrome-devtools__hover", r#"{"uid":"3_0"}"#) == "Hover over root web area Tea shop"
+    assert on_shop("fill", r#"{"uid":"3_14","value":"green"}"#) == "Enter text in textbox"
+    assert on_shop("click", r#"{"uid":"3_99"}"#) == "Click element 3_99"
+}
+
+test "agent-browser's elements get names too" {
+    let look = tool("exec_command", r#"{"cmd":"npx --yes agent-browser --session shop snapshot -i"}"#, "")
+    let page = "@e18 [heading] \"Upload a picture\"\n@e20 [button] \"Select image\"\n@e21 [input] \"Caption\"\n"
+    assert on_page(look, page, "exec_command", r#"{"cmd":"npx --yes agent-browser --session shop upload @e20 /home/ada/shop/06.png"}"#) == "Upload 06.png to button Select image"
+    assert on_page(look, page, "exec_command", r#"{"cmd":"npx --yes agent-browser --session shop fill @e21 hello"}"#) == "Fill browser element input Caption"
+    let list = "- main:\n  - heading \"Cups [new]\" [level=1, ref=e1]\n  - button \"Buy a cup\" [ref=e2] [cursor=pointer]\n  - textbox [ref=e3]"
+    assert on_page(look, list, "exec_command", r#"{"cmd":"agent-browser fill @e3 hello"}"#) == "Fill browser element textbox"
+    let names = elements_in(list)
+    assert names.len() == 3 && names.lookup("@e1") == .Some("heading Cups [new]") && names.lookup("@e2") == .Some("button Buy a cup")
+}
+
+test "only a snapshot names elements, and an empty one keeps the names" {
+    let p = Page {}
+    p.see(tool("Bash", r#"{"command":"cat page.txt"}"#, ""), "uid=1_2 button \"Pay\"")
+    assert p.elements.len() == 0
+    let look = tool("take_snapshot", "{}", "")
+    p.see(look, "uid=1_2 button \"Pay\"")
+    p.see(look, "The page is gone")
+    assert (p.elements.lookup("1_2") ?? "") == "button Pay"
+}
+
+test "a snapshot that's cut off or odd breaks nothing" {
+    for t in ["", "[ref=e1]", "- [ref=e1]", "-é [ref=e1]", " ref=", "- a [ref=e1", "uid=", "uid=1_2", "uid=1_2 ", "uid=1_2 button \"Pa", "@", "@e", "@e1 [", "@e1 []", "@e1 [but\nton]", "uid=é button", "uid=1 é \"x\"", "@e1 [é] \"ü\""] { let n = elements_in(t).len(); assert n <= 1 }
+}

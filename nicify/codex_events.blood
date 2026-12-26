@@ -1,0 +1,374 @@
+/// What Codex says on the side: what it did with git, how its helpers are doing, its goal, and what it asks.
+namespace nicify
+
+/// A piece of what Codex answers. Some of its lines aren't meant to be read as they are.
+@derive(Eq)
+pub enum Said {
+    Text(str)
+    /// The name of a branch, or "".
+    Branch(str)
+    Commit
+    Push(str)
+    /// It's done in the browser, with a title for what it did.
+    Browser(str)
+}
+
+/// What to say for it.
+pub fn Said.words(s: Said) -> str {
+    match s {
+        .Text(t) => t.clone()
+        .Branch(name) => if name == "" { "Created branch" } else { "Created branch $name" }
+        .Commit => "Committed changes"
+        .Push(name) => if name == "" { "Pushed changes" } else { "Pushed $name" }
+        .Browser(title) => if title == "" { "Finished in browser" } else { title.clone() }
+    }
+}
+
+/// Takes an answer apart. `phase` is what Codex calls it, or "". With `more` the answer is still being written, so what isn't finished is held back.
+pub fn said_by_codex(text: str, phase: str, more: bool) -> Vec<Said> {
+    let whole = std.text.trim(text)
+    if whole.starts_with("::browser-complete{") {
+        if more { return [] }
+        if phase == "" || phase == "commentary" { if browser_title(whole) is .Some(title) { return [.Browser(title.clone())] } }
+    }
+    if !text.contains("::git-") { return [.Text(text.clone())] }
+    let out: Vec<Said> = []
+    let b: [u8] = text
+    let now = std.bytes.Bytes.new()
+    // Nothing counts in a block of code, or in a text that it wrote for someone.
+    let (fence, long, writing, any): (u8, u64, bool, bool) = (0, 0, false, false)
+    let at: u64 = 0
+    while at <= b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), 10)
+        let line = b[at..end]
+        let last = end == b.len()
+        let (mark, count, rest) = fence_in(line)
+        if count > 0 {
+            if fence == 0 { fence = mark; long = count } else if mark == fence && count >= long && past_ws(line, rest) == line.len() { fence = 0 }
+        } else if fence == 0 {
+            if has_at(line, 0, b":::writing{") { writing = true } else if writing && has_at(line, 0, b":::") && past_ws(line, 3) == line.len() { writing = false }
+        }
+        let counts = count == 0 && fence == 0 && !writing && has_at(line, 0, b"::git-")
+        if counts && more && last && may_be_git(line) { any = true; at = end + 1; continue }
+        let did: Option<Said> = if counts { git_said(line) } else { .None }
+        if did is .Some(d) { add_text(mut out, now); now.clear(); out.push(d.clone()); any = true } else { now.push_bytes(line); if !last { now.push_byte(10) } }
+        at = end + 1
+    }
+    if !any { return [.Text(text.clone())] }
+    add_text(mut out, now)
+    out
+}
+
+/// The marks that a line of code starts or ends with, how many there are, and where they stop.
+priv fn fence_in(line: [u8]) -> (u8, u64, u64) {
+    let i: u64 = 0
+    while i < line.len() && i < 3 && line[i] == 32 { i += 1 }
+    if i >= line.len() || (line[i] != '`' && line[i] != '~') { return (0u8, 0u64, 0u64) }
+    let k = i
+    while k < line.len() && line[k] == line[i] { k += 1 }
+    if k - i < 3 { (0u8, 0u64, 0u64) } else { (line[i], k - i, k) }
+}
+
+/// Adds a text unless there's nothing in it. Several new lines at its end become one.
+priv fn add_text(mut out: Vec<Said>, now: std.bytes.Bytes) {
+    let b: [u8] = now.view_of()
+    if past_ws(b, 0) == b.len() { return }
+    let end = b.len()
+    while end > 1 && b[end - 1] == 10 && b[end - 2] == 10 { end -= 1 }
+    out.push(.Text(std.text.from_utf8_lossy(b[0..end])))
+}
+
+/// Whether a line that isn't finished can still become one about git.
+priv fn may_be_git(line: [u8]) -> bool {
+    for start in ["::git-create-branch{", "::git-commit{", "::git-push{"] { let s: [u8] = start; let n = std.num.min(s.len(), line.len()); if std.bytes.starts_with(line, s[0..n]) { return true } }
+    false
+}
+
+/// ::git-push{cwd="/home/ada/shop" branch="tea"}
+priv fn git_said(line: [u8]) -> Option<Said> {
+    let action = ""
+    let i: u64 = 0
+    for (start, a) in [("::git-create-branch{", "branch"), ("::git-commit{", "commit"), ("::git-push{", "push")] { let s: [u8] = start; if std.bytes.starts_with(line, s) { action = a.clone(); i = s.len() } }
+    if action == "" { return .None }
+    let branch = ""
+    loop {
+        i = past_blank(line, i)
+        if i >= line.len() { return .None }
+        if line[i] == '}' { break }
+        let end = past_key(line, i)
+        if end == i { return .None }
+        let equals = past_blank(line, end)
+        if equals >= line.len() || line[equals] != '=' { return .None }
+        let from = past_blank(line, equals + 1)
+        if from >= line.len() || line[from] != '"' { return .None }
+        let name = std.text.from_utf8_lossy(line[i..end])
+        let .Some(value) = json_text(line, mut from) else { return .None }
+        if name == "branch" { branch = squeezed(value) }
+        i = from
+    }
+    if past_ws(line, i + 1) != line.len() { return .None }
+    .Some(if action == "commit" { .Commit } else if action == "branch" { .Branch(branch) } else { .Push(branch) })
+}
+
+/// ::browser-complete{title="Checked the page"}
+priv fn browser_title(text: str) -> Option<str> {
+    let b: [u8] = text
+    let i = past_blank(b, 19)
+    if !std.bytes.starts_with(b[i..b.len()], b"title") { return .None }
+    i = past_blank(b, i + 5)
+    if i >= b.len() || b[i] != '=' { return .None }
+    i = past_blank(b, i + 1)
+    if i >= b.len() || b[i] != '"' { return .None }
+    let .Some(title) = json_text(b, mut i) else { return .None }
+    i = past_blank(b, i)
+    if i + 1 == b.len() && b[i] == '}' && !has_byte(text, 10) { .Some(squeezed(title)) } else { .None }
+}
+
+// Helpers.
+
+@derive(Copy, Eq)
+pub enum Move { Start, Wait, Tell }
+
+@derive(Copy, Eq)
+pub enum State { Unknown, Running, Done, Failed }
+
+/// Something that happened with a helper of Codex. An empty text is for what isn't known.
+@derive(Eq)
+pub struct Helper {
+    pub moved: Move = .Tell
+    pub state: State = .Unknown
+    pub id: str = ""
+    /// The use of a tool that this belongs to.
+    pub call: str = ""
+    pub name: str = ""
+    /// It's the one that this session itself is a helper of.
+    pub parent: bool = false
+    pub sort: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    /// What it's asked to do, and what came of it.
+    pub asked: str = ""
+    pub answer: str = ""
+}
+
+/// A helper that started, was talked to or stopped, from an item of Codex. `parent` is who this session works for.
+pub fn helper_moved(item: Val, parent: str) -> Option<Helper> {
+    if !among(item.said("type"), "SubAgentActivity subAgentActivity") { return .None }
+    let (call, id, kind) = (item.said("id"), item.said_any("agent_thread_id agentThreadId"), item.said("kind"))
+    if call == "" || id == "" || kind == "" { return .None }
+    .Some(Helper {
+        moved: if kind == "started" { .Start } else { .Tell }
+        state: if kind == "completed" { .Done } else if kind == "interrupted" { .Failed } else { .Running }
+        parent: id == parent, id, call
+        name: name_of_helper(item.said_any("agent_path agentPath"))
+        model: item.said("model"), effort: item.said_any("reasoning_effort reasoningEffort")
+    })
+}
+
+/// The last name of /root/reviewer.
+priv fn name_of_helper(path: str) -> str { if path == "" { "" } else { last_names(path, 1) } }
+
+/// The helpers that a call was about, each with how it's doing. That the call is done doesn't mean that they are.
+pub fn helpers_called(item: Val, parent: str) -> Vec<Helper> {
+    let call = item.said("id")
+    if call == "" || !among(item.said("type"), "collabAgentToolCall CollabAgentToolCall") { return [] }
+    let ids = item.texts("receiverThreadIds")
+    if ids.len() == 0 { ids = item.texts("receiver_thread_ids") }
+    let states = Val.Null
+    for name in ["agentsStates", "agents_states"] { if item.field(name) is .Some(x) { if x.is_fields() { states = x.to_owned(); break } } }
+    if states is .Fields { names, .. } { for n in names { if !ids.contains(n) { ids.push(n.clone()) } } }
+    let tool = item.said("tool")
+    let moved: Move = if among(tool, "spawnAgent spawn_agent") { .Start } else if tool == "wait" { .Wait } else { .Tell }
+    let out: Vec<Helper> = []
+    let seen = Set.new<str>()
+    for id in ids {
+        if !seen.insert(id.clone()) { continue }
+        let h = Helper { moved, id: id.clone(), call: call.clone(), parent: id == parent, model: item.said("model"), effort: item.said_any("reasoningEffort reasoning_effort"), asked: item.said("prompt") }
+        let status = ""
+        if states.field(id) is .Some(s) { status = s.said("status"); h.answer = s.said("message") }
+        h.state = if status == "completed" { .Done } else if among(status, "errored interrupted notFound") { .Failed } else if among(status, "running pendingInit") || (moved == .Start && status == "") { .Running } else { .Unknown }
+        out.push(h)
+    }
+    out
+}
+
+/// A message between helpers, by who sent it. Someone who only quotes one isn't sending it. `known` is for what's known without reading it.
+pub fn helper_message(content: Val, known: Sender) -> Option<Helper> {
+    let text = match content { .Text(t) => t.clone(), .List(items) => std.text.join([text_part(i) for i in items], ""), _ => "" }
+    let b: [u8] = text
+    let first = past_ws(b, 0)
+    let (kind, sender, task) = ("", "", "")
+    let body: Option<u64> = .None
+    if has_at(b, first, b"message type:") {
+        let at = first
+        while at < b.len() {
+            let end = std.bytes.find_byte(b, at, b.len(), 10)
+            if std.bytes.starts_with(b[at..end], b"Payload:") && past_ws(b, at + 8) >= end { body = .Some(std.num.min(end + 1, b.len())); break }
+            for (head, what) in [("message type:", "kind"), ("sender:", "from"), ("task name:", "task")] {
+                if !has_at(b, at, head) { continue }
+                let value = std.text.trim(text[(at + head.len())..end])
+                if what == "kind" && kind == "" { kind = value } else if what == "from" && sender == "" { sender = value } else if what == "task" && task == "" { task = value }
+            }
+            at = end + 1
+        }
+    }
+    let author = if known.author == "" { sender } else { known.author.clone() }
+    if known.author == "" && (kind == "" || author == "" || body.is_none()) { return .None }
+    let to = if known.recipient == "" { task.clone() } else { known.recipient.clone() }
+    let said = std.text.trim(text[(if kind == "" { 0 } else { body ?? 0 })..b.len()])
+    let type_ = low_case(kind)
+    let shown = if said != "" { said.clone() } else if known.secret { "${if task == "" { "" } else { "${name_of_helper(task)}\n" }}Task text is encrypted in this recording." } else { "" }
+    let new = type_ == "new_task"
+    .Some(Helper {
+        moved: .Tell
+        state: if type_ == "error" || type_ == "failed" { .Failed } else if type_ == "final_answer" { .Done } else { .Running }
+        id: known.id.clone(), name: name_of_helper(author), parent: to.starts_with("$author/")
+        asked: if new { shown } else { "" }, answer: if new { "" } else { said }
+    })
+}
+
+/// The text of a piece of a message.
+priv fn text_part(v: Val) -> str {
+    if v is .Text(t) { return t.clone() }
+    for n in ["text", "input_text", "output_text"] { if v.said(n) != "" { return v.exactly(n) ?? "" } }
+    ""
+}
+
+/// Who sent a message to whom, as paths like /root/reviewer, and the number of the sender. It's `secret` when the text is encrypted.
+@derive(Eq)
+pub struct Sender { pub author: str = "", pub recipient: str = "", pub id: str = "", pub secret: bool = false }
+
+/// The message that an item of kind "agent_message" carries. `ids` has the numbers of helpers by their paths.
+pub fn helper_said(item: Val, ids: Map<str, str>) -> Option<Helper> {
+    if item.said("type") != "agent_message" { return .None }
+    let from = Sender { author: item.said("author"), recipient: item.said("recipient") }
+    if from.author != "" { from.id = ids.lookup(from.author) ?? "" }
+    let lines: Vec<str> = []
+    match item.field("content") {
+        .Some(.Text(t)) => lines.push(t.clone())
+        .Some(.List(parts)) => for p in parts {
+            if p.said("type") == "encrypted_content" { from.secret = true; continue }
+            let t = text_part(p)
+            if t != "" { lines.push(t) }
+        }
+        _ => {}
+    }
+    helper_message(.Text(std.text.join(lines, "\n")), from)
+}
+
+/// What a tool does with a helper: starting one, or waiting for one. Waiting for several says nothing of any.
+pub fn helper_use(name: str, input: Val) -> Option<Helper> {
+    let starts = name == "spawn_agent"
+    if !starts && name != "wait_agent" { return .None }
+    let id = input.said("agent_id")
+    if id == "" { if input.field("targets") is .Some(.List(_)) { let ids = input.texts("targets"); if ids.len() == 1 { id = ids[0].clone() } } }
+    if !starts && id == "" { return .None }
+    .Some(Helper {
+        moved: if starts { .Start } else { .Wait }, state: if starts { .Running } else { .Unknown }, id
+        name: if starts { input.said("task_name") } else { "" }, sort: input.said("agent_type")
+        model: input.said("model"), effort: input.said("reasoning_effort"), asked: input.said("message")
+    })
+}
+
+/// What came back from starting a helper or waiting for one.
+pub fn helper_result(name: str, output: str) -> Option<Helper> {
+    let starts = name == "spawn_agent"
+    if !starts && name != "wait_agent" { return .None }
+    let .Some(v) = read_json(output) else { return if starts && std.text.trim(output) != "" { .Some(Helper { moved: .Start, state: .Failed, answer: output.clone() }) } else { .None } }
+    if !v.is_fields() { return .None }
+    if starts { let name = v.said("nickname"); return .Some(Helper { moved: .Start, state: .Running, id: v.said("agent_id"), name: if name == "" { name_of_helper(v.said("task_name")) } else { name } }) }
+    let .Some(.Fields { names, values }) = v.field("status") else { return .None }
+    if names.len() != 1 { return .None }
+    let (state, answer) = how_it_went(values[0])
+    .Some(Helper { moved: .Wait, state: if state == .Running { .Unknown } else { state }, id: names[0].clone(), answer: if answer == "" || state == .Running { output.clone() } else { answer } })
+}
+
+/// {"completed": "…"}, {"failed": "…"} or {"running": "…"}.
+priv fn how_it_went(v: Val) -> (State, str) {
+    let done = v.said("completed")
+    if done != "" { return (.Done, done) }
+    let bad = v.said_any("failed error")
+    if bad != "" { return (.Failed, bad) }
+    let now = v.said("running")
+    (if now == "" { .Unknown } else { .Running }, now)
+}
+
+/// How a helper is doing, from a message that's only that: <subagent_notification>…</subagent_notification>.
+pub fn helper_notice(text: str) -> Option<Helper> {
+    let t = std.text.trim(text)
+    if !t.starts_with("<subagent_notification>") || !t.ends_with("</subagent_notification>") || t.len() < 47 { return .None }
+    let v = read_json(t[23..(t.len() - 24)].clone()) ?? .Null
+    if !v.is_fields() { return .Some(Helper { answer: std.text.trim(t[23..(t.len() - 24)]) }) }
+    let (state, answer): (State, str) = if v.field("status") is .Some(s) { how_it_went(s) } else { (.Unknown, "") }
+    .Some(Helper { state, id: v.said("agent_path"), answer })
+}
+
+/// All helpers of the one at `root`, from what list_agents gave back. `ids` has their numbers by their paths.
+pub fn helpers_listed(output: str, root: str, ids: Map<str, str>) -> Vec<Helper> {
+    let out: Vec<Helper> = []
+    let .Some(v) = read_json(output) else { return out }
+    let .Some(.List(agents)) = v.field("agents") else { return out }
+    for a in agents {
+        let path = a.said("agent_name")
+        if path == "" || path == root || (root != "" && !path.starts_with("$root/")) { continue }
+        let h = Helper { state: .Running, id: ids.lookup(path) ?? "", name: name_of_helper(path) }
+        if a.field("agent_status") is .Some(s) {
+            if s is .Text(word) { if word != "running" { h.answer = std.text.trim(word) } }
+            else { let (state, answer) = how_it_went(s); if state == .Done || state == .Failed { h.state = state; h.answer = answer } }
+        }
+        out.push(h)
+    }
+    out
+}
+
+// Goals and questions.
+
+/// What Codex works towards. `updated` is when that changed last, as it's written there.
+@derive(Eq)
+pub struct Goal { pub objective: str = "", pub status: str = "", pub tokens: Option<u64> = .None, pub seconds: Option<u64> = .None, pub updated: Option<u64> = .None, pub thread: str = "" }
+
+/// The goal in what get_goal, create_goal or update_goal gave back.
+pub fn goal_in(output: str) -> Option<Goal> {
+    let .Some(v) = read_json(output) else { return .None }
+    let .Some(g) = v.field("goal") else { return .None }
+    let goal = Goal { objective: g.said("objective"), status: g.said("status"), tokens: g.about("tokensUsed"), seconds: g.about("timeUsedSeconds"), updated: g.about("updatedAt"), thread: g.said("threadId") }
+    if goal.objective == "" && goal.status == "" { .None } else { .Some(goal) }
+}
+
+/// A number without what's behind the dot, and at least 0.
+priv fn Val.about(v: Val, name: str) -> Option<u64> {
+    let .Some(.Num(t)) = v.field(name) else { return .None }
+    if t.starts_with("-") { return .Some(0) }
+    let b: [u8] = t
+    let end = past_digits(b, 0)
+    if end == b.len() || b[end] == '.' && past_digits(b, end + 1) == b.len() { return if end < 19 { .Some(number_in(t[0..end])) } else { .None } }
+    let n = std.num.parse_f64(t) ?? -1.0
+    if n >= 0.0 && n < 1000000000000000000.0 { .Some(n.to_u64()) } else { .None }
+}
+
+@derive(Eq)
+pub struct Choice { pub label: str, pub about: str = "" }
+
+/// Something that Codex asks without waiting for the answer. A `secret` answer shouldn't be shown.
+@derive(Eq)
+pub struct Question { pub id: str = "", pub text: str = "", pub secret: bool = false, pub choices: Vec<Choice> = [] }
+
+/// The questions in the input of request_user_input_async. One without an id gets one from `call`.
+pub fn questions_in(input: Val, call: str) -> Vec<Question> {
+    let out: Vec<Question> = []
+    let .Some(.List(items)) = input.field("questions") else { return out }
+    for i in 0..items.len() {
+        let q = Question { id: items[i].said("id"), text: items[i].said_any("question title header") }
+        if q.text == "" { continue }
+        if q.id == "" && call != "" { q.id = "$call:$i" }
+        if items[i].field("isSecret") is .Some(.Yes) { q.secret = true }
+        if items[i].field("options") is .Some(.List(options)) {
+            for o in options {
+                let label = match o { .Text(t) => std.text.trim(t), _ => o.said("label") }
+                if label != "" { q.choices.push(Choice { label, about: o.said("description") }) }
+            }
+        }
+        out.push(q)
+    }
+    out
+}

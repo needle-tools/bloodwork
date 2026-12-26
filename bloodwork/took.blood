@@ -13,6 +13,90 @@ pub struct Took {
     pub unpriced: Vec<str> = []
     pub context: nicify.Context = nicify.Context {}
     pub helpers: u64 = 0
+    /// What its memory holds by the end, the most first, in tokens that are estimated from the text.
+    pub holds: Vec<(str, u64)> = []
+    /// What the largest answers of tools in it are.
+    pub largest: Vec<(str, u64)> = []
+    /// What was done after each thing the person asked.
+    pub rounds: Vec<RoundTook> = []
+}
+
+/// What was done for one thing the person asked, from when on, and what it took as names and values.
+@derive(Eq)
+pub struct RoundTook { pub at: i64, pub facts: Vec<(str, str)> }
+
+/// A session, read once for everything there's to tell.
+pub struct SessionRead { pub steps: nicify.Steps, pub memory: nicify.Memory, pub rounds: Vec<RoundTook> = [] }
+
+/// Reads the transcript of a session, and those of the ones it started.
+pub fn hear_session(file: str, helpers: Vec<str>) -> SessionRead needs { std.sys.Fs, UnpackSys } {
+    let h = SessionRead { steps: nicify.no_steps(), memory: nicify.no_memory() }
+    if is_packed(file) { let _ = for_pieces(file, |raw: [u8], _base: u64| { let _ = h.steps.hear_lines(raw); let _ = h.memory.hear_lines(raw) }) }
+    else {
+        try {
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file))?
+            try { map.advise(.Sequential)? } catch { _ => {} }
+            let raw = map.view_of()
+            let _ = h.steps.hear_lines(raw)
+            let _ = h.memory.hear_lines(raw)
+            h.rounds = rounds_of(h.steps, raw)
+            try { map.close()? } catch { _ => {} }
+        } catch { std.sys.IoError { .. } => {} }
+    }
+    for f in helpers { h.steps.totals.add_helper(told_in(f)) }
+    h
+}
+
+priv fn rounds_of(s: nicify.Steps, raw: [u8]) -> Vec<RoundTook> {
+    let out: Vec<RoundTook> = []
+    let i: u64 = 0
+    while i < s.list.len() {
+        let next = i + 1
+        while next < s.list.len() { if s.list[next].kind == .Asked { break }; next += 1 }
+        if s.list[i].kind == .Asked { out.push(RoundTook { at: s.list[i].span.began, facts: round_facts(s.overview(raw, 0, i, next)) }) }
+        i = next
+    }
+    out
+}
+
+/// What was done in a stretch of a session.
+pub fn round_facts(o: nicify.Overview) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let ms = o.took(0).whole
+    if ms >= 1000 { out.push(("Work", took_text(ms))) }
+    let files = o.changed()
+    if files.len() > 0 {
+        let (plus, minus): (u64, u64) = (0, 0)
+        for f in files { plus += f.plus ?? 0; minus += f.minus ?? 0 }
+        out.push((if files.len() == 1 { "1 file changed" } else { "${count_text(files.len())} files changed" }, "${if plus > 0 { "+${count_text(plus)}" } else { "" }}${if plus > 0 && minus > 0 { " " } else { "" }}${if minus > 0 { "−${count_text(minus)}" } else { "" }}"))
+    }
+    for c in o.counts() {
+        if out.len() >= 7 { break }
+        if c.sort != "thinking" { out.push((many_of(c), count_text(c.count))) }
+    }
+    let hosts = o.hosts()
+    if hosts.len() > 0 { out.push((if hosts.len() == 1 { "On" } else { "On ${hosts.len()} machines" }, shorter(std.text.join(hosts, ", "), 30))) }
+    let c = cost_text(o.cost())
+    if c != "" { out.push(("At list prices", c)) }
+    out
+}
+
+/// The name of what was done, as many times as it was.
+priv fn many_of(c: nicify.Count) -> str {
+    if c.count == 1 { return capital(c.label) }
+    capital(if c.sort == "search" { "searches" } else if c.sort == "database" { "database queries" } else { "${c.label}s" })
+}
+priv fn capital(t: str) -> str {
+    let from = "abcdefghijklmnopqrstuvwxyz"
+    let i = if t == "" { NOWHERE } else { std.bytes.find_byte(std.bytes.of_str(from), 0, from.len(), t.byte(0)) }
+    if i < from.len() { "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i..(i + 1)]}${t[1..t.len()]}" } else { t.clone() }
+}
+
+/// The round that goes on at a time.
+pub fn Took.round_at(t: Took, at: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..t.rounds.len() { if t.rounds[i].at <= at { found = .Some(i) } else { break } }
+    found
 }
 
 priv fn told_in(file: str) -> nicify.Totals needs { std.sys.Fs, UnpackSys } {
@@ -27,16 +111,19 @@ priv fn told_in(file: str) -> nicify.Totals needs { std.sys.Fs, UnpackSys } {
     t
 }
 
-/// Reads the transcript of a session, and those of the ones it started.
-pub fn totals_of(file: str, helpers: Vec<str>) -> nicify.Totals needs { std.sys.Fs, UnpackSys } {
-    let t = told_in(file)
-    for h in helpers { t.add_helper(told_in(h)) }
-    t
-}
-
-pub fn took_of(t: nicify.Totals) -> Took {
+pub fn took_of(h: SessionRead) -> Took {
+    let t = h.steps.totals
     let c = t.clock.times
-    Took { known: true, worked: c.worked, waited: c.waited, usage: t.usage(), cost: t.cost(), unpriced: t.unpriced(), context: t.context, helpers: t.helped.count }
+    let held = h.memory.at(h.memory.line)
+    let s = held.sizes
+    let holds: Vec<(str, u64)> = []
+    for (name, size) in [("Tool results", s.results), ("Tool calls", s.calls), ("Answers", s.answers), ("Thinking", s.thinking), ("Your messages", s.asked), ("Instructions", s.instructions), ("Notes and files that came along", s.other)] {
+        let n = nicify.about_tokens(size)
+        if n > 0 { holds.push((name.clone(), n)) }
+    }
+    holds.sort_by_key({ x => -(x.1.to_i64()) })
+    let largest = [(b.tool.clone(), nicify.about_tokens(b.chars)) for b in held.biggest]
+    Took { holds, largest, rounds: h.rounds.clone(), known: true, worked: c.worked, waited: c.waited, usage: t.usage(), cost: t.cost(), unpriced: t.unpriced(), context: t.context, helpers: t.helped.count }
 }
 
 /// `$4.20`, or how much at least when a part has no price. Nothing when none has.
@@ -87,6 +174,12 @@ pub fn Took.lines(t: Took) -> Vec<str> {
     if c != "" || t.unpriced.len() > 0 {
         let missing = if t.unpriced.len() > 0 { "no known price for ${std.text.join(t.unpriced.map({ m => m.clone() }), ", ")}" } else { "" }
         out.push(if c == "" { "Cost unknown: $missing" } else { "$c at list prices${if t.helpers > 0 { ", subagents included" } else { "" }}${if missing == "" { "" } else { "; $missing" }}" })
+    }
+    if t.holds.len() > 0 {
+        let all: u64 = 0
+        for h in t.holds { all += h.1 }
+        out.push("Holds, as estimated from the text: ${std.text.join([ "${lower(h.0)} ${token_text(h.1)}" for h in t.holds if h.1 * 100 >= all ], ", ")}")
+        if t.largest.len() > 0 { out.push("Largest tool results: ${std.text.join([ "${b.0} ${token_text(b.1)}" for b in t.largest ], ", ")}") }
     }
     if t.full() is .Some(p) { out.push("Context $p% full${if t.context.compactions > 0 { ", compacted ${if t.context.compactions == 1 { "once" } else { "${t.context.compactions} times" }}" } else { "" }}") }
     out

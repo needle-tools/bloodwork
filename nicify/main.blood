@@ -4,8 +4,10 @@ namespace nicify
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 2 { std.sys.Stdio.eprintln("nicify commands|tools|session FILE"); return 2u8 }
+        if args.len() != 2 { std.sys.Stdio.eprintln("nicify commands|tools|session|steps|context FILE"); return 2u8 }
         if args[0] == "session" { return session(args[1]) }
+        if args[0] == "steps" { return steps(args[1]) }
+        if args[0] == "context" { return context(args[1]) }
         let text = try { std.sys.Fs.read_text(args[1])? } catch { _ => { std.sys.Stdio.eprintln("Can't read ${args[1]}"); return 1u8 } }
         for line in text.lines() {
             if args[0] == "commands" {
@@ -33,5 +35,29 @@ priv fn session(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     // The last line has no end when it was cut off, or when nobody wrote one.
     t.hear(raw[done..raw.len()])
     say(t.json())
+    0u8
+}
+
+/// Says what each step of the session with this transcript comes to.
+priv fn steps(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => { std.sys.Stdio.eprintln("Can't read $path"); return 1u8 } }
+    let s = Steps {}
+    let done = s.hear_lines(raw)
+    if done < raw.len() { s.hear(raw[done..raw.len()]) }
+    for i in 0..s.list.len() {
+        let p = s.list[i]
+        let kind = match p.kind { .Asked => "asked", .Answered => "answered", .Worked => "worked" }
+        say("{\"kind\":\"$kind\",\"first\":${p.first},\"last\":${p.last},\"from\":${p.from},\"to\":${p.to},\"overview\":${s.overview(raw, 0, i, i + 1).json()}}")
+    }
+    0u8
+}
+
+/// Says what the agent remembers at the end of the session with this transcript.
+priv fn context(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => { std.sys.Stdio.eprintln("Can't read $path"); return 1u8 } }
+    let m = Memory {}
+    let done = m.hear_lines(raw)
+    if done < raw.len() { m.hear(raw[done..raw.len()]) }
+    say(m.at(m.line).json())
     0u8
 }

@@ -1,0 +1,38 @@
+/// Approvals of commands.
+namespace nicify
+
+fn asked(policy: str, decision: str, sandbox: str) -> str {
+    let u = tool("exec_command", r#"{"cmd":"ls"}"#, "")
+    let .Some(b) = approval_badge(u, Asked { policy: policy.clone(), decision: decision.clone(), sandbox: sandbox.clone() }) else { return "" }
+    "${match b.tone { .Success => "+", .Danger => "!", .Warning => "?", .Neutral => "" }}${b.label} | ${b.title}"
+}
+
+test "what was decided counts more than when it asks" {
+    assert asked("on-request", "approved", "workspace-write") == "+approved by you | Approval policy: on-request\nDecision: approved\nSandbox: workspace-write"
+    assert asked("never", "acceptForSession", "") == "+approved for session | Approval policy: never\nDecision: acceptForSession"
+    assert asked("", "Declined", "") == "!denied by you | Decision: Declined"
+}
+
+test "without a decision it says when it asks" {
+    assert asked("never", "", "danger-full-access") == ""
+    assert asked("on-request", "", "") == "asks first | Approval policy: on-request"
+    assert asked("on-failure", "", "") == "asks on failure | Approval policy: on-failure"
+    assert asked("", "", "read-only") == "approval noted | Sandbox: read-only"
+    assert asked("", "", "") == ""
+}
+
+test "only commands and patches are approved, and their input can say so" {
+    let known = Asked { policy: "on-request" }
+    assert approval_badge(tool("Read", r#"{"file_path":"/home/ada/a.txt"}"#, ""), known).is_none()
+    let .Some(b) = approval_badge(tool("exec_command", r#"{"cmd":"ls","approvalStatus":"approved"}"#, ""), known) else { assert false; return }
+    assert b.label == "approved by you"
+}
+
+test "policies are kept from the lines that tell them" {
+    let a = Asked {}
+    a.hear(read_json(r#"{"type":"turn_context","payload":{"approval_policy":"never","sandbox_policy":{"type":"read-only"}}}"#) ?? .Null)
+    assert a == Asked { policy: "never", sandbox: "read-only" }
+    a.hear(read_json(r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"approval_policy":"on-request","sandbox_policy":"workspace-write"}}}"#) ?? .Null)
+    a.hear(read_json(r#"{"type":"event_msg","payload":{"type":"task_started"}}"#) ?? .Null)
+    assert a == Asked { policy: "on-request", sandbox: "workspace-write" }
+}

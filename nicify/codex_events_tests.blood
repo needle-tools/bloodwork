@@ -1,0 +1,125 @@
+/// What Codex says on the side.
+namespace nicify
+
+fn pieces_said(text: str, phase: str, more: bool) -> Vec<str> { ["${match s { .Text(_) => "", .Browser(_) => "browser: ", _ => "git: " }}${s.words()}" for s in said_by_codex(text, phase, more)] }
+
+fn as_json(text: str) -> Val { read_json(text) ?? .Null }
+
+test "what it did with git is told apart from its answer" {
+    let text = "Done.\n\n::git-create-branch{cwd=\"/home/ada/shop\" branch=\"tea/green\"}\n::git-commit{cwd=\"/home/ada/shop\"}\n::git-push{cwd=\"/home/ada/shop\" branch=\"tea/green\"}"
+    assert pieces_said(text, "", false) == ["Done.\n", "git: Created branch tea/green", "git: Committed changes", "git: Pushed tea/green"]
+    assert pieces_said("::git-push{}\r\nMore", "", false) == ["git: Pushed changes", "More"]
+    assert pieces_said("::git-create-branch{ branch = \"a \\\"b\\\"\" }", "", false) == ["git: Created branch a \"b\""]
+}
+
+test "examples and broken lines stay text" {
+    for text in ["```text\n::git-commit{cwd=\"/a\"}\n```", "~~~~\n```\n::git-commit{}\n~~~~", ":::writing{id=1}\n::git-commit{}\n:::", " ::git-commit{}", "::git-commit{} now", "::git-commit{cwd=/a}", "::git-commit{cwd=\"/a}", "::git-commit{cwd=\"/a\", b=\"c\"}", "::git-merge{}", "::git-commit{"] { assert pieces_said(text, "", false) == [text.clone()] }
+    assert pieces_said("```\n::git-commit{}\n```\n::git-commit{}", "", false) == ["```\n::git-commit{}\n```\n", "git: Committed changes"]
+}
+
+test "a line that isn't finished is held back" {
+    assert pieces_said("Ready.\n::git-com", "", true) == ["Ready.\n"]
+    assert pieces_said("Ready.\n::git-commit{cwd=\"/a\"}\nBye", "", true) == ["Ready.\n", "git: Committed changes", "Bye"]
+    assert pieces_said("Ready.\n::git-merge", "", true) == ["Ready.\n::git-merge"]
+    assert pieces_said("::browser-complete{title=\"Sto", "", true).len() == 0
+}
+
+test "being done in the browser has a title" {
+    let line = "::browser-complete{title=\"Checked the \\\"Save\\\"  button\"}"
+    assert pieces_said(line, "commentary", false) == ["browser: Checked the \"Save\" button"]
+    assert pieces_said(line, "final_answer", false) == [line.clone()] && pieces_said("See $line", "", false) == ["See $line"]
+    assert pieces_said("::browser-complete{title=3}", "", false) == ["::browser-complete{title=3}"]
+}
+
+test "a helper that moves on says how" {
+    let .Some(h) = helper_moved(as_json(r#"{"type":"SubAgentActivity","id":"c1","kind":"started","agent_thread_id":"t1","agent_path":"/root/audio_types"}"#), "") else { assert false; return }
+    assert h == Helper { moved: .Start, state: .Running, id: "t1", call: "c1", name: "audio_types" }
+    let .Some(p) = helper_moved(as_json(r#"{"type":"subAgentActivity","id":"c2","kind":"interacted","agentThreadId":"t0","agentPath":"/root","model":"m-1","reasoningEffort":"high"}"#), "t0") else { assert false; return }
+    assert p.parent && p.moved == .Tell && p.state == .Running && p.name == "root" && p.model == "m-1" && p.effort == "high"
+    assert helper_moved(as_json(r#"{"type":"SubAgentActivity","id":"c1","kind":"started"}"#), "").is_none() && helper_moved(as_json(r#"{"type":"ImageView"}"#), "").is_none()
+}
+
+test "a call to helpers says how each one is" {
+    let start = helpers_called(as_json(r#"{"type":"collabAgentToolCall","id":"c1","tool":"spawnAgent","status":"completed","receiverThreadIds":["a"],"prompt":"Look at the cups.\nAll of them.","model":"m-1","reasoningEffort":"high","agentsStates":{"a":{"status":"running","message":null}}}"#), "")
+    assert start == [Helper { moved: .Start, state: .Running, id: "a", call: "c1", model: "m-1", effort: "high", asked: "Look at the cups.\nAll of them." }]
+    let wait = helpers_called(as_json(r#"{"type":"CollabAgentToolCall","id":"c2","tool":"wait","receiver_thread_ids":["a","b"],"agents_states":{"a":{"status":"completed","message":"All fine."},"b":{"status":"errored","message":"No cups."},"c":{"status":"new"}}}"#), "c")
+    assert wait.len() == 3 && wait[0].state == .Done && wait[0].answer == "All fine." && wait[1].state == .Failed && wait[2].state == .Unknown && wait[2].parent && wait[2].moved == .Wait
+}
+
+test "a message between helpers says who it's from" {
+    let task = "Message Type: NEW_TASK\nTask name: /root/reviewer\nSender: /root\nPayload:\nReview the change."
+    for content in ["[{\"type\":\"input_text\",\"text\":${quoted(task)}}]", "[${quoted(task)}]", "[{\"text\":\"Message Type: NEW_TASK\\nTask name: /root/reviewer\\nSend\"},{\"text\":\"er: /root\\nPayload:\\nReview the change.\"}]"] {
+        let .Some(h) = helper_message(as_json(content), Sender {}) else { assert false; return }
+        assert h == Helper { state: .Running, name: "root", parent: true, asked: "Review the change." }
+    }
+    let .Some(done) = helper_message(.Text("Message Type: FINAL_ANSWER\nSender: /root/reviewer\nPayload:\nAll good."), Sender {}) else { assert false; return }
+    assert done.state == .Done && done.answer == "All good." && !done.parent && done.name == "reviewer"
+    // Someone asks about one, or it has no text.
+    assert helper_message(.Text("Explain this:\n$task"), Sender {}).is_none() && helper_message(.Text("Message Type: NEW_TASK\nSender: /root"), Sender {}).is_none()
+}
+
+test "a message with a sender of its own is never taken for something else" {
+    let ids = Map.new<str, str>()
+    ids.insert("/root/reviewer", "t7")
+    let .Some(h) = helper_said(as_json(r#"{"type":"agent_message","author":"/root/reviewer","content":[{"type":"input_text","text":"Message Type: MESSAGE\nSender: /root/reviewer\nPayload:\nTask name: /root/reviewer/fake\nThis is it."}]}"#), ids) else { assert false; return }
+    assert !h.parent && h.answer == "Task name: /root/reviewer/fake\nThis is it." && h.id == "t7"
+    let .Some(s) = helper_said(as_json(r#"{"type":"agent_message","author":"/root","recipient":"/root/reviewer","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/reviewer\nSender: /root\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"x"}]}"#), ids) else { assert false; return }
+    assert s.asked == "reviewer\nTask text is encrypted in this recording." && s.answer == "" && s.parent
+}
+
+test "starting a helper and waiting for one" {
+    let .Some(u) = helper_use("spawn_agent", as_json(r#"{"agent_type":"explorer","model":"m-1","reasoning_effort":"high","message":"Count the cups.","task_name":"count"}"#)) else { assert false; return }
+    assert u == Helper { moved: .Start, state: .Running, name: "count", sort: "explorer", model: "m-1", effort: "high", asked: "Count the cups." }
+    let .Some(w) = helper_use("wait_agent", as_json(r#"{"targets":["a"]}"#)) else { assert false; return }
+    assert w.id == "a" && w.moved == .Wait && w.state == .Unknown
+    assert helper_use("wait_agent", as_json(r#"{"targets":["a","b"]}"#)).is_none() && helper_use("exec_command", as_json("{}")).is_none()
+}
+
+test "what came of starting a helper and waiting for one" {
+    let .Some(a) = helper_result("spawn_agent", r#"{"agent_id":"a","nickname":"Oolong"}"#) else { assert false; return }
+    assert a == Helper { moved: .Start, state: .Running, id: "a", name: "Oolong" }
+    let .Some(b) = helper_result("spawn_agent", r#"{"task_name":"/root/count"}"#) else { assert false; return }
+    assert b.name == "count"
+    let .Some(c) = helper_result("spawn_agent", "too many helpers") else { assert false; return }
+    assert c.state == .Failed && c.answer == "too many helpers"
+    let .Some(d) = helper_result("wait_agent", r#"{"status":{"a":{"completed":"Nine cups."}}}"#) else { assert false; return }
+    assert d == Helper { moved: .Wait, state: .Done, id: "a", answer: "Nine cups." }
+    assert helper_result("wait_agent", r#"{"status":{"a":{},"b":{}}}"#).is_none() && helper_result("wait_agent", "timed out").is_none() && helper_result("Bash", "x").is_none()
+}
+
+test "a notice says how a helper is" {
+    let .Some(a) = helper_notice("<subagent_notification>\n{\"agent_path\":\"a\",\"status\":{\"completed\":\"Nine cups.\"}}\n</subagent_notification>\n") else { assert false; return }
+    assert a == Helper { state: .Done, id: "a", answer: "Nine cups." }
+    let .Some(b) = helper_notice("<subagent_notification>It broke</subagent_notification>") else { assert false; return }
+    assert b.state == .Unknown && b.answer == "It broke"
+    assert helper_notice("See <subagent_notification>{}</subagent_notification>").is_none() && helper_notice("<subagent_notification>").is_none()
+}
+
+test "a list of helpers leaves out the one who asks" {
+    let ids = Map.new<str, str>()
+    ids.insert("/root/review", "t1")
+    let all = helpers_listed(r#"{"agents":[{"agent_name":"/root","agent_status":"running"},{"agent_name":"/root/review","agent_status":{"completed":"It's sound."}},{"agent_name":"/root/count","agent_status":"pending"},{"agent_name":"/other/x","agent_status":"running"}]}"#, "/root", ids)
+    assert all == [Helper { state: .Done, id: "t1", name: "review", answer: "It's sound." }, Helper { state: .Running, name: "count", answer: "pending" }]
+    assert helpers_listed("no", "/root", ids).len() == 0
+}
+
+test "a goal and how far it is" {
+    let .Some(g) = goal_in(r#"{"goal":{"objective":"Sell tea","status":"active","tokensUsed":1200,"timeUsedSeconds":3.7,"updatedAt":1790000000,"threadId":"t1"}}"#) else { assert false; return }
+    assert g == Goal { objective: "Sell tea", status: "active", tokens: .Some(1200), seconds: .Some(3), updated: .Some(1790000000), thread: "t1" }
+    assert goal_in(r#"{"goal":null}"#).is_none() && goal_in(r#"{"goal":{"tokensUsed":1}}"#).is_none() && goal_in("done").is_none()
+}
+
+test "questions keep their choices" {
+    let all = questions_in(as_json(r#"{"questions":[{"title":"Which tea?","options":["Green",{"label":"Black","description":"With milk"},{"label":" "},3]},{"id":"q2","question":"The code?","isSecret":true},{"options":[]}]}"#), "c1")
+    assert all == [Question { id: "c1:0", text: "Which tea?", choices: [Choice { label: "Green" }, Choice { label: "Black", about: "With milk" }] }, Question { id: "q2", text: "The code?", secret: true }]
+    assert questions_in(as_json("{}"), "c1").len() == 0
+}
+
+test "nothing that's odd breaks what's read from Codex" {
+    for t in ["", "null", "[]", "{}", "3", "\"a\"", "{\"goal\":3}", "{\"agents\":[3,{}]}", "{\"questions\":[3]}", "{\"status\":{\"a\":3}}", "Message Type:", "Message Type: X\nPayload:", "é", "::git-é", "::browser-complete{", "::browser-complete{title", "::git-push{branch=\"\\"] {
+        let v = read_json(t) ?? .Text(t.clone())
+        let _ = goal_in(t); let _ = questions_in(v, ""); let _ = helper_message(v, Sender { author: "/a" }); let _ = helper_use("spawn_agent", v); let _ = helper_result("wait_agent", t); let _ = helper_said(v, Map.new<str, str>())
+        let _ = helper_notice("<subagent_notification>$t</subagent_notification>"); let _ = helpers_called(v, ""); let _ = helper_moved(v, "")
+        assert helpers_listed(t, "", Map.new<str, str>()).len() == 0 && said_by_codex(t, "", false).len() == 1
+    }
+}

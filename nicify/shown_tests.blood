@@ -1,0 +1,123 @@
+/// Pictures and files that tools show.
+namespace nicify
+
+fn listed(all: Vec<Shown>) -> Vec<str> { ["${match s.kind { .Image => "", .File => "file ", .Artifact => "artifact " }}${s.title} ${s.path}${s.url}${if s.inside { " inside" } else { "" }}" for s in all] }
+
+fn shown_paths(folder: str, line: str) -> Vec<str> { [s.path.clone() for s in shown_by(tool("exec_command", "{\"cmd\":${quoted(line)},\"cwd\":${quoted(folder)}}", ""), "", "")] }
+
+test "tools for pictures say which" {
+    assert listed(shown_by(tool("image_generation_call", r#"{"prompt":"a teapot"}"#, ""), r#"{"status":"completed","savedPath":"/tmp/teapot.png"}"#, "")) == ["Generated image /tmp/teapot.png"]
+    assert listed(shown_by(tool("take_screenshot", r#"{"uid":"3_34","filePath":"/tmp/shop.png"}"#, ""), "", "")) == ["Screenshot /tmp/shop.png"]
+    assert listed(shown_by(tool("take_screenshot", "{}", ""), r#"{"message":"Screenshot saved","filePath":"/tmp/shop.webp"}"#, "")) == ["Screenshot /tmp/shop.webp"]
+    assert listed(shown_by(tool("view_image", r#"{"path":"file:///tmp/my%20shop/a.png"}"#, ""), "", "")) == ["Image /tmp/my shop/a.png"]
+    assert shown_by(tool("take_snapshot", r#"{"filePath":"/tmp/page.txt"}"#, ""), "", "").len() == 0
+}
+
+test "commands say which pictures they read and write" {
+    let u = tool("exec_command", r#"{"workdir":"/home/ada/shop","cmd":"magick in.png -crop 128x128 out.webp"}"#, "")
+    assert listed(shown_by(u, "", "")) == ["Input image /home/ada/shop/in.png", "Output image /home/ada/shop/out.webp"]
+    let s = tool("exec", r#"const r = await tools.exec_command({"cmd":"magick in.png out.webp","workdir":"/home/ada/shop"});"#, "")
+    assert listed(shown_by(s, "", "")) == ["Input image /home/ada/shop/in.png", "Output image /home/ada/shop/out.webp"]
+    assert shown_paths("/home/ada/shop", "mkdir -p out/12 && cd out/12 && npx --yes agent-browser --session tea upload cup.png to @e20") == ["/home/ada/shop/out/12/cup.png"]
+    assert shown_paths("", "ssh tea.example 'magick /tmp/in.png /tmp/out.webp'").len() == 0
+    let shot = tool("exec_command", r#"{"cmd":"npx --yes agent-browser --session tea screenshot /tmp/view.png"}"#, "")
+    assert listed(shown_by(shot, "Chunk ID: 81\nWall time: 0.0000 seconds\nProcess exited with code 0\nOutput:\n✓ Screenshot saved to /tmp/view.png", "")) == ["Screenshot /tmp/view.png"]
+}
+
+test "the folder can come from outside" {
+    let u = tool("Bash", r#"{"command":"cd out && magick a.png ../b.png"}"#, "")
+    assert shown_by(u, "", "").len() == 0
+    assert listed(shown_by(u, "", "/home/ada/shop")) == ["Input image /home/ada/shop/out/a.png", "Output image /home/ada/shop/b.png"]
+}
+
+test "names in a line count when their value stands in it" {
+    let get = "curl -fsSL https://example.com/tea.jpg -o"
+    assert shown_paths("/tmp/w", "/bin/zsh -lc 'dir=\"/tmp/tea dir\"\n$get \"$$dir/tea.jpg\"\npython3 \"$$dir/check.py\"'") == ["/tmp/tea dir/tea.jpg"]
+    assert shown_paths("/tmp/w", "mkdir -p tmp; export dir=/tmp/one; $get \"$${dir}/a.jpg\"; dir=/tmp/two; $get \"$$dir/b.jpg\"") == ["/tmp/one/a.jpg", "/tmp/two/b.jpg"]
+    assert shown_paths("/tmp/w", "dir=/tmp/one && $get \"$$dir/a.jpg\"") == ["/tmp/one/a.jpg"]
+    for line in ["$get \"$$dir/a.jpg\"", "dir=/tmp/only true; $get \"$$dir/a.jpg\"", "dir=/tmp/x; $get '$$dir/a.jpg'", "dir=/tmp/x; dir=$$(mktemp -d); $get \"$$dir/a.jpg\"", "dir=/tmp/x; unset dir; $get \"$$dir/a.jpg\"", "cd \"$$dir\"; $get a.jpg", "dir=/tmp/x; true || dir=/tmp/y; $get \"$$dir/a.jpg\""] {
+        assert shown_paths("/tmp/w", line).len() == 0
+    }
+}
+
+test "a folder can be written as an address" {
+    assert shown_paths("file:///tmp/tea%20shop", "curl -fsSL https://example.com/a.jpg -o a.jpg") == ["/tmp/tea shop/a.jpg"]
+    assert shown_paths("file:///C:/Tea%20Shop", "curl -fsSL https://example.com/a.jpg -o a.jpg") == ["C:\\Tea Shop\\a.jpg"]
+}
+
+test "a download that failed shows nothing" {
+    let get = "curl -fsSL https://example.com/a.jpg -o /tmp/old.jpg"
+    let result = "Chunk ID: a\nWall time: 0.1 seconds\nProcess exited with code 22\nOutput:\n"
+    assert shown_by(tool("exec_command", "{\"cmd\":${quoted(get)}}", ""), result, "").len() == 0
+    assert shown_by(tool("exec_command", "{\"cmd\":${quoted("$get && false")}}", ""), result, "").len() == 1
+}
+
+test "wget's log isn't what it fetched" {
+    for line in ["wget -O a.jpg https://example.com/b.jpg", "wget -qOa.jpg https://example.com/b.jpg", "wget --output-document=a.jpg --output-file=run.jpg https://example.com/b.jpg", "curl -fsSLo a.jpg https://example.com/b.jpg"] { assert shown_paths("/tmp/w", line) == ["/tmp/w/a.jpg"] }
+    assert shown_paths("/tmp/w", "wget -o run.jpg https://example.com/b.jpg").len() == 0
+}
+
+test "sentences about saved pictures are understood" {
+    assert pictures_in("Saved screenshot to `/tmp/my shop.png`. Image written to b.webp, done", false) == ["`/tmp/my shop.png", "b.webp"]
+    assert pictures_in("see /tmp/a.png and \"path\": \"/tmp/b.png\"", false).len() == 0
+    assert pictures_in("{\"path\": \"/tmp/b.png\", \"output\": \"/tmp/c.txt\"}", true) == ["/tmp/b.png"]
+}
+
+test "the line that Codex puts before a picture names it" {
+    let .Some(a) = image_note("<image name=[Image #1] path=\"/tmp/shop front.png\">\n") else { assert false; return }
+    assert a.title == "Image #1" && a.path == "/tmp/shop front.png"
+    let .Some(b) = image_note("<image file_path='/tmp/b.webp'>") else { assert false; return }
+    assert b.title == "b.webp"
+    assert image_note("<image name=>").is_none() && image_note("see <image path=\"/tmp/a.png\">").is_none() && image_note("<imagery path=a.png>").is_none()
+}
+
+test "parts of a message are pictures and files" {
+    let parts = r#"[{"type":"output_text","text":"Made this:"},{"type":"output_image","path":"/tmp/made.png","mime_type":"image/png","filename":"made.png"},{"type":"input_image","image_url":{"url":"https://example.com/ref.webp","media_type":"image/webp"}},{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"aGVsbG8="}},{"type":"file","file":{"path":"/tmp/tea.pdf"}},{"type":"artifact"},{"type":"reasoning"}]"#
+    let all = message_shown(read_json(parts) ?? .Null)
+    assert listed(all) == ["made.png /tmp/made.png", "Image https://example.com/ref.webp", "Image  inside", "Image  inside", "file Artifact /tmp/tea.pdf", "artifact Artifact "]
+    assert all[2].mime == "image/png" && all[2].url == "" && all[3].mime == "image/jpeg"
+}
+
+test "files that a message names are shown once" {
+    let text = "# Files mentioned by the user:\n\n## plan.svg: /home/ada/plan.svg\n\n## ref.png: /tmp/ref.png\n\n## My request:\nMatch it."
+    let parts = "[{\"type\":\"input_text\",\"text\":${quoted(text)}},{\"type\":\"input_text\",\"text\":\"<image name=[Image #1] path=\\\"/tmp/ref.png\\\">\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,aGVsbG8=\"},{\"type\":\"input_text\",\"text\":\"</image>\"}]"
+    assert listed(message_shown(read_json(parts) ?? .Null)) == ["ref.png /tmp/ref.png inside", "plan.svg /home/ada/plan.svg"]
+}
+
+test "a tool gives text and pictures, and a line with a path names the next one" {
+    let g = given(read_json(r#"[{"type":"input_text","text":"Script completed\nOutput:\n"},{"type":"input_text","text":"/tmp/a.png"},{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="},{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}]"#) ?? .Null)
+    assert g.text == "Script completed\nOutput:\n\n/tmp/a.png" && listed(g.shown) == ["a.png /tmp/a.png inside", "Image  inside"]
+    assert given(.Text("hi")).text == "hi"
+    let e = given(read_json(r#"{"content":[{"type":"text","text":"No such cup"}],"isError":true}"#) ?? .Null)
+    assert e.text == "No such cup\n{ \"isError\": true }"
+    assert given(read_json(r#"{"content":[{"type":"text","text":"Fine"}],"isError":false}"#) ?? .Null).text == "Fine"
+}
+
+test "a picture is made once there's something of it" {
+    let .Some(a) = made_image(read_json(r#"{"type":"image_generation_call","result":"aW1hZ2UgYnl0ZXM="}"#) ?? .Null) else { assert false; return }
+    assert a.mime == "image/png" && listed([a]) == ["Generated image  inside"]
+    let .Some(b) = made_image(read_json(r#"{"type":"image_generation_end","saved_path":"/tmp/cup.png"}"#) ?? .Null) else { assert false; return }
+    assert listed([b]) == ["cup.png /tmp/cup.png"]
+    assert made_image(read_json(r#"{"type":"image_generation_call","status":"generating"}"#) ?? .Null).is_none()
+    assert made_image(read_json(r#"{"type":"image_generation_call","result":"no picture, only these words"}"#) ?? .Null).is_none()
+    assert made_image(read_json(r#"{"type":"message","path":"/tmp/cup.png"}"#) ?? .Null).is_none()
+}
+
+test "pictures that were looked at get their paths only when each has one" {
+    let look = read_json(r#"{"type":"ImageView","path":"file:///tmp/a.png"}"#) ?? .Null
+    let viewed: Vec<str> = [viewed_path(look), "/tmp/b.png"]
+    let one: Vec<Shown> = [Shown { title: "Image", inside: true }]
+    name_pictures(mut one, mut viewed)
+    assert one[0].path == "" && viewed.len() == 0
+    viewed.push("/tmp/c.png")
+    name_pictures(mut one, mut viewed)
+    assert listed(one) == ["c.png /tmp/c.png inside"]
+}
+
+test "nothing that's odd breaks it" {
+    for t in ["", "<image", "<image >", "<image path=>", "<image path=\"a>", "<image path=[a>", "image saved to ", "image saved to é.png", "\"path\":\"", "\"path\"", "file://", "file:///%", "file:///%zz", "file:///%2f"] {
+        let _ = image_note(t); let _ = pictures_in(t, true); let _ = local_path(t)
+        let n = shown_by(tool("exec_command", t, ""), t, "é").len()
+        assert n <= 1
+    }
+}

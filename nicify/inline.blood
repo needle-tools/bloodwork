@@ -1,0 +1,121 @@
+/// The script that stands in the use of a tool, and what its command runs in.
+namespace nicify
+
+/// A script, with its language in lower case: "js", "python", "powershell".
+@derive(Eq)
+pub struct Inline { pub language: str, pub title: str, pub code: str }
+
+/// The script that a tool is given to run, in a command or on its own.
+pub fn inline_script(u: Use) -> Option<Inline> {
+    if main_call(u.calls) is .Some(c) {
+        if c.name == "computer_use" { let code = c.input.said("code"); return if code == "" { .None } else { .Some(Inline { language: "js", title: "Computer Use script", code }) } }
+        if low_case(c.name).contains("evaluate_script") { let code = c.input.said("function"); return if code == "" { .None } else { .Some(shown_inline("js", code)) } }
+    }
+    if u.command == "" { return .None }
+    if script_written(u.command) is .Some(w) { .Some(shown_inline(w.language, w.code)) } else { .None }
+}
+
+/// All of a script on one line.
+pub fn Inline.line(s: Inline) -> str { one_line(s.code) }
+
+/// The language of the script that a tool runs, also of one in a file: "Python". It's "" when it runs none.
+pub fn script_language_of(u: Use) -> str {
+    if inline_script(u) is .Some(s) { return language_label(s.language) }
+    if u.command == "" { return "" }
+    if script_in(inside_line(u.command).command) is .Some(d) { if d is .Script { language, .. } { return language.clone() } }
+    ""
+}
+
+/// The script that stands in a line, also when that does other things too.
+priv fn script_written(whole: str) -> Option<Written> {
+    let line = without_files_written(whole)
+    if browser_script(line) is .Some(code) { return .Some(Written { language: "js", code: code.clone() }) }
+    let r = inside_line(line)
+    if browser_script(r.command) is .Some(code) { return .Some(Written { language: "js", code: code.clone() }) }
+    if r.script != "" {
+        // What PowerShell does around another script would be lost if only that one was shown.
+        if inline_in(r.command, true) is .Some(w) { return .Some(w.clone()) }
+        return .Some(Written { language: "powershell", code: r.script.clone() })
+    }
+    let all = commands_of(line)
+    if all.len() < 2 && pipes_of(line).len() < 2 {
+        if inline_in(line, false) is .Some(w) { return .Some(w.clone()) }
+        return inline_in(r.command, false)
+    }
+    // Each on its own, so that the -c of one isn't taken for that of another.
+    for c in all {
+        let b: [u8] = c
+        if std.bytes.find(b, 0, b.len(), b"<<") < b.len() { if inline_in(inside(c).command, false) is .Some(w) { return .Some(w.clone()) }; continue }
+        for p in pipes_of(c) {
+            let i = inside(p)
+            if i.script != "" { return .Some(Written { language: "powershell", code: i.script.clone() }) }
+            if inline_in(i.command, false) is .Some(w) { return .Some(w.clone()) }
+        }
+    }
+    // What's typed in can start on the line of its command, which then seems to end there.
+    if typed_code(line) is .Found(w) { .Some(w.clone()) } else { .None }
+}
+
+/// A line without what cat and tee write into files, which doesn't run.
+priv fn without_files_written(line: str) -> str {
+    let b: [u8] = line
+    if std.bytes.find(b, 0, b.len(), b"<<") >= b.len() { return line.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let from: u64 = 0
+    for (start, end) in typed_in(b) {
+        // The command in front, back to where the one before it ends.
+        let i = start
+        while i > from && b[i - 1] != 10 { i -= 1 }
+        let k = start
+        while k > i && !(b[k - 1] == ';' || b[k - 1] == '&' || b[k - 1] == '(' || b[k - 1] == '{') { k -= 1 }
+        k = past_blank(b, k)
+        if !has_at(b, k, b"cat ") && !has_at(b, k, b"tee ") { continue }
+        let rest: view str = line[k..start]
+        // cat <<EOF | node gives it to something that runs it.
+        if has_byte(rest, '|') { continue }
+        out.push_bytes(b[from..start]); from = end
+    }
+    if from == 0 { return line.clone() }
+    out.push_bytes(b[from..b.len()])
+    std.text.from_utf8_lossy(out)
+}
+
+/// A script that's all on one line gets a line for each step.
+priv fn shown_inline(language: str, code: str) -> Inline {
+    let t = std.text.trim(code)
+    if language != "powershell" && !has_byte(t, 10) {
+        let b: [u8] = t
+        let out = std.bytes.Bytes.with_capacity(b.len())
+        let i: u64 = 0
+        while i < b.len() { out.push_byte(b[i]); i += 1; if b[i - 1] == ';' && i < b.len() && is_ws(b[i]) { out.push_byte(10); i = past_ws(b, i) } }
+        t = std.text.from_utf8_lossy(out)
+    }
+    Inline { language: language.clone(), title: "${language_label(language)} script", code: t }
+}
+
+/// Where and how the command of a tool runs.
+@derive(Eq)
+pub struct Around {
+    /// Another computer, or a container.
+    pub host: str = ""
+    pub launcher: str = ""
+    pub layers: Vec<Layer> = []
+    pub env: Vec<Setting> = []
+    /// What CMake is configured with.
+    pub flags: Vec<Setting> = []
+}
+
+/// What's around the command of a tool. The computer is also said when files are copied to or from it.
+pub fn around(u: Use) -> Around {
+    if u.command == "" { return Around {} }
+    let n = nicify(u.command)
+    let a = Around { host: n.host.clone(), launcher: n.launcher.clone(), layers: n.layers.clone(), env: n.env.clone() }
+    if a.host == "" { for d in n.did { if d is .Transfer { host, .. } { a.host = host.clone(); break } } }
+    if u.command.contains("cmake") {
+        for c in commands_of(inside_line(u.command).command) {
+            let words = words_of(inside(c).command)
+            if program(word_at(words, 0)) == "cmake" { a.flags.append_move(cmake_flags(words)) }
+        }
+    }
+    a
+}

@@ -1,0 +1,227 @@
+/// Tests for what a part of a session comes to. The sessions are made up.
+namespace nicify
+
+/// All steps of these lines together.
+fn over_all(lines: Vec<str>) -> Overview {
+    let raw = "${std.text.join(lines, "\n")}\n"
+    let b: [u8] = raw
+    let s = Steps {}
+    s.hear_lines(b)
+    s.overview(b, 0, 0, s.list.len())
+}
+fn over_step(lines: Vec<str>, i: u64) -> Overview {
+    let raw = "${std.text.join(lines, "\n")}\n"
+    let b: [u8] = raw
+    let s = Steps {}
+    s.hear_lines(b)
+    s.overview(b[s.list[i].from..b.len()], s.list[i].from, i, i + 1)
+}
+fn second_at(s: u64) -> i64 { time_in_line(std.bytes.of_str(a_stamp(s))) }
+fn counted_as(o: Overview) -> str { std.text.join(["${c.count} ${c.sort}" for c in o.counts()], ", ") }
+fn a_bash(second: u64, id: str, command: str) -> str { answer_in(second, "m$id", a_tool(id, "Bash", r#""command":"@CMD""#.replace("@CMD", command)), "", "") }
+fn a_result_of(second: u64, id: str, text: str) -> str { a_result(second, id, "").replace(r#""content":"ok""#, r#""content":"@TEXT""#.replace("@TEXT", text)) }
+const A_PATCH: str = r#"*** Begin Patch\n*** Update File: src/tea.ts\n@@\n-  old line\n+  new line\n+  another line\n*** End Patch"#
+fn a_codex_patch(second: u64, id: str, patch: str) -> str { a_codex(second, "response_item", r#""type":"custom_tool_call","name":"apply_patch","call_id":"@ID","input":"@PATCH""#.replace("@ID", id).replace("@PATCH", patch)) }
+
+test "a round of work is said in a few lines" {
+    let o = over_all([
+        a_codex_says(0, "user", "Fix the tea"), a_codex_call(0, "c1", "sed -n '1,40p' src/tea.ts"), a_codex_result(1, "c1", "ok")
+        a_codex_says(3, "assistant", "I found it."), a_codex_patch(5, "c2", A_PATCH), a_codex_result(6, "c2", "Success")
+        a_codex_says(6, "assistant", "The patch is in."), a_codex_call(7, "c3", "ssh build-win 'docker ps'"), a_codex_result(8, "c3", "app"), a_codex_says(10, "assistant", "Done.")
+    ])
+    assert counted_as(o) == "1 docker, 1 edit, 1 read" && o.actions() == 3 && o.answers == 3
+    assert o.took(0) == Took { whole: 10_000, in_tools: 3_000, alone: 7_000, percent: 30 }
+    assert o.lines() == ["Changed 1 file (+2 −1): tea.ts", "Ran 3 tools: 1 docker action, 1 edit, 1 read", "Accessed SSH: build-win"]
+    let c = o.changed()
+    assert c.len() == 1 && c[0].path == "src/tea.ts" && c[0].label == "tea.ts" && c[0].plus == .Some(2) && c[0].minus == .Some(1)
+    assert o.files().len() == 1 && o.files()[0].how == .Changed && o.hosts() == ["build-win"]
+}
+
+test "counts have a label and a picture" {
+    let o = over_all([a_bash(0, "t1", "cat a.txt")])
+    assert o.counts() == [Count { sort: "read", label: "read", icon: "read", count: 1 }]
+}
+
+test "every sort of tool is told apart" {
+    let o = over_all([
+        a_bash(0, "t1", "rg -n tea src"), a_bash(1, "t2", "git status"), a_bash(2, "t3", "npm test"), a_bash(3, "t4", "mkdir /tmp/tea"), a_bash(4, "t5", "docker ps")
+        a_bash(5, "t6", r#"psql -d shop -c 'select 1'"#), a_bash(6, "t7", "whoami"), answer_in(7, "m8", a_tool("t8", "mcp__browser__take_page", ""), "", "")
+        answer_in(8, "m9", a_tool("t9", "Write", r#""file_path":"/home/ada/shop/a.txt","content":"tea""#), "", ""), answer_in(9, "m10", a_tool("t10", "mcp__draw__make_image", ""), "", "")
+    ])
+    assert counted_as(o) == "1 browser, 1 command, 1 database, 1 docker, 1 edit, 1 file, 1 git, 1 image, 1 search, 1 test"
+}
+
+test "more than one of a sort is said as many" {
+    let o = over_all([a_bash(0, "t1", "rg tea src"), a_bash(1, "t2", "rg pot src"), a_bash(2, "t3", "psql -d shop -c 'select 1'"), a_bash(3, "t4", "psql -d shop -c 'select 2'")])
+    assert o.lines() == ["Ran 4 tools: 2 database queries, 2 searches"]
+}
+
+test "languages of scripts are counted" {
+    let o = over_all([a_bash(0, "t1", r#"python3 - <<'PY'\nprint('ok')\nPY"#), a_bash(1, "t2", r#"node -e \"console.log('ok')\""#), a_bash(2, "t3", "python3 tools/count.py")
+        a_bash(3, "t4", r#"mkdir out; make && python3 -c \"print(1)\" > out/a.txt; ls out"#)])
+    assert o.languages() == [("Python", 3), ("JavaScript", 1)]
+}
+
+test "one stretch takes only its own time" {
+    let lines: Vec<str> = [a_person(0, "Go"), a_bash(300, "t1", "cat a.txt"), a_result_of(302, "t1", r#"first line\nsecond line"#), answer_in(600, "m2", SAID_TEXT, "", "end_turn")]
+    let o = over_step(lines, 1)
+    assert o.took(0) == Took { whole: 2_000, in_tools: 2_000, alone: 0, percent: 100 }
+    let f = o.files()
+    assert f.len() == 1 && f[0].how == .Used && f[0].lines == .Some(2) && f[0].tokens == .Some(6)
+}
+
+test "what's read at once is shared among its files" {
+    let o = over_all([a_codex_call(0, "c1", "cat src/one.ts src/two.ts"), a_codex_result(1, "c1", r#"Chunk ID: ab Wall time: 0.1 seconds Process exited with code 0 Original token count: 51 Output: one\ntwo\nthree\nfour"#)])
+    assert [(f.lines, f.tokens) for f in o.files()] == [(.Some(2u64), .Some(26u64)), (.Some(2u64), .Some(25u64))]
+}
+
+test "a file that's read again counts again" {
+    let o = over_all([a_bash(0, "t1", "cat a.txt"), a_result_of(1, "t1", "first"), a_bash(2, "t2", "cat a.txt"), a_result_of(3, "t2", "second")])
+    assert o.files().len() == 1 && o.files()[0].lines == .Some(2)
+}
+
+test "a path in another command is only named" {
+    let o = over_all([a_bash(0, "t1", "git clone https://example.test/shop.git /tmp/shop")])
+    let f = [f.clone() for f in o.files() if f.path == "/tmp/shop"]
+    assert f.len() == 1 && f[0].how == .Referenced && f[0].sort == .File && f[0].change.is_none()
+}
+
+test "a script that writes a file changes it, by an unknown number of lines" {
+    let o = over_all([a_bash(0, "t1", r#"python3 -c \"from pathlib import Path; Path('src/app.ts').write_text(body)\""#)])
+    let c = o.changed()
+    assert c.len() == 1 && c[0].path == "src/app.ts" && c[0].plus.is_none() && c[0].minus.is_none()
+    assert o.lines()[0] == "Changed 1 file: app.ts"
+}
+
+test "a file that's read and then changed twice is one file" {
+    let o = over_all([a_codex_call(0, "c1", "sed -n '1,40p' src/tea.ts"), a_codex_patch(1, "c2", A_PATCH), a_codex_patch(2, "c3", r#"*** Begin Patch\n*** Update File: src/tea.ts\n@@\n-five\n+six\n*** End Patch"#)])
+    let f = o.files()
+    assert f.len() == 1 && f[0].how == .Changed && f[0].plus == .Some(3) && f[0].minus == .Some(2)
+}
+
+test "addresses, unknown places and streams aren't files" {
+    let o = over_all([a_bash(0, "t1", "cat $$HOME/notes.txt /home/ada/a.txt /dev/null"), a_bash(1, "t2", "curl https://example.test/tea.json")])
+    let f = o.files()
+    assert f.any({ x => x.sort == .Symbolic && x.path == "$$HOME/notes.txt" }) && f.any({ x => x.sort == .File && x.path == "/home/ada/a.txt" })
+    assert !f.any({ x => x.path == "/dev/null" }) && f.all({ x => x.sort != .File || x.path == "/home/ada/a.txt" })
+}
+
+test "files that a tool says it saved were produced" {
+    let o = over_all([a_bash(0, "t1", "make shot"), a_result_of(1, "t1", r#"Building\n  Saved '/tmp/shop/tea.png'\nWrote out/list.csv\nWrote it down"#)])
+    let f = [f.clone() for f in o.files() if f.how == .Produced]
+    assert f.len() == 2 && f[0].path == "/tmp/shop/tea.png" && f[0].sort == .Image && f[1].path == "out/list.csv" && f[1].sort == .File
+}
+
+test "a path that was saved is told from what's said about it" {
+    assert saved_path("/tmp/a.png (12 KB)") == "/tmp/a.png" && saved_path("/home/ada/My Shop/a.txt") == "/home/ada/My Shop/a.txt"
+    assert saved_path("5 files to /tmp") == "" && saved_path("it") == "" && saved_path("'my tea.txt'") == "my tea.txt" && saved_path("") == ""
+}
+
+test "what really changed counts, and what failed doesn't" {
+    let edit = a_tool("t1", "Edit", r#""file_path":"/home/ada/shop/a.ts","old_string":"a","new_string":"b""#)
+    let lines: Vec<str> = [answer_in(0, "m1", edit, "", "")]
+    assert over_all(lines).changed()[0].plus == .Some(1)
+    lines.push(a_result(1, "t1", r#","toolUseResult":{"structuredPatch":[{"lines":["-a","+b","+c"]}]}"#))
+    assert over_all(lines).changed()[0].plus == .Some(2)
+    let failed: Vec<str> = [answer_in(0, "m1", edit, "", ""), a_result(1, "t1", "").replace(r#""content":"ok""#, r#""is_error":true,"content":"no""#)]
+    assert over_all(failed).changed().len() == 0
+}
+
+test "a path is seen from the folder that the command ran in" {
+    let line = a_bash(0, "t1", "cat src/a.ts").replace(r#""sessionId":"s1""#, r#""cwd":"/home/ada/shop","sessionId":"s1""#)
+    assert over_all([line]).files()[0].path == "/home/ada/shop/src/a.ts"
+    let far = a_bash(0, "t1", "ssh build-win 'cat src/a.ts'").replace(r#""sessionId":"s1""#, r#""cwd":"/home/ada/shop","sessionId":"s1""#)
+    assert over_all([far]).files()[0].path == "src/a.ts"
+}
+
+test "thoughts count, but not as tools" {
+    let o = over_all([answer_in(0, "m1", A_THOUGHT, "", ""), a_bash(1, "t1", "git add a.txt")])
+    assert counted_as(o) == "1 git, 1 thinking" && o.actions() == 2 && o.lines() == ["Ran 1 tool: 1 git check"]
+    assert over_all([answer_in(0, "m1", A_THOUGHT, "", "")]).lines().len() == 0
+}
+
+test "each tool that a script uses counts" {
+    let o = over_all([a_codex(0, "response_item", r#""type":"custom_tool_call","name":"exec","call_id":"c1","input":"await tools.exec_command({cmd:'cat a.txt'}); await tools.exec_command({cmd:'git status'});""#)])
+    assert counted_as(o) == "1 git, 1 read"
+}
+
+test "a script knows what one in an earlier step kept" {
+    let script = r#""type":"custom_tool_call","name":"exec","call_id":"@ID","input":"@TEXT""#
+    let lines: Vec<str> = [
+        a_codex(0, "response_item", script.replace("@ID", "c1").replace("@TEXT", r#"store('look', `cat a.txt`);"#)), a_codex_says(1, "assistant", "Ready")
+        a_codex(2, "response_item", script.replace("@ID", "c2").replace("@TEXT", "await tools.exec_command({cmd: load('look')})"))
+    ]
+    assert counted_as(over_step(lines, 2)) == "1 read"
+}
+
+test "waiting for a command that printed something isn't one more tool" {
+    let ask = a_codex(0, "response_item", r#""type":"function_call","name":"write_stdin","call_id":"c1","arguments":"{\"session_id\":7,\"chars\":\"\"}""#)
+    let o = over_all([ask.clone(), a_codex_result(1, "c1", r#"Chunk ID: ab\nWall time: 1.0 seconds\nProcess running with session ID 7\nOutput:\nbuilding"#)])
+    assert o.tools() == 0
+    assert over_all([ask]).tools() == 1
+}
+
+test "a tool of the next step isn't counted while an answer is awaited" {
+    let lines: Vec<str> = [a_codex_call(1, "c1", "cat a.txt"), a_codex_says(2, "assistant", "Meanwhile"), a_codex_call(3, "c2", "git status"), a_codex_result(9, "c1", r#"one\ntwo"#), a_codex_result(10, "c2", "ok")]
+    let o = over_step(lines, 0)
+    assert counted_as(o) == "1 read" && o.files()[0].lines == .Some(2) && o.took(0).whole == 8_000
+    assert counted_as(over_step(lines, 2)) == "1 git"
+}
+
+test "tokens and cost of the steps add up" {
+    let o = over_all([a_person(0, "Go"), answer_in(1, "m1", A_THOUGHT, SOME_USAGE, ""), answer_in(10, "m2", SAID_TEXT, SOME_USAGE, "end_turn")])
+    assert o.usage().fresh() == 320 && o.cost() == .Whole(5_600_000) && o.models.len() == 1
+    assert o.speed() == 10.0
+}
+
+test "all of it can be read by another program" {
+    let o = over_all([a_person(0, "Go"), a_bash(1, "t1", "cat a.txt"), a_result_of(2, "t1", "one")])
+    let .Some(v) = read_json(o.json()) else { assert false; return }
+    assert v.field("counts").is_some() && v.field("files").is_some() && v.field("lines").is_some()
+}
+
+test "a helper counts in the stretch it worked in, once" {
+    let child = Spending {}
+    for l in [answer_in(0, "a1", SAID_TEXT, SOME_USAGE, ""), answer_in(61, "a2", SAID_TEXT, SOME_USAGE, ""), answer_in(120, "a3", SAID_TEXT, SOME_USAGE, "end_turn")] { child.hear(std.bytes.of_str(l)) }
+    child.add_helper("grandchild"); child.add_helper("parent")
+    let grandchild = Spending {}
+    grandchild.hear(std.bytes.of_str(answer_in(62, "b1", SAID_TEXT, SOME_USAGE, "end_turn")))
+    grandchild.add_helper("child")
+    let all = Map.new<str, Spending>()
+    all.insert("child", move child); all.insert("grandchild", move grandchild)
+    let (from, to) = (second_at(60), second_at(120))
+    let share = helpers_between(["child", "child"], all, "parent", from, to)
+    assert share.count == 2 && share.missing.len() == 0 && share.usage().fresh() == 320 && share.cost() == .Whole(5_600_000)
+    assert helpers_between(["child"], all, "parent", from, second_at(62)).usage().fresh() == 160
+    assert helpers_between(["nobody"], all, "", from, to).missing == ["nobody"]
+    let o = over_all([answer_in(60, "m1", SAID_TEXT, SOME_USAGE, "")])
+    o.helped = share.clone()
+    assert o.usage().fresh() == 160 && o.usage_with_helpers().fresh() == 480
+}
+
+test "a helper that began later or still works is told apart" {
+    let h = Spending {}
+    h.hear(std.bytes.of_str(answer_in(30, "a1", a_tool("t1", "Bash", ""), SOME_USAGE, "tool_use")))
+    let all = Map.new<str, Spending>()
+    all.insert("h", move h)
+    assert helpers_between(["h"], all, "", second_at(0), second_at(20)).count == 0
+    assert helpers_between(["h"], all, "", second_at(0), 0).missing == ["h"]
+}
+
+test "what a helper copied from its parent isn't its own" {
+    let h = Spending {}
+    let use_ = r#""usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":10},"model":"gpt-6-astra""#
+    h.hear(std.bytes.of_str(r#"{"timestamp":"2026-08-20T10:01:00.000Z","type":"session_meta","payload":{"id":"h","timestamp":"2026-08-20T10:01:00.000Z"}}"#))
+    h.hear(std.bytes.of_str(a_codex(0, "token_usage_record", r#""response_id":"r1","#).replace("}}", "$use_}}")))
+    h.hear(std.bytes.of_str(a_codex(61, "token_usage_record", r#""response_id":"r2","#).replace("}}", "$use_}}")))
+    let all = Map.new<str, Spending>()
+    all.insert("h", move h)
+    let share = helpers_between(["h"], all, "", second_at(0), 0)
+    // 50 * 10 + 50 * 1 + 10 * 50 dollars for a million.
+    assert share.usage().fresh() == 60 && share.cost() == .Whole(1_050_000) && share.models[0].name == "gpt-6-astra"
+}
+
+test "a script that ends in the middle of a wide letter is read anyway" {
+    let o = over_all([a_bash(0, "t1", r#"python3 tools/count.py <<'AB'\ntea é€"#)])
+    assert o.tools() == 1
+}

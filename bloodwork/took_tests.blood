@@ -16,13 +16,13 @@ test "a session and the ones it started are added up from their files" {
         let ask = "{\"type\":\"user\",\"uuid\":\"q\",\"sessionId\":\"s\",\"timestamp\":\"2026-12-20T10:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Bake bread\"}}\n"
         std.sys.Fs.write("$dir/a.jsonl", std.bytes.of_str("$ask${answered("m1", "2:00", "claude-opus-5-6", 100_000)}"))?
         std.sys.Fs.write("$dir/b.jsonl", std.bytes.of_str(answered("m2", "1:00", "claude-sonnet-5-6", 100_000)))?
-        let alone = took_of(totals_of("$dir/a.jsonl", []))
+        let alone = took_of(hear_session("$dir/a.jsonl", []))
         assert alone.worked == 120_000 && alone.usage.output == 100_000 && cost_text(alone.cost) == "$$2.00"
-        let both = took_of(totals_of("$dir/a.jsonl", ["$dir/b.jsonl"]))
+        let both = took_of(hear_session("$dir/a.jsonl", ["$dir/b.jsonl"]))
         assert both.worked == 120_000 && both.usage.output == 200_000 && both.helpers == 1 && cost_text(both.cost) == "$$3.01"
         assert both.facts()[0] == ("Work", "2 min") && both.facts().any({ f => f == ("At list prices", "$$3.01") })
         // A file that isn't there took nothing, and says nothing.
-        let none = took_of(totals_of("$dir/none.jsonl", []))
+        let none = took_of(hear_session("$dir/none.jsonl", []))
         assert none.facts().len() == 0 && none.lines().len() == 0
     })? }
 }
@@ -30,4 +30,26 @@ test "a session and the ones it started are added up from their files" {
 test "what has no price is named" {
     let t = Took { usage: nicify.Usage { input: 10, output: 5 }, unpriced: ["kiln-1"] }
     assert t.lines().any({ l => l == "Cost unknown: no known price for kiln-1" }) && !t.facts().any({ f => f.0 == "At list prices" })
+}
+
+priv fn question_line(id: str, at: str, text: str) -> str { "{\"type\":\"user\",\"uuid\":\"$id\",\"sessionId\":\"s\",\"timestamp\":\"2026-12-20T10:${at}.000Z\",\"message\":{\"role\":\"user\",\"content\":\"$text\"}}\n" }
+
+test "each round says what was done, and the context what fills it" {
+    provide { std.sys.Host, UnpackSys } { std.r#test.with_temp_dir("bloodwork-rounds", |dir: str| {
+        let use_ = "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"q1\",\"sessionId\":\"s\",\"timestamp\":\"2026-12-20T10:00:10.000Z\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"rg flour /home/ada/shop\"}}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n"
+        let gave = "{\"type\":\"user\",\"uuid\":\"r1\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"timestamp\":\"2026-12-20T10:00:20.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"${"flour ".repeat(100)}\"}]}}\n"
+        std.sys.Fs.write("$dir/a.jsonl", std.bytes.of_str("${question_line("q1", "00:00", "Find the flour")}$use_$gave${question_line("q2", "05:00", "Thanks")}"))?
+        let t = took_of(hear_session("$dir/a.jsonl", []))
+        assert t.rounds.len() == 2
+        assert t.rounds[0].facts.any({ f => f == ("Search", "1") }) && !t.rounds[1].facts.any({ f => f.0 == "Search" })
+        assert !t.rounds[0].facts.any({ f => f.0.contains("changed") })
+        let (first, second) = (t.rounds[0].at, t.rounds[1].at)
+        assert t.round_at(first - 1) == .None && t.round_at(first) == .Some(0) && t.round_at(second - 1) == .Some(0) && t.round_at(second + 1) == .Some(1)
+        // Nothing says that these messages belong to an earlier one, so only the last is remembered.
+        assert Took {}.round_at(first) == .None && Took {}.holds.len() == 0
+        std.sys.Fs.write("$dir/b.jsonl", std.bytes.of_str("${question_line("q1", "00:00", "Find the flour")}$use_$gave"))?
+        let held = took_of(hear_session("$dir/b.jsonl", []))
+        assert held.holds[0].0 == "Tool results" && held.holds[0].1 >= 150 && held.largest[0].0 == "Bash"
+        assert held.lines().any({ l => l.starts_with("Holds, as estimated from the text: tool results ") })
+    })? }
 }

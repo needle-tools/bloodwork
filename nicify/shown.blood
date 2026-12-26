@@ -1,0 +1,510 @@
+/// Pictures and files that a tool looked at, made or gave back. Only where they are is said, never what's in them.
+namespace nicify
+
+@derive(Copy, Eq)
+pub enum Media { Image, File, Artifact }
+
+/// A picture or file that can be shown.
+@derive(Eq)
+pub struct Shown {
+    pub kind: Media = .Image
+    pub path: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub alt: str = ""
+    pub mime: str = ""
+    /// Its data stands in the transcript, right where this came from.
+    pub inside: bool = false
+}
+
+/// The pictures so far, each once.
+struct Album { all: Vec<Shown> = [], seen: Set<str> = Set.new<str>() }
+
+/// The pictures that a tool looked at or made. `folder` is where it works when its input doesn't say.
+pub fn shown_by(u: Use, result: str, folder: str) -> Vec<Shown> {
+    let album = Album {}
+    let last = folder.clone()
+    let makes = false
+    for c in u.calls {
+        let name = low_case(c.name)
+        let own = local_path(c.input.said_any("cwd workdir workingDirectory"))
+        let here = if is_absolute(own) { own } else { folder.clone() }
+        last = here.clone()
+        if makes_images(name) { makes = true; album.add(c.input.said_any("savedPath saved_path filePath file_path path output"), "Generated image", here) }
+        else if name.contains("screenshot") { album.add(c.input.said_any("filePath file_path path"), "Screenshot", here) }
+        else if bare_name(name) == "view_image" { album.add(c.input.said_any("path filePath"), "Image", here) }
+        let line = command_of(c)
+        if line != "" && (has_picture(line) || has_picture(result)) { last = album.by_line(line, here, result) }
+    }
+    if has_picture(result) {
+        let title = if makes { "Generated image" } else { "Screenshot" }
+        let body = outcome(result).body
+        for path in pictures_in(body, makes) { album.add(path, title, last) }
+        // An answer that was unwrapped can say more around it.
+        if !result.contains(body) { for path in pictures_in(result, makes) { album.add(path, title, last) } }
+    }
+    album.all
+}
+
+fn Album.add(mut a: Album, path: str, title: str, folder: str) {
+    let p = picture_path(path, folder)
+    if p == "" || !a.seen.insert(p.clone()) { return }
+    a.all.push(Shown { path: p, title: title.clone(), alt: title.clone() })
+}
+
+/// Where a picture is, or "" when it's no picture or nobody can tell.
+priv fn picture_path(path: str, folder: str) -> str {
+    let p = local_path(without_marks(path))
+    if p == "" || !is_image(p) { return "" }
+    if is_absolute(p) { return p }
+    let b: [u8] = p
+    if folder == "" || p.starts_with("~/") || has_scheme(b) { return "" }
+    in_place(folder, p)
+}
+
+priv fn in_place(folder: str, path: str) -> str {
+    if has_byte(folder, '\\') { return "${if folder.ends_with("\\") { folder.clone() } else { "$folder\\" }}$path" }
+    let g = Going { folder: folder.clone() }
+    while g.folder.len() > 1 && g.folder.ends_with("/") { g.folder = g.folder[0..(g.folder.len() - 1)].clone() }
+    g.placed(path)
+}
+
+/// A path without the quotes and dots that stand around it in a sentence.
+priv fn without_marks(path: str) -> str {
+    let t = std.text.trim(path)
+    let b: [u8] = t
+    let (from, to): (u64, u64) = (0, b.len())
+    while from < to && (b[from] == 39 || b[from] == 34 || b[from] == '`') { from += 1 }
+    while to > from && std.bytes.find_byte(b"`'\",.;:)]}", 0, 10, b[to - 1]) < 10 { to -= 1 }
+    t[from..to].clone()
+}
+
+priv fn is_absolute(path: str) -> bool {
+    let b: [u8] = path
+    if b.len() == 0 { return false }
+    b[0] == '/' || (b.len() > 2 && is_letter(b[0]) && b[1] == ':' && is_slash(b[2])) || path.starts_with("\\\\")
+}
+
+/// The path of file:///home/ada/a%20b.png. One on another computer has none, and others stay as they are.
+fn local_path(place: str) -> str {
+    let b: [u8] = place
+    if !has_at(b, 0, b"file://") { return place.clone() }
+    if b.len() < 8 || b[7] != '/' { return "" }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    // C:/ has no slash in front.
+    let windows = b.len() > 10 && is_letter(b[8]) && b[9] == ':' && b[10] == '/'
+    let i: u64 = if windows { 8 } else { 7 }
+    while i < b.len() && b[i] != '?' && b[i] != '#' {
+        let c = b[i]
+        if c == '%' {
+            if i + 2 >= b.len() { return "" }
+            let (x, y) = (hex_digit(b[i + 1]), hex_digit(b[i + 2]))
+            if x > 15 || y > 15 { return "" }
+            c = (x * 16 + y).to_u8()
+            if c == '/' { return "" }
+            i += 2
+        }
+        out.push_byte(if windows && c == '/' { '\\' } else { c })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether the name of a picture may be in here.
+priv fn has_picture(text: str) -> bool {
+    let b: [u8] = text
+    let at = std.bytes.find_byte(b, 0, b.len(), '.')
+    while at < b.len() {
+        for e in ["png", "jpg", "jpeg", "webp", "gif", "avif", "svg", "bmp", "heic", "heif", "tif"] { if has_at(b, at + 1, e) { return true } }
+        at = std.bytes.find_byte(b, at + 1, b.len(), '.')
+    }
+    false
+}
+
+// What a line for the shell does with pictures.
+
+/// A command that does something with pictures, and the folder it's in.
+struct Seen { did: Did, folder: str }
+
+/// What's known while going through a line.
+struct Walk { folder: str, names: Map<str, str> = Map.new<str, str>(), found: Vec<Seen> = [], commands: u64 = 0, away: bool = false }
+
+/// Adds the pictures of a line. It gives the folder that the line ends in.
+fn Album.by_line(mut a: Album, line: str, folder: str, result: str) -> str {
+    let w = Walk { folder: folder.clone() }
+    w.go(line, 0)
+    // Loops and the like are only understood as a whole.
+    if w.found.len() == 0 && !w.away { for d in nicify(line).did { w.found.push(Seen { did: d.clone(), folder: w.folder.clone() }) } }
+    // A file that's there may be an old one when all there was to do was fetching it, and that failed.
+    let failed = w.commands == 1 && w.found.len() == 1 && (outcome(result).exit ?? 0) != 0
+    for s in w.found {
+        match s.did {
+            .Image { from, to } => { a.add_named(from, "Input image", s.folder); a.add_named(to, "Output image", s.folder) }
+            .Fetch { output, .. } => if !failed { a.add_named(output, "Fetched image", s.folder) }
+            .Browser { action, target, detail, .. } => {
+                if action == "upload" { a.add_named(if detail == "" { target } else { detail }, "Uploaded image", s.folder) }
+                else if action == "screenshot" { a.add_named(target, "Screenshot", s.folder) }
+            }
+            _ => {}
+        }
+    }
+    w.folder
+}
+
+/// Adds a picture unless its name depends on something that only the shell knew.
+fn Album.add_named(mut a: Album, path: str, title: str, folder: str) { if !has_byte(path, '$') && !has_byte(path, '`') { a.add(path, title, folder) } }
+
+fn Walk.go(mut w: Walk, line: str, depth: u64) {
+    let b: [u8] = line
+    let at: u64 = 0
+    for part in commands_of(line) {
+        w.commands += 1
+        // What comes after && or || may not have run.
+        at = std.bytes.find(b, at, b.len(), std.bytes.of_str(part))
+        let end = std.num.min(at, b.len())
+        while end > 0 && is_ws(b[end - 1]) { end -= 1 }
+        let maybe = end > 1 && (b[end - 1] == '&' || b[end - 1] == '|') && b[end - 2] == b[end - 1]
+        at += part.len()
+        w.one(part, maybe, depth)
+    }
+}
+
+fn Walk.one(mut w: Walk, part: str, maybe: bool, depth: u64) {
+    let words = words_of(part)
+    if words.len() == 0 { return }
+    let first: u64 = if words[0] == "export" { 1 } else { 0 }
+    if words.len() > first && words.view_of()[first..words.len()].all({ x => setting(x).is_some() }) {
+        for x in words[first..words.len()] {
+            let .Some(s) = setting(x) else { continue }
+            // Only a value that stands there as it is, and that surely was set.
+            if maybe || s.value == "" || has_byte(s.value, '$') || has_byte(s.value, '`') || has_byte(s.value, 10) { let _ = w.names.remove(s.name) } else { w.names.insert(s.name.clone(), s.value.clone()) }
+        }
+        return
+    }
+    if words[0] == "unset" { for x in words[1..words.len()] { let _ = w.names.remove(x) }; return }
+    let text = w.filled_in(part)
+    if among(program(words[0]), "cd chdir set-location pushd") { w.enter(folder_of([text])); return }
+    let env: Vec<Setting> = []
+    let starts: Vec<u64> = []
+    let own = words_from(text, mut starts, false)
+    let bare = without_settings(text, own, starts, mut env) ?? text
+    let inner = without_group(bare)
+    if inner == bare { inner = shell_payload(words_of(bare), program(word_at(words_of(bare), 0))) ?? "" }
+    if inner != "" && depth < 6 {
+        let folder = w.folder.clone()
+        w.commands -= 1
+        w.go(inner, depth + 1)
+        // A line that only starts a shell ends where that one ended, as far as what it prints goes.
+        if depth > 0 || w.commands > 1 { if bare.starts_with("(") { w.folder = folder } }
+        return
+    }
+    let r = inside(text)
+    if r.host != "" { w.away = true; return }
+    let d: Option<Did> = if r.command.contains("|") { piped_did(r.command) } else { .None }
+    if d.is_none() { d = did_by(r.command) }
+    if pipes_of(r.command).len() > 1 { w.commands += 1 }
+    if d is .Some(x) { w.found.push(Seen { did: x.clone(), folder: w.folder.clone() }) }
+}
+
+/// Goes to a folder. It's unknown after that when its name is.
+fn Walk.enter(mut w: Walk, to: str) {
+    if to == "" || to == "." || to == "./" { return }
+    if has_byte(to, '$') || has_byte(to, '`') || to.starts_with("~") || to == "-" { w.folder = ""; return }
+    if is_absolute(to) { w.folder = to.clone(); return }
+    if w.folder != "" { w.folder = in_place(w.folder, to) }
+}
+
+/// A command with the values of the names in it that are known. What's in '…' stays.
+fn Walk.filled_in(w: Walk, part: str) -> str {
+    if w.names.len() == 0 || !has_byte(part, '$') { return part.clone() }
+    let b: [u8] = part
+    let out = std.bytes.Bytes.with_capacity(b.len() + 100)
+    let (quote, i): (u8, u64) = (0, 0)
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && quote != 39 && i + 1 < b.len() { out.push_bytes(b[i..(i + 2)]); i += 2; continue }
+        if c == '$' && quote != 39 {
+            let braces = i + 1 < b.len() && b[i + 1] == '{'
+            let from = if braces { i + 2 } else { i + 1 }
+            let end = past_name(b, from)
+            if end > from && (!braces || (end < b.len() && b[end] == '}')) {
+                if w.names.lookup(part[from..end].clone()) is .Some(value) {
+                    // Quotes keep a value with spaces one word.
+                    if quote == 0 { out.push_byte(34) }
+                    out.push_str(value.replace("\\", "\\\\").replace("\"", "\\\""))
+                    if quote == 0 { out.push_byte(34) }
+                    i = if braces { end + 1 } else { end }
+                    continue
+                }
+            }
+        }
+        if quote != 0 { if c == quote { quote = 0 } } else if c == 39 || c == 34 { quote = c }
+        out.push_byte(c); i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// What a tool prints about pictures.
+
+/// The pictures that a text says were saved, and those in its JSON. With `any` it doesn't have to be about pictures.
+priv fn pictures_in(text: str, any: bool) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    if !any && lone_word(b, 0, "screenshot") == b.len() && lone_word(b, 0, "snapshot") == b.len() && lone_word(b, 0, "image") == b.len() { return out }
+    // The two words before this one, such as "screenshot saved".
+    let (before, last) = ("", "")
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if (c == 34 || c == 39) && i + 1 < b.len() && is_letter(b[i + 1]) {
+            let end = past_name(b, i + 1)
+            if end < b.len() && (b[end] == 34 || b[end] == 39) {
+                let colon = past_ws(b, end + 1)
+                let open = past_ws(b, colon + 1)
+                if colon < b.len() && b[colon] == ':' && open < b.len() && (b[open] == 34 || b[open] == 39) && among(text[(i + 1)..end].clone(), "filePath file_path path savedPath saved_path output") {
+                    let close = open + 1
+                    while close < b.len() && b[close] != 34 && b[close] != 39 { close += 1 }
+                    if close < b.len() && among(ending(text[(open + 1)..close].clone()), "png jpg jpeg webp gif avif") { out.push(text[(open + 1)..close].clone()) }
+                    i = close; before = ""; last = ""
+                    continue
+                }
+            }
+        }
+        if !is_wordy(c) { if !is_ws(c) { before = ""; last = "" }; i += 1; continue }
+        let end = i
+        while end < b.len() && is_wordy(b[end]) { end += 1 }
+        let word = if end - i < 12 { low_case(text[i..end].clone()) } else { "" }
+        if word == "to" && end < b.len() && is_ws(b[end]) && ((among(before, "screenshot snapshot image") && among(last, "saved written captured created")) || (before == "saved" && among(last, "screenshot snapshot image"))) {
+            let from = past_ws(b, end)
+            let stop = picture_end(b, from)
+            if stop > from { out.push(text[from..stop].clone()); i = stop; before = ""; last = ""; continue }
+        }
+        before = last; last = word
+        i = end
+    }
+    out
+}
+
+/// Where the name of a picture ends that starts here. It can have spaces, but it's on one line.
+priv fn picture_end(b: [u8], from: u64) -> u64 {
+    let line = std.bytes.find_byte(b, from, b.len(), 10)
+    let at = std.bytes.find_byte(b, std.num.min(from + 1, line), line, '.')
+    while at < line {
+        for e in ["png", "jpg", "jpeg", "webp", "gif", "avif"] {
+            let end = at + 1 + e.len()
+            if has_at(b, at + 1, e) && (end >= b.len() || is_ws(b[end]) || std.bytes.find_byte(b"\"'`),.;:]}", 0, 10, b[end]) < 10) { return end }
+        }
+        at = std.bytes.find_byte(b, at + 1, line, '.')
+    }
+    from
+}
+
+// Pictures and files in the messages of a transcript.
+
+/// The picture that Codex names in a line of its own, as in <image name=[Image #1] path="/home/ada/a.png">. The one after it is meant.
+pub fn image_note(text: str) -> Option<Shown> {
+    let t = std.text.trim(text)
+    let b: [u8] = t
+    if !has_at(b, 0, b"<image") || b.len() < 8 || is_wordy(b[6]) || std.bytes.find_byte(b, 0, b.len(), '>') + 1 != b.len() { return .None }
+    let (path, other, src, title) = ("", "", "", "")
+    let i: u64 = 6
+    let end = b.len() - 1
+    while i < end {
+        if !is_letter(b[i]) && b[i] != '_' { i += 1; continue }
+        let stop = past_key(b, i)
+        let name = low_case(t[i..stop].clone())
+        let equals = past_ws(b, stop)
+        if equals >= end || b[equals] != '=' { i = stop; continue }
+        let from = past_ws(b, equals + 1)
+        if from >= end { break }
+        let closes: u8 = if b[from] == 34 || b[from] == 39 { b[from] } else if b[from] == '[' { ']' } else { 0 }
+        let to = from
+        if closes != 0 { to = std.bytes.find_byte(b, from + 1, end, closes) } else { while to < end && !is_ws(b[to]) { to += 1 } }
+        let value = if closes != 0 { t[(from + 1)..to].clone() } else { t[from..to].clone() }
+        if name == "path" { path = value } else if name == "file_path" { other = value } else if name == "src" { src = value } else if name == "name" { title = std.text.trim(value) }
+        i = to + 1
+    }
+    if path == "" { path = if other == "" { src } else { other } }
+    if path == "" { return .None }
+    if title.starts_with("[") && title.ends_with("]") && title.len() > 2 { title = std.text.trim(title[1..(title.len() - 1)]) }
+    if title == "" { title = last_names(path, 1) }
+    .Some(Shown { path, title: title.clone(), alt: title })
+}
+
+/// The picture or file that a part of a message is, for the messages of Claude Code and Codex.
+pub fn content_shown(v: Val) -> Option<Shown> {
+    let kind = v.said("type")
+    for name in ["output_image", "image_url", "source", "file"] { if v.field(name) is .Some(x) { if x.is_fields() { return shown_in(v, x, kind) } } }
+    shown_in(v, v, kind)
+}
+
+priv fn shown_in(v: Val, holder: Val, kind: str) -> Option<Shown> {
+    let s = Shown { path: either(v, holder, "path file_path filePath"), mime: either(v, holder, "mime_type mimeType media_type") }
+    if !s.take_link(v) { let _ = s.take_link(holder) }
+    let data = is_said(holder, "data") || is_said(v, "data")
+    if s.url == "" && data && (has_at(s.mime, 0, b"image/") || (v.field("source") is .Some(x) && x.said("type") == "base64")) { s.inside = true }
+    let known = among(kind, "image input_image output_image localImage file artifact input_file output_file")
+    if !known && s.path == "" && s.url == "" && s.mime == "" { return .None }
+    s.kind = if low_case(kind).contains("image") || has_at(s.mime, 0, b"image/") || is_image(if s.path == "" { s.url } else { s.path }) { .Image } else if s.path != "" || s.url != "" || s.mime != "" { .File } else { .Artifact }
+    s.title = either(v, holder, "title name filename")
+    if s.title == "" { s.title = if s.kind == .Image { "Image" } else { "Artifact" } }
+    s.alt = v.said_any("alt alt_text")
+    if s.alt == "" { s.alt = s.title.clone() }
+    .Some(s)
+}
+
+priv fn either(v: Val, holder: Val, names: str) -> str { let t = v.said_any(names); if t == "" { holder.said_any(names) } else { t } }
+priv fn is_said(v: Val, name: str) -> bool { match v.field(name) { .Some(.Text(t)) => t.len() > 0, _ => false } }
+
+/// Takes the address of a picture. One that has the picture itself in it is left where it is.
+fn Shown.take_link(mut s: Shown, v: Val) -> bool {
+    for name in ["url", "image_url"] {
+        let .Some(.Text(t)) = v.field(name) else { continue }
+        let b: [u8] = t
+        if !has_at(b, 0, b"data:") { let link = std.text.trim(t); if link == "" { continue }; s.url = link; return true }
+        s.inside = true
+        let end: u64 = 5
+        while end < b.len() && end < 200 && b[end] != ';' && b[end] != ',' { end += 1 }
+        if s.mime == "" && end < 200 { s.mime = t[5..end].clone() }
+        return true
+    }
+    false
+}
+
+/// What a tool gave back: its text, and the pictures and files between that.
+pub struct Given { pub text: str = "", pub shown: Vec<Shown> = [] }
+
+/// Takes the output of a tool apart, which is a text, or a list of texts and pictures. A line with a path names the picture after it.
+pub fn given(output: Val) -> Given {
+    match output {
+        .Text(t) => return Given { text: t.clone() }
+        .Fields { names, values } => {
+            let .Some(.List(items)) = output.field("content") else { return Given {} }
+            let g = given_list(items)
+            if g.text == "" && g.shown.len() == 0 { return g }
+            // What else it says goes below, such as that it failed.
+            let (more, of): (Vec<str>, Vec<Val>) = ([], [])
+            for i in 0..names.len() { if names[i] != "content" && (names[i] != "isError" || values[i] == .Yes) { more.push(names[i].clone()); of.push(values[i].clone()) } }
+            if more.len() > 0 { let line = compact(.Fields { names: more, values: of }); g.text = if g.text == "" { line } else { "${g.text}\n$line" } }
+            return g
+        }
+        .List(items) => return given_list(items)
+        _ => return Given {}
+    }
+}
+
+priv fn given_list(items: Vec<Val>) -> Given {
+    let texts: Vec<str> = []
+    let g = Given {}
+    let path = ""
+    for i in items {
+        let text = match i { .Text(t) => t.clone(), _ => "" }
+        if text == "" {
+            if content_shown(i) is .Some(s) {
+                let s = s.clone()
+                if path != "" && s.kind == .Image && s.path == "" { s.named(path) }
+                g.shown.push(s); path = ""
+                continue
+            }
+            if !among(if i.said("type") == "" { "text" } else { i.said("type") }, "text input_text output_text inputText outputText") { continue }
+            text = i.exactly("text") ?? ""
+            if std.text.trim(text) == "" { text = i.exactly("content") ?? "" }
+        }
+        let line = std.text.trim(text)
+        if line == "" { continue }
+        path = if !has_byte(line, 10) && is_image(line) { line } else { "" }
+        texts.push(text)
+    }
+    g.text = std.text.join(texts, "\n")
+    g
+}
+
+/// Gives a picture its path, and the name of that as its title.
+fn Shown.named(mut s: Shown, path: str) { s.path = path.clone(); s.title = last_names(path, 1); s.alt = s.title.clone() }
+
+/// The pictures and files in the content of a message, also those that Codex only names in front of what was asked.
+pub fn message_shown(content: Val) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    let .List(items) = content else { return out }
+    let path = ""
+    let named: Vec<Shown> = []
+    for i in items {
+        let text = i.said_any("text input_text output_text")
+        if text != "" {
+            if text == "</image>" { path = "" } else if image_note(text) is .Some(s) { path = s.path.clone() } else { files_named(mut named, text) }
+            continue
+        }
+        if content_shown(i) is .Some(s) { let s = s.clone(); if path != "" { s.named(path) }; path = ""; out.push(s) }
+    }
+    for n in named { if !out.any({ s => s.path == n.path }) { out.push(n.clone()) } }
+    out
+}
+
+/// The files in lines like "## a.png: /home/ada/a.png" that stand before "## My request:".
+priv fn files_named(mut out: Vec<Shown>, text: str) {
+    if !has_at(text, 0, b"# files mentioned by the user:") { return }
+    let found: Vec<Shown> = []
+    for line in text.lines() {
+        let l = std.text.trim(line)
+        if has_at(l, 0, b"## my request:") || has_at(l, 0, b"## my request for codex:") { out.append_move(move found); return }
+        if !l.starts_with("## ") { continue }
+        let b: [u8] = l
+        let at = std.bytes.find(b, 3, b.len(), b": ")
+        while at < b.len() {
+            let from = past_ws(b, at + 1)
+            if from < b.len() && b[from] == '/' {
+                let (title, path) = (std.text.trim(l[3..at]), l[from..b.len()].clone())
+                if title != "" { found.push(Shown { kind: if is_image(path) { .Image } else { .File }, path, title: title.clone(), alt: title }) }
+                break
+            }
+            at = std.bytes.find(b, at + 1, b.len(), b": ")
+        }
+    }
+}
+
+/// The picture that a line of Codex says was made, or nothing while it isn't there yet.
+pub fn made_image(v: Val) -> Option<Shown> {
+    if !tells_image(low_case(v.said("type"))) { return .None }
+    let s = Shown { mime: v.said_any("mime_type mimeType"), title: "Generated image", alt: "Generated image" }
+    if s.mime == "" { s.mime = "image/png" }
+    let path = v.said_any("path file_path filePath savedPath saved_path")
+    if path != "" { s.named(path); return .Some(s) }
+    for name in ["result", "b64_json"] { if v.field(name) is .Some(.Text(t)) { if std.text.trim_view(t).len() > 0 { s.inside = is_base64(t); return if s.inside { .Some(s) } else { .None } } } }
+    .None
+}
+
+/// Whether the kind of a line, in lower case, is about making a picture.
+priv fn tells_image(kind: str) -> bool {
+    let b: [u8] = kind
+    let at = std.bytes.find(b, 0, b.len(), b"image")
+    if at == b.len() { return false }
+    let rest: view str = kind[(at + 5)..b.len()]
+    rest.contains("call") || rest.contains("generation") || rest.contains("end")
+}
+
+/// Whether a text is data in base64, and not only a word or two.
+priv fn is_base64(t: str) -> bool {
+    let b: [u8] = t
+    let (n, pads): (u64, u64) = (0, 0)
+    for c in b {
+        if is_ws(c) { continue }
+        if c == '=' { pads += 1; continue }
+        if pads > 0 || !(is_letter(c) || is_num(c) || c == '+' || c == '/') { return false }
+        n += 1
+    }
+    n > 0 && n + pads >= 16 && pads <= 2
+}
+
+/// The picture that Codex says it looked at, for `name_pictures`.
+pub fn viewed_path(item: Val) -> str { if item.said("type") == "ImageView" { local_path(item.said("path")) } else { "" } }
+
+/// Gives pictures without a path the ones that were looked at, if there's one for each. Those that don't fit are forgotten.
+pub fn name_pictures(mut all: Vec<Shown>, mut viewed: Vec<str>) {
+    let count: u64 = 0
+    for s in all { if s.kind == .Image { count += 1 } }
+    if count == viewed.len() {
+        let k: u64 = 0
+        for i in 0..all.len() { if all[i].kind == .Image { if all[i].path == "" { let path = viewed[k].clone(); all[i].named(path) }; k += 1 } }
+    }
+    viewed.clear()
+}

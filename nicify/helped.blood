@@ -1,0 +1,77 @@
+/// What helpers took while a part of a session went on. `Totals` has what they took in all.
+namespace nicify
+
+/// What was taken at some time.
+priv struct Spent { at: i64, took: ModelUse }
+
+/// Hears the session of a helper, and keeps when it took how much.
+pub struct Spending {
+    pub totals: Totals = Totals {}
+    priv spent: Vec<Spent> = []
+    priv counted: Vec<Tallied> = []
+}
+
+/// Hears one line, with or without its end.
+pub fn Spending.hear(mut s: Spending, line: [u8]) {
+    s.totals.hear(line)
+    let new = news_of(s.totals, mut s.counted)
+    if new.len() == 0 { return }
+    let at = if line.len() > 0 && line[0] == '{' { line_time(line, head_of(line).time) } else { 0 }
+    for m in move new { s.spent.push(Spent { at, took: move m }) }
+}
+
+/// Hears all whole lines of `raw` and gives where the next one begins, which may still be on its way.
+pub fn Spending.hear_lines(mut s: Spending, raw: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 10)
+        if end >= raw.len() { break }
+        s.hear(raw[at..end])
+        at = end + 1
+    }
+    at
+}
+
+/// Notes a helper of this helper that its session doesn't tell of.
+pub fn Spending.add_helper(mut s: Spending, id: str) { s.totals.helper(id) }
+
+/// What helpers took for a while.
+@derive(Eq)
+pub struct HelperShare {
+    /// How many of them had begun by then.
+    pub count: u64 = 0
+    pub models: Vec<ModelUse> = []
+    /// Those whose numbers aren't known, or not all of them, because they still work.
+    pub missing: Vec<str> = []
+}
+
+pub fn HelperShare.usage(s: HelperShare) -> Usage { usage_of(s.models) }
+pub fn HelperShare.cost(s: HelperShare) -> Cost { cost_of(s.models) }
+
+/// What these helpers and those that they started took from `from` until just before `before`, which is 0
+/// when it goes on. Each counts once, and `parent` never does.
+pub fn helpers_between(ids: Vec<str>, all: Map<str, Spending>, parent: str, from: i64, before: i64) -> HelperShare {
+    let out = HelperShare {}
+    let seen: Set<str> = Set.new<str>()
+    if parent != "" { seen.insert(parent.clone()) }
+    let queue = ids.clone()
+    let i: u64 = 0
+    while i < queue.len() {
+        let id = queue[i].clone()
+        i += 1
+        if !seen.insert(id.clone()) { continue }
+        let .Some(s) = all.get_view(id) else { out.missing.push(id); continue }
+        // What it was given of another session when it started isn't its own.
+        let began = if s.totals.since > 0 { s.totals.since } else { s.totals.clock.times.began }
+        if before > 0 && began >= before { continue }
+        out.count += 1
+        let unsure = s.totals.clock.busy || from <= 0
+        for h in s.totals.helpers { queue.push(h.clone()) }
+        for p in s.spent {
+            if p.at <= 0 { unsure = true; continue }
+            if from > 0 && p.at >= from && p.at >= began && (before <= 0 || p.at < before) { add_use(mut out.models, p.took) }
+        }
+        if unsure { out.missing.push(id) }
+    }
+    out
+}

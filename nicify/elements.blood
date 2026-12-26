@@ -1,0 +1,113 @@
+/// Which element of a page a tool means: names for the numbers that a snapshot of the page gives them.
+namespace nicify
+
+/// The elements of the page that was looked at last, by the number or @name that tools have for them.
+pub struct Page { pub elements: Map<str, str> = Map.new<str, str>() }
+
+/// Learns the names when this was a snapshot of a page. One that names nothing changes nothing.
+pub fn Page.see(mut p: Page, u: Use, result: str) {
+    if !takes_snapshot(u) { return }
+    let names = elements_in(result)
+    if names.len() > 0 { p.elements = names }
+}
+
+/// Says the names where the tool only has numbers: "Click button Save" for "Click element 1_4".
+pub fn Page.tell(p: Page, mut u: Use) {
+    if p.elements.len() == 0 { return }
+    let any = false
+    if main_call(u.calls) is .Some(c) {
+        let uid = c.input.said("uid")
+        if p.elements.get_view(uid) is .Some(name) {
+            let end = " element $uid"
+            for i in 0..u.parts.len() {
+                if u.parts[i] is .Text(t) { if t.ends_with(end) { u.parts[i] = .Text("${t[0..(t.len() - end.len())]} $name"); any = true } }
+            }
+        }
+    }
+    if u.did.any({ d => match d { .Browser { .. } => true, _ => false } }) {
+        for i in 0..u.parts.len() {
+            if u.parts[i] is .Text(t) { if has_byte(t, '@') { u.parts[i] = .Text(p.named(t)); any = true } }
+        }
+    }
+    if any { u.text = plain(u.parts) }
+}
+
+/// A text with a name for each @e12 in it that has one.
+fn Page.named(p: Page, text: str) -> str {
+    let words = text.split(" ")
+    for i in 0..words.len() { if words[i].starts_with("@") { if p.elements.lookup(words[i]) is .Some(name) { words[i] = name } } }
+    std.text.join(words, " ")
+}
+
+priv fn takes_snapshot(u: Use) -> bool {
+    u.calls.any({ c => bare_name(c.name) == "take_snapshot" }) || u.did.any({ d => match d { .Browser { action, .. } => action == "snapshot", _ => false } })
+}
+
+/// The names that a snapshot of a page gives, such as `uid=1_4 button "Save"`, `@e4 [button] "Save"` and `- button "Save" [ref=e4]`.
+pub fn elements_in(snapshot: str) -> Map<str, str> {
+    let b: [u8] = snapshot
+    let out = Map.new<str, str>()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '@' && (i == 0 || is_ws(b[i - 1])) && i + 1 < b.len() && is_letter(b[i + 1]) {
+            let end = past_key(b, i + 1)
+            let open = past_blank(b, end)
+            if open > end && open < b.len() && b[open] == '[' {
+                let close = std.bytes.find_byte(b, open, b.len(), ']')
+                if close < b.len() && std.bytes.find_byte(b, open, close, 10) == close { add_element(mut out, b, i, end, open + 1, close, close + 1) }
+            }
+            i = end
+        } else if b[i] == 'u' && has_at(b, i, b"uid=") && (i == 0 || !is_wordy(b[i - 1])) {
+            let end = past_key(b, i + 4)
+            let role = past_blank(b, end)
+            if end > i + 4 && role > end && role < b.len() && is_letter(b[role]) { let to = past_key(b, role); add_element(mut out, b, i + 4, end, role, to, to) }
+            i = end
+        } else if b[i] == 'r' && i > 0 && (b[i - 1] == '[' || b[i - 1] == 32) && has_at(b, i, b"ref=") {
+            let end = past_key(b, i + 4)
+            if end > i + 4 && end < b.len() && (b[end] == ']' || b[end] == ',') { add_listed(mut out, b, i + 4, end) }
+            i = std.num.max(end, i + 1)
+        } else { i += 1 }
+    }
+    out
+}
+
+/// Adds the element of a line such as `- button "Save" [ref=e4]`, whose number is at `from`.
+priv fn add_listed(mut out: Map<str, str>, b: [u8], from: u64, to: u64) {
+    let start = from
+    while start > 0 && b[start - 1] != 10 { start -= 1 }
+    let dash = past_blank(b, start)
+    if b[dash] != '-' { return }
+    let role = past_blank(b, dash + 1)
+    let role_end = past_key(b, role)
+    if role == dash + 1 || role_end == role || !is_letter(b[role]) { return }
+    let names = Map.new<str, str>()
+    add_element(mut names, b, from, to, role, role_end, role_end)
+    let id = std.text.from_utf8_lossy(b[from..to])
+    if names.lookup(id) is .Some(name) { out.insert("@$id", name) }
+}
+
+priv fn past_key(b: [u8], at: u64) -> u64 { let i = at; while i < b.len() && (is_wordy(b[i]) || b[i] == '-') { i += 1 }; i }
+
+/// Adds an element: the number, what it is, and the name in quotes after `after`, if there's one.
+priv fn add_element(mut out: Map<str, str>, b: [u8], from: u64, to: u64, role: u64, role_end: u64, after: u64) {
+    let kind = role_words(b[role..role_end])
+    if kind == "" { return }
+    let quote = past_blank(b, after)
+    let name = ""
+    if quote > after && quote < b.len() && b[quote] == '"' {
+        let end = std.bytes.find_byte(b, quote + 1, b.len(), '"')
+        if end < b.len() { name = cut_line(squeezed(std.text.from_utf8_lossy(b[(quote + 1)..end])), 120) }
+    }
+    out.insert(std.text.from_utf8_lossy(b[from..to]), if name == "" { kind } else { "$kind $name" })
+}
+
+/// "root web area" for RootWebArea.
+priv fn role_words(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    for i in 0..b.len() {
+        if b[i] == '_' || b[i] == '-' { out.push(32); continue }
+        if i > 0 && b[i] >= 'A' && b[i] <= 'Z' && ((b[i - 1] >= 'a' && b[i - 1] <= 'z') || is_num(b[i - 1])) { out.push(32) }
+        out.push(low_byte(b[i]))
+    }
+    squeezed(std.text.from_utf8_lossy(out))
+}

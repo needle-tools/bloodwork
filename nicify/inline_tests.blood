@@ -1,0 +1,57 @@
+/// Scripts that stand in the use of a tool.
+namespace nicify
+
+fn run_line(line: str) -> Use { tool("exec_command", "{\"cmd\":${quoted(line)}}", "") }
+
+fn script_shown(line: str) -> str { let .Some(s) = inline_script(run_line(line)) else { return "" }; "${s.language} | ${s.title} | ${s.code}" }
+
+test "a script that's typed in or given as a word is shown on its own" {
+    assert script_shown("python3 - <<'PY'\nimport json\nprint(json.dumps({'ok': True}))\nPY") == "python | Python script | import json\nprint(json.dumps({'ok': True}))"
+    assert script_shown("node -e \"const fs = require('fs'); console.log(fs.existsSync('package.json'));\"") == "js | JavaScript script | const fs = require('fs');\nconsole.log(fs.existsSync('package.json'));"
+    assert script_shown("TMPDIR=/tmp node <<NODE import { mkdtempSync } from 'node:fs';\nconsole.log(mkdtempSync('tea-'));\nNODE") == "js | JavaScript script | import { mkdtempSync } from 'node:fs';\nconsole.log(mkdtempSync('tea-'));"
+    assert script_shown("pwsh -NoProfile -Command \"$$message = 'a; b'; Write-Output $$message\"") == "powershell | PowerShell script | $$message = 'a; b'; Write-Output $$message"
+    let .Some(s) = inline_script(run_line("python3 - <<'PY'\nimport json\n  print(1)\nPY")) else { assert false; return }
+    assert s.line() == "import json print(1)"
+}
+
+test "it's also found among other commands" {
+    assert script_shown("npm test -- --grep node; python3 -c \"print(42)\"") == "python | Python script | print(42)"
+    assert script_shown("ls -la") == "" && script_shown("node scripts/scan.mjs --days 1") == ""
+    assert script_shown("D=/tmp/tea; ssh -q tea-host 'powershell -NoProfile -Command \"Stop-Process -Id 7\"' 2>/dev/null; ls $$D") == "powershell | PowerShell script | Stop-Process -Id 7"
+}
+
+test "what's written into a file isn't taken for a script that runs" {
+    assert script_shown("cat > run.sh <<'E'\nnode -e 'tea()'\nE\nls") == ""
+    assert script_shown("cat > run.sh <<'E'\nnode -e 'tea()'\nE\nnode -e 'cup()'") == "js | JavaScript script | cup()"
+    assert script_shown("node cups.mjs && wc -c a.txt | cat") == "" && script_shown("node cups.mjs | head -c 100") == ""
+    assert script_shown("node cups.mjs; perl -e 'tea()' | cat") == "perl | Perl script | tea()"
+    assert script_shown("cd shop; python3 - <<'E'\nprint(1 | 2)\nE\nls") == "python | Python script | print(1 | 2)"
+}
+
+test "tools for a browser and for the computer have scripts of their own" {
+    let .Some(s) = inline_script(tool("mcp__chrome-devtools__evaluate_script", r#"{"function":"() => { const t = document.title; return t }"}"#, "")) else { assert false; return }
+    assert s.title == "JavaScript script" && s.code == "() => { const t = document.title;\nreturn t }"
+    let .Some(c) = inline_script(tool("js", r#"{"code":"await app.getAXState();"}"#, "cua_repl")) else { assert false; return }
+    assert c == Inline { language: "js", title: "Computer Use script", code: "await app.getAXState();" }
+}
+
+test "the language is known for a script in a file too" {
+    assert script_language_of(run_line("node scripts/scan.mjs --days 1")) == "JavaScript"
+    assert script_language_of(run_line("npx --yes agent-browser eval 'document.title'")) == "JavaScript"
+    assert script_language_of(run_line("python3 -c 'print(1)'")) == "Python"
+    assert script_language_of(run_line("npm run build")) == "" && script_language_of(tool("Read", r#"{"file_path":"a.py"}"#, "")) == ""
+}
+
+test "what's around a command is known for its tool" {
+    let a = around(run_line("ssh ada@tea.example 'TEA=green bash -lc \"ls /srv\"'"))
+    assert a.host == "tea.example" || a.host == "tea"
+    assert a.launcher == "bash" && a.env == [Setting { name: "TEA", value: "green" }]
+    assert around(run_line("scp notes.txt ada@tea.example:/srv/notes.txt")).host == a.host
+    assert around(tool("Read", r#"{"file_path":"a.py"}"#, "")) == Around {}
+}
+
+test "CMake's flags are listed" {
+    let flags = around(run_line("cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTEA=/opt/tea -D WITH_MILK")).flags
+    assert ["${f.name}=${f.value}" for f in flags] == ["SOURCE=.", "BUILD=build", "GENERATOR=Ninja", "CMAKE_BUILD_TYPE=Release", "TEA=/opt/tea", "WITH_MILK=ON"]
+    assert around(run_line("cmake --build build")).flags.len() == 0
+}

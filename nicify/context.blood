@@ -1,0 +1,326 @@
+/// What an agent remembers at some point of its session. Claude Code follows its lines from the last one
+/// back to the first, and Codex replaces everything when it sums up. How many tokens that is, is estimated.
+namespace nicify
+
+/// How long things are, in halves of UTF-16, by what they're for.
+@derive(Copy, Eq)
+pub struct Sizes {
+    pub instructions: u64 = 0
+    /// What the person said.
+    pub asked: u64 = 0
+    pub answers: u64 = 0
+    pub thinking: u64 = 0
+    pub calls: u64 = 0
+    pub results: u64 = 0
+    /// Files and notes that came along, and whatever else there is.
+    pub other: u64 = 0
+}
+
+pub fn Sizes.all(s: Sizes) -> u64 { s.instructions + s.asked + s.answers + s.thinking + s.calls + s.results + s.other }
+fn Sizes.plus(a: Sizes, b: Sizes) -> Sizes {
+    Sizes { instructions: a.instructions + b.instructions, asked: a.asked + b.asked, answers: a.answers + b.answers, thinking: a.thinking + b.thinking, calls: a.calls + b.calls, results: a.results + b.results, other: a.other + b.other }
+}
+
+/// About how many tokens so much text is.
+pub fn about_tokens(size: u64) -> u64 { (size + 3) / 4 }
+
+/// Something that it remembers, and where that's written: its line, counted from 1, and its bytes in the file.
+@derive(Copy, Eq)
+pub struct ContextItem {
+    pub line: u64
+    pub from: u64
+    pub to: u64
+    pub sizes: Sizes = Sizes {}
+    /// It's encrypted, so nobody else can read it.
+    pub opaque: bool = false
+}
+
+/// An answer of a tool that takes a lot of room.
+@derive(Eq)
+pub struct BigResult { pub tool: str, pub line: u64, pub chars: u64 }
+
+/// What it remembers at a line.
+pub struct Held {
+    pub teller: Teller = .Unknown
+    /// The session has all that was sent, as far as it's written down. Claude Code leaves out its instructions.
+    pub whole: bool = false
+    pub instructions: Option<ContextItem> = .None
+    /// The settings of the turn.
+    pub turn: Option<ContextItem> = .None
+    pub items: Vec<ContextItem> = []
+    pub compactions: u64 = 0
+    pub opaque: u64 = 0
+    pub sizes: Sizes = Sizes {}
+    /// The largest answers of tools, at most five.
+    pub biggest: Vec<BigResult> = []
+}
+
+/// About how many tokens it all is.
+pub fn Held.tokens(h: Held) -> u64 { about_tokens(h.sizes.all()) }
+
+/// What isn't known, in words.
+pub fn Held.limits(h: Held) -> Vec<str> {
+    let out: Vec<str> = ["Provider tool schemas and other runtime-managed prompt state are not present in the session log."]
+    if h.opaque > 0 { out.push("Opaque provider-managed items are shown as recorded but cannot be decrypted.") }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Noted { Base, Turn, Item, Cleared, Linked, Between }
+
+/// Something that was heard. A line of Claude has marks for itself and the one before it.
+@derive(Copy)
+priv struct Note { what: Noted, item: ContextItem, id: u64 = 0, parent: u64 = 0, side: bool = false }
+
+/// How large an answer of a tool was, and which note it's in.
+@derive(Copy)
+priv struct Told { note: u64, tool: u64, chars: u64 }
+
+/// Hears a session line by line, and can tell what was remembered at each of them.
+pub struct Memory {
+    pub teller: Teller = .Unknown
+    pub line: u64 = 0
+    /// How many bytes were heard.
+    pub bytes: u64 = 0
+    priv notes: Vec<Note> = []
+    priv note_at: Map<u64, u64> = Map.new<u64, u64>()
+    priv told: Vec<Told> = []
+    priv tools: Vec<str> = []
+    /// Which tool each use is of.
+    priv uses: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+/// Hears one line, with or without its end.
+pub fn Memory.hear(mut m: Memory, line: [u8]) {
+    let start = m.bytes
+    m.line += 1
+    m.bytes += if line.len() > 0 && line[line.len() - 1] == 10 { line.len() } else { line.len() + 1 }
+    if line.len() < 2 || line[0] != '{' { return }
+    let h = head_of(line)
+    if h.kind == 0 { return }
+    if h.payload != 0 { m.hear_codex(line, h, start) } else { m.hear_claude(line, h, start) }
+}
+
+/// Hears all whole lines of `raw` and gives where the next one begins, which may still be on its way.
+pub fn Memory.hear_lines(mut m: Memory, raw: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 10)
+        if end >= raw.len() { break }
+        m.hear(raw[at..(end + 1)])
+        at = end + 1
+    }
+    at
+}
+
+fn Memory.item(m: Memory, line: [u8], start: u64, v: u64) -> ContextItem { ContextItem { line: m.line, from: start + v, to: start + line_value_end(line, v) } }
+
+fn Memory.tool(mut m: Memory, id: u64, name: str) {
+    if id == 0 { return }
+    let k = m.tools.len()
+    for i in 0..m.tools.len() { if m.tools[i] == name { k = i } }
+    if k == m.tools.len() { m.tools.push(name.clone()) }
+    m.uses.insert(id, k)
+}
+
+/// Notes the answer of a tool, for the note that comes next.
+fn Memory.tell(mut m: Memory, id: u64, chars: u64) {
+    let .Some(k) = m.uses.lookup(id) else { m.tool(line_mark(b"?"), "unknown"); m.told.push(Told { note: m.notes.len(), tool: m.uses.lookup(line_mark(b"?")) ?? 0, chars }); return }
+    m.told.push(Told { note: m.notes.len(), tool: k, chars })
+}
+
+fn Memory.hear_codex(mut m: Memory, line: [u8], h: Head, start: u64) {
+    let p = h.payload
+    if line[p] != '{' { return }
+    if line_says(line, h.kind, b"session_meta") {
+        m.teller = .Codex
+        let .Some(v) = line_field(line, p, b"base_instructions") else { return }
+        let i = m.item(line, start, v)
+        i.sizes.instructions = units_at(line, v)
+        m.notes.push(Note { what: .Base, item: i })
+    } else if line_says(line, h.kind, b"turn_context") {
+        m.teller = .Codex
+        let i = m.item(line, start, p)
+        i.sizes.instructions = units_at(line, p)
+        m.notes.push(Note { what: .Turn, item: i })
+    } else if line_says(line, h.kind, b"response_item") {
+        m.teller = .Codex
+        m.codex_item(line, start, p)
+    } else if line_says(line, h.kind, b"compacted") {
+        m.teller = .Codex
+        m.notes.push(Note { what: .Cleared, item: m.item(line, start, p) })
+        if line_field(line, p, b"replacement_history") is .Some(all) { for v in line_values(line, all) { m.codex_item(line, start, v) } }
+    }
+}
+
+fn Memory.codex_item(mut m: Memory, line: [u8], start: u64, v: u64) {
+    let i = m.item(line, start, v)
+    let n = units_at(line, v)
+    let kind = if line_field(line, v, b"type") is .Some(k) { line_text(line, k, 60) } else { "" }
+    i.opaque = has_text(line, v, b"encrypted_content") || has_text(line, v, b"encryptedContent")
+    if kind == "message" {
+        match codex_said(line, v) { .Person => { i.sizes.asked = n }, .Agent => { i.sizes.answers = n }, .Helper => { i.sizes.other = n }, .Nobody => { if line_text_in(line, v, b"role", 20) == "assistant" { i.sizes.answers = n } else { i.sizes.instructions = n } } }
+    } else if kind.ends_with("_output") {
+        i.sizes.results = n
+        m.tell(line_mark_in(line, v, b"call_id"), n)
+    } else if kind.ends_with("_call") {
+        i.sizes.calls = n
+        let name = line_text_in(line, v, b"name", 200)
+        m.tool(line_mark_in(line, v, b"call_id"), if name == "" { kind } else { tool_name(name, line_text_in(line, v, b"namespace", 200)) })
+    } else if kind.contains("reasoning") { i.sizes.thinking = n } else { i.sizes.other = n }
+    m.notes.push(Note { what: .Item, item: i })
+}
+
+priv fn has_text(line: [u8], at: u64, name: [u8]) -> bool { if line_field(line, at, name) is .Some(v) { line[v] == '"' } else { false } }
+priv fn units_at(line: [u8], v: u64) -> u64 { text_units(line[v..line_value_end(line, v)]) }
+
+fn Memory.hear_claude(mut m: Memory, line: [u8], h: Head, start: u64) {
+    let (theirs, mine, along) = (line_says(line, h.kind, b"assistant"), line_says(line, h.kind, b"user"), line_says(line, h.kind, b"attachment"))
+    let parent = line_field(line, 0, b"parentUuid")
+    if !theirs && !mine && (h.id == 0 || parent.is_none()) { return }
+    if m.teller == .Unknown { m.teller = .Claude }
+    let note = Note { what: .Between, item: ContextItem { line: m.line, from: start, to: start + line.len() }, id: if h.id != 0 { line_mark_at(line, h.id) } else { line_mark(line) }, parent: line_mark_at(line, parent ?? 0), side: h.side }
+    if line_says(line, h.kind, b"system") && line_says(line, h.subtype, b"compact_boundary") { note.what = .Cleared }
+    let v = if h.message != 0 { h.message } else if along { line_field(line, 0, b"attachment") ?? 0 } else { 0 }
+    if (theirs || mine || along) && v != 0 {
+        note.what = .Linked
+        note.item = m.item(line, start, v)
+        note.item.sizes = m.claude_sizes(line, h, v, theirs, along)
+    }
+    m.note_at.insert(note.id, m.notes.len())
+    m.notes.push(note)
+}
+
+/// What a message of Claude is for. What's around its parts goes with the first of them.
+fn Memory.claude_sizes(mut m: Memory, line: [u8], h: Head, v: u64, theirs: bool, along: bool) -> Sizes {
+    let left = units_at(line, v)
+    let s = Sizes {}
+    if along { s.other = left; return s }
+    let whole: Sizes = Sizes {}
+    let c = line_field(line, v, b"content") ?? 0
+    // Its own notes, summaries and news come as if someone had said them.
+    let own = h.meta || h.summary || (h.origin != 0 && line_field(line, h.origin, b"kind") is .Some(k) && !line_says(line, k, b"human"))
+    let first: u64 = 0
+    for x in line_values(line, c) {
+        let n = std.num.min(left, units_at(line, x))
+        left -= n
+        let k = line_field(line, x, b"type") ?? 0
+        let sort: u64 = if line_says(line, k, b"tool_result") { m.tell(line_mark_in(line, x, b"tool_use_id"), n); 6 }
+            else if line_says(line, k, b"tool_use") || line_says(line, k, b"server_tool_use") { m.tool(line_mark_in(line, x, b"id"), line_text_in(line, x, b"name", 200)); 5 }
+            else if line_says(line, k, b"thinking") || line_says(line, k, b"redacted_thinking") { 4 } else if theirs { 3 } else if own { 1 } else { 2 }
+        if first == 0 { first = sort }
+        whole.add(sort, n)
+    }
+    if first == 0 { first = if theirs { 3 } else if own { 1 } else { 2 } }
+    whole.add(first, left)
+    whole
+}
+
+fn Sizes.add(mut s: Sizes, sort: u64, n: u64) {
+    match sort { 1 => { s.instructions += n }, 2 => { s.asked += n }, 3 => { s.answers += n }, 4 => { s.thinking += n }, 5 => { s.calls += n }, 6 => { s.results += n }, _ => { s.other += n } }
+}
+
+/// What's remembered once line `line` was written. Any later line gives what's remembered at the end.
+pub fn Memory.at(m: Memory, line: u64) -> Held {
+    let h = Held { teller: m.teller, whole: m.teller == .Codex }
+    let kept: Vec<u64> = []
+    let n: u64 = 0
+    while n < m.notes.len() {
+        let x = m.notes[n]
+        if x.item.line > line { break }
+        match x.what {
+            .Base => { h.instructions = .Some(x.item) }
+            .Turn => { h.turn = .Some(x.item) }
+            .Item => { kept.push(n) }
+            .Cleared => { kept.clear(); if !x.side { h.compactions += 1 } }
+            .Linked | .Between => {}
+        }
+        n += 1
+    }
+    if m.teller == .Claude { kept = m.way_to(n) }
+    if h.instructions is .Some(i) { h.sizes = h.sizes.plus(i.sizes) }
+    if h.turn is .Some(i) { h.sizes = h.sizes.plus(i.sizes) }
+    for k in kept {
+        let i = m.notes[k].item
+        h.items.push(i)
+        h.sizes = h.sizes.plus(i.sizes)
+        if i.opaque { h.opaque += 1 }
+    }
+    h.biggest = m.largest(kept)
+    h
+}
+
+/// The notes from the first line to the last one before note `n`, going back from each to its parent.
+fn Memory.way_to(m: Memory, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if n == 0 { return out }
+    // Lines of helpers don't count, unless there are no others.
+    let at = n - 1
+    while at > 0 && m.notes[at].side { at -= 1 }
+    if m.notes[at].side { at = n - 1 }
+    let steps: u64 = 0
+    while steps < n {
+        let x = m.notes[at]
+        if x.what == .Linked { out.push(at) }
+        steps += 1
+        if x.parent == 0 { break }
+        let .Some(up) = m.note_at.lookup(x.parent) else { break }
+        // It was written again later, so the one that was there by then is meant.
+        if up >= n { let k = n; while k > 0 && m.notes[k - 1].id != x.parent { k -= 1 }; if k == 0 { break }; up = k - 1 }
+        if out.len() > 0 && up == out[0] { break }
+        at = up
+    }
+    out.reverse()
+    out
+}
+
+/// The largest answers in these notes, which are in order.
+fn Memory.largest(m: Memory, kept: Vec<u64>) -> Vec<BigResult> {
+    let top: Vec<Told> = []
+    let i: u64 = 0
+    for t in m.told {
+        while i < kept.len() && kept[i] < t.note { i += 1 }
+        if i == kept.len() { break }
+        if kept[i] != t.note { continue }
+        let k = top.len()
+        while k > 0 && top[k - 1].chars < t.chars { k -= 1 }
+        if k == 5 { continue }
+        let next = top[0..k].to_vec()
+        next.push(t)
+        for x in top[k..top.len()] { next.push(x) }
+        next.truncate(5)
+        top = move next
+    }
+    [BigResult { tool: m.tools[t.tool].clone(), line: m.notes[t.note].item.line, chars: t.chars } for t in top]
+}
+
+/// A few words for an item, from how it's written.
+pub fn item_label(value: [u8]) -> str {
+    let words = ""
+    if line_field(value, 0, b"content") is .Some(c) {
+        for v in line_values(value, c) {
+            for name in ["text", "input_text", "output_text"] {
+                let t = line_text_in(value, v, std.bytes.of_str(name), 2000)
+                if t != "" { words.push(t); words.push(" "); break }
+            }
+            if words.len() > 2000 { break }
+        }
+    }
+    let line = squeezed(words)
+    if line != "" { return cut_line(line, 80) }
+    for name in ["name", "tool_name"] { let t = line_text_in(value, 0, std.bytes.of_str(name), 200); if t != "" { return t } }
+    let (role, kind) = (line_text_in(value, 0, b"role", 200), line_text_in(value, 0, b"type", 200))
+    if role != "" && kind != "" { "$role · $kind" } else if role != "" { role } else if kind != "" { kind } else { "Context item" }
+}
+
+/// What it remembers as one JSON object. Sizes are tokens, all of them estimated.
+pub fn Held.json(h: Held) -> str {
+    let s = h.sizes
+    let big = ["{\"tool\":${quoted(b.tool)},\"line\":${b.line},\"tokens\":${about_tokens(b.chars)}}" for b in h.biggest]
+    let teller = match h.teller { .Unknown => "unknown", .Claude => "claude", .Codex => "codex" }
+    let kinds = "\"instructions\":${about_tokens(s.instructions)},\"asked\":${about_tokens(s.asked)},\"answers\":${about_tokens(s.answers)},\"thinking\":${about_tokens(s.thinking)},\"calls\":${about_tokens(s.calls)},\"results\":${about_tokens(s.results)},\"other\":${about_tokens(s.other)}"
+    "{\"teller\":\"$teller\",\"whole\":${h.whole},\"items\":${h.items.len()},\"compactions\":${h.compactions},\"opaque\":${h.opaque},\"estimate\":{\"tokens\":${h.tokens()},$kinds},\"biggest\":[${std.text.join(big, ",")}],\"limits\":${std.json.encode(h.limits())}}"
+}
+
+/// Before anything was heard.
+pub fn no_memory() -> Memory { Memory {} }

@@ -1,0 +1,60 @@
+/// What tools read.
+namespace nicify
+
+fn by_shell(line: str, folder: str) -> Use { tool("exec_command", "{\"cmd\":${quoted(line)}${if folder == "" { "" } else { ",\"cwd\":${quoted(folder)}" }}}", "") }
+
+fn read_as(line: str, searches: bool) -> str {
+    let result = "Chunk ID: read\nWall time: 0.1 seconds\nProcess exited with code 0\nOriginal token count: 6\nOutput:\nfirst line\nsecond line"
+    let got = if searches { what_was_found(by_shell(line, ""), result) } else { what_was_read(by_shell(line, ""), result) }
+    let .Some(c) = got else { return "" }
+    "${c.title} | ${c.body.replace("\n", "/")} | ${c.lines} ${c.tokens ?? 0}"
+}
+
+test "files, folders and logs that were read keep what came back" {
+    assert read_as("sed -n '1,2p' src/app.ts", false) == "Read app.ts:1-2 | first line/second line | 2 6"
+    assert read_as("tail -n 80 logs/tea.log", false) == "Read logs tea.log last 80 | first line/second line | 2 6"
+    assert read_as("ls -lah && find . -maxdepth 2 -type f | sort", false) == "Read directory . | first line/second line | 2 6"
+    assert read_as("bun test src/app.ts", false) == "" && read_as("rg -n tea src/app.ts", false) == ""
+    assert read_as("rg -n tea src/app.ts", true) == "Search app.ts for \"tea\" | first line/second line | 2 6"
+    let .Some(c) = what_was_read(tool("Read", r#"{"file_path":"/home/ada/a.txt"}"#, ""), "one\r\ntwo\r\nthree") else { assert false; return }
+    assert c.title == "Read a.txt" && c.lines == 3 && c.tokens.is_none()
+    assert what_was_read(tool("Read", r#"{"file_path":"/home/ada/a.txt"}"#, ""), "  \n").is_none()
+}
+
+test "space in front of an output is kept when lines are counted" {
+    assert exact_body("Chunk ID: a\nWall time: 1 seconds\nProcess exited with code 0\nOutput:\n\none\n") == "\none\n"
+    assert exact_body("Script completed\nWall time 0.1 seconds\nOutput:\n{\"output\":\"\\none\\n\",\"exit_code\":0}") == "\none\n"
+    assert exact_body("\none") == "\none" && exact_body("Exit code 2\nno such file") == "no such file"
+}
+
+const SWAP: str = "python3 - <<'PY'\nfrom pathlib import Path\np=Path('NOTES.md');s=p.read_text();start=s.index('Old heading');end=s.index('Next heading',start);s=s[:start]+'''New heading\nnew text\n\nmore\n'''+s[end:];p.write_text(s)\nPY"
+
+fn lines_changed(write: str, write_in: str, read: str, read_in: str, result: str) -> str {
+    let edit = by_shell(write, write_in)
+    let files = edits_of(edit.calls)
+    count_by_read(mut files, edit, by_shell(read, read_in), result)
+    std.text.join(["${f.path} +${if f.plus is .Some(n) { "$n" } else { "?" }} -${if f.minus is .Some(n) { "$n" } else { "?" }}" for f in files], ", ")
+}
+
+test "an edit gets its numbers from what was read before" {
+    let before = "Old heading\nold text\n\nNext heading\ncontext\n"
+    assert lines_changed(SWAP, "", "sed -n '10,14p' NOTES.md", "", before) == "NOTES.md +4 -3"
+    assert lines_changed(SWAP, "/home/ada/shop", "cat /home/ada/shop/NOTES.md", "", before) == "NOTES.md +4 -3"
+    assert lines_changed(SWAP, "", "sed -n '10,14p' OTHER.md", "", before) == "NOTES.md +? -?"
+    assert lines_changed(SWAP, "/home/ada/a", "cat NOTES.md", "/home/ada/b", before) == "NOTES.md +? -?"
+    assert lines_changed(SWAP, "", "ssh tea.example cat NOTES.md", "", before) == "NOTES.md +? -?"
+    for odd in ["Old heading\nold\n[truncated]\nNext heading", "Old heading\nold… [truncated by the tool]\nNext heading", "Old heading\none\nOld heading\ntwo\nNext heading", "Next heading\nOld heading\nold\nNext heading", "Old heading\nno end", "  1\tOld heading\n  2\told\n  3\tNext heading", ""] { assert lines_changed(SWAP, "", "cat NOTES.md", "", odd) == "NOTES.md +? -?" }
+}
+
+test "the change can be shown as a diff" {
+    let all = sections_of(by_shell(SWAP, ""))
+    assert all.len() == 1 && all[0].path == "NOTES.md" && all[0].start == "Old heading" && all[0].end == "Next heading"
+    let .Some(r) = all[0].in_read("\nOld heading\nold text\n\nNext heading\n", 10) else { assert false; return }
+    assert r.diff() == "@@ -11,3 +11,4 @@\n-Old heading\n-old text\n-\n+New heading\n+new text\n+\n+more"
+}
+
+test "a script that does more with the text isn't guessed at" {
+    assert sections_in("p=Path('a');s=p.read_text();a=s.index('x');b=s.index('y',a);s=s[:a]+'n\\n'+s[b:];p.write_text(s)").len() == 1
+    assert sections_in("p = Path(\"a\")\ns = p.read_text(encoding='utf-8')\na = s.index('x')\nb = s.index('y')\ns = s[:a] + \"n\\n\" + s[b:]\np.write_text(s, encoding='utf-8')").len() == 1
+    for code in ["p=Path('a');s=p.read_text();s=s.replace('q','r');a=s.index('x');b=s.index('y');s=s[:a]+'n'+s[b:];p.write_text(s)", "p=Path('a');s=p.read_text();a=s.index('x');b=s.index('y');s=s[:a]+'n'+s[b:];s+='z';p.write_text(s)", "p=Path('a');q=Path('b');s=p.read_text();a=s.index('x');b=s.index('y');s=s[:a]+'n'+s[b:];q.write_text(s)", "p=Path('a');s=p.read_text();a=s.index('x');b=s.index('y');a=a+1;s=s[:a]+'n'+s[b:];p.write_text(s)", "p=Path('a');s=p.read_text();a=s.index('x');b=s.index('y');s=s[:a]+f'n'+s[b:];p.write_text(s)", "s=s[:", "a='", "'''", "x=\"\\", "é=é[:é]+'é'+é[é:]"] { assert sections_in(code).len() == 0 }
+}

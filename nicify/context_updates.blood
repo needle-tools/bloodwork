@@ -1,0 +1,159 @@
+/// What Codex is told by its own program while a session goes on, and what became different each time.
+namespace nicify
+
+@derive(Copy, Eq)
+pub enum ContextPhase { Set, Changed, Reapplied }
+
+/// Something it was told. Sizes are in halves of UTF-16.
+@derive(Eq)
+pub struct ContextUpdate {
+    pub phase: ContextPhase = .Set
+    /// It's for developers, or for the system.
+    pub developer: bool = false
+    /// What it's about: "Skills instructions".
+    pub about: str = ""
+    pub text: str = ""
+    pub size: u64 = 0
+    /// How long the one before was.
+    pub before: Option<u64> = .None
+    /// What changed, line by line. A long one is cut in the middle.
+    pub diff: str = ""
+}
+
+pub fn ContextUpdate.title(u: ContextUpdate) -> str { "${if u.developer { "Developer" } else { "System" }} context ${match u.phase { .Set => "set", .Changed => "changed", .Reapplied => "reapplied" }}" }
+
+/// How much longer it became, or shorter when it's less than 0.
+pub fn ContextUpdate.grown(u: ContextUpdate) -> i64 { if u.before is .Some(b) { u.size.to_i64() - b.to_i64() } else { 0 } }
+
+@derive(Eq)
+priv struct Before { text: str, size: u64 }
+
+/// Goes along with a session of Codex. It keeps the last text of each kind to compare.
+pub struct ContextUpdates { priv last: Map<str, Before> = Map.new<str, Before>() }
+
+/// Hears one line, and gives what Codex was told in it, if anything.
+pub fn ContextUpdates.hear(mut c: ContextUpdates, line: [u8]) -> Option<ContextUpdate> {
+    if line.len() < 2 || line[0] != '{' { return .None }
+    let h = head_of(line)
+    if h.kind == 0 || h.payload == 0 { return .None }
+    let p = h.payload
+    if line_says(line, h.kind, b"session_meta") {
+        // Instructions for another model are compared with these.
+        if line_field(line, p, b"base_instructions") is .Some(b) {
+            let text = if line[b] == '"' { line_text(line, b, TEXT_MOST) } else { line_text_in(line, b, b"text", TEXT_MOST) }
+            if text != "" { c.last.insert("developer:Model instructions", Before { size: text_units(std.bytes.of_str(text)), text }) }
+        }
+        return .None
+    }
+    if !line_says(line, h.kind, b"response_item") { return .None }
+    let .Some(k) = line_field(line, p, b"type") else { return .None }
+    let .Some(r) = line_field(line, p, b"role") else { return .None }
+    let developer = line_says(line, r, b"developer")
+    if !line_says(line, k, b"message") || !(developer || line_says(line, r, b"system")) { return .None }
+    let parts: Vec<str> = []
+    if line_field(line, p, b"content") is .Some(all) { for v in line_values(line, all) { let t = line_text_in(line, v, b"text", TEXT_MOST); if t != "" { parts.push(t) } } }
+    let text = std.text.trim(std.text.join(parts, "\n\n"))
+    if text == "" { return .None }
+    .Some(c.told(developer, text))
+}
+
+fn ContextUpdates.told(mut c: ContextUpdates, developer: bool, text: str) -> ContextUpdate {
+    let about = told_about(text, developer)
+    let key = "${if developer { "developer" } else { "system" }}:$about"
+    let own = if about == "Model instructions" { without_switch(text) } else { text.clone() }
+    let u = ContextUpdate { developer, about, size: text_units(std.bytes.of_str(text)), text: text.clone() }
+    if c.last.get_view(key) is .Some(old) {
+        u.before = .Some(old.size)
+        u.phase = if old.text == own { .Reapplied } else { .Changed }
+        if u.phase == .Changed { u.diff = "@@ ${u.about} changed @@\n${std.text.join(short_diff(line_changes(old.text, own)), "\n")}" }
+    }
+    c.last.insert(key, Before { text: own, size: u.size })
+    u
+}
+
+/// What a text is about, by the tag it's in.
+priv fn told_about(text: str, developer: bool) -> str {
+    let b: [u8] = text
+    let from = past_ws(b, 0)
+    if from < b.len() && b[from] == '<' {
+        let end = from + 1
+        while end < b.len() && (is_wordy(b[end]) || b[end] == '-') { end += 1 }
+        let known = match low_case(text[(from + 1)..end].clone()) {
+            "skills_instructions" => "Skills instructions", "permissions" => "Permissions instructions", "multi_agent_role" | "multi_agent_mode" => "Multi-agent instructions"
+            "collaboration_mode" => "Collaboration instructions", "model_switch" => "Model instructions", _ => ""
+        }
+        if known != "" { return known }
+    }
+    if developer { "Developer instructions" } else { "System instructions" }
+}
+
+/// Instructions for another model, without the note in front that it's another one.
+priv fn without_switch(text: str) -> str {
+    let b: [u8] = text
+    let from = past_ws(b, 0)
+    if has_at(b, from, b"<model_switch") { from = past_ws(b, std.num.min(b.len(), std.bytes.find_byte(b, from, b.len(), '>') + 1)) } else { from = 0 }
+    let inner = std.text.trim(text[from..b.len()])
+    if inner.ends_with("</model_switch>") { inner = inner[0..(inner.len() - 15)].clone() }
+    let i: [u8] = inner
+    let gap = std.bytes.find(i, 0, i.len(), b"\n\n")
+    if gap < i.len() { std.text.trim(inner[(gap + 2)..i.len()]) } else { std.text.trim(inner) }
+}
+
+@derive(Copy, Eq)
+priv enum Turned { Same, Added, Removed }
+
+/// How the lines of one text become those of another, with as few changes as possible.
+priv fn line_changes(old: str, new: str) -> Vec<(Turned, str)> {
+    let (a, b) = (old.split("\n"), new.split("\n"))
+    let out: Vec<(Turned, str)> = []
+    let head: u64 = 0
+    while head < a.len() && head < b.len() { if a[head] != b[head] { break }; head += 1 }
+    let tail: u64 = 0
+    while tail < a.len() - head && tail < b.len() - head { if a[a.len() - 1 - tail] != b[b.len() - 1 - tail] { break }; tail += 1 }
+    for i in 0..head { out.push((.Same, a[i].clone())) }
+    let (n, m) = (a.len() - head - tail, b.len() - head - tail)
+    let (i, k): (u64, u64) = (0, 0)
+    // More than this takes too long, so then all of it counts as changed.
+    if n > 0 && m > 0 && n * m <= 1_000_000 {
+        let wide = m + 1
+        // How many lines the rests from there have in common.
+        let same: Vec<u32> = []
+        for _ in 0..((n + 1) * wide) { same.push(0u32) }
+        for x in 0..n { for y in 0..m {
+            let (r, c) = (n - 1 - x, m - 1 - y)
+            same[r * wide + c] = if a[head + r] == b[head + c] { same[(r + 1) * wide + c + 1] + 1 } else { std.num.max(same[(r + 1) * wide + c], same[r * wide + c + 1]) }
+        } }
+        while i < n && k < m {
+            if a[head + i] == b[head + k] { out.push((.Same, a[head + i].clone())); i += 1; k += 1 }
+            else if same[(i + 1) * wide + k] >= same[i * wide + k + 1] { out.push((.Removed, a[head + i].clone())); i += 1 }
+            else { out.push((.Added, b[head + k].clone())); k += 1 }
+        }
+    }
+    while i < n { out.push((.Removed, a[head + i].clone())); i += 1 }
+    while k < m { out.push((.Added, b[head + k].clone())); k += 1 }
+    for t in (a.len() - tail)..a.len() { out.push((.Same, a[t].clone())) }
+    out
+}
+
+/// The lines of a diff, without the middle of long runs.
+priv fn short_diff(all: Vec<(Turned, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let kind = all[i].0
+        let end = i + 1
+        while end < all.len() { if all[end].0 != kind { break }; end += 1 }
+        let (sign, word, keep): (str, str, u64) = match kind { .Same => (" ", "unchanged", 3), .Added => ("+", "added", 80), .Removed => ("-", "removed", 80) }
+        for k in i..end {
+            if end - i > keep * 2 && k >= i + keep && k < end - keep { if k == i + keep { out.push("@@ ${end - i - keep * 2} $word lines omitted @@") }; continue }
+            out.push("$sign${all[k].1}")
+        }
+        i = end
+    }
+    if out.len() <= 400 { return out }
+    let short: Vec<str> = []
+    for k in 0..200 { short.push(out[k].clone()) }
+    short.push("@@ ${out.len() - 400} diff lines omitted @@")
+    for k in (out.len() - 200)..out.len() { short.push(out[k].clone()) }
+    short
+}

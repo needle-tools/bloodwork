@@ -246,8 +246,28 @@ fn Tail.tell(mut a: Tail, id: u64, result: str) {
     let i = a.uses.find_index({ u => u.0 == id }) ?? NOWHERE
     if i == NOWHERE { return }
     let (note, bad) = went(a.uses[i].1, result)
+    a.page.see(a.uses[i].1, result)
+    // Of a program that goes on, it's what it said last.
+    if note == "" { if nicify.printed_so_far(a.uses[i].1, result) is .Some(p) { note = last_line(p.text) } }
+    let shown = picture_of(a.uses[i].1, result, a.s.cwd)
     a.uses = a.uses.filter({ u => u.0 != id })
-    for d in mut a.deeds { if d.id == id { d.note = note.clone(); if bad { d.bad = true }; a.turns += 1 } }
+    for d in mut a.deeds { if d.id == id { d.note = note.clone(); if bad { d.bad = true }; if d.path == "" && !d.bad { d.path = shown.clone() }; a.turns += 1 } }
+}
+/// Says what the elements that it clicks are called.
+fn Tail.name_elements(a: Tail, mut d: Deed, mut u: nicify.Use) {
+    let before = u.text.clone()
+    a.page.tell(mut u)
+    if u.text != before { d.what = shorter(first_line(u.text), 80) }
+}
+/// Where the first picture is that a tool saved or looked at, or "".
+priv fn picture_of(u: nicify.Use, result: str, cwd: str) -> str {
+    for x in nicify.shown_by(u, result, cwd) { if x.path.starts_with("/") || x.path.contains(":\\") { return x.path.clone() } }
+    ""
+}
+priv fn last_line(text: str) -> str {
+    let out = ""
+    for l in text.split("\n") { let t = std.text.trim(l); if t != "" { out = t.clone() } }
+    shorter(out, 36)
 }
 /// Remembers what a tool was used for until it's done.
 fn Tail.keep(mut a: Tail, id: u64, move u: nicify.Use) {
@@ -257,6 +277,33 @@ fn Tail.keep(mut a: Tail, id: u64, move u: nicify.Use) {
 /// Everything is over, whatever was going on.
 pub fn Tail.end_all(mut a: Tail, at: i64) { for d in mut a.deeds { if d.ended == 0 { d.ended = std.num.max(at, d.began + 1); a.turns += 1 } } }
 
+/// What a command does as an act, and how much it matters among others.
+priv fn act_of_did(d: nicify.Did) -> (Act, u64) {
+    match d {
+        .Git { action, .. } => if action == "commit" { (.Commit, 90) } else if action == "push" { (.Push, 95) } else if action == "clone" { (.Install, 70) } else { (.Git, 30) }
+        .Test { check, .. } => if check { (.Build, 80) } else { (.Test, 85) }
+        .Cargo { action, .. } => if action == "test" || action == "nextest" { (.Test, 85) } else if action == "run" { (.Run, 45) } else { (.Build, 80) }
+        .Cmake { .. } => (.Build, 80)
+        .Package { action, .. } => if action == "install" { (.Install, 75) } else { (.Run, 45) }
+        .Docker { action, .. } => if action.contains("build") { (.Build, 78) } else { (.Run, 45) }
+        .Files { work, .. } => match work { .Create => (.New, 22), .Delete => (.Gone, 60), .Copy => (.New, 40), .Move => (.Edit, 40) }
+        .Image { .. } => (.New, 45)
+        .Database { .. } => (.Data, 65)
+        .Fetch { .. } | .Browser { .. } | .Workflow { .. } | .Transfer { .. } | .Tunnel { .. } => (.Web, 50)
+        .Search { .. } | .Find { .. } => (.Search, 28)
+        .Wait { .. } | .WaitFor { .. } => (.Wait, 10)
+        .Script { .. } | .Stop { .. } | .Runtime { .. } | .Umask { .. } | .Batch { .. } | .Wsl { .. } => (.Run, 42)
+        _ => (.Read, 25)
+    }
+}
+/// Which of some commands says best what they're for, or `NOWHERE` when there are none.
+priv fn most_telling(all: Vec<nicify.Did>) -> u64 {
+    let (best, much): (u64, u64) = (NOWHERE, 0)
+    for i in 0..all.len() { let n = act_of_did(all[i]).1; if n > much { best = i; much = n } }
+    best
+}
+priv fn act_of_all(all: Vec<nicify.Did>) -> Option<Act> { let i = most_telling(all); if i < all.len() { .Some(act_of_did(all[i]).0) } else { .None } }
+
 /// What the use of a tool is as a deed. What isn't understood is said the simple way.
 fn deed_as(u: nicify.Use, cwd: str) -> Deed {
     let d = Deed { act: .Run, what: shorter(first_line(u.text), 80) }
@@ -264,7 +311,14 @@ fn deed_as(u: nicify.Use, cwd: str) -> Deed {
         let (act, what) = act_of(u.command)
         d.act = act
         // Of many commands at once, it's the one that matters most.
-        if !u.whole || u.text.char_count() > 60 || u.text == "" { d.what = if what != "" { what } else { "Running ${short_command(u.command)}" } }
+        if u.whole || act == .Run { if act_of_all(u.did) is .Some(known) { d.act = known } }
+        if !u.whole || u.text.char_count() > 60 || u.text == "" {
+            let best = most_telling(u.did)
+            let said = if best < u.did.len() { nicify.plain(u.did[best].say()) } else { "" }
+            // What's known only in part is said by whichever part says more.
+            let ours = said != "" && said.char_count() <= 80 && (act == .Run || act_of_did(u.did[best]).0 == act)
+            d.what = if ours { said } else if what != "" { what } else { "Running ${short_command(u.command)}" }
+        }
     }
     let files = nicify.edits_of(u.calls)
     if files.len() > 0 && (d.act == .Run || d.act == .Read || d.act == .Search || d.act.changes()) {

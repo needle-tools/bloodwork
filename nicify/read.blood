@@ -1,0 +1,280 @@
+/// What a tool read, and what that tells about an edit that comes later.
+namespace nicify
+
+/// What came back from reading or searching files.
+@derive(Eq)
+pub struct Captured {
+    pub title: str
+    pub body: str
+    pub lines: u64
+    /// How many tokens it was, when the tool counted them.
+    pub tokens: Option<u64> = .None
+}
+
+/// What a tool read from files, folders or logs, if that's what it did.
+pub fn what_was_read(u: Use, result: str) -> Option<Captured> { captured(u, result, false) }
+
+/// The same, and also what a search found.
+pub fn what_was_found(u: Use, result: str) -> Option<Captured> { captured(u, result, true) }
+
+priv fn captured(u: Use, result: str, searches: bool) -> Option<Captured> {
+    let icon = low_case(u.icon)
+    let b: [u8] = u.text
+    let reads = icon == "read" || (has_at(b, 0, b"read") && (b.len() == 4 || is_ws(b[4])))
+    let looks = icon == "search" || (has_at(b, 0, b"search") && (b.len() == 6 || is_ws(b[6])))
+    if !reads && !(searches && looks) { return .None }
+    let r = outcome(result)
+    if r.body == "" { return .None }
+    let t: [u8] = r.body
+    let ends: u64 = 0
+    for c in t { if c == 10 { ends += 1 } }
+    .Some(Captured { title: if u.text == "" { "File content" } else { u.text.clone() }, body: r.body.clone(), lines: ends + 1, tokens: r.tokens })
+}
+
+/// The output of a tool with the space in front of it, which `outcome` leaves out. Lines can only be counted with that.
+pub fn exact_body(result: str) -> str {
+    let r = outcome(result)
+    if !r.wrapped { return result.clone() }
+    let b: [u8] = result
+    let i: u64 = 0
+    while i < b.len() && !has_at(b, i, b"output:") { i += 1 }
+    if i == b.len() { return r.body }
+    i = past_blank(b, i + 7)
+    if i < b.len() && b[i] == 13 { i += 1 }
+    if i < b.len() && b[i] == 10 { i += 1 }
+    let next = past_ws(b, i)
+    if next < b.len() && b[next] == '{' { if read_json(result[next..b.len()].clone()) is .Some(v) { return v.exactly("output") ?? result[i..b.len()].clone() } }
+    result[i..b.len()].clone()
+}
+
+/// A script that puts `text` where a section of a file was. It starts with one text of the file and ends before the other.
+@derive(Eq)
+pub struct Section { pub path: str, pub start: str, pub end: str, pub text: str }
+
+/// The lines that were in the place of a section, and those that are there now. `line` is where they start.
+@derive(Eq)
+pub struct Replaced { pub line: u64, pub minus: Vec<str>, pub plus: Vec<str> }
+
+/// The change as a diff has it.
+pub fn Replaced.diff(r: Replaced) -> str {
+    let out = "@@ -${r.line},${r.minus.len()} +${r.line},${r.plus.len()} @@"
+    for l in r.minus { out.push("\n-$l") }
+    for l in r.plus { out.push("\n+$l") }
+    out
+}
+
+/// What the section replaces, if `body` shows all of it. `from` is the line of the file that `body` starts with.
+pub fn Section.in_read(s: Section, body: str, from: u64) -> Option<Replaced> {
+    let b: [u8] = body
+    let first: [u8] = s.start
+    let last: [u8] = s.end
+    if first.len() == 0 || last.len() == 0 || is_cut_or_numbered(body) { return .None }
+    let start = std.bytes.find(b, 0, b.len(), first)
+    if start == b.len() { return .None }
+    let end = std.bytes.find(b, start + first.len(), b.len(), last)
+    // Both have to be there once, at the start of a line.
+    if end == b.len() || std.bytes.find(b, 0, b.len(), last) != end || std.bytes.find(b, end + last.len(), b.len(), last) < b.len() || std.bytes.find(b, start + first.len(), b.len(), first) < b.len() { return .None }
+    if (start > 0 && b[start - 1] != 10) || b[end - 1] != 10 || (s.text != "" && !s.text.ends_with("\n")) { return .None }
+    let line = from
+    for i in 0..start { if b[i] == 10 { line += 1 } }
+    .Some(Replaced { line, minus: whole_lines(body[start..end].clone()), plus: whole_lines(s.text) })
+}
+
+/// The lines of a text that ends with a new line.
+priv fn whole_lines(t: str) -> Vec<str> { let out = t.split("\n"); let _ = out.pop() ?? ""; out }
+
+/// Whether something was left out of a text, or a number was put in front of its lines.
+priv fn is_cut_or_numbered(body: str) -> bool {
+    for line in body.lines() {
+        let b: [u8] = line
+        let i = past_ws(b, 0)
+        let k = past_digits(b, i)
+        if k > i && k < b.len() && (b[k] == 9 || ((b[k] == '|' || b[k] == ':') && k + 1 < b.len() && is_ws(b[k + 1]))) { return true }
+        if !has_byte(line, '[') && !has_byte(line, '<') && !line.starts_with("Warning") { continue }
+        let low = low_case(line)
+        if low.contains("warning: truncated output") { return true }
+        for (word, open, close) in [("truncated", 91u8, 93u8), ("omitted", 91u8, 93u8), ("truncated", 60u8, 62u8)] {
+            let l: [u8] = low
+            let at = std.bytes.find(l, 0, l.len(), std.bytes.of_str(word))
+            if at < l.len() && std.bytes.find_byte(l, 0, at, open) < at && std.bytes.find_byte(l, at, l.len(), close) < l.len() { return true }
+        }
+    }
+    false
+}
+
+/// Fills in how many lines an edit changed when only what was read before tells. `files` are those of `edit`, and
+/// `result` is what `read` gave back. Nothing may have changed the file between the two.
+pub fn count_by_read(mut files: Vec<FileEdit>, edit: Use, read: Use, result: str) {
+    if !files.any({ f => f.plus.is_none() && f.minus.is_none() }) { return }
+    let sections = sections_of(edit)
+    if sections.len() == 0 || result == "" { return }
+    let .Some((path, from)) = read_from(read) else { return }
+    let whole = std.path.normalize(in_place_of(edit, path))
+    if whole != std.path.normalize(in_place_of(read, path)) { return }
+    for s in sections {
+        if std.path.normalize(in_place_of(edit, s.path)) != whole { continue }
+        let .Some(r) = s.in_read(exact_body(result), from) else { continue }
+        for i in 0..files.len() {
+            if files[i].path == s.path && files[i].plus.is_none() && files[i].minus.is_none() { files[i].plus = .Some(r.plus.len()); files[i].minus = .Some(r.minus.len()) }
+        }
+    }
+}
+
+/// The one file that a tool read, and the first line of it that came back.
+priv fn read_from(u: Use) -> Option<(str, u64)> {
+    let target = ""
+    if u.did.len() > 0 {
+        if u.did.len() != 1 || !u.whole || inside_line(u.command).host != "" { return .None }
+        if u.did[0] is .Read { targets, first_bytes: 0 } { if targets.len() == 1 { target = targets[0].clone() } }
+    } else if u.text.starts_with("Read ") { for p in u.parts { if p is .Path { path, range, .. } { target = "$path$range" } } }
+    if target == "" { return .None }
+    let (path, lines) = path_and_lines(target)
+    // Several pieces of a file don't stand below each other.
+    if has_byte(lines, ',') { return .None }
+    let b: [u8] = lines
+    let end = past_digits(b, 1)
+    .Some((path, if lines == "" { 1 } else if end > 1 { number_in(lines[1..end]) } else { return .None }))
+}
+
+/// A path, seen from the folder that the input of a tool names.
+priv fn in_place_of(u: Use, path: str) -> str {
+    let .Some(c) = main_call(u.calls) else { return path.clone() }
+    let folder = local_path(c.input.said_any("cwd workdir workingDirectory"))
+    if folder == "" || is_absolute(path) { path.clone() } else { in_place(folder, path) }
+}
+
+/// The sections of files that a script in Python replaces, for one that's given to Python by the tool.
+pub fn sections_of(u: Use) -> Vec<Section> {
+    if !u.command.contains("write_text") || !u.command.contains("index") { return [] }
+    let .Some(w) = script_written(u.command) else { return [] }
+    if w.language != "python" { return [] }
+    sections_in(w.code)
+}
+
+/// A piece of a script in Python: a name, a text, or a sign.
+priv enum Bite { Name(str), Text(str), Sign(u8) }
+
+priv fn bites_of(code: str) -> Vec<Bite> {
+    let b: [u8] = code
+    let out: Vec<Bite> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 10 || c == ';' { out.push(.Sign(';')); i += 1; continue }
+        if is_ws(c) { i += 1; continue }
+        if c == '#' { i = std.bytes.find_byte(b, i, b.len(), 10); continue }
+        if c == 34 || c == 39 { out.push(.Text(python_text(b, mut i, false))); continue }
+        if is_wordy(c) || c >= 128 {
+            let end = i
+            while end < b.len() && (is_wordy(b[end]) || b[end] >= 128) { end += 1 }
+            let name = std.text.from_utf8_lossy(b[i..end])
+            i = end
+            if i < b.len() && (b[i] == 34 || b[i] == 39) && among(low_case(name), "r u b f rb br fr rf") {
+                let t = python_text(b, mut i, low_case(name).contains("r"))
+                // What stands in an f"…" is only known when it runs.
+                if among(low_case(name), "r u") { out.push(.Text(t)) } else { out.push(.Sign('?')) }
+            } else { out.push(.Name(name)) }
+            continue
+        }
+        out.push(.Sign(c)); i += 1
+    }
+    out
+}
+
+/// The text that starts here, with one or three quotes. `at` goes past it.
+priv fn python_text(b: [u8], mut at: u64, raw: bool) -> str {
+    let q = b[at]
+    let three = at + 2 < b.len() && b[at + 1] == q && b[at + 2] == q
+    let out = std.bytes.Bytes.new()
+    at += if three { 3u64 } else { 1u64 }
+    while at < b.len() {
+        let c = b[at]
+        if c == q && (!three || (at + 2 < b.len() && b[at + 1] == q && b[at + 2] == q)) { at += if three { 3u64 } else { 1u64 }; break }
+        if c == '\\' && at + 1 < b.len() {
+            let n = b[at + 1]
+            if raw || !(n == 10 || n == '\\' || n == 34 || n == 39 || std.bytes.find_byte(b"nrtbfvxu0", 0, 9, n) < 9) { out.push_byte(c); out.push_byte(n); at += 2 } else { push_escape(mut out, b, mut at) }
+            continue
+        }
+        if c == 10 && !three { break }
+        out.push_byte(c); at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_sign(all: Vec<Bite>, i: u64, c: u8) -> bool { if i < all.len() { match all[i] { .Sign(s) => s == c, _ => false } } else { false } }
+priv fn name_at(all: Vec<Bite>, i: u64) -> str { if i < all.len() { match all[i] { .Name(n) => n.clone(), _ => "" } } else { "" } }
+
+/// What the names of a script stand for while going through it.
+priv struct Names {
+    paths: Map<str, str> = Map.new<str, str>()
+    /// Names that have all of a file, and the file.
+    files: Map<str, str> = Map.new<str, str>()
+    /// Names for where a text is in the file that another name has.
+    places: Map<str, (str, str)> = Map.new<str, (str, str)>()
+    /// Names that have a file with a section replaced.
+    changed: Map<str, Section> = Map.new<str, Section>()
+}
+
+priv fn Names.forget(mut n: Names, name: str) {
+    let _ = n.paths.remove(name); let _ = n.files.remove(name); let _ = n.places.remove(name); let _ = n.changed.remove(name)
+}
+
+/// A file that's named here, as p or Path("a.txt"), and where that ends. It ends at `i` when there's none.
+priv fn Names.path(n: Names, all: Vec<Bite>, i: u64) -> (str, u64) {
+    let at = if name_at(all, i) == "pathlib" && is_sign(all, i + 1, '.') { i + 2 } else { i }
+    if name_at(all, at) == "Path" && is_sign(all, at + 1, '(') && is_sign(all, at + 3, ')') { if all[at + 2] is .Text(t) { return (t.clone(), at + 4) } }
+    if n.paths.lookup(name_at(all, i)) is .Some(p) { return (p, i + 1) }
+    ("", i)
+}
+
+/// s = s[:start] + "…" + s[end:] and then p.write_text(s), where start and end are s.index("…").
+priv fn sections_in(code: str) -> Vec<Section> {
+    let all = bites_of(code)
+    let n = Names {}
+    let out: Vec<Section> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let name = name_at(all, i)
+        if name == "" || (i > 0 && is_sign(all, i - 1, '.')) { i += 1; continue }
+        if is_sign(all, i + 1, '=') && !is_sign(all, i + 2, '=') {
+            let k = i + 2
+            if n.replaced(all, name, k) is .Some((s, end)) { let _ = n.files.remove(name); n.changed.insert(name, s.clone()); i = end; continue }
+            // A place in a text stays one only while the text is the same.
+            let place: Option<(str, str)> = .None
+            let of = name_at(all, k)
+            if n.files.contains(of) && is_sign(all, k + 1, '.') && among(name_at(all, k + 2), "index find") && is_sign(all, k + 3, '(') && k + 4 < all.len() {
+                if all[k + 4] is .Text(t) { if is_sign(all, k + 5, ')') || (is_sign(all, k + 5, ',') && n.places.contains(name_at(all, k + 6)) && is_sign(all, k + 7, ')')) { place = .Some((of, t.clone())) } }
+            }
+            let (path, end) = n.path(all, k)
+            let reads = end > k && is_sign(all, end, '.') && name_at(all, end + 1) == "read_text"
+            n.forget(name)
+            if place is .Some(p) { n.places.insert(name, p.clone()) } else if reads { n.files.insert(name, path) }
+            else if end > k && (end >= all.len() || is_sign(all, end, ';')) { n.paths.insert(name, path) }
+            else if k < all.len() { if all[k] is .Text(t) { if k + 1 >= all.len() || is_sign(all, k + 1, ';') { n.paths.insert(name, t.clone()) } } }
+            i = k
+            continue
+        }
+        // s += "…" and s[0] = "…" make it something else.
+        if (is_sign(all, i + 2, '=') && !is_sign(all, i + 3, '=') && i + 1 < all.len() && all[i + 1] is .Sign(c) && std.bytes.find_byte(b"+*/%|&^-", 0, 8, c) < 8) || is_sign(all, i + 1, '[') { n.forget(name); i += 1; continue }
+        let (path, end) = n.path(all, i)
+        if end > i && is_sign(all, end, '.') && name_at(all, end + 1) == "write_text" && is_sign(all, end + 2, '(') {
+            if n.changed.lookup(name_at(all, end + 3)) is .Some(s) { if s.path == path && (is_sign(all, end + 4, ')') || is_sign(all, end + 4, ',')) { out.push(s) } }
+            i = end + 3
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// s[:start] + "…" + s[end:], for the name that has the file now.
+priv fn Names.replaced(n: Names, all: Vec<Bite>, name: str, k: u64) -> Option<(Section, u64)> {
+    let .Some(path) = n.files.lookup(name) else { return .None }
+    if name_at(all, k) != name || !is_sign(all, k + 1, '[') || !is_sign(all, k + 2, ':') || !is_sign(all, k + 4, ']') || !is_sign(all, k + 5, '+') || k + 13 >= all.len() { return .None }
+    let .Text(text) = all[k + 6] else { return .None }
+    if !is_sign(all, k + 7, '+') || name_at(all, k + 8) != name || !is_sign(all, k + 9, '[') || !is_sign(all, k + 11, ':') || !is_sign(all, k + 12, ']') { return .None }
+    let .Some(a) = n.places.lookup(name_at(all, k + 3)) else { return .None }
+    let .Some(z) = n.places.lookup(name_at(all, k + 10)) else { return .None }
+    if a.0 != name || z.0 != name { return .None }
+    .Some((Section { path, start: a.1.clone(), end: z.1.clone(), text: text.clone() }, k + 13))
+}

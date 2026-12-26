@@ -1,0 +1,186 @@
+/// Tests for what an agent remembers at some point of a session. The sessions are made up.
+namespace nicify
+
+fn memory_of(lines: Vec<str>) -> Memory { let m = Memory {}; for l in lines { m.hear(std.bytes.of_str(l)) }; m }
+fn held_lines(h: Held) -> Vec<u64> { [i.line for i in h.items] }
+/// A line of Claude with an id, and the id of the line before it in the talk.
+fn a_linked(id: str, parent: str, kind: str, message: str) -> str {
+    r#"{"type":"@KIND","uuid":"@ID","parentUuid":@PARENT,"isSidechain":false,"message":{@MESSAGE}}"#
+        .replace("@KIND", kind).replace("@ID", id).replace("@PARENT", if parent == "" { "null" } else { "\"$parent\"" }).replace("@MESSAGE", message)
+}
+
+const A_BASE: str = r#"{"type":"session_meta","payload":{"id":"s1","base_instructions":{"text":"base"}}}"#
+const A_TURN: str = r#"{"type":"turn_context","payload":{"model":"gpt-6-astra","cwd":"/home/ada/shop"}}"#
+const A_COMPACTED: str = r#"{"type":"compacted","payload":{"replacement_history":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"summary"}]}],"window_number":2}}"#
+
+fn some_codex() -> Vec<str> { [A_BASE, A_TURN, a_codex_says(0, "user", "old"), a_codex_says(1, "assistant", "answer"), A_COMPACTED, a_codex_says(3, "user", "new")] }
+
+test "what Codex sums up takes the place of what was there" {
+    let m = memory_of(some_codex())
+    let before = m.at(4)
+    assert held_lines(before) == [3, 4] && before.compactions == 0 && before.whole && before.teller == .Codex
+    assert (if before.instructions is .Some(i) { i.line } else { 0 }) == 1 && (if before.turn is .Some(i) { i.line } else { 0 }) == 2
+    let summed = m.at(5)
+    assert held_lines(summed) == [5] && summed.compactions == 1 && summed.sizes.instructions > 0 && summed.sizes.asked == 0
+    let after = m.at(6)
+    assert held_lines(after) == [5, 6] && after.compactions == 1
+    assert m.at(1).items.len() == 0 && m.at(1).turn.is_none()
+}
+
+test "an item can be read again where it is" {
+    let raw = "${std.text.join(some_codex(), "\n")}\n"
+    let b: [u8] = raw
+    let m = Memory {}
+    m.hear_lines(b)
+    let h = m.at(6)
+    assert item_label(b[h.items[0].from..h.items[0].to]) == "summary" && item_label(b[h.items[1].from..h.items[1].to]) == "new"
+    let .Some(i) = h.instructions else { assert false; return }
+    assert raw[i.from..i.to] == r#"{"text":"base"}"#
+}
+
+test "Claude remembers the way from the first line to the last, and no other" {
+    let m = memory_of([
+        a_linked("u1", "", "user", r#""role":"user","content":"one""#), a_linked("a1", "u1", "assistant", r#""role":"assistant","content":[{"type":"text","text":"two"}]"#)
+        a_linked("side", "u1", "assistant", r#""role":"assistant","content":"ignore""#).replace(r#""isSidechain":false"#, r#""isSidechain":true"#)
+        a_linked("other", "u1", "user", r#""role":"user","content":"taken back""#)
+        r#"{"type":"attachment","uuid":"f1","parentUuid":"a1","isSidechain":false,"attachment":{"type":"file","filename":"notes.txt"}}"#
+        r#"{"type":"system","uuid":"y1","parentUuid":"f1","isSidechain":false,"subtype":"info","content":"x"}"#
+        a_linked("u2", "y1", "user", r#""role":"user","content":"three""#)
+    ])
+    let h = m.at(7)
+    assert h.teller == .Claude && !h.whole && held_lines(h) == [1, 2, 5, 7]
+    assert held_lines(m.at(4)) == [1, 4] && held_lines(m.at(2)) == [1, 2]
+}
+
+test "Claude begins anew when it was summed up" {
+    let m = memory_of([
+        a_linked("u1", "", "user", r#""role":"user","content":"one""#)
+        r#"{"type":"system","subtype":"compact_boundary","uuid":"c1","parentUuid":null,"logicalParentUuid":"u1","isSidechain":false}"#
+        a_linked("u2", "c1", "user", r#""role":"user","content":"In short"},"isCompactSummary":true,"x":{"y":1"#)
+    ])
+    assert held_lines(m.at(3)) == [3] && m.at(3).compactions == 1 && m.at(1).compactions == 0
+    assert m.at(3).sizes.instructions > 0 && m.at(3).sizes.asked == 0
+}
+
+test "notes in between don't cut the way" {
+    let m = memory_of([
+        a_linked("u1", "", "user", r#""role":"user","content":"one""#), a_linked("n1", "u1", "user", r#""role":"user","content":"A note""#).replace(r#""isSidechain":false"#, r#""isSidechain":false,"isMeta":true"#)
+        a_linked("a1", "n1", "assistant", r#""role":"assistant","content":"two""#)
+    ])
+    assert held_lines(m.at(3)) == [1, 2, 3] && m.at(3).sizes.instructions > 0
+}
+
+test "lines that point at each other end somewhere" {
+    let m = memory_of([a_linked("a", "b", "user", r#""content":"one""#), a_linked("b", "a", "user", r#""content":"two""#)])
+    assert held_lines(m.at(2)) == [1, 2]
+}
+
+test "a helper's own session has a memory too" {
+    let m = memory_of([a_linked("u1", "", "user", r#""role":"user","content":"one""#).replace(r#""isSidechain":false"#, r#""isSidechain":true"#)])
+    assert held_lines(m.at(1)) == [1]
+}
+
+test "what's encrypted is counted, and said" {
+    let h = memory_of([A_BASE, a_codex(0, "response_item", r#""type":"reasoning","encrypted_content":"ciphertext""#)]).at(2)
+    assert h.opaque == 1 && h.items[0].opaque && h.limits().len() == 2 && h.sizes.thinking > 0
+    assert memory_of([A_BASE]).at(1).limits().len() == 1
+}
+
+test "about four letters are a token" {
+    let h = memory_of([A_BASE, a_codex(0, "response_item", r#""type":"reasoning","summary":"Grüße 🌲""#)]).at(2)
+    // {"text":"base"} has 15, and the other 41 when 🌲 counts as two.
+    assert h.sizes.all() == 15 + 41 && h.tokens() == 14
+}
+
+test "tokens are told apart by what they're for" {
+    let m = memory_of([
+        a_linked("u1", "", "user", r#""role":"user","content":"Tidy up""#)
+        a_linked("a1", "u1", "assistant", r#""role":"assistant","content":[{"type":"thinking","thinking":"Where is it?"}]"#)
+        a_linked("a2", "a1", "assistant", r#""role":"assistant","content":[{"type":"text","text":"Here"},{"type":"tool_use","id":"t1","name":"Read","input":{}}]"#)
+        a_linked("u2", "a2", "user", r#""role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a long text"}]"#)
+    ])
+    let s = m.at(4).sizes
+    assert s.asked == 35 && s.answers > 0 && s.thinking > 0 && s.calls > 0 && s.results > 0 && s.instructions == 0
+    let sum: u64 = 0
+    for i in m.at(4).items { sum += i.sizes.all() }
+    assert sum == s.all() && about_tokens(35) == 9
+}
+
+test "the largest answers are named by their tool" {
+    let m = Memory {}
+    m.hear(std.bytes.of_str(A_BASE))
+    for i in 0..8 {
+        m.hear(std.bytes.of_str(a_codex(i, "response_item", r#""type":"function_call","name":"tool@N","call_id":"c@N","arguments":"{}""#.replace("@N", "$i"))))
+        let text = ""
+        for _ in 0..(i * 10) { text.push("x") }
+        m.hear(std.bytes.of_str(a_codex_result(i, "c$i", text)))
+    }
+    let b = m.at(1000).biggest
+    assert [x.tool.clone() for x in b] == ["tool7", "tool6", "tool5", "tool4", "tool3"] && b[0].line == 17 && b[0].chars > b[1].chars
+    assert m.at(3).biggest.len() == 1
+    m.hear(std.bytes.of_str(A_COMPACTED))
+    assert m.at(1000).biggest.len() == 0
+}
+
+test "what Codex is told by its own program is an instruction" {
+    let s = memory_of([a_codex_says(0, "user", r#"<environment_context>x</environment_context>"#), a_codex_says(0, "developer", "Be kind")]).at(9).sizes
+    assert s.asked == 0 && s.instructions == s.all() && s.all() > 0
+}
+
+test "an item is named by what it says" {
+    assert item_label(b"{\"type\":\"message\",\"content\":[{\"text\":\"Fix\\n  the\"},{\"input_text\":\"tea\"}]}") == "Fix the tea"
+    assert item_label(b"{\"type\":\"function_call\",\"name\":\"exec_command\"}") == "exec_command"
+    assert item_label(b"{\"type\":\"reasoning\",\"role\":\"assistant\"}") == "assistant · reasoning" && item_label(b"{}") == "Context item"
+    let long = ""
+    for _ in 0..100 { long.push("ü") }
+    let l = item_label(std.bytes.of_str("{\"content\":[{\"text\":\"$long\"}]}"))
+    assert l.len() == 79 * 2 + 3 && l.ends_with("…")
+}
+
+fn a_told(mut c: ContextUpdates, role: str, text: str) -> ContextUpdate { c.hear(std.bytes.of_str(a_codex_says(0, role, text))) ?? ContextUpdate {} }
+
+test "what Codex is told is set, changed or told again" {
+    let c = ContextUpdates {}
+    let (old, new) = (r#"<skills_instructions>\nold tools\n</skills_instructions>"#, r#"<skills_instructions>\nnew tools and rules\n</skills_instructions>"#)
+    let a = a_told(mut c, "developer", old)
+    assert a.title() == "Developer context set" && a.about == "Skills instructions" && a.size == 54 && a.before.is_none() && a.diff == ""
+    let b = a_told(mut c, "developer", new)
+    assert b.phase == .Changed && b.size == 64 && b.before == .Some(54) && b.grown() == 10
+    assert b.diff == "@@ Skills instructions changed @@\n <skills_instructions>\n-old tools\n+new tools and rules\n </skills_instructions>"
+    let again = a_told(mut c, "developer", new)
+    assert again.phase == .Reapplied && again.before == .Some(64) && again.grown() == 0 && again.diff == ""
+    assert a_told(mut c, "system", new).title() == "System context set"
+    assert c.hear(std.bytes.of_str(a_codex_says(0, "user", new))).is_none()
+}
+
+test "instructions for another model are held against those it began with" {
+    let c = ContextUpdates {}
+    assert c.hear(std.bytes.of_str(r#"{"type":"session_meta","payload":{"base_instructions":{"text":"You are Codex 5.\nKeep replies concise."}}}"#)).is_none()
+    let u = a_told(mut c, "developer", r#"<model_switch>\nThe user was previously using a different model.\nPlease continue with these instructions:\n\nYou are Codex 6.\nKeep replies concise.\n\n</model_switch>"#)
+    assert u.about == "Model instructions" && u.phase == .Changed && u.before == .Some(38)
+    assert u.diff.contains("-You are Codex 5.") && u.diff.contains("+You are Codex 6.") && !u.diff.contains("previously using")
+}
+
+test "each part of what it's told has its own past" {
+    let c = ContextUpdates {}
+    assert a_told(mut c, "developer", "<collaboration_mode>Default</collaboration_mode>").about == "Collaboration instructions"
+    let m = a_told(mut c, "developer", r#"<model_switch>\n<skills_instructions>much</skills_instructions>\n</model_switch>"#)
+    assert m.about == "Model instructions" && m.phase == .Set
+    let u = a_told(mut c, "developer", "<collaboration_mode>Plan</collaboration_mode>")
+    assert u.phase == .Changed && u.before == .Some(48) && u.diff.contains("-<collaboration_mode>Default<") && u.diff.contains("+<collaboration_mode>Plan<")
+    assert a_told(mut c, "developer", "Be kind").about == "Developer instructions" && a_told(mut c, "system", "Be kind").about == "System instructions"
+}
+
+test "a long change is cut in the middle" {
+    let (old, new, mixed) = ("<skills_instructions>", "<skills_instructions>", "<skills_instructions>")
+    for i in 0..400 { old.push("\\nline $i"); new.push("\\nnew $i"); mixed.push(if i % 2 == 1 { "\\nchanged $i" } else { "\\nline $i" }) }
+    let c = ContextUpdates {}
+    a_told(mut c, "developer", old)
+    let d = a_told(mut c, "developer", new).diff
+    for part in ["-line 0\n", "-line 399\n", "+new 0\n", "@@ 240 removed lines omitted @@", "@@ 240 added lines omitted @@"] { assert d.contains(part) }
+    assert d.ends_with("+new 399") && d.split("\n").len() < 350
+    let e = ContextUpdates {}
+    a_told(mut e, "developer", old)
+    let s = a_told(mut e, "developer", mixed).diff
+    assert s.contains("diff lines omitted") && s.split("\n").len() == 402
+}

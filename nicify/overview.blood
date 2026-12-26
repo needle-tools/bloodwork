@@ -1,0 +1,454 @@
+/// What some steps of a session come to: tools by their sort, files, languages, computers, time and tokens.
+namespace nicify
+
+/// How many tools of a sort were used, with words and a picture for it.
+@derive(Eq)
+pub struct Count { pub sort: str, pub label: str, pub icon: str, pub count: u64 }
+
+@derive(Copy, Eq)
+pub enum FileSort { File, Image, Remote, Symbolic, Commit }
+
+/// What was done with a file. The later ones say more.
+@derive(Copy, Eq)
+pub enum FileHow { Referenced, Used, Changed, Produced }
+
+/// A file that tools had to do with. For something on the web or in git it's the address or name.
+@derive(Eq)
+pub struct FileUse {
+    pub path: str
+    pub label: str
+    pub sort: FileSort = .File
+    pub how: FileHow = .Referenced
+    pub change: Option<Change> = .None
+    pub plus: Option<u64> = .None
+    pub minus: Option<u64> = .None
+    /// About how much of it was read.
+    pub tokens: Option<u64> = .None
+    pub lines: Option<u64> = .None
+}
+
+/// One time that a tool had to do with a file.
+priv struct Touch { by: u64, file: FileUse, gone: bool = false }
+
+/// A tool that hasn't answered yet: what it counted as, and which of the files it reads.
+priv struct Awaited { since: i64, sort: str, waits: bool, reads: Vec<u64>, edits: u64 }
+
+pub struct Overview {
+    pub span: Span = Span {}
+    /// How often it answered, and how often it thought.
+    pub answers: u64 = 0
+    pub thoughts: u64 = 0
+    pub models: Vec<ModelUse> = []
+    /// What helpers took meanwhile. `helpers_between` tells.
+    pub helped: HelperShare = HelperShare {}
+    /// What scripts keep for later ones, which `Steps` has too.
+    pub kept: Map<str, str> = Map.new<str, str>()
+    priv sorts: Map<str, u64> = Map.new<str, u64>()
+    priv spoken: Map<str, u64> = Map.new<str, u64>()
+    priv away: Vec<str> = []
+    priv touched: Vec<Touch> = []
+    priv awaited: Map<u64, Awaited> = Map.new<u64, Awaited>()
+}
+
+/// What the steps from `from` until just before `to` come to. `raw` is a piece of the file that begins at
+/// byte `start` and has all of them.
+pub fn Steps.overview(all: Steps, raw: [u8], start: u64, from: u64, to: u64) -> Overview {
+    let steps = all.list[from..to]
+    let o = Overview { kept: all.kept.clone() }
+    for s in steps {
+        o.span.saw(s.span.began)
+        o.span.saw(s.span.ended)
+        if s.kind == .Answered { o.answers += 1 }
+        o.thoughts += s.thoughts
+        for m in s.models { add_use(mut o.models, m) }
+    }
+    let (at, k): (u64, u64) = (if steps.len() > 0 { less(steps[0].from, start) } else { raw.len() }, 0)
+    let until: u64 = 0
+    for s in steps { until = std.num.max(until, less(s.until, start)) }
+    while at < raw.len() && at < until {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 10)
+        while k < steps.len() && less(steps[k].to, start) <= at { k += 1 }
+        let ours = if k < steps.len() { steps[k].kind == .Worked && less(steps[k].from, start) <= at } else { false }
+        if ours || o.awaited.len() > 0 { o.hear(raw[at..end], ours) }
+        at = end + 1
+    }
+    o
+}
+
+/// Hears a line of a stretch, or with `ours` off only the answers of tools that were used before.
+pub fn Overview.hear(mut o: Overview, line: [u8], ours: bool) {
+    if line.len() < 2 || line[0] != '{' { return }
+    let h = head_of(line)
+    if h.kind == 0 { return }
+    let at = line_time(line, h.time)
+    if h.payload != 0 { o.hear_codex(line, h, at, ours); return }
+    if h.message == 0 { return }
+    let .Some(c) = line_field(line, h.message, b"content") else { return }
+    let theirs = line_says(line, h.kind, b"assistant")
+    let parts = line_values(line, c)
+    let folder: Option<str> = .None
+    for v in parts {
+        let .Some(k) = line_field(line, v, b"type") else { continue }
+        if !theirs {
+            if !line_says(line, k, b"tool_result") { continue }
+            let bad = if line_field(line, v, b"is_error") is .Some(e) { line_true(line, e) } else { false }
+            o.told(line, line_mark_in(line, v, b"tool_use_id"), at, line_field(line, v, b"content") ?? 0, bad, if parts.len() == 1 { h.result } else { 0 })
+            continue
+        }
+        let answers = line_says(line, k, b"tool_use")
+        if !ours || !(answers || line_says(line, k, b"server_tool_use")) { continue }
+        if folder.is_none() { folder = .Some(line_text_in(line, 0, b"cwd", 4000)) }
+        let name = line_text_in(line, v, b"name", 200)
+        let i = line_field(line, v, b"input") ?? 0
+        let input = if i > 0 { std.text.from_utf8_lossy(line[i..line_value_end(line, i)]) } else { "" }
+        o.use_(line_mark_in(line, v, b"id"), at, name, input, "", folder ?? "", if i > 0 { claude_edit(line, name, i) } else { .None }, answers)
+    }
+}
+
+/// More than any tool is given or answers in words.
+priv const TEXT_MOST: u64 = 8_000_000
+
+fn Overview.hear_codex(mut o: Overview, line: [u8], h: Head, at: i64, ours: bool) {
+    let p = h.payload
+    if !line_says(line, h.kind, b"response_item") { return }
+    let .Some(k) = line_field(line, p, b"type") else { return }
+    let id = line_mark_in(line, p, b"call_id")
+    if line_says(line, k, b"function_call_output") || line_says(line, k, b"custom_tool_call_output") { o.told(line, id, at, line_field(line, p, b"output") ?? 0, false, 0); return }
+    if !ours { return }
+    let kind = line_text(line, k, 40)
+    let (name, input) = match kind {
+        "function_call" => (line_text_in(line, p, b"name", 200), line_text_in(line, p, b"arguments", TEXT_MOST))
+        "custom_tool_call" => (line_text_in(line, p, b"name", 200), line_text_in(line, p, b"input", TEXT_MOST))
+        "local_shell_call" => ("local_shell_call", value_in(line, p, b"action"))
+        "web_search_call" => ("web_search", value_in(line, p, b"action"))
+        "image_generation_call" => ("image_generation_call", "{}")
+        _ => { return }
+    }
+    o.use_(id, at, name, input, line_text_in(line, p, b"namespace", 200), "", .None, kind != "web_search_call" && kind != "image_generation_call")
+}
+
+/// A value as it's written.
+priv fn value_in(line: [u8], at: u64, name: [u8]) -> str { if line_field(line, at, name) is .Some(v) { std.text.from_utf8_lossy(line[v..line_value_end(line, v)]) } else { "{}" } }
+
+/// What one of the tools of a use says.
+priv fn use_of_call(c: Call) -> Use {
+    let u = Use { name: c.name.clone(), command: command_of(c) }
+    say_tool(mut u, c)
+    u.text = plain(u.parts)
+    u.icon = icon_of(u.name, u.text)
+    u
+}
+
+/// A path as seen from the folder that something ran in.
+priv fn path_from(folder: str, path: str) -> str {
+    if folder == "" || path == "" || path.starts_with("/") || path.starts_with("~") || path.starts_with("\\") || path.contains(":") || place_of(path) != .File { return path.clone() }
+    "$folder/${if path.starts_with("./") { path[2..path.len()].clone() } else { path.clone() }}"
+}
+
+fn Overview.use_(mut o: Overview, id: u64, at: i64, name: str, input: str, namespace_: str, ran_in: str, edit: Option<FileEdit>, answers: bool) {
+    o.span.saw(at)
+    let calls = calls_of_tool(name, input, namespace_, mut o.kept)
+    let a = Awaited { since: at, sort: "", waits: false, reads: [], edits: 0 }
+    for c in calls {
+        let u = use_of_call(c)
+        let n = if u.command != "" { nicify(u.command) } else { Nice {} }
+        let host = n.host.clone()
+        let language = n.language.clone()
+        for d in u.did {
+            if d is .Transfer { host: other, .. } { if host == "" { host = other.clone() } }
+            if d is .Script { language: other, .. } { if language == "" { language = other.clone() } }
+        }
+        // A script among other commands is only known by what it runs in.
+        if language == "" { for l in n.layers { if l.kind == "runtime" && l.label != "Node" && l.label != "Bun" { language = l.label.clone() } } }
+        if host != "" && !o.away.contains(host) { o.away.push(host.clone()) }
+        if language != "" { let l = language_label(language); o.spoken.insert(l.clone(), (o.spoken.get_str(l) ?? 0) + 1) }
+        let given = c.input.said_any("workdir cwd")
+        let folder = if host != "" || n.layers.any({ l => l.kind == "container" }) { "" } else if given != "" { given } else { ran_in.clone() }
+        let edits: Vec<FileEdit> = if edit is .Some(e) { [e.clone()] } else { edits_of_call(c) }
+        a.sort = tool_category(u, edits.len() > 0)
+        a.waits = calls.len() == 1 && u.name == "write_stdin"
+        o.sorts.insert(a.sort.clone(), (o.sorts.get_str(a.sort) ?? 0) + 1)
+        for e in edits {
+            if e.path == "" { continue }
+            o.touch(id, FileUse { path: path_from(folder, e.path), label: last_names(e.path, 1), how: .Changed, change: .Some(e.change), plus: e.plus, minus: e.minus })
+        }
+        a.edits += edits.len()
+        let reads = u.icon == "read" || u.icon == "search"
+        let content = reads && (u.text.starts_with("Read ") || u.text.starts_with("Search "))
+        for p in u.parts {
+            let f = match p {
+                .Path { text, path, .. } => { if !like_file(path, text) { continue }; FileUse { path: path_from(folder, path), label: text.clone(), how: if reads { .Used } else { .Referenced } } }
+                .Link { text, target } => FileUse { path: target.clone(), label: text.clone(), how: if reads { .Used } else { .Referenced } }
+                .Ref { text, ref, .. } => FileUse { path: ref.clone(), label: text.clone(), sort: .Commit }
+                .Text(_) => { continue }
+            }
+            if edits.any({ e => path_from(folder, e.path) == f.path }) { continue }
+            let known = o.touched.len()
+            let is_ref = f.sort == .Commit
+            o.touch(id, move f)
+            if content && !is_ref && o.touched.len() > known { a.reads.push(known) }
+        }
+    }
+    if answers && id != 0 && !o.awaited.contains(id) { o.awaited.insert(id, move a) }
+}
+
+/// Notes a file. A path that only looks like one gets its own sort, and streams are left out.
+fn Overview.touch(mut o: Overview, by: u64, move f: FileUse) {
+    if f.sort == .File { match place_of(f.path) { .Stream => { return }, .Url => { f.sort = .Remote }, .Symbolic => { f.sort = .Symbolic }, .File => {} } }
+    o.touched.push(Touch { by, file: move f })
+}
+
+/// A tool answered with the text or list at `v`. `report` is where it's written what changed, or 0.
+fn Overview.told(mut o: Overview, line: [u8], id: u64, at: i64, v: u64, bad: bool, report: u64) {
+    let .Some(a) = o.awaited.remove(id) else { return }
+    o.span.ran(a.since, at)
+    if a.edits > 0 { for i in 0..o.touched.len() {
+        if o.touched[i].by != id || o.touched[i].file.change.is_none() { continue }
+        if bad { o.touched[i].gone = true; continue }
+        if report == 0 || a.edits != 1 { continue }
+        let f = o.touched[i].file
+        let e = claude_changed(line, report, FileEdit { path: "", change: f.change ?? .Edited, plus: f.plus, minus: f.minus })
+        o.touched[i].file.change = .Some(e.change); o.touched[i].file.plus = e.plus; o.touched[i].file.minus = e.minus
+    } }
+    if v == 0 { return }
+    let texts: Vec<u64> = if line[v] == '"' { [v] } else { [] }
+    for x in line_values(line, v) { if line_field(line, x, b"text") is .Some(t) { texts.push(t) } }
+    if a.waits || a.reads.len() > 0 {
+        let whole = ""
+        for t in texts { whole.push(line_text(line, t, TEXT_MOST)); whole.push("\n") }
+        let r = outcome(whole)
+        // Looking at what a running command printed belongs to that command.
+        if a.waits && r.running && r.body != "" { let n = o.sorts.get_str(a.sort) ?? 1; if n > 1 { o.sorts.insert(a.sort.clone(), n - 1) } else { o.sorts.shift_remove(a.sort) } }
+        if !bad && (r.exit ?? 0) == 0 && r.body != "" {
+            let b: [u8] = r.body
+            let (rows, n): (u64, u64) = (1, a.reads.len())
+            for c in b { if c == 10 { rows += 1 } }
+            let tokens = r.tokens ?? (text_units(b) + 3) / 4
+            for i in 0..n {
+                let k = a.reads[i]
+                o.touched[k].file.tokens = .Some(share_of(tokens, i, n))
+                o.touched[k].file.lines = .Some(share_of(rows, i, n))
+            }
+        }
+    }
+    for t in texts { for path in produced_in(line, t) {
+        o.touch(id, FileUse { label: last_names(path, 1), sort: if among(ending(path), "avif bmp gif jpg jpeg png svg webp") { .Image } else { .File }, how: .Produced, path: path.clone() })
+    } }
+}
+
+/// One of `n` parts that are as equal as they can be.
+priv fn share_of(all: u64, i: u64, n: u64) -> u64 { all / n + (if i < all % n { 1 } else { 0 }) }
+
+/// How long a text is as most programs count: in halves of UTF-16.
+priv fn text_units(b: [u8]) -> u64 { let n: u64 = 0; for c in b { if c < 128 || c >= 192 { n += 1 }; if c >= 240 { n += 1 } }; n }
+
+/// The files that a packed text says were saved, each once.
+priv fn produced_in(line: [u8], at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if at >= line.len() || line[at] != '"' { return out }
+    let end = less(line_string_end(line, at), 1)
+    let i = at + 1
+    while i < end {
+        i = line_past_space(line, i)
+        if i >= end { break }
+        for word in ["saved ", "exported ", "wrote ", "written "] {
+            if !has_at(line, i, std.bytes.of_str(word)) { continue }
+            let from = i + word.len()
+            let to = std.bytes.find(line, from, end, b"\\n")
+            let path = saved_path(std.text.trim(line_plain(line, from, to, 4000)))
+            if path != "" && !out.contains(path) { out.push(path) }
+            break
+        }
+        // To the next line.
+        while i < end {
+            i = std.bytes.find_byte(line, i, end, '\\')
+            if i >= end { break }
+            i += 2
+            if line[i - 1] == 'n' { break }
+        }
+    }
+    out
+}
+
+/// The path in what follows "Saved", or "" when that's more likely a sentence.
+priv fn saved_path(text: str) -> str {
+    let b: [u8] = text
+    if b.len() > 2 && (b[0] == '\'' || b[0] == '"') && b[b.len() - 1] == b[0] { let t = text[1..(b.len() - 1)].clone(); return if like_file(t, t) { t } else { "" } }
+    if !has_byte(text, 32) { return if like_file(text, text) { text.clone() } else { "" } }
+    if b[0] != '/' && b[0] != '~' && b[0] != '.' { return "" }
+    // More can stand after it, such as its size. A path can have spaces too.
+    let first = text[0..std.bytes.find_byte(b, 0, b.len(), 32)].clone()
+    if ending(first) != "" { first } else if ending(text) != "" && !has_byte(ending(text), 32) { text.clone() } else { "" }
+}
+
+/// Whether a word in a command is the path of a file, and not only a word.
+priv fn like_file(path: str, shown: str) -> bool {
+    let t = std.text.trim(path)
+    let b: [u8] = t
+    if b.len() == 0 || b.all({ c => c == '|' || c == '&' || c == ';' || c == '(' || c == ')' || c == '{' || c == '}' || c == '[' || c == ']' || c == '<' || c == '>' }) { return false }
+    if b.any({ c => c == '/' || c == '\\' }) || path_and_lines(shown).1 != "" { return true }
+    let .Some(dot) = std.bytes.rfind_byte(b, '.') else { return false }
+    let end = b[(dot + 1)..b.len()]
+    end.len() > 0 && end.len() <= 13 && end[0] != '_' && end[0] != '-' && end.all({ c => is_wordy(c) || c == '-' })
+}
+
+/// The sort of a tool, by what it says it does.
+fn tool_category(u: Use, edits: bool) -> str {
+    let name = low_case(u.name)
+    if name == "computer_use" || name == "computer_use_reset" { return "computer_use" }
+    if name == SCRIPT { return "codex_tool_script" }
+    let t = low_case(u.text)
+    if edits { return "edit" }
+    if name.contains("image") || t.contains("image") { return "image" }
+    if name.contains("browser") || name.contains("page") { return "browser" }
+    if t.starts_with("read ") { return "read" }
+    if t.starts_with("search ") || t.starts_with("find ") || t.contains(" for \"") { return "search" }
+    if t.starts_with("check git") || t.starts_with("review diff") || t.starts_with("stage ") || t.starts_with("commit ") || (t.starts_with("git") && (t.len() == 3 || !is_wordy(t.byte(3)))) { return "git" }
+    if t.starts_with("run ") || t.contains(" test") { return "test" }
+    if t.starts_with("create ") || t.starts_with("delete ") || t.starts_with("copy ") || t.starts_with("move ") { return "file" }
+    if t.contains("docker") || t.contains("container") { return "docker" }
+    if t.contains("postgresql") || t.contains("mysql") || t.contains("mariadb") || t.contains("sqlite") { return "database" }
+    "command"
+}
+
+/// The words and the picture for a sort of tool.
+fn about_sort(sort: str) -> (str, str) {
+    match sort {
+        "thinking" => ("thinking", "thinking"), "edit" => ("edit", "apply_patch"), "read" => ("read", "read"), "search" => ("search", "search"), "git" => ("git check", "git"), "test" => ("test", "test")
+        "browser" => ("browser action", "list_pages"), "computer_use" => ("computer use action", "computer_use"), "codex_tool_script" => ("tool script", "codex_tool_script"), "docker" => ("docker action", "docker")
+        "database" => ("database query", "database"), "file" => ("file operation", "filesystem_create"), "image" => ("image operation", "image_generation_call"), _ => ("command", "exec_command")
+    }
+}
+
+priv fn how_much(h: FileHow) -> u64 { match h { .Referenced => 0, .Used => 1, .Changed => 2, .Produced => 3 } }
+
+/// Sorted by how many there are, then by name.
+priv fn most_first(m: Map<str, u64>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    m.for_each({ (k, n) -> () => out.push((k.clone(), n)) })
+    out.sort_by { (a, b) -> Ordering => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    out
+}
+
+/// How many tools of each sort it used, the most first. Thinking counts as one of them.
+pub fn Overview.counts(o: Overview) -> Vec<Count> {
+    let all = o.sorts.clone()
+    if o.thoughts > 0 { all.insert("thinking", o.thoughts) }
+    let out: Vec<Count> = []
+    for (sort, count) in most_first(all) { let (label, icon) = about_sort(sort); out.push(Count { sort: sort.clone(), label, icon, count }) }
+    out
+}
+
+/// How many tools it used.
+pub fn Overview.tools(o: Overview) -> u64 { let n: u64 = 0; for k in o.sorts.values_view() { n += k }; n }
+/// The same, and how often it thought.
+pub fn Overview.actions(o: Overview) -> u64 { o.tools() + o.thoughts }
+
+/// The languages of scripts that it ran, and how often.
+pub fn Overview.languages(o: Overview) -> Vec<(str, u64)> { most_first(o.spoken) }
+
+/// The computers that it reached over SSH.
+pub fn Overview.hosts(o: Overview) -> Vec<str> { let out = o.away.clone(); out.sort(); out }
+
+/// The files that it had to do with, each once, in the order they came up.
+pub fn Overview.files(o: Overview) -> Vec<FileUse> {
+    let out: Vec<FileUse> = []
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for t in o.touched {
+        if t.gone { continue }
+        let f = t.file
+        let key = "${match f.sort { .File => "f", .Image => "i", .Remote => "r", .Symbolic => "s", .Commit => "c" }}${f.path}"
+        let .Some(k) = at.lookup(key) else { at.insert(key, out.len()); out.push(f.clone()); continue }
+        out[k].label = f.label.clone()
+        if how_much(f.how) > how_much(out[k].how) { out[k].how = f.how }
+        // A file that's new stays new, however often it's changed after that.
+        if f.change is .Some(c) { if c == .Deleted || out[k].change != .Some(.Added) { out[k].change = .Some(c) } }
+        out[k].plus = both(out[k].plus, f.plus)
+        out[k].minus = both(out[k].minus, f.minus)
+        out[k].tokens = both(out[k].tokens, f.tokens)
+        out[k].lines = both(out[k].lines, f.lines)
+    }
+    out
+}
+
+/// The files that it changed, by name.
+pub fn Overview.changed(o: Overview) -> Vec<FileUse> {
+    let out: Vec<FileUse> = []
+    for f in o.files() { if f.change.is_some() { let c = f.clone(); c.label = last_names(f.path, 1); out.push(c) } }
+    out.sort_by { (a, b) -> Ordering => low_case(a.label).cmp(low_case(b.label)) }
+    out
+}
+
+/// How long it took. `now` counts when a tool still runs, or is 0.
+pub fn Overview.took(o: Overview, now: i64) -> Took {
+    let since: i64 = 0
+    if now > 0 { for a in o.awaited.values_view() { if a.since > 0 && (since == 0 || a.since < since) { since = a.since } } }
+    o.span.took(since, now)
+}
+
+pub fn Overview.usage(o: Overview) -> Usage { usage_of(o.models) }
+pub fn Overview.cost(o: Overview) -> Cost { cost_of(o.models) }
+
+/// How many tokens it wrote in a second.
+pub fn Overview.speed(o: Overview) -> f64 {
+    let ms = o.took(0).whole
+    if ms <= 0 { 0.0 } else { ((o.usage().output.to_f64() * 10_000.0 / ms.to_f64()) + 0.5).to_u64().to_f64() / 10.0 }
+}
+
+pub fn Overview.usage_with_helpers(o: Overview) -> Usage { o.usage().plus(o.helped.usage()) }
+pub fn Overview.cost_with_helpers(o: Overview) -> Cost { let all = o.models.clone(); for m in o.helped.models { add_use(mut all, m) }; cost_of(all) }
+
+/// The first names, and how many more there are.
+priv fn some_names(names: Vec<str>) -> str {
+    if names.len() <= 4 { return std.text.join(names, ", ") }
+    "${names[0]}, ${names[1]}, ${names[2]}, ${names[3]}, +${names.len() - 4}"
+}
+
+/// "Changed 2 files (+3 −1): a.ts, b.ts", or "".
+pub fn Overview.edit_line(o: Overview) -> str {
+    let all = o.changed()
+    if all.len() == 0 { return "" }
+    let (plus, minus, known): (u64, u64, bool) = (0, 0, false)
+    let names: Vec<str> = []
+    for f in all {
+        if f.plus is .Some(n) { plus = sum_of(plus, n); known = true }
+        if f.minus is .Some(n) { minus = sum_of(minus, n); known = true }
+        if !names.contains(f.label) { names.push(f.label.clone()) }
+    }
+    "Changed ${all.len()} ${plural(all.len(), "file")}${if known { " (+$plus −$minus)" } else { "" }}: ${some_names(names)}"
+}
+
+/// "Ran 3 tools: 2 reads, 1 edit", or "".
+pub fn Overview.tool_line(o: Overview) -> str {
+    let n = o.tools()
+    if n == 0 { return "" }
+    let each: Vec<str> = []
+    for (sort, count) in most_first(o.sorts) {
+        let label = about_sort(sort).0
+        each.push("$count ${if count == 1 { label } else if sort == "search" { "searches" } else if sort == "database" { "database queries" } else { "${label}s" }}")
+    }
+    "Ran $n ${plural(n, "tool")}: ${std.text.join(each, ", ")}"
+}
+
+/// "Accessed SSH: build-win", or "".
+pub fn Overview.host_line(o: Overview) -> str { if o.away.len() == 0 { "" } else { "Accessed SSH: ${some_names(o.hosts())}" } }
+
+/// These lines, without those that say nothing.
+pub fn Overview.lines(o: Overview) -> Vec<str> { [l.clone() for l in [o.edit_line(), o.tool_line(), o.host_line()] if l != ""] }
+
+/// Everything as one JSON object, with times in milliseconds.
+pub fn Overview.json(o: Overview) -> str {
+    let t = o.took(0)
+    let counts = ["{\"sort\":\"${c.sort}\",\"label\":\"${c.label}\",\"icon\":\"${c.icon}\",\"count\":${c.count}}" for c in o.counts()]
+    let languages = ["{\"name\":${quoted(l.0)},\"count\":${l.1}}" for l in o.languages()]
+    let files: Vec<str> = []
+    for f in o.files() {
+        let sort = match f.sort { .File => "file", .Image => "image", .Remote => "remote", .Symbolic => "symbolic", .Commit => "commit" }
+        let how = match f.how { .Referenced => "referenced", .Used => "used", .Changed => "changed", .Produced => "produced" }
+        let change = if f.change is .Some(c) { "\"${change_word(c)}\"" } else { "null" }
+        files.push("{\"path\":${quoted(f.path)},\"label\":${quoted(f.label)},\"sort\":\"$sort\",\"how\":\"$how\",\"change\":$change,\"plus\":${json_count(f.plus)},\"minus\":${json_count(f.minus)},\"tokens\":${json_count(f.tokens)},\"lines\":${json_count(f.lines)}}")
+    }
+    let out = "{\"answers\":${o.answers},\"thoughts\":${o.thoughts},\"tools\":${o.tools()},\"time\":{\"began\":${o.span.began},\"ended\":${o.span.ended},\"whole\":${t.whole},\"in_tools\":${t.in_tools},\"alone\":${t.alone},\"percent\":${t.percent}}"
+    out = "$out,\"tokens\":{${json_usage(o.usage())}},\"cost\":{${json_cost(o.cost())}},\"lines\":${std.json.encode(o.lines())},\"counts\":[${std.text.join(counts, ",")}],\"languages\":[${std.text.join(languages, ",")}]"
+    "$out,\"hosts\":${std.json.encode(o.hosts())},\"files\":[${std.text.join(files, ",")}],\"helped\":{\"count\":${o.helped.count},${json_usage(o.helped.usage())},${json_cost(o.helped.cost())},\"missing\":${std.json.encode(o.helped.missing)}}}"
+}

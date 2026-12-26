@@ -47,3 +47,37 @@ test "tools are told apart, whatever the agent calls them" {
     assert w.act == .New && w.plus == 3
     assert deed_of(std.bytes.of_str("{}"), "mcp__browser__take_screenshot", 0, "/w").what == "Capture screenshot"
 }
+
+test "what's clicked has its name, and a saved picture says where it is" {
+    let a = Tail {}
+    let shot = nicify.tool("take_snapshot", "{}", "")
+    a.begin(Deed { id: 1, began: 5 }); a.keep(1, move shot)
+    a.tell(1, "uid=1_0 RootWebArea \"Shop\"\n  uid=1_4 button \"Add to basket\"")
+    let click = nicify.tool("click", "{\"uid\":\"1_4\"}", "")
+    let d = Deed { id: 2, what: "Click" }
+    a.name_elements(mut d, mut click)
+    assert d.what.contains("button Add to basket") && !d.what.contains("1_4")
+    // One that no snapshot had keeps what it said.
+    let other = nicify.tool("click", "{\"uid\":\"9_9\"}", "")
+    let e = Deed { id: 3, what: "Click something" }
+    a.name_elements(mut e, mut other)
+    assert e.what == "Click something"
+    a.begin(Deed { id: 4, began: 6 }); a.keep(4, nicify.tool("take_screenshot", "{\"filePath\":\"/home/ada/shop/front.png\"}", ""))
+    a.tell(4, "Saved screenshot to /home/ada/shop/front.png.")
+    assert a.deeds[1].path == "/home/ada/shop/front.png"
+}
+
+test "a program that goes on says its last line" {
+    let a = Tail {}
+    a.begin(Deed { id: 1, began: 5 }); a.keep(1, nicify.tool("write_stdin", "{\"session_id\":7,\"chars\":\"\"}", ""))
+    a.tell(1, "Chunk ID: 1a2b\nWall time: 1.5 seconds\nProcess running with session ID 7\nOutput:\nheating\n180 degrees\n")
+    assert a.deeds[0].note == "180 degrees"
+}
+
+test "nicify's own words are used for what it knows, and the older ones for the rest" {
+    let line = "bun test flour.test.ts && git commit -m \"Bake\" && git push && echo all of it went well today"
+    let d = deed_as(nicify.tool("Bash", "{\"command\":\"${line.replace("\"", "\\\"")}\"}", ""), "/home/ada/shop")
+    assert d.act == .Push
+    let u = nicify.tool("Bash", "{\"command\":\"kiln --hot loaves\"}", "")
+    assert deed_as(u, "/home/ada/shop").act == .Run && deed_as(u, "/home/ada/shop").what.contains("kiln")
+}

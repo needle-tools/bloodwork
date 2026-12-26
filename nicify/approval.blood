@@ -1,0 +1,44 @@
+/// Whether someone had to allow a command, and what they said.
+namespace nicify
+
+/// When Codex asks, what came of it, and where commands may write. "" is for what isn't known.
+@derive(Eq)
+pub struct Asked { pub policy: str = "", pub decision: str = "", pub sandbox: str = "" }
+
+/// Keeps the policies that a line of Codex tells. They hold until another line tells new ones.
+pub fn Asked.hear(mut a: Asked, line: Val) {
+    let .Some(p) = line.field("payload") else { return }
+    if line.said("type") == "turn_context" { a.take(p) }
+    else if p.said("type") == "thread_settings_applied" { if p.field("thread_settings") is .Some(s) { a.take(s) } }
+}
+
+fn Asked.take(mut a: Asked, v: Val) {
+    let policy = v.said("approval_policy")
+    if policy != "" { a.policy = policy }
+    let sandbox = v.said("sandbox_policy")
+    if sandbox == "" { if v.field("sandbox_policy") is .Some(s) { sandbox = s.said("type") } }
+    if sandbox != "" { a.sandbox = sandbox }
+}
+
+/// What to say about the approval of a command or a patch. What the tool's own input says fills in what `known` lacks.
+pub fn approval_badge(u: Use, known: Asked) -> Option<Badge> {
+    if !among(low_case(u.name), "exec_command apply_patch") { return .None }
+    let a = known.clone()
+    if main_call(u.calls) is .Some(c) {
+        if a.decision == "" { a.decision = c.input.said_any("approvalDecision approvalStatus decision") }
+        if a.policy == "" { a.policy = c.input.said_any("approvalPolicy approval_policy") }
+        if a.sandbox == "" { a.sandbox = c.input.said_any("sandboxPolicy sandbox_policy") }
+    }
+    let lines: Vec<str> = []
+    if a.policy != "" { lines.push("Approval policy: ${a.policy}") }
+    if a.decision != "" { lines.push("Decision: ${a.decision}") }
+    if a.sandbox != "" { lines.push("Sandbox: ${a.sandbox}") }
+    if lines.len() == 0 { return .None }
+    let title = std.text.join(lines, "\n")
+    let (said, policy) = (low_case(a.decision), low_case(a.policy))
+    if among(said, "approved approve accept") { return .Some(Badge { label: "approved by you", tone: .Success, title }) }
+    if among(said, "approved_for_session acceptforsession accept_for_session") { return .Some(Badge { label: "approved for session", tone: .Success, title }) }
+    if among(said, "denied declined decline reject rejected") { return .Some(Badge { label: "denied by you", tone: .Danger, title }) }
+    if policy == "never" { return .None }
+    .Some(Badge { label: if policy == "on-request" { "asks first" } else if policy == "on-failure" { "asks on failure" } else { "approval noted" }, title })
+}

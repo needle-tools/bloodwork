@@ -1,0 +1,24 @@
+/// Programs that go on.
+namespace nicify
+
+test "asking a program that runs says what it printed" {
+    let ask = tool("write_stdin", r#"{"session_id":42,"chars":"","yield_time_ms":30000}"#, "")
+    let result = "Chunk ID: 07acea\nWall time: 30.0019 seconds\nProcess running with session ID 42\nOriginal token count: 2\nOutput:\n500/700\n\n  600/700\n"
+    let .Some(p) = printed_so_far(ask, result) else { assert false; return }
+    assert p.text == "500/700\n600/700" && (p.session ?? 0) == 42 && (p.seconds ?? 0.0) > 30.0
+    // One that printed nothing, one that ended, and another tool.
+    assert printed_so_far(ask, "Chunk ID: a\nWall time: 1 seconds\nProcess running with session ID 42\nOutput: \n").is_none()
+    assert printed_so_far(ask, "Chunk ID: a\nWall time: 1 seconds\nProcess exited with code 0\nOutput:\ndone\n").is_none()
+    assert printed_so_far(tool("Bash", r#"{"command":"ls"}"#, ""), result).is_none()
+}
+
+test "a script says the number of the program it left running" {
+    assert (session_of("Script completed\nWall time 16.5 seconds\nOutput:\nRunning 49 tests using 3 workers\nSESSION_ID=77") ?? 0) == 77
+    assert (session_of("Script completed\nWall time 1.5 seconds\nOutput:\n{\"output\":\"hi\",\"session_id\":78}") ?? 0) == 78
+    assert session_of("tests passed").is_none()
+}
+
+test "tools that are told of when they're done don't run on" {
+    assert can_still_run("exec_command") && can_still_run("mcp__shop__list_orders")
+    assert !can_still_run("file change") && !can_still_run("view_image") && !can_still_run("functions.view_image")
+}
