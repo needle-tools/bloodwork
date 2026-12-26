@@ -14,6 +14,7 @@ It only reads. Nothing is ever deleted or changed.
   bloodwork left --all         Temporary folders of all sessions, the biggest first
   bloodwork disk               Free space, how fast it goes, and what grew
   bloodwork size [PATH]        How big a folder is now, what's in it, and what grew
+  bloodwork size PATH --all    The same with what the settings leave out
   bloodwork spare              Packages, build files and caches that can be made again, and ~/.cache
   bloodwork project NAME       A project: size, what it uses, what uses it, its sessions
 
@@ -758,11 +759,13 @@ priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys
     }
     let .Some(ix) = Index.open(std.bytes.of_str(path)) else { return refuse(a, "Can't read $path") }
     // What the settings leave out isn't counted here either, except when it's what was asked for.
-    ix.sieve = Sieve.of(read_cover(dir).rules, home)
+    let rules = Sieve.of(read_cover(dir).rules, home)
+    // The baseline has nothing of what's left out, so it says nothing about all of it.
+    let before: Option<(Tree, i64, str)> = if a.all && !rules.idle() { .None } else { index_now(dir, home) }
+    if !a.all { ix.sieve = move rules }
     ix.drain()
     let t = ix.tree
     let skipped_ = ix.left_out()
-    let before = index_now(dir, home)
     let most = if a.limit > 0 { a.limit } else { 12 }
     // Down to where it splits up, so one long chain of folders isn't the whole answer.
     let rows: Vec<(u32, i64)> = []

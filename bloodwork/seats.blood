@@ -300,28 +300,6 @@ pub fn Live.main_path(l: Live) -> str { if l.seats.len() == 0 { std.text.from_ut
 /// Reads everything again.
 pub fn Live.scan_again(mut l: Live) needs { EventSys } { if l.seats.len() > 0 { l.scan_seats() } else { l.start_scan(EventSys.now()) } }
 
-/// Goes on measuring what rules leave out, one round at a time.
-pub fn measure_aside(live: Mutex<Live>) needs { DiskSys, std.tasks.Tasks } {
-    let next = live.with { mut l =>
-        while l.aside_of == NONE && l.to_measure.len() > 0 {
-            let id = l.to_measure.pop() ?? NONE
-            if !l.index.tree.is_free(id) && l.index.tree.shut(id) { l.aside_of = id }
-        }
-        if l.aside_of == NONE { l.measuring = false; l.version += 1; "" } else if l.aside.busy() { "" } else { path_str(l.index.tree, l.aside_of) }
-    }
-    if next != "" {
-        let ix = Index.open(std.bytes.of_str(next)) ?? Index { tree: Tree.new(std.bytes.of_str(next)), dev: 0u32 }
-        ix.shy = true
-        live.with { mut l => std.mem.swap(mut l.aside, mut ix) }
-    }
-    let (jobs, dev) = live.with { mut l => (l.aside.deal(), l.aside.dev) }
-    let pieces = read_round(jobs, Sieve {}, dev, list_lanes())
-    live.with { mut l =>
-        let _ = l.aside.settle(pieces)
-        if l.aside_of != NONE && !l.aside.busy() { l.index.tree.note_size(l.aside_of, l.aside.tree.dirs[0].total); l.aside_of = NONE; l.version += 1; l.trim_dirty() }
-    }
-}
-
 /// What's known about left-out folders is saved, too.
 priv fn Live.trim_dirty(mut l: Live) { l.dirty = true; for s in mut l.seats { if !s.away { s.dirty = true } } }
 

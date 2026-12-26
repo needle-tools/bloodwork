@@ -137,43 +137,25 @@ priv fn Index.turn(mut ix: Index, id: u32, how: u8) -> bool {
 /// What came back has been read, so it's no growth.
 pub fn Index.greet(mut ix: Index) { for id in std.mem.take(mut ix.fresh) { if !ix.tree.is_free(id) && ix.tree.dirs[0].base > 0 { ix.tree.rebase_at(id) } } }
 
-/// What one rule leaves out, as far as it's known.
-@derive(Copy, Eq)
-pub struct LeftOut {
-    pub bytes: i64 = 0
-    pub folders: u64 = 0
-    /// How many of them were never measured.
-    pub unknown: u64 = 0
-}
-
-/// What each rule leaves out, by its place in the settings.
-pub fn Index.tally(ix: Index, rules: u64) -> Vec<LeftOut> {
-    let out: Vec<LeftOut> = Vec.filled(rules, LeftOut {})
+/// How many folders each rule leaves out, by its place in the settings.
+pub fn Index.tally(ix: Index, rules: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(rules, 0u64)
     if ix.sieve.idle() { return out }
     let tops = ix.tree.tops().map({ id => path_str(ix.tree, id) })
     for i in 0..ix.tree.dirs.len() {
         let d = ix.tree.dirs[i]
         if (d.flags & OUT) == 0u8 || (d.flags & FREE) != 0u8 { continue }
+        // The ones in it aren't counted on their own.
+        if d.up != NONE && (ix.tree.dirs[d.up.to_u64()].flags & OUT) != 0u8 { continue }
         let path = path_str(ix.tree, i.to_u32())
         let top = ""
         for t in tops { if is_below(path, t) && t.len() > top.len() { top = t.clone() } }
         let k = ix.sieve.who(path, top)
         if k >= rules { continue }
-        if (d.flags & WAY) == 0u8 { out[k].folders += 1 }
-        if d.files == NOT_KNOWN { out[k].unknown += 1 } else { out[k].bytes += d.files.to_i64() * BLOCK }
+        out[k] += 1
     }
     out
 }
-
-/// The folders that are left out and were never measured.
-pub fn Tree.unmeasured(t: Tree) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for i in 0..t.dirs.len() { let d = t.dirs[i]; if (d.flags & (OUT | WAY | FREE)) == OUT && d.files == NOT_KNOWN { out.push(i.to_u32()) } }
-    out
-}
-
-/// Notes how big it is.
-pub fn Tree.note_size(mut t: Tree, id: u32, bytes: i64) { if t.shut(id) { t.dirs[id.to_u64()].files = blocks_of(bytes) } }
 
 /// How many folders rules leave out.
 pub fn Index.left_out(ix: Index) -> u64 {
