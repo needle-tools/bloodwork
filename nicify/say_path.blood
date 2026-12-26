@@ -1,0 +1,161 @@
+/// Paths as people read them: only as much of one as tells it apart.
+namespace nicify
+
+/// Adds words, to the last piece when that has words too.
+priv fn put(mut out: Vec<Part>, text: str) {
+    if text == "" { return }
+    let n = out.len()
+    if n > 0 { if out[n - 1] is .Text(before) { let all = "$before$text"; out[n - 1] = .Text(all); return } }
+    out.push(.Text(text.clone()))
+}
+
+/// A path and the lines after it: "a.txt:3-9" is "a.txt" and ":3-9".
+pub fn path_and_lines(target: str) -> (str, str) {
+    let t: view str = std.text.trim_view(target)
+    let b: [u8] = t
+    let i = b.len()
+    while i > 0 && is_num(b[i - 1]) { i -= 1 }
+    if i == b.len() || i == 0 { return (t.to_owned(), "") }
+    if b[i - 1] == '-' {
+        let k = i - 1
+        while k > 0 && is_num(b[k - 1]) { k -= 1 }
+        if k == i - 1 || k == 0 { return (t.to_owned(), "") }
+        i = k
+    }
+    if b[i - 1] != ':' { return (t.to_owned(), "") }
+    (t[0..(i - 1)].clone(), t[(i - 1)..b.len()].clone())
+}
+
+priv fn is_slash(c: u8) -> bool { c == '/' || c == '\\' }
+
+/// The last `n` names of a path.
+priv fn last_names(path: str, n: u64) -> str {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 0 && is_slash(b[end - 1]) { end -= 1 }
+    if end == 0 { return path.clone() }
+    let (at, left): (u64, u64) = (end, n)
+    let names: Vec<str> = []
+    while at > 0 && left > 0 {
+        let to = at
+        while at > 0 && !is_slash(b[at - 1]) { at -= 1 }
+        names.push(path[at..to].clone())
+        while at > 0 && is_slash(b[at - 1]) { at -= 1 }
+        left -= 1
+    }
+    names.reverse()
+    std.text.join(names, "/")
+}
+
+priv fn name_count(path: str) -> u64 {
+    let b: [u8] = path
+    let (n, i): (u64, u64) = (0, 0)
+    while i < b.len() { if !is_slash(b[i]) && (i == 0 || is_slash(b[i - 1])) { n += 1 }; i += 1 }
+    n
+}
+
+/// Names that say little without the folder they're in.
+priv fn needs_folder(name: str) -> bool {
+    if among(name, "AGENTS.md CLAUDE.md Dockerfile package.json README.md SKILL.md tsconfig.json") { return true }
+    for start in ["+page", "+layout", "+server", "+error"] { if name.starts_with(start) && (name.len() == start.len() || name.byte(start.len()) == '.') { return true } }
+    false
+}
+
+/// What a place in a command is: a file, or something that only looks like one.
+@derive(Copy, Eq)
+pub enum Place { File, Stream, Symbolic, Url }
+
+pub fn place_of(path: str) -> Place {
+    let b: [u8] = path
+    if b.len() > 0 && b[0] == '/' {
+        if among(path, "/dev/null /dev/zero /dev/random /dev/urandom /dev/stdin /dev/stdout /dev/stderr /dev/tty /dev/console /dev/ptmx /dev/fd") { return .Stream }
+        if path.starts_with("/dev/tcp/") || path.starts_with("/dev/udp/") { return .Stream }
+        if path.starts_with("/dev/fd/") && all_digits(path[8..b.len()]) { return .Stream }
+        if path.starts_with("/proc/") && path.contains("/fd/") && all_digits(after_slash(path)) && name_count(path) == 4 { return .Stream }
+    }
+    if b.len() <= 8 {
+        let n = low_case(if path.ends_with(":") { path[0..(b.len() - 1)].clone() } else { path.clone() })
+        if among(n, "nul con conin$ conout$ com1 com2 com3 com4 com5 com6 com7 com8 com9 lpt1 lpt2 lpt3 lpt4 lpt5 lpt6 lpt7 lpt8 lpt9") { return .Stream }
+    }
+    if has_scheme(b) { return .Url }
+    for i in 0..b.len() {
+        if b[i] == '`' { return .Symbolic }
+        if b[i] == '$' && i + 1 < b.len() && (is_wordy(b[i + 1]) || b[i + 1] == '(' || b[i + 1] == '{') { return .Symbolic }
+    }
+    .File
+}
+
+/// Whether it starts like http://.
+priv fn has_scheme(b: [u8]) -> bool {
+    if b.len() < 4 || !is_letter(b[0]) { return false }
+    let i: u64 = 1
+    while i < b.len() && (is_letter(b[i]) || is_num(b[i]) || b[i] == '+' || b[i] == '.' || b[i] == '-') { i += 1 }
+    i + 2 < b.len() && b[i] == ':' && b[i + 1] == '/' && b[i + 2] == '/'
+}
+
+priv fn short_path(path: str) -> str {
+    if path.contains("*") || path.contains("?") || path.contains("[") { return last_names(path, 3) }
+    let name = last_names(path, 1)
+    if needs_folder(name) { last_names(path, 2) } else { name }
+}
+
+/// How each path is shown. Two with the same name get as many folders as it takes to tell them apart.
+priv fn short_paths(paths: Vec<str>) -> Vec<str> {
+    let alike: Map<str, Vec<u64>> = Map.new()
+    for i in 0..paths.len() {
+        let name = last_names(paths[i], 1)
+        let same = alike.remove(name) ?? []
+        if same.len() < 40 && !same.any({ k => paths[k] == paths[i] }) { same.push(i) }
+        alike.insert(name, move same)
+    }
+    let out: Vec<str> = []
+    for p in paths {
+        let name = last_names(p, 1)
+        let same = alike.get_view(name)
+        let more = if same is .Some(s) { s.len() } else { 0 }
+        if more < 2 { out.push(short_path(p)); continue }
+        let most = name_count(p)
+        let n: u64 = 2
+        if same is .Some(s) { while n < most && s.any({ k => paths[k] != p && last_names(paths[k], n) == last_names(p, n) }) { n += 1 } }
+        out.push(last_names(p, n))
+    }
+    out
+}
+
+/// Adds paths with commas between them.
+priv fn put_paths(mut out: Vec<Part>, targets: Vec<str>) {
+    let paths: Vec<str> = []
+    let lines: Vec<str> = []
+    for t in targets { let (p, l) = path_and_lines(t); paths.push(p); lines.push(l) }
+    let shown = short_paths(paths)
+    for i in 0..paths.len() {
+        if i > 0 { put(mut out, ", ") }
+        let whole = "${paths[i]}${lines[i]}"
+        match place_of(paths[i]) {
+            .File => out.push(.Path { text: "${shown[i]}${lines[i]}", path: paths[i].clone(), range: lines[i].clone() })
+            .Stream => put(mut out, whole)
+            .Url | .Symbolic => out.push(.Link { text: whole, target: paths[i].clone() })
+        }
+    }
+}
+
+priv fn put_path(mut out: Vec<Part>, target: str) { put_paths(mut out, [target.clone()]) }
+
+/// An address without what goes without saying. A name and password in it aren't shown.
+pub fn short_url(url: str) -> str {
+    let b: [u8] = url
+    let from: u64 = if has_at(b, 0, b"https://") { 8 } else if has_at(b, 0, b"http://") { 7 } else { return url.clone() }
+    let end = from
+    while end < b.len() && b[end] != '/' && b[end] != '?' && b[end] != '#' && b[end] != '\\' { end += 1 }
+    let start = from
+    for i in from..end { if b[i] == '@' { start = i + 1 } }
+    if start == end || std.bytes.find_byte(b, start, end, 32) < end { return url.clone() }
+    let port = end
+    while port > start && is_num(b[port - 1]) { port -= 1 }
+    let bare = if from == 8 { ":443" } else { ":80" }
+    let to = if port > start && b[port - 1] == ':' && (port == end || url[(port - 1)..end] == bare) { port - 1 } else { end }
+    let stop = std.bytes.find_byte(b, end, b.len(), '#')
+    let host = if has_byte(url[start..to], '$') { url[start..to].clone() } else { low_case(url[start..to].clone()) }
+    let rest = url[end..stop].clone()
+    if rest.starts_with("/") || has_byte(host, '$') { "$host$rest" } else { "$host/$rest" }
+}

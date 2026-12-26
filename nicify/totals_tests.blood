@@ -150,7 +150,7 @@ fn an_event(second: u64, rest: str) -> str { r#"{"timestamp":"@AT","type":"event
 fn count_of(name: str, n: u64) -> str { r#""@NAME":{"input_tokens":@ALL,"cached_input_tokens":@HALF,"output_tokens":@TENTH}"#.replace("@NAME", name).replace("@ALL", "$n").replace("@HALF", "${n / 2}").replace("@TENTH", "${n / 10}") }
 fn a_counter(second: u64, total: u64, last: u64) -> str { an_event(second, r#""token_count","info":{@TOTAL,@LAST,"model_context_window":5000}"#.replace("@TOTAL", count_of("total_token_usage", total)).replace("@LAST", count_of("last_token_usage", last))) }
 fn works_with(model: str) -> str { r#"{"timestamp":"2026-08-20T10:00:00.000Z","type":"turn_context","payload":{"model":"@MODEL"}}"#.replace("@MODEL", model) }
-fn told(second: u64, id: str, input: u64) -> str { r#"{"timestamp":"@AT","type":"token_usage_record","payload":{"response_id":"@ID","usage":{"input_tokens":@INPUT,"cached_input_tokens":0,"output_tokens":10}}}"#.replace("@AT", a_stamp(second)).replace("@ID", id).replace("@INPUT", "$input") }
+fn totals_from(second: u64, id: str, input: u64) -> str { r#"{"timestamp":"@AT","type":"token_usage_record","payload":{"response_id":"@ID","usage":{"input_tokens":@INPUT,"cached_input_tokens":0,"output_tokens":10}}}"#.replace("@AT", a_stamp(second)).replace("@ID", id).replace("@INPUT", "$input") }
 
 test "a counter that's told again and again only counts what's new" {
     let t = hear_all([works_with("gpt-5.4"), a_counter(1, 100, 100), a_counter(2, 100, 100), a_counter(3, 300, 100)])
@@ -171,7 +171,7 @@ test "a counter that begins high isn't one long request" {
 }
 
 test "when each answer is told by itself the counter doesn't matter" {
-    let t = hear_all([works_with("gpt-5.4"), told(1, "r1", 100), a_counter(1, 100, 100), told(2, "r2", 200), a_counter(2, 300, 200), told(2, "r2", 200)])
+    let t = hear_all([works_with("gpt-5.4"), totals_from(1, "r1", 100), a_counter(1, 100, 100), totals_from(2, "r2", 200), a_counter(2, 300, 200), totals_from(2, "r2", 200)])
     assert t.usage().input == 300 && t.usage().output == 20 && t.context.used == .Some(200)
 }
 
@@ -196,7 +196,7 @@ test "a helper of Codex leaves out what it was given at the start" {
         works_with("gpt-5.4").replace(r#""type":"turn"#, r#""ordinal":2,"type":"turn"#)
         r#"{"timestamp":"2026-08-20T10:00:00.000Z","ordinal":3,"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c1"}}"#
         r#"{"timestamp":"2026-08-20T10:00:01.000Z","ordinal":4,"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c2"}}"#
-        told(2, "r1", 100)
+        totals_from(2, "r1", 100)
     ]
     let t = hear_all(lines)
     assert t.id == "h1" && (t.tools.get("run") ?? 0) == 1 && t.usage().input == 100 && t.models[0].name == "gpt-5.4"
@@ -204,10 +204,10 @@ test "a helper of Codex leaves out what it was given at the start" {
 
 test "turns of Codex tell when it worked, and who began them" {
     let t = hear_all([
-        an_event(0, r#""task_started""#), an_event(0, r#""item_completed","item":{"type":"UserMessage","id":"u1"}"#), told(10, "r1", 100), an_event(20, r#""task_complete""#)
-        an_event(50, r#""task_started""#), an_event(50, r#""item_completed","item":{"type":"UserMessage","id":"u2"}"#), told(55, "r2", 100)
+        an_event(0, r#""task_started""#), an_event(0, r#""item_completed","item":{"type":"UserMessage","id":"u1"}"#), totals_from(10, "r1", 100), an_event(20, r#""task_complete""#)
+        an_event(50, r#""task_started""#), an_event(50, r#""item_completed","item":{"type":"UserMessage","id":"u2"}"#), totals_from(55, "r2", 100)
         an_event(56, r#""item_completed","item":{"type":"UserMessage","id":"u3"}"#), an_event(60, r#""task_complete""#)
-        an_event(100, r#""task_started""#), told(101, "r3", 100), an_event(105, r#""task_complete""#)
+        an_event(100, r#""task_started""#), totals_from(101, "r3", 100), an_event(105, r#""task_complete""#)
     ])
     assert t.asked == 3
     let c = t.clock.times
@@ -241,7 +241,7 @@ test "Codex tells its changes as a diff" {
 test "broken lines are left out and never stop it" {
     let lines = [
         a_person(0, "Tidy \\u12 \\ud83d up"), answer_in(5, "m1", a_tool("t1", "Edit", r#""file_path":"/Users/ada/shop/a.ts","old_string":"a\\","new_string":"b""#), SOME_USAGE, "tool_use")
-        a_result(9, "t1", r#","toolUseResult":{"structuredPatch":[{"lines":["+a"]}],"agentId":"h"}"#), a_counter(1, 100, 100), told(2, "r", 5)
+        a_result(9, "t1", r#","toolUseResult":{"structuredPatch":[{"lines":["+a"]}],"agentId":"h"}"#), a_counter(1, 100, 100), totals_from(2, "r", 5)
         an_event(2, r#""item_completed","item":{"type":"FileChange","id":"c1","changes":{"a":{"type":"update","unified_diff":"@@\n+\\"}}}"#)
         r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens":-5}}"#
         r#"{"type":"assistant","message":{"content":[}]],"usage":{"input_tokens":99999999999999999999999999,"output_tokens":1e9}}}"#

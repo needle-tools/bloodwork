@@ -2,16 +2,431 @@
 namespace nicify
 
 pub struct Nice {
+    /// What it does, in plain words. It's empty when nothing in it was understood.
     pub text: str = ""
     pub parts: Vec<Part> = []
     pub layers: Vec<Layer> = []
     pub launcher: str = ""
     pub host: str = ""
     pub env: Vec<Setting> = []
-    /// The kinds of what it does, in order.
+    /// Each thing it does, in order.
+    pub did: Vec<Did> = []
+    /// The kinds of what it does, in order. It's "inline-script" for a script that's written in the command.
     pub kinds: Vec<str> = []
     /// Everything in it was understood.
     pub whole: bool = false
+    /// The language of a script that's written in the command, such as "python" or "js", and the script.
+    pub language: str = ""
+    pub script: str = ""
 }
 
-pub fn nicify(command: str) -> Nice { Nice { text: command.clone() } }
+pub fn nicify(command: str) -> Nice {
+    let r = inside_line(command)
+    let n = Nice { layers: layers_of(command), launcher: r.launcher.clone(), host: r.host.clone() }
+    n.env.append_move(std.mem.take(mut r.env))
+    n.whole = understand(mut n, r.command, r.host != "" && !r.several, 0) && n.did.len() > 0
+    n.kinds = [d.kind() for d in n.did]
+    if shown_script(command, r, n) is .Some(s) {
+        n.language = s.language.clone()
+        n.script = std.text.trim(s.code)
+        n.parts = []
+        put(mut n.parts, one_line(s.code))
+        n.kinds = ["inline-script"]
+        n.whole = true
+    }
+    n.text = plain(n.parts)
+    n
+}
+
+/// The script to show instead of what the commands do, when a script is what it's about.
+priv fn shown_script(command: str, r: Inside, n: Nice) -> Option<Written> {
+    if browser_script(command).is_some() { return .None }
+    if browser_script(r.command) is .Some(code) { return if one_command(command, r) { .Some(Written { language: "js", code: code.clone() }) } else { .None } }
+    if r.script != "" {
+        if inline_in(r.command, true) is .Some(s) { return if one_command(command, r) { .Some(s.clone()) } else { .None } }
+        return if n.did.len() == 0 || !n.whole { .Some(Written { language: "powershell", code: r.script.clone() }) } else { .None }
+    }
+    if !one_command(command, r) { return .None }
+    if inline_in(command, false) is .Some(s) { return .Some(s.clone()) }
+    inline_in(r.command, false)
+}
+
+/// Whether it's one command, or has a text that's typed into a language.
+priv fn one_command(command: str, r: Inside) -> bool {
+    let b: [u8] = command
+    if std.bytes.find(b, 0, b.len(), b"<<") < b.len() { if next_runtime(b, 0) is .Some(p) { if next_typed(b, p.1).is_some() { return true } } }
+    commands_of(r.command).len() <= 1
+}
+
+/// Adds what a line does, and says whether all of it was understood.
+/// It's `away` when all of it runs on another computer.
+priv fn understand(mut n: Nice, line: str, away: bool, depth: u64) -> bool {
+    if depth < 20 {
+        if after_sleep(line) is .Some(s) {
+            let later = Nice {}
+            let all = understand_more(mut later, s.1, depth)
+            if later.parts.len() > 0 {
+                n.did.push(.Wait { seconds: s.0.clone() })
+                n.parts = Did.say(n.did[n.did.len() - 1])
+                put(mut n.parts, " · ")
+                take_over(mut n, move later)
+                return all
+            }
+        }
+    }
+    if waited_url(line) is .Some(d) { return only(mut n, d) }
+    if loop_of(line) is .Some(l) {
+        if files_of_loop(l) is .Some(d) { return only(mut n, d) }
+        if depth < 20 {
+            let later = Nice {}
+            let all = understand_more(mut later, l.body, depth)
+            if later.parts.len() > 0 {
+                let runs = runs_of(l.list)
+                if runs is .Some(k) { put(mut later.parts, " · $k runs") }
+                take_over(mut n, move later)
+                return all
+            }
+        }
+    }
+    let parts = commands_of(line)
+    if parts.len() == 1 && line.contains("|") { if piped_did(line) is .Some(d) { return only(mut n, d) } }
+    understand_each(mut n, parts, if away { folder_of(parts) } else { "" })
+}
+
+/// The same for a line that's in another one, with what's around it.
+priv fn understand_more(mut n: Nice, line: str, depth: u64) -> bool {
+    let r = inside_line(line)
+    n.launcher = r.launcher.clone()
+    n.host = r.host.clone()
+    n.env.append_move(std.mem.take(mut r.env))
+    understand(mut n, r.command, r.host != "" && !r.several, depth + 1)
+}
+
+priv fn take_over(mut n: Nice, move later: Nice) {
+    let Nice { parts, did, env, launcher, host, .. } = move later
+    for p in parts { if p is .Text(t) { put(mut n.parts, t) } else { n.parts.push(p.clone()) } }
+    n.did.append_move(move did)
+    n.env.append_move(move env)
+    if n.launcher == "" { n.launcher = move launcher }
+    if n.host == "" { n.host = move host }
+}
+
+priv fn only(mut n: Nice, d: Did) -> bool { n.parts = d.say(); n.did.push(d.clone()); true }
+
+priv fn understand_each(mut n: Nice, parts: Vec<str>, folder: str) -> bool {
+    let kept = [p.clone() for p in parts if !sets_up(p)]
+    // Waiting and looking for a program say something only when there's nothing else.
+    let more = kept.any({ p => !only_checks(p) })
+    let lines: Vec<str> = []
+    for p in kept { if !(more && only_checks(p)) { add_lines(mut n, mut lines, p, 0) } }
+    let found: Vec<Option<Did>> = []
+    for l in lines {
+        let d: Option<Did> = if l.contains("|") { piped_did(l) } else { .None }
+        if d.is_none() { d = did_by(l) }
+        found.push(if d is .Some(x) { if folder != "" { .Some(in_folder(x, folder)) } else { .Some(x.clone()) } } else { .None })
+    }
+    // A mask in front is for the commands after it.
+    let from: u64 = 0
+    while from < found.len() && sets_mask(found[from]) { from += 1 }
+    if from >= found.len() || (from > 0 && found[from] is .Some(d) && d is .Umask { .. }) { from = 0 }
+    let known: u64 = 0
+    for i in from..found.len() { if found[i].is_some() { known += 1 } }
+    if known == 0 { return false }
+    if known < found.len() - from {
+        for i in from..found.len() {
+            if i > from { put(mut n.parts, " · ") }
+            if found[i] is .Some(d) { say_did(mut n.parts, d); n.did.push(d.clone()) } else { put(mut n.parts, squeezed(lines[i])) }
+        }
+        return false
+    }
+    for i in from..found.len() { if found[i] is .Some(d) { n.did.push(d.clone()) } }
+    without_twice(mut n.did)
+    say_all(mut n.parts, n.did)
+    true
+}
+
+/// Adds a command, or those that are together in ( ), in a shell or on another computer.
+priv fn add_lines(mut n: Nice, mut lines: Vec<str>, command: str, depth: u64) {
+    let r = inside(command)
+    n.env.append_move(std.mem.take(mut r.env))
+    if r.command == "" { return }
+    if depth < 8 && !r.typed {
+        let all = commands_of(group_in(r.command) ?? r.command)
+        if all.len() > 1 || (all.len() == 1 && all[0] != r.command) {
+            for p in all { if !sets_up(p) && (all.len() == 1 || !only_checks(p)) { add_lines(mut n, mut lines, p, depth + 1) } }
+            return
+        }
+    }
+    lines.push(r.command.clone())
+}
+
+/// What's in the ( ) that a command is.
+priv fn group_in(command: str) -> Option<str> {
+    let b: [u8] = command
+    if b.len() == 0 || b[0] != '(' { return .None }
+    let (quote, depth, i): (u8, u64, u64) = (0, 0, 0)
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && quote != 39 { i += 2; continue }
+        if quote != 0 { if c == quote { quote = 0 }; i += 1; continue }
+        if c == 39 || c == 34 { quote = c } else if c == '(' { depth += 1 } else if c == ')' {
+            depth -= 1
+            if depth == 0 {
+                let k = past_digits(b, past_ws(b, i + 1))
+                return if k == b.len() || b[k] == '>' || b[k] == '<' || b[k] == '|' || b[k] == '&' { .Some(command[1..i].clone()) } else { .None }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sets_mask(d: Option<Did>) -> bool { if d is .Some(x) { if x is .Umask { mask } { return mask != "" } }; false }
+
+/// Files that are read one after the other are said together, and so are sizes.
+priv fn say_all(mut out: Vec<Part>, all: Vec<Did>) {
+    let files: Vec<str> = []
+    let sizes: Vec<str> = []
+    let (reads, asks): (bool, bool) = (true, true)
+    for d in all {
+        if d is .Read { targets, first_bytes: 0 } { files.append_cloned(targets) } else { reads = false }
+        if d is .Size { targets } { sizes.append_cloned(targets) } else { asks = false }
+    }
+    if reads { say_did(mut out, .Read { targets: files, first_bytes: 0 }); return }
+    if asks { say_did(mut out, .Size { targets: sizes }); return }
+    for i in 0..all.len() { if i > 0 { put(mut out, " · ") }; say_did(mut out, all[i]) }
+}
+
+/// A folder that's listed isn't also read.
+priv fn without_twice(mut all: Vec<Did>) {
+    let folders: Set<str> = Set.new()
+    for d in all { match d { .Folder { targets } => for t in targets { let _ = folders.insert(bare_path(t)) }, .Find { root, patterns } => if patterns.len() == 0 { let _ = folders.insert(bare_path(root)) }, _ => {} } }
+    if folders.len() == 0 { return }
+    all.retain({ d => if d is .Read { targets, first_bytes: 0 } { targets.len() == 0 || !targets.all({ t => folders.contains(bare_path(t)) }) } else { true } })
+}
+priv fn bare_path(target: str) -> str { let (p, _) = path_and_lines(target); while p.len() > 0 && (p.ends_with("/") || p.ends_with("\\")) { p = p[0..(p.len() - 1)].clone() }; p }
+
+/// "sleep 5; ls" is 5 and "ls".
+priv fn after_sleep(line: str) -> Option<(str, str)> {
+    let b: [u8] = line
+    let i = past_ws(b, 0)
+    let k = i
+    if k < b.len() && !has_at(b, k, b"sleep") { while k < b.len() && !is_ws(b[k]) { k += 1 }; k = if k >= i + 6 { k - 5 } else { return .None }; if b[k - 1] != '/' { return .None } }
+    if !has_at(b, k, b"sleep") { return .None }
+    let from = past_ws(b, k + 5)
+    let to = past_decimal(b, from)
+    if from == k + 5 || to == from { return .None }
+    let rest = past_ws(b, to)
+    if rest < b.len() && b[rest] == ';' { rest += 1 } else if rest + 1 < b.len() && b[rest] == '&' && b[rest + 1] == '&' { rest += 2 } else if rest == to { return .None }
+    let more = std.text.trim(line[rest..b.len()])
+    if more == "" || more.starts_with("||") || more.starts_with(";") { return .None }
+    .Some((line[from..to].clone(), more))
+}
+
+/// for NAME in LIST; do BODY; done
+priv struct Loop { name: str, list: str, body: str }
+
+priv fn loop_of(line: str) -> Option<Loop> {
+    let b: [u8] = line
+    let i = past_ws(b, 0)
+    if !has_at(b, i, b"for") || i + 3 >= b.len() || !is_ws(b[i + 3]) { return .None }
+    i = past_ws(b, i + 3)
+    let e = past_name(b, i)
+    if e == i || e >= b.len() || !is_ws(b[e]) { return .None }
+    let k = past_ws(b, e)
+    if !has_at(b, k, b"in") || k + 2 >= b.len() || !is_ws(b[k + 2]) { return .None }
+    let list = past_ws(b, k + 2)
+    // Its end: ; done
+    let end = b.len()
+    while end > 0 && is_ws(b[end - 1]) { end -= 1 }
+    if end < 4 || !has_at(b, end - 4, b"done") { return .None }
+    end -= 4
+    while end > 0 && is_ws(b[end - 1]) { end -= 1 }
+    if end == 0 || b[end - 1] != ';' { return .None }
+    end -= 1
+    let c = std.bytes.find_byte(b, list, b.len(), ';')
+    while c < end {
+        let d = past_ws(b, c + 1)
+        if c > list && has_at(b, d, b"do") && d + 2 < b.len() && is_ws(b[d + 2]) {
+            let from = past_ws(b, d + 2)
+            if from >= end { return .None }
+            let body = std.text.trim(line[from..end])
+            return if body == "" { .None } else { .Some(Loop { name: line[i..e].clone(), list: std.text.trim(line[list..c]), body }) }
+        }
+        c = std.bytes.find_byte(b, c + 1, b.len(), ';')
+    }
+    .None
+}
+
+/// A loop that does the same with each of some files.
+priv fn files_of_loop(l: Loop) -> Option<Did> {
+    let targets = words_of(l.list)
+    targets.retain({ t => t != "--" && like_path(t) })
+    if targets.len() == 0 { return .None }
+    let words = words_of(l.body)
+    let name = "$$${l.name}"
+    let .Some(k) = words.find_index({ w => !w.contains(name) }) else { return .None }
+    let tool = after_slash(words[k])
+    if tool == "" || tool == "echo" || tool == "printf" { return .None }
+    if !words.any({ w => w.replace("{", "").contains(name) }) { return .None }
+    .Some(.Batch { tool, targets })
+}
+
+/// How often a loop over this list runs.
+priv fn runs_of(list: str) -> Option<u64> {
+    let t = std.text.trim(list)
+    if t.starts_with("{") && t.ends_with("}") && t.contains("..") {
+        let range = t[1..(t.len() - 1)].clone()
+        let n = range.split("..")
+        if (n.len() == 2 || n.len() == 3) && n.all({ x => is_whole(x) }) { return some_runs(n[0], n[1], if n.len() == 3 { n[2].clone() } else { "" }) }
+    }
+    let low = low_case(t)
+    if low.starts_with("$(seq ") || low.starts_with("seq ") {
+        let inner = if low.starts_with("$") { t[2..t.len()].clone() } else { t.clone() }
+        if inner.ends_with(")") { inner = inner[0..(inner.len() - 1)].clone() }
+        let n = words_of(inner)
+        if n.len() >= 2 && n.len() <= 4 && n.view_of()[1..n.len()].all({ x => is_whole(x) }) { return if n.len() == 2 { some_runs("1", n[1], "") } else { some_runs(n[1], n[2], word_at(n, 3)) } }
+    }
+    let words = words_of(t)
+    words.retain({ w => w != "--" })
+    if words.len() == 0 || words.any({ w => has_byte(w, ';') || has_byte(w, '&') || has_byte(w, '|') }) { .None } else { .Some(words.len()) }
+}
+
+priv fn is_whole(s: str) -> bool { all_digits(if s.starts_with("-") { s[1..s.len()].clone() } else { s.clone() }) }
+
+priv fn some_runs(a: str, b: str, step: str) -> Option<u64> {
+    let from = std.num.parse_i64(a) ?? 0
+    let to = std.num.parse_i64(b) ?? 0
+    let by = if step == "" { if to >= from { 1i64 } else { -1i64 } } else { std.num.parse_i64(step) ?? 0 }
+    let most = 1000000000000i64
+    if by == 0 || from > most || from < -most || to > most || to < -most || by > most || by < -most { return .None }
+    let far = to - from
+    if (far < 0) != (by < 0) && far != 0 { return .Some(0) }
+    .Some((far / by).to_u64() + 1)
+}
+
+/// A loop that asks an address until it answers. One that doesn't wait or stop early asks for each of a list.
+priv fn waited_url(line: str) -> Option<Did> {
+    let b: [u8] = line
+    let n = b.len()
+    if lone_word(b, 0, "sleep") >= n && lone_word(b, 0, "break") >= n { return .None }
+    let c = lone_word(b, 0, "curl")
+    if c >= n || lone_word(b, 0, "do") >= n || lone_word(b, 0, "done") >= n || !has_loop(b) { return .None }
+    let at = c + 4
+    while at < n {
+        at = std.bytes.find(b, at, n, b"://")
+        if at >= n { return .None }
+        let from = if at >= 5 && has_at(b, at - 5, b"https") { at - 5 } else if at >= 4 && has_at(b, at - 4, b"http") { at - 4 } else { at += 3; continue }
+        let end = at + 3
+        while end < n && !is_ws(b[end]) && b[end] != 39 && b[end] != 34 && b[end] != ';' && b[end] != '&' && b[end] != '|' && b[end] != ')' { end += 1 }
+        if from >= c + 4 && end > at + 3 { return .Some(.WaitFor { url: line[from..end].clone().replace("\\", "") }) }
+        at += 3
+    }
+    .None
+}
+
+/// Whether there's a `for NAME in` anywhere.
+priv fn has_loop(b: [u8]) -> bool {
+    let i = lone_word(b, 0, "for")
+    while i < b.len() {
+        let k = past_ws(b, i + 3)
+        let e = k
+        while e < b.len() && is_wordy(b[e]) { e += 1 }
+        let d = past_ws(b, e)
+        if k > i + 3 && e > k && d > e && has_at(b, d, b"in") && (d + 2 == b.len() || !is_wordy(b[d + 2])) { return true }
+        i = lone_word(b, i + 3, "for")
+    }
+    false
+}
+
+/// The folder that a line goes to.
+priv fn folder_of(parts: Vec<str>) -> str {
+    let out = ""
+    for p in parts {
+        let words = words_of(p)
+        if !among(program(word_at(words, 0)), "cd chdir set-location") { continue }
+        for w in words[1..words.len()] { if low_case(w) != "/d" && !w.starts_with("-") { out = w.clone(); break } }
+    }
+    out
+}
+
+/// The same on another computer, with paths that say where they are.
+priv fn in_folder(d: Did, folder: str) -> Did {
+    match d {
+        .Read { targets, first_bytes } => .Read { targets: placed(targets, folder), first_bytes }
+        .Folder { targets } => .Folder { targets: placed(targets, folder) }
+        .Logs { targets, last, columns } => .Logs { targets: placed(targets, folder), last, columns }
+        .Search { pattern, paths, source } => .Search { pattern: pattern.clone(), paths: placed(paths, folder), source: source.clone() }
+        .Find { root, patterns } => .Find { root: placed_one(root, folder), patterns: patterns.clone() }
+        .Count { what, targets } => .Count { what, targets: placed(targets, folder) }
+        .Size { targets } => .Size { targets: placed(targets, folder) }
+        .AskJson { filter, targets, source } => .AskJson { filter: filter.clone(), targets: placed(targets, folder), source: source.clone() }
+        .Script { language, script, args } => .Script { language: language.clone(), script: placed_one(script, folder), args: args.clone() }
+        .Look { probe, targets } => if probe == .Which { d.clone() } else { .Look { probe, targets: placed(targets, folder) } }
+        .Test { runner, targets, check } => .Test { runner: runner.clone(), targets: placed(targets, folder), check }
+        .Fetch { url, output } => .Fetch { url: url.clone(), output: placed_one(output, folder) }
+        .Image { from, to } => .Image { from: placed_one(from, folder), to: placed_one(to, folder) }
+        .Files { work, target, targets } => .Files { work, target, targets: placed(targets, folder) }
+        _ => d.clone()
+    }
+}
+
+priv fn placed(targets: Vec<str>, folder: str) -> Vec<str> { [placed_one(t, folder) for t in targets] }
+
+priv fn placed_one(target: str, folder: str) -> str {
+    let (path, lines) = path_and_lines(target)
+    let b: [u8] = path
+    if path == "" || among(path, ". ./ ..") || is_slash(b[0]) || path.starts_with("~/") || has_scheme(b) || place_of(path) != .File { return target.clone() }
+    let drive = b.len() > 2 && is_letter(b[0]) && b[1] == ':' && is_slash(b[2])
+    if drive { return target.clone() }
+    let up = bare_path(folder)
+    "$up${if has_byte(folder, '\\') { "\\" } else { "/" }}$path$lines"
+}
+
+/// Whether a command only prepares for others: going to a folder, a heading, a variable or a plain list of names.
+priv fn sets_up(command: str) -> bool {
+    let words = words_of(command)
+    if words.len() == 0 { return true }
+    let name = after_slash(words[0])
+    if words.len() == 1 && setting(words[0]).is_some() { return true }
+    if name == "ls" {
+        if !ls_details(words) { return true }
+        let t = paths_in(words, 1, LS_TAKES)
+        return t.len() == 0 || (t.len() == 1 && (t[0] == "." || t[0] == "./"))
+    }
+    if name == "echo" || name == "printf" { return says_only(command, words) }
+    among(low_case(name), "add-type source") || among(name, ". cd pwd true set")
+}
+
+/// Whether echo or printf prints a heading, and not a path.
+priv fn says_only(command: str, words: Vec<str>) -> bool {
+    if has_pipe_or_arrow(command) { return false }
+    let printf = program(words[0]) == "printf"
+    let args = [w.clone() for w in words[1..words.len()] if !among(w, "-n -e -E")]
+    if args.len() == 0 { return false }
+    if printf && args.len() > 1 && has_byte(args[0], '%') { return true }
+    let marks = args.all({ a => !has_letters(a) })
+    marks || args.all({ a => !like_path(a) })
+}
+
+/// Whether there's a letter or number in it, other than in \n and %s.
+priv fn has_letters(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if i + 1 < b.len() && ((b[i] == '\\' && (b[i + 1] == 'n' || b[i + 1] == 'r' || b[i + 1] == 't')) || (b[i] == '%' && is_letter(b[i + 1]))) { i += 2; continue }
+        if is_letter(b[i]) || is_num(b[i]) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether a command only waits, or only asks whether a program is there.
+priv fn only_checks(command: str) -> bool {
+    let words = words_of(command)
+    let name = program(word_at(words, 0))
+    if name == "sleep" { return words.len() == 2 && is_decimal(words[1]) }
+    if name == "command" { return word_at(words, 1) == "-v" && words.len() > 2 }
+    if name == "which" || name == "where" { return words.len() > 1 }
+    among(name, "npx npm bun pnpm") && (has_word(words, "--version") || has_word(words, "-v"))
+}

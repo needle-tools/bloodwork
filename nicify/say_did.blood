@@ -1,0 +1,211 @@
+/// What a command does, said in words.
+namespace nicify
+
+/// What a command does, as pieces of a line.
+pub fn Did.say(d: Did) -> Vec<Part> { let out: Vec<Part> = []; say_did(mut out, d); out }
+
+priv fn put_after(mut out: Vec<Part>, before: str, targets: Vec<str>) { if targets.len() > 0 { put(mut out, before); put_paths(mut out, targets) } }
+priv fn put_one(mut out: Vec<Part>, before: str, path: str) { if path != "" { put(mut out, before); put_path(mut out, path) } }
+
+/// Words that are asked for, without the backslashes that a pattern needs.
+priv fn readable(pattern: str, or: bool) -> str {
+    if !has_byte(pattern, '\\') { return pattern.clone() }
+    let b: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let n: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if b[i] == '\\' && (n == '(' || n == ')' || n == '{' || n == '}' || n == '[' || n == ']' || (or && n == '|')) { out.push_byte(n); i += 2 } else { out.push_byte(b[i]); i += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn say_did(mut out: Vec<Part>, d: Did) {
+    match d {
+        .Read { targets, first_bytes } => { put(mut out, "Read "); put_paths(mut out, targets); if first_bytes > 0 { put(mut out, " first $first_bytes bytes") } }
+        .Folder { targets } => { put(mut out, if targets.len() == 1 { "Read directory " } else { "Read directories " }); put_paths(mut out, targets) }
+        .Logs { targets, last, columns } => { put(mut out, "Read logs "); put_paths(mut out, targets); if last > 0 { put(mut out, " last $last") }; if columns > 0 { put(mut out, " · first $columns columns") } }
+        .Search { pattern, paths, source } => {
+            put(mut out, "Search ")
+            if paths.len() > 0 { put_paths(mut out, paths); put(mut out, " ") } else if source != "" { put(mut out, "$source ") }
+            put(mut out, "for \"${readable(pattern, true)}\"")
+        }
+        .Find { root, patterns } => {
+            if patterns.len() == 0 { put(mut out, "Read directory ") } else { put(mut out, "Find ${std.text.join([readable(p, false) for p in patterns], ", ")} in ") }
+            put_path(mut out, root)
+        }
+        .Batch { tool, targets } => { put(mut out, if among(low_case(tool), "usdchecker usdchecker.py") { "Check USD files " } else { "Run $tool on " }); put_paths(mut out, targets) }
+        .Count { what, targets } => { put(mut out, "Count ${match what { .Lines => "lines", .Bytes => "bytes", .Words => "words", .Chars => "characters", .Items => "items" }}"); put_after(mut out, " in ", targets) }
+        .Size { targets } => { put(mut out, "Check size"); put_after(mut out, " of ", targets) }
+        .AskJson { filter, targets, source } => {
+            put(mut out, "Query JSON")
+            if targets.len() > 0 { put_after(mut out, " ", targets) } else if source != "" { put(mut out, " ${short_url(source)}") }
+            let f = squeezed(filter)
+            if f != "" && f != "." { put(mut out, " $f") }
+        }
+        .Process { expression, targets, source } => {
+            put(mut out, "Process text")
+            if targets.len() > 0 { put_after(mut out, " in ", targets) } else if source != "" { put(mut out, " from ${short_url(source)}") }
+            put(mut out, with_word(" with awk", squeezed(expression)))
+        }
+        .Script { language, script, args } => {
+            put(mut out, "Run $language script ")
+            put_path(mut out, script)
+            for a in args { put(mut out, " "); if like_path(a) { put_path(mut out, a) } else { put(mut out, a) } }
+        }
+        .Processes { pattern, pids } => put(mut out, if pids.len() > 0 { "${if pids.len() == 1 { "Check process" } else { "Check processes" }} ${std.text.join(pids, ", ")}" } else if pattern != "" { "Check processes for \"${readable(pattern, true)}\"" } else { "Check processes" })
+        .Containers { pattern } => put(mut out, if pattern != "" { "Check containers for \"${readable(pattern, true)}\"" } else { "Check containers" })
+        .Git { .. } => say_git(mut out, d)
+        .Test { runner, targets, check } => {
+            put(mut out, if runner == "TypeScript" && check { "Run TypeScript check" } else if runner == "Svelte" { "Run Svelte check" } else if runner == "Shell" && check { "Check shell syntax" } else { "Run $runner tests" })
+            for i in 0..targets.len() { put(mut out, if i == 0 { " " } else { ", " }); if is_test_path(targets[i]) { put_path(mut out, targets[i]) } else { put(mut out, targets[i]) } }
+        }
+        .Stop { pids } => put(mut out, "${if pids.len() == 1 { "Stop process" } else { "Stop processes" }} ${std.text.join(pids, ", ")}")
+        .Computer { about } => put(mut out, if about == "host" { "Check host name" } else if about == "kernel" { "Check system info" } else { "Check GPU info" })
+        .Umask { mask } => put(mut out, if mask != "" { "Set default file permissions (umask $mask)" } else { "Check default file permissions" })
+        .Look { probe, targets } => {
+            if probe == .Which { put(mut out, "Find command${if targets.len() == 1 { "" } else { "s" }} ${std.text.join([last_names(t, 1) for t in targets], ", ")}"); return }
+            put(mut out, match probe { .Space => "Check disk space ", .Facts => "Check file metadata ", .Type => "Identify file ", .Link => "Resolve link ", .Checksum => "Checksum ", .Which => "" })
+            put_paths(mut out, targets)
+        }
+        .Drives => put(mut out, "Check Windows drives")
+        .Wsl { action, distribution, place, archive } => {
+            if action == "list" { put(mut out, "List WSL distributions"); return }
+            put(mut out, with_word("${if action == "install" { "Install" } else { "Import" }} WSL distribution", distribution))
+            put_one(mut out, " to ", place)
+            put_one(mut out, " from ", archive)
+        }
+        .Ports { ports } => put(mut out, "${if ports.len() == 1 { "Check port" } else { "Check ports" }} ${std.text.join(ports, ", ")}")
+        .Tunnel { near, far, count, host } => put(mut out, if count > 1 { "Open $count tunnels to $host" } else { "Open tunnel $near -> $far" })
+        .Package { manager, action, targets } => put(mut out, package_words(manager, action, targets))
+        .Runtime { runtime, action, targets } => {
+            if action == "module" { put(mut out, "Run Python module ${word_at(targets, 0)}"); return }
+            put(mut out, if action == "version" { "Check $runtime version" } else if action == "eval" { "Evaluate $runtime expression" } else if action == "check" { "Check $runtime syntax" } else { "Show $runtime help" })
+            put_after(mut out, " ", targets)
+        }
+        .Docker { action, targets, file } => {
+            let what = if action.starts_with("compose:") { "Docker Compose ${action[8..action.len()]}" } else { "Docker $action" }
+            put(mut out, with_word(with_word("${if action == "compose:config" { "Validate" } else { "Run" }} $what", file), joined(targets, 0)))
+        }
+        .Cargo { action, targets } => put(mut out, if action == "install" { with_word("Install Cargo package", word_at(targets, 0)) } else { with_word("Run Cargo $action", joined(targets, 0)) })
+        .Transfer { upload, host, near, far } => { put(mut out, if upload { "Upload " } else { "Download " }); put_path(mut out, near); put(mut out, if upload { " to $host:" } else { " from $host:" }); put_path(mut out, far) }
+        .Screens => put(mut out, "List screen sessions")
+        .Sessions => put(mut out, "List tmux sessions")
+        .Listeners { terms } => put(mut out, "Check listeners for ${std.text.join(terms, ", ")}")
+        .Wait { seconds } => put(mut out, "Wait for ${short_seconds(seconds)}")
+        .WaitFor { url } => { put(mut out, "Wait for "); out.push(.Link { text: short_url(url), target: url.clone() }) }
+        .Database { engine, database, query } => {
+            put(mut out, "Query $engine")
+            if database != "" { put(mut out, " "); if engine == "SQLite" && like_path(database) { put_path(mut out, database) } else { put(mut out, database) } }
+            if query != "" { put(mut out, " $query") }
+        }
+        .Browser { .. } => say_browser(mut out, d)
+        .Fetch { url, output } => { put(mut out, "Fetch "); out.push(.Link { text: short_url(url), target: url.clone() }); put_one(mut out, " to ", output) }
+        .Image { from, to } => { put(mut out, "Convert image "); put_path(mut out, from); put_one(mut out, " -> ", to) }
+        .Cmake { build_only, source, build } => { put(mut out, if build_only { "Build CMake" } else { "Configure CMake" }); put_one(mut out, " ", source); put_one(mut out, if build_only { " " } else { " -> " }, build) }
+        .Files { work, target, targets } => {
+            if work == .Copy || work == .Move {
+                put(mut out, if work == .Copy { "Copy " } else { "Move " })
+                put_paths(mut out, targets.slice(0, targets.len() - 1))
+                put_one(mut out, " -> ", targets[targets.len() - 1])
+                return
+            }
+            put(mut out, "${if work == .Create { "Create" } else { "Delete" }} ${match target { .File => "file", .Folder => "folder", .Path => "path" }} ")
+            put_paths(mut out, targets)
+        }
+        .Workflow { action, .. } => put(mut out, action)
+    }
+}
+
+priv fn is_test_path(target: str) -> bool {
+    if has_byte(target, '/') || has_byte(target, '\\') { return true }
+    if among(ending(target), "js jsx ts tsx cjs cjsx cts ctsx mjs mjsx mts mtsx svelte py rb go rs java cs php bash sh zsh fish ksh") { return true }
+    let low = low_case(target)
+    low.starts_with("test.") || low.starts_with("spec.") || low.contains(".test.") || low.contains(".spec.") || low.contains("-test.") || low.contains("-spec.")
+}
+
+/// 90 as 90s, and 0.25 as 0.3s.
+priv fn short_seconds(text: str) -> str {
+    let n = std.num.parse_f64(text) ?? 0.0
+    if n <= 0.0 { return text.clone() }
+    let b: [u8] = text
+    let dot = std.bytes.find_byte(b, 0, b.len(), '.')
+    if dot == b.len() || number_in(text[(dot + 1)..b.len()]) == 0 { return "${number_in(text[0..dot])}s" }
+    "${tenths(n)}s"
+}
+
+/// A number with one place after the dot.
+priv fn tenths(n: f64) -> str { if n > 1000000000.0 { return "$n" }; let t = (n * 10.0 + 0.5).to_u64(); "${t / 10}.${t % 10}" }
+
+priv fn package_words(manager: str, action: str, targets: Vec<str>) -> str {
+    let first = word_at(targets, 0)
+    if action == "version" { return "Check $manager version" }
+    if action == "inspect" { return with_word("Inspect npm package", first) }
+    if action == "install" { return if targets.len() == 0 { "Install npm dependencies" } else { "Install npm package${if targets.len() == 1 { "" } else { "s" }} ${std.text.join(targets, ", ")}" } }
+    if manager == "npx" && first == "playwright" && word_at(targets, 1) == "install" { return with_word("Install Playwright browser", word_at(targets, 2)) }
+    if manager == "npm" && first == "run" { return with_word("npm run", joined(targets, 1)) }
+    with_word("Run $manager", joined(targets, 0))
+}
+
+/// A branch or tag without the folder git keeps it in.
+priv fn short_ref(name: str) -> str { for start in ["refs/heads/", "refs/remotes/", "refs/tags/"] { if name.starts_with(start) { return name[start.len()..name.len()].clone() } }; name.clone() }
+
+priv fn put_refs(mut out: Vec<Part>, refs: Vec<str>, from: u64, operation: str, remote: str) {
+    for i in from..refs.len() { put(mut out, " "); out.push(.Ref { text: refs[i].clone(), ref: refs[i].clone(), operation: operation.clone(), remote: remote.clone() }) }
+}
+
+priv fn say_git(mut out: Vec<Part>, d: Did) {
+    let .Git { action, targets, revisions, rev, pattern, staged } = d else { return }
+    let first = word_at(targets, 0)
+    match action {
+        "fetch" | "push" | "pull" => {
+            put(mut out, with_word(if action == "fetch" { "Fetch git refs" } else if action == "push" { "Push changes" } else { "Pull changes" }, first))
+            for i in 1..targets.len() {
+                let t = targets[i]
+                let clean = if t.starts_with("+") || t.starts_with("^") { t[1..t.len()].clone() } else { t.clone() }
+                let b: [u8] = clean
+                let c = std.bytes.find_byte(b, 0, b.len(), ':')
+                let text = if c < b.len() {
+                    let (x, y) = (short_ref(clean[0..c].clone()), short_ref(clean[(c + 1)..b.len()].clone()))
+                    "${if x == "" { "(delete)" } else { x }} → ${if y == "" { "(matching)" } else { y }}"
+                } else { short_ref(clean) }
+                put(mut out, " ")
+                out.push(.Ref { text: if t.starts_with("^") { "exclude $text" } else { text }, ref: t.clone(), operation: action.clone(), remote: first.clone() })
+            }
+        }
+        "status" => put(mut out, "Check git status")
+        "remote" => put(mut out, "Check git remotes")
+        "log" => put(mut out, "Show recent commits")
+        "branch" => put(mut out, "Show current branch")
+        "rev-parse" => put(mut out, "Show current commit")
+        "commit" => put(mut out, "Commit changes")
+        "diff-check" => put(mut out, if staged { "Check staged diff whitespace" } else { "Check diff whitespace" })
+        "diff-stat" => { put(mut out, if staged { "Review staged diff stats" } else { "Review diff stats" }); put_after(mut out, " ", targets) }
+        "diff" => { put(mut out, if staged { "Review staged diff" } else { "Review diff" }); put_after(mut out, " ", targets) }
+        "show-file-search" => { put(mut out, "Search "); put_paths(mut out, targets); put(mut out, " from $rev for \"${readable(pattern, true)}\"") }
+        "show-file" => { put(mut out, "Show "); put_paths(mut out, targets); put(mut out, " from $rev") }
+        "show" => put(mut out, "Show ${if first == "" { "HEAD" } else { first }}")
+        "ls-files" => {
+            put(mut out, "List tracked files")
+            for i in 0..targets.len() { put(mut out, if i == 0 { " in " } else { ", " }); let (p, l) = path_and_lines(targets[i]); out.push(.Path { text: "${last_names(p, 2)}$l", path: p.clone(), range: l.clone() }) }
+        }
+        "rev-list-count" => put(mut out, with_word("Count commits", first))
+        "check-ignore" => { put(mut out, "Check git ignore"); put_after(mut out, " for ", targets) }
+        "add" => { put(mut out, "Stage"); put_after(mut out, " ", targets) }
+        "clone" => { put(mut out, with_word("Clone", short_url(first))); put_one(mut out, " to ", word_at(targets, 1)) }
+        "grep" => { put(mut out, "Search git files for \"${readable(pattern, true)}\""); put_after(mut out, " in ", targets) }
+        "config" => put(mut out, with_word("Inspect git config", joined(targets, 0)))
+        "stash" => put(mut out, with_word("Manage stash", joined(targets, 0)))
+        "ls-remote" => { put(mut out, with_word("Inspect remote git refs", first)); put_refs(mut out, targets, 1, action, first) }
+        "merge" | "rebase" | "switch" | "cherry-pick" | "tag" | "symbolic-ref" | "for-each-ref" | "ls-tree" => {
+            put(mut out, match action { "merge" => "Merge", "rebase" => "Rebase", "switch" => "Switch branch", "cherry-pick" => "Cherry-pick commit", "tag" => "Manage tags", "symbolic-ref" => "Inspect git symbolic ref", "for-each-ref" => "Inspect git refs", _ => "Inspect git tree" })
+            put_refs(mut out, targets, 0, action, "")
+        }
+        // The first word says what to do, and isn't a path.
+        "worktree" | "submodule" | "lfs" => { put(mut out, with_word(if action == "worktree" { "Manage worktrees" } else if action == "lfs" { "Manage Git LFS" } else { "Inspect git submodules" }, first)); if targets.len() > 1 { put_after(mut out, ", ", targets.slice(1, targets.len())) } }
+        "restore" => { put(mut out, "Restore"); put_after(mut out, " ", targets) }
+        "checkout" => { put(mut out, "Check out"); put_after(mut out, " ", targets) }
+        _ => put(mut out, "git $action")
+    }
+    put_refs(mut out, revisions, 0, "diff", "")
+}

@@ -1,0 +1,339 @@
+/// Commands that run a script: one in a file, or one that's written in the command.
+namespace nicify
+
+/// A script in a command, with its language in lower case.
+priv struct Written { language: str, code: str }
+
+priv fn is_python(name: str) -> bool {
+    if name == "python" || name == "python3" { return true }
+    name.starts_with("python3.") && all_digits(name[8..name.len()])
+}
+priv fn is_runtime(name: str) -> bool { among(name, "node bun deno swift ruby perl") || is_python(name) }
+
+priv fn language_of(program: str) -> str {
+    if among(program, "node bun deno") { return "JavaScript" }
+    if program.starts_with("python") { return "Python" }
+    if among(program, "swift ruby perl") { return capital(program) }
+    "Shell"
+}
+
+/// Letters and dots at the end of a path, in lower case and without the dot.
+priv fn ending(path: str) -> str {
+    let b: [u8] = path
+    if std.bytes.rfind_byte(b, '.') is .Some(at) { return if b.len() - at > 12 { "" } else { low_case(path[(at + 1)..b.len()].clone()) } }
+    ""
+}
+priv fn is_script_path(path: str) -> bool { among(ending(path), "js cjs mjs jsx ts tsx py rb pl swift bash sh zsh fish ksh") }
+
+/// Whether a word is what's between commands, or an arrow.
+priv fn is_between(word: str) -> bool {
+    let b: [u8] = word
+    if b.len() == 0 { return false }
+    if b[0] == '|' || b[0] == ';' || b[0] == '&' { return true }
+    let i = past_digits(b, 0)
+    i < b.len() && (b[i] == '<' || b[i] == '>')
+}
+
+/// How Python is started.
+priv enum Python { File(Did), Eval(str), Module { name: str, rest: u64 }, Version, Help, Other }
+
+priv fn python_of(words: [str]) -> Python {
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" {
+            let s = word_at(words, i + 1)
+            return if s != "" && s != "-" && !is_between(s) { .File(script_did("Python", words, i + 1)) } else { .Other }
+        }
+        if w == "-" || is_between(w) { return .Other }
+        if !w.starts_with("-") { return .File(script_did("Python", words, i)) }
+        if w == "--version" { return .Version }
+        if among(w, "--help --help-all --help-env --help-xoptions") { return .Help }
+        if w == "--check-hash-based-pycs" { i += 2; continue }
+        let b: [u8] = w
+        let k: u64 = 1
+        while k < b.len() && std.bytes.find_byte(b"bBdEiIOPqRsSuvx", 0, 15, b[k]) < 15 { k += 1 }
+        if k == b.len() { if k == 1 { return .Other }; i += 1; continue }
+        let c = b[k]
+        if c == 'V' { return .Version }
+        if c == 'h' || c == '?' { return .Help }
+        if !(c == 'W' || c == 'X' || c == 'c' || c == 'm') { return .Other }
+        let value = w[(k + 1)..b.len()].clone()
+        if value == "" { i += 1; value = word_at(words, i) }
+        if value == "" { return .Other }
+        if c == 'c' { return .Eval(value) }
+        if c == 'm' { return .Module { name: value, rest: i + 1 } }
+        i += 1
+    }
+    .Other
+}
+
+/// The script at `at`, with the words after it up to what's no longer its own.
+priv fn script_did(language: str, words: [str], at: u64) -> Did {
+    let args: Vec<str> = []
+    for k in (at + 1)..words.len() { if is_between(words[k]) { break }; args.push(words[k].clone()) }
+    .Script { language: language.clone(), script: words[at].clone(), args }
+}
+
+/// A script in a file that's run by its language, wherever that is in the command.
+priv fn script_of(words: [str]) -> Option<Did> {
+    if words.len() < 2 { return .None }
+    for r in 0..words.len() {
+        let name = program(words[r])
+        if is_python(name) {
+            if python_of(words[r..words.len()]) is .File(d) { if d is .Script { script, .. } { if r == 0 || is_script_path(script) { return .Some(d.clone()) } } }
+            return .None
+        }
+        if !(is_runtime(name) || among(name, "bash dash fish ksh sh zsh")) { continue }
+        let i = r + 1
+        while i < words.len() {
+            let w = words[i]
+            if among(w, "-c -e --eval -m") { return .None }
+            if among(name, "node bun deno") && among(w, "--require -r --loader --import --env-file --conditions") { i += 2; continue }
+            if !w.starts_with("-") && is_script_path(w) { return .Some(script_did(language_of(name), words, i)) }
+            i += 1
+        }
+        return .None
+    }
+    .None
+}
+
+/// Where the first word is that isn't an option of the program.
+priv fn past_options(words: [str], from: u64, takes: str) -> u64 {
+    let i = from
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" { return i + 1 }
+        if !w.starts_with("-") { return i }
+        if !has_byte(w, '=') && among(low_case(w), takes) { i += 1 }
+        i += 1
+    }
+    words.len()
+}
+
+priv const NPM_TAKES: str = "--cache --include --install-strategy --loglevel --omit --prefix --registry --save-prefix --tag --userconfig --workspace -w"
+
+/// Where "run", "test" and the like are when a package manager runs a script of the package.
+priv fn package_verb(words: [str], manager: str) -> Option<u64> {
+    if manager == "bun" { return if word_at(words, 1) == "run" && script_of(words[0..std.num.min(3u64, words.len())]).is_none() { .Some(1) } else { .None } }
+    if !among(manager, "npm pnpm yarn") { return .None }
+    let i = if manager == "npm" && word_at(words, 1).starts_with("-") { past_options(words, 1, NPM_TAKES) } else { 1u64 }
+    if among(word_at(words, i), "run run-script test start stop restart") { .Some(i) } else { .None }
+}
+
+/// Where the name of a program that runs scripts ends, if one starts here.
+priv fn past_runtime(b: [u8], at: u64) -> u64 {
+    for name in ["python", "node", "bun", "deno", "swift", "ruby", "perl"] {
+        let n: [u8] = name
+        if at + n.len() > b.len() || !std.bytes.starts_with(b[at..b.len()], n) { continue }
+        let end = at + n.len()
+        if n.len() == 6 && end < b.len() && b[end] == '3' { end += 1 }
+        return if end < b.len() && is_wordy(b[end]) { at } else { end }
+    }
+    at
+}
+
+/// The next program that runs scripts, at or after `from`: where its name starts and ends.
+priv fn next_runtime(b: [u8], from: u64) -> Option<(u64, u64)> {
+    let i = from
+    while i < b.len() {
+        if is_ws(b[i]) || (i > 0 && !is_ws(b[i - 1])) { i += 1; continue }
+        let end = i
+        while end < b.len() && !is_ws(b[end]) { end += 1 }
+        let k = end
+        while k > i {
+            k -= 1
+            if k == i || is_slash(b[k - 1]) { let e = past_runtime(b, k); if e > k { return .Some((k, e)) } }
+        }
+        i = end
+    }
+    .None
+}
+
+/// When all of a command is a script that's typed into its language, the script.
+priv fn typed_script(command: str) -> Option<Written> {
+    let b: [u8] = command
+    if std.bytes.find(b, 0, b.len(), b"<<") >= b.len() { return .None }
+    let .Some(r) = next_runtime(b, 0) else { return .None }
+    let first = past_ws(b, 0)
+    for k in first..r.0 { if is_ws(b[k]) { return .None } }
+    let line_end = std.bytes.find_byte(b, 0, b.len(), 10)
+    let at = r.1
+    while at < line_end {
+        let .Some(t) = next_typed(b, at) else { return .None }
+        if t.open >= line_end { return .None }
+        at = t.after
+        if past_blank(b, t.after) != line_end && !(past_blank(b, t.after) + 1 == line_end && b[line_end - 1] == 13) { continue }
+        let name: view str = command[t.name..t.name_end]
+        let end = b.len() - name.len()
+        while end > line_end && is_ws(b[end + name.len() - 1]) { end -= 1 }
+        if end <= line_end + 1 || !(command[end..(end + name.len())] == name) || b[end - 1] != 10 { return .None }
+        if script_in("${command[first..r.1]} ${command[r.1..t.open]}") is .Some(d) { if d is .Script { language, .. } {
+            return .Some(Written { language: language.clone(), code: command[(line_end + 1)..(end - 1)].clone() })
+        } }
+        return .None
+    }
+    .None
+}
+
+/// A script in a file that this command runs, also among others.
+priv fn script_in(command: str) -> Option<Did> {
+    if own_parts(command) is .Some(parts) {
+        for p in parts { if script_of(words_of(inside(p).command)) is .Some(d) { return .Some(d.clone()) } }
+        return .None
+    }
+    script_of(words_of(command))
+}
+
+/// The commands that aren't a script of a package, when there's one of those. Its words are its own.
+priv fn own_parts(command: str) -> Option<Vec<str>> {
+    let b: [u8] = command
+    if lone_word(b, 0, "npm") >= b.len() && lone_word(b, 0, "pnpm") >= b.len() && lone_word(b, 0, "yarn") >= b.len() && lone_word(b, 0, "bun") >= b.len() { return .None }
+    let out: Vec<str> = []
+    let left = false
+    for c in commands_of(command) { for p in pipes_of(c) {
+        if runs_package_script(p) || runs_package_script(inside(p).command) { left = true } else { out.push(p.clone()) }
+    } }
+    if left { .Some(out) } else { .None }
+}
+
+priv fn runs_package_script(command: str) -> bool {
+    let words = words_of(command)
+    words.len() > 0 && package_verb(words, program(words[0])).is_some()
+}
+
+/// A script that's written in the command. With `alone` it has to be all of it.
+priv fn inline_in(command: str, alone: bool) -> Option<Written> {
+    if own_parts(command) is .Some(parts) {
+        if alone { return .None }
+        for p in parts {
+            if inline_in(p, true) is .Some(s) { return .Some(s.clone()) }
+            if inline_in(inside(p).command, true) is .Some(s) { return .Some(s.clone()) }
+        }
+        return .None
+    }
+    match typed_code(command) { .Found(s) => return .Some(s.clone()), .File => return .None, .No => {} }
+    let words = words_of(command)
+    if words.len() < 2 { return .None }
+    let .Some(r) = words.find_index({ w => is_runtime(program(w)) }) else { return .None }
+    if alone && (r != 0 || commands_of(command).len() > 1) { return .None }
+    let name = program(words[r])
+    if is_python(name) {
+        if r == 0 { return if python_of(words) is .Eval(code) { .Some(Written { language: "python", code: code.clone() }) } else { .None } }
+        let parts = commands_of(command)
+        if parts.len() < 2 { return .None }
+        for p in parts { if inline_in(inside(p).command, true) is .Some(s) { return .Some(s.clone()) } }
+        return .None
+    }
+    for i in (r + 1)..words.len() {
+        let w = words[i]
+        if among(w, "-c -e --eval") || (name == "node" && w == "-p") {
+            let code = word_at(words, i + 1)
+            return if code == "" { .None } else { .Some(Written { language: script_language(name), code }) }
+        }
+    }
+    .None
+}
+
+priv fn script_language(name: str) -> str { if among(name, "node bun deno") { "js" } else if name.starts_with("python") { "python" } else { name.clone() } }
+priv fn language_label(language: str) -> str { if language == "js" { "JavaScript" } else if language == "powershell" { "PowerShell" } else { capital(language) } }
+
+/// What's typed into a language: a script, something for a script in a file, or nothing.
+priv enum Code { Found(Written), File, No }
+
+priv fn typed_code(command: str) -> Code {
+    let b: [u8] = command
+    let next = std.bytes.find(b, 0, b.len(), b"<<")
+    if next >= b.len() { return .No }
+    let (from, tries): (u64, u64) = (0, 0)
+    while tries < 40 {
+        let .Some(r) = next_runtime(b, from) else { return .No }
+        from = r.1
+        if next < r.1 { next = std.bytes.find(b, r.1, b.len(), b"<<") }
+        if next >= b.len() { return .No }
+        let line_end = std.bytes.find_byte(b, r.1, b.len(), 10)
+        if next > line_end { continue }
+        tries += 1
+        let at = r.1
+        while at < line_end {
+            let .Some(t) = next_typed(b, at) else { return .No }
+            if t.open >= line_end { break }
+            at = t.after
+            let k = past_blank(b, t.after)
+            let start = if k < b.len() && b[k] == 10 { k + 1 } else if k + 1 < b.len() && b[k] == 13 && b[k + 1] == 10 { k + 2 } else if k > t.after { k } else { continue }
+            let end = closing_name(b, start, b[t.name..t.name_end])
+            if end >= b.len() { continue }
+            let word = r.0
+            while word > 0 && !is_ws(b[word - 1]) { word -= 1 }
+            if script_in("${command[word..r.1]} ${command[r.1..t.open]}").is_some() { return .File }
+            return .Found(Written { language: script_language(command[r.0..r.1].clone()), code: command[start..end].clone() })
+        }
+    }
+    .No
+}
+
+/// Where the line starts that begins with a name on its own, less the end of the line before. It's the end when there's none.
+priv fn closing_name(b: [u8], from: u64, name: [u8]) -> u64 {
+    let at = std.bytes.find_byte(b, from, b.len(), 10)
+    while at < b.len() {
+        let end = at + 1 + name.len()
+        if end <= b.len() && std.bytes.starts_with(b[(at + 1)..b.len()], name) && (end == b.len() || !is_wordy(b[end])) { return at }
+        at = std.bytes.find_byte(b, at + 1, b.len(), 10)
+    }
+    b.len()
+}
+
+/// A script on one line.
+priv fn one_line(code: str) -> str {
+    let t = std.text.trim(code)
+    let b: [u8] = t
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let many = std.bytes.find_byte(b, 0, b.len(), 10) < b.len()
+    let i: u64 = 0
+    while i < b.len() {
+        if !many { out.push_byte(b[i]); i += 1; if b[i - 1] == ';' && i < b.len() && is_ws(b[i]) { out.push_byte(32); i = past_ws(b, i) }; continue }
+        let end = std.bytes.find_byte(b, i, b.len(), 10)
+        let line = std.bytes.trim_ascii(b[i..end])
+        if line.len() > 0 { if !out.is_empty() { out.push_byte(32) }; out.push_bytes(line) }
+        i = end + 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What the commands of a line run in. Of several it's the one with the most around it.
+priv fn layers_of(line: str) -> Vec<Layer> {
+    let best: Vec<Layer> = []
+    for p in commands_of(line) { let l = part_layers(p, 0); if more_layers(l, best) { best = move l } }
+    best
+}
+
+/// A package manager says something only when nothing better is known.
+priv fn more_layers(a: Vec<Layer>, b: Vec<Layer>) -> bool {
+    let (x, y) = (depth_of(a), depth_of(b))
+    x > y || (x == y && a.len() > b.len())
+}
+priv fn by_manager(l: Vec<Layer>) -> bool { l.len() > 0 && l[l.len() - 1].kind == "package-manager" }
+priv fn depth_of(l: Vec<Layer>) -> u64 { if by_manager(l) { l.len() - 1 } else { l.len() } }
+
+priv fn part_layers(command: str, depth: u64) -> Vec<Layer> {
+    let r = inside(command)
+    let layers = std.mem.take(mut r.layers)
+    let parts = if depth < 8 { commands_of(r.command) } else { [] }
+    if parts.len() > 1 {
+        let best: Vec<Layer> = []
+        for p in parts { let l = part_layers(p, depth + 1); if more_layers(l, best) { best = move l } }
+        let done = by_manager(best)
+        layers.append_move(move best)
+        if done { return layers }
+    }
+    let words = words_of(r.command)
+    let name = program(word_at(words, 0))
+    let managed = among(name, "npm npx pnpm pnpx yarn yarnpkg bunx") || (name == "bun" && package_verb(words, name).is_some())
+    if parts.len() <= 1 && managed { layers.push(Layer { kind: "package-manager", label: name.clone() }); return layers }
+    let label = ""
+    if !managed { if script_of(words) is .Some(d) { if d is .Script { language, .. } { label = language.clone() } } }
+    if label == "" { if inline_in(r.command, false) is .Some(s) { label = language_label(s.language) } }
+    if label == "" && parts.len() <= 1 && (name == "node" || name == "bun") { label = capital(name) }
+    if label != "" && !layers.any({ l => l.label == label || (label == "Shell" && l.kind == "shell") }) { layers.push(Layer { kind: layer_kind(label), label: label.clone() }) }
+    layers
+}

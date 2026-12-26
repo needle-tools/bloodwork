@@ -1,0 +1,310 @@
+/// What a command really runs: without the shell, container, other computer or settings around it.
+namespace nicify
+
+/// A command and what it's inside of.
+priv struct Inside {
+    command: str = ""
+    launcher: str = ""
+    host: str = ""
+    env: Vec<Setting> = []
+    layers: Vec<Layer> = []
+    /// What PowerShell was given to run.
+    script: str = ""
+    /// The command is a script that was typed into its language.
+    typed: bool = false
+    /// The command is several, and none of them is unwrapped yet.
+    several: bool = false
+}
+
+priv fn inside(command: str) -> Inside {
+    let r = Inside {}
+    let now = std.text.trim(command)
+    for _ in 0..8 {
+        now = without_group(now)
+        let at: Vec<u64> = []
+        let words = words_from(now, mut at, false)
+        let set = without_settings(now, words, at, mut r.env)
+        let had = set.is_some()
+        if move set is .Some(rest) {
+            now = std.text.trim(rest)
+            at.clear()
+            words = words_from(now, mut at, false)
+        }
+        if words.len() < 2 { r.command = move now; return r }
+        let shell = program(words[0])
+        if typed_script(now) is .Some(typed) {
+            r.layers.push(Layer { kind: layer_kind(typed.language), label: typed.language.clone() })
+            now = std.text.trim(typed.code)
+            r.typed = true
+            continue
+        }
+        if shell_payload(words, shell) is .Some(payload) {
+            r.launcher = shell.clone()
+            if shell == "powershell" || shell == "pwsh" { r.script = std.text.trim(payload) }
+            r.layers.push(Layer { kind: "shell", label: shell_label(shell) })
+            now = std.text.trim(payload)
+            continue
+        }
+        if shell == "sudo" { if after_sudo(words) is .Some(k) { now = std.text.trim(now[at[k]..now.len()]); continue } }
+        if shell == "ssh" { if on_other_computer(words) is .Some(remote) { r.host = remote.0.clone(); now = remote.1.clone(); continue } }
+        if shell == "docker" || shell == "docker-compose" { if in_container(words, shell) is .Some(box) { r.host = "docker ${box.0}"; now = if box.1 == "" { std.text.trim(now[at[box.2]..now.len()]) } else { box.1.clone() }; continue } }
+        if shell == "wsl" {
+            if index_of_word(words, "--") is .Some(k) {
+                if k + 1 < words.len() {
+                    let name = value_after(words[0..k], "-d")
+                    if name == "" { name = value_after(words[0..k], "--distribution") }
+                    r.layers.push(Layer { kind: "container", label: if name == "" { "WSL" } else { "WSL · $name" } })
+                    now = std.text.trim(now[at[k + 1]..now.len()])
+                    continue
+                }
+            }
+        }
+        // Without one setting there may be another in front.
+        if had && shell == "env" { continue }
+        r.command = move now
+        return r
+    }
+    let at: Vec<u64> = []
+    let words = words_from(now, mut at, false)
+    if without_settings(now, words, at, mut r.env) is .Some(rest) { now = std.text.trim(rest) }
+    r.command = move now
+    r
+}
+
+/// The same for a line. Of several commands, what the first one is inside of says where the line runs.
+priv fn inside_line(line: str) -> Inside {
+    let all = commands_of(line)
+    let b: [u8] = line
+    let env: Vec<Setting> = []
+    let (k, i): (u64, u64) = (0, 0)
+    // Settings on their own, in front.
+    while k + 1 < all.len() {
+        let words = words_of(all[k])
+        let first: u64 = if word_at(words, 0) == "export" { 1 } else { 0 }
+        if words.len() <= first || !words.view_of()[first..words.len()].all({ w => setting(w).is_some() }) { break }
+        for w in words[first..words.len()] { if setting(w) is .Some(s) { env.push(s.clone()) } }
+        i = std.bytes.find(b, i, b.len(), std.bytes.of_str(all[k])) + all[k].len()
+        k += 1
+    }
+    if k > 0 { i = std.bytes.find(b, i, b.len(), std.bytes.of_str(all[k])) }
+    let rest = std.text.trim(line[i..b.len()])
+    let r = if k + 1 < all.len() { inside(all[k]) } else { inside(rest) }
+    if k + 1 < all.len() { return Inside { command: rest, launcher: r.launcher.clone(), host: r.host.clone(), env, several: true } }
+    env.append_move(std.mem.take(mut r.env))
+    r.env = env
+    r
+}
+
+priv fn shell_label(name: str) -> str {
+    if name == "pwsh" || name == "powershell" { return "PowerShell" }
+    capital(name)
+}
+
+priv fn capital(name: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(name)
+    if b.len() > 0 && b[0] >= 'a' && b[0] <= 'z' { b[0] = b[0] - 32 }
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn layer_kind(label: str) -> str { if among(label, "Shell Bash Dash Fish Ksh Sh Zsh") { "shell" } else { "runtime" } }
+
+/// Without ( ) when they're around all of it.
+priv fn without_group(command: str) -> str {
+    let t = std.text.trim(command)
+    let b: [u8] = t
+    if b.len() < 2 || b[0] != '(' || b[b.len() - 1] != ')' { return t.clone() }
+    let (quote, depth, i): (u8, u64, u64) = (0, 0, 0)
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && quote != 39 { i += 2; continue }
+        if quote != 0 { if c == quote { quote = 0 }; i += 1; continue }
+        if c == 39 || c == 34 { quote = c; i += 1; continue }
+        if c == '(' { depth += 1 } else if c == ')' && depth > 0 { depth -= 1 }
+        if depth == 0 && i + 1 < b.len() { return t.clone() }
+        i += 1
+    }
+    if depth == 0 { std.text.trim(t[1..(b.len() - 1)]) } else { t.clone() }
+}
+
+/// NAME=value, cut in two.
+priv fn setting(word: str) -> Option<Setting> {
+    let b: [u8] = word
+    let end = past_name(b, 0)
+    if end == 0 || end >= b.len() || b[end] != '=' { return .None }
+    .Some(Setting { name: word[0..end].clone(), value: word[(end + 1)..b.len()].clone() })
+}
+
+/// What's left after settings in front, `export` and `env`. It's none when there's nothing in front.
+priv fn without_settings(command: str, words: Vec<str>, at: Vec<u64>, mut env: Vec<Setting>) -> Option<str> {
+    if words.len() == 0 { return .None }
+    let by_env = program(words[0]) == "env"
+    if by_env { return after_env(command, mut env) }
+    let k: u64 = if words[0] == "export" { 1 } else { 0 }
+    let first = k
+    while k < words.len() { if setting(words[k]) is .Some(s) { env.push(Setting { name: s.name.clone(), value: if s.value.ends_with(";") { s.value[0..(s.value.len() - 1)].clone() } else { s.value.clone() } }); k += 1 } else { break } }
+    if k == first { return .None }
+    .Some(if k < words.len() { command[at[k]..command.len()].clone() } else { "" })
+}
+
+priv fn after_env(command: str, mut env: Vec<Setting>) -> Option<str> {
+    let at: Vec<u64> = []
+    let words = words_from(command, mut at, true)
+    let found: Vec<Setting> = []
+    let k: u64 = 1
+    while k < words.len() {
+        let w = words[k]
+        if w == "--" { k += 1; break }
+        if w == "-u" || w == "--unset" {
+            if k + 1 >= words.len() { return .None }
+            found.push(Setting { name: words[k + 1].clone(), value: "", unset: true })
+            k += 2
+            continue
+        }
+        if w.starts_with("--unset=") { found.push(Setting { name: w[8..w.len()].clone(), value: "", unset: true }) }
+        else if w.starts_with("-u") { found.push(Setting { name: w[2..w.len()].clone(), value: "", unset: true }) }
+        else if !among(w, "-i -0 --ignore-environment --null") {
+            // Something unknown may change what the rest means.
+            if w.starts_with("-") { return .None }
+            break
+        }
+        k += 1
+    }
+    while k < words.len() { if setting(words[k]) is .Some(s) { found.push(s.clone()); k += 1 } else { break } }
+    // On its own it lists the settings.
+    if k >= words.len() { return .None }
+    env.append_move(move found)
+    .Some(command[at[k]..command.len()].clone())
+}
+
+priv fn has_word(words: [str], word: str) -> bool { for w in words { if w == word { return true } }; false }
+priv fn index_of_word(words: [str], word: str) -> Option<u64> { for i in 0..words.len() { if words[i] == word { return .Some(i) } }; .None }
+priv fn word_at(words: [str], i: u64) -> str { if i < words.len() { words[i].clone() } else { "" } }
+
+/// The word after an option, unless that's an option too.
+priv fn value_after(words: [str], option: str) -> str {
+    if index_of_word(words, option) is .Some(k) { let v = word_at(words, k + 1); if !v.starts_with("-") { return v } }
+    ""
+}
+
+/// The rest of the words as a line.
+priv fn joined(words: [str], from: u64) -> str {
+    let out = ""
+    for i in from..words.len() { if i > from { out.push(" ") }; out.push(words[i]) }
+    out
+}
+
+/// What a shell is told to run, as in sh -c "ls".
+priv fn shell_payload(words: [str], shell: str) -> Option<str> {
+    if among(shell, "bash dash fish ksh sh zsh") {
+        let i: u64 = 1
+        while i < words.len() && (words[i].starts_with("-") || words[i].starts_with("+")) {
+            if is_flags_with(words[i], 'c') { return some_text(word_at(words, i + 1)) }
+            i += if among(words[i], "-o +o -O +O --rcfile --init-file") { 2 } else { 1 }
+        }
+        return .None
+    }
+    if shell == "cmd" {
+        for i in 1..words.len() { if words[i] == "/c" || words[i] == "/C" { return some_text(joined(words, i + 1)) } }
+        return .None
+    }
+    if shell == "powershell" || shell == "pwsh" {
+        for i in 1..words.len() {
+            let w = low_case(words[i])
+            if among(w, "-command -c") { return some_text(word_at(words, i + 1)) }
+            if among(w, "-encodedcommand -enc -ec -e") { return some_text(from_base64(word_at(words, i + 1))) }
+        }
+    }
+    .None
+}
+
+priv fn some_text(s: str) -> Option<str> { if s == "" { .None } else { .Some(s.clone()) } }
+
+/// Letters after one dash, with this one among them.
+priv fn is_flags_with(word: str, letter: u8) -> bool {
+    let b: [u8] = word
+    if b.len() < 2 || b[0] != '-' { return false }
+    let found = false
+    for i in 1..b.len() { if !is_letter(b[i]) { return false }; if b[i] == letter { found = true } }
+    found
+}
+
+/// PowerShell takes commands as Base64 of UTF-16. It's empty when it isn't that.
+priv fn from_base64(text: str) -> str {
+    let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)? } catch { std.Malformed { .. } => return "" }
+    if raw.len() % 2 != 0 { return "" }
+    let out = ""
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let c = raw[i].to_u32() + raw[i + 1].to_u32() * 256u32
+        i += 2
+        if c >= 0xd800u32 && c < 0xe000u32 {
+            if c >= 0xdc00u32 || i + 1 >= raw.len() { return "" }
+            let d = raw[i].to_u32() + raw[i + 1].to_u32() * 256u32
+            if d < 0xdc00u32 || d >= 0xe000u32 { return "" }
+            c = 0x10000u32 + (c - 0xd800u32) * 1024u32 + (d - 0xdc00u32)
+            i += 2
+        }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+/// Which word is the first of what sudo runs.
+priv fn after_sudo(words: [str]) -> Option<u64> {
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" { i += 1; break }
+        if !w.starts_with("-") { break }
+        if among(w, "-C -D -g -h -p -R -T -u --chdir --group --host --prompt --user") { i += 1 }
+        i += 1
+    }
+    if i < words.len() { .Some(i) } else { .None }
+}
+
+priv const SSH_TAKES: str = "-b -c -D -E -e -F -I -i -J -L -l -m -O -o -p -Q -R -S -W -w"
+
+/// Another computer, and what's run there.
+priv fn on_other_computer(words: [str]) -> Option<(str, str)> {
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" { i += 1; continue }
+        if !w.starts_with("-") { break }
+        i += if among(w, SSH_TAKES) { 2 } else { 1 }
+    }
+    if i + 1 >= words.len() { return .None }
+    let rest = std.text.trim(joined(words, i + 1))
+    if rest == "" || rest.starts_with(">") || rest.starts_with("2>") || rest.starts_with("<") || rest == "-N" || rest == "-T" || rest == "-n" { return .None }
+    .Some((host_name(words[i]), rest))
+}
+
+/// A computer's name, without who logs in there.
+priv fn host_name(host: str) -> str {
+    let b: [u8] = host
+    let from: u64 = if b.len() > 0 && b[0] == '[' { 1 } else { 0 }
+    let to = if b.len() > from && b[b.len() - 1] == ']' { b.len() - 1 } else { b.len() }
+    for i in from..to { if b[i] == '@' { from = i + 1 } }
+    host[from..to].clone()
+}
+
+/// The container that a command runs in, what a shell in it is told to run, and which word is the first of the command.
+priv fn in_container(words: [str], shell: str) -> Option<(str, str, u64)> {
+    let from: u64 = 1
+    if shell == "docker" { if index_of_word(words, "compose") is .Some(k) { if k > 0 { from = k + 1 } } }
+    let i = from
+    while i < words.len() && words[i] != "exec" { i += 1 }
+    i += 1
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" { i += 1; continue }
+        if !w.starts_with("-") { break }
+        i += if among(w, "-e -u -w") { 2 } else if !has_byte(w, '=') && among(w, "--env --env-file --index --user --workdir --workdir-path") { 2 } else { 1 }
+    }
+    if i + 1 >= words.len() { return .None }
+    let name: view str = words[i]
+    while name.starts_with("/") { name = name[1..name.len()] }
+    let rest = words[(i + 1)..words.len()]
+    if name == "" { return .None }
+    .Some((name.to_owned(), std.text.trim(shell_payload(rest, program(rest[0])) ?? ""), i + 1))
+}

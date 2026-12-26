@@ -1,0 +1,109 @@
+/// Small looks at text that commands are read with. Only ASCII counts as space, letter or digit.
+namespace nicify
+
+priv fn is_ws(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+priv fn is_num(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+/// What a name is made of: letters, digits and _.
+priv fn is_wordy(c: u8) -> bool { is_letter(c) || is_num(c) || c == '_' }
+priv fn low_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn low_case(s: str) -> str {
+    let b: [u8] = s
+    if !b.any({ c => c >= 'A' && c <= 'Z' }) { return s.clone() }
+    let out: Vec<u8> = [low_byte(c) for c in b]
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn all_digits(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !is_num(c) { return false } }
+    b.len() > 0
+}
+
+/// Whether a text is a number like 12 or 0.5.
+priv fn is_decimal(s: str) -> bool { let b: [u8] = s; b.len() > 0 && past_decimal(b, 0) == b.len() }
+
+/// Where the number that starts here ends, or `at` when none does.
+priv fn past_decimal(b: [u8], at: u64) -> u64 {
+    let i = past_digits(b, at)
+    if i == at { return at }
+    if i + 1 < b.len() && b[i] == '.' && is_num(b[i + 1]) { past_digits(b, i + 1) } else { i }
+}
+
+priv fn past_digits(b: [u8], at: u64) -> u64 { let i = at; while i < b.len() && is_num(b[i]) { i += 1 }; i }
+priv fn past_ws(b: [u8], at: u64) -> u64 { let i = at; while i < b.len() && is_ws(b[i]) { i += 1 }; i }
+/// Past spaces and tabs, but not past the end of the line.
+priv fn past_blank(b: [u8], at: u64) -> u64 { let i = at; while i < b.len() && (b[i] == 32 || b[i] == 9) { i += 1 }; i }
+/// Past a name, which starts with a letter or _. It's `at` when there's none.
+priv fn past_name(b: [u8], at: u64) -> u64 {
+    if at >= b.len() || is_num(b[at]) { return at }
+    let i = at
+    while i < b.len() && is_wordy(b[i]) { i += 1 }
+    i
+}
+
+/// Whether `word`, given in lower case, is here, whatever its case.
+priv fn has_at(b: [u8], at: u64, word: [u8]) -> bool {
+    if at + word.len() > b.len() { return false }
+    for i in 0..word.len() { if low_byte(b[at + i]) != word[i] { return false } }
+    true
+}
+
+/// Where a word stands on its own, whatever its case, or the end.
+priv fn lone_word(b: [u8], from: u64, word: str) -> u64 {
+    let w: [u8] = word
+    let i = from
+    while i + w.len() <= b.len() {
+        if low_byte(b[i]) == w[0] && (i == 0 || !is_wordy(b[i - 1])) && has_at(b, i, w) && (i + w.len() == b.len() || !is_wordy(b[i + w.len()])) { return i }
+        i += 1
+    }
+    b.len()
+}
+
+/// Whether a word is one of those in a list with a space around each.
+priv fn among(word: str, list: str) -> bool {
+    let w: [u8] = word
+    let l: [u8] = list
+    if w.len() == 0 || w.len() > l.len() || has_byte(word, 32) { return false }
+    let at = std.bytes.find(l, 0, l.len(), w)
+    while at < l.len() {
+        let end = at + w.len()
+        if (at == 0 || l[at - 1] == 32) && (end == l.len() || l[end] == 32) { return true }
+        at = std.bytes.find(l, at + 1, l.len(), w)
+    }
+    false
+}
+
+priv fn has_byte(s: str, c: u8) -> bool { let b: [u8] = s; std.bytes.find_byte(b, 0, b.len(), c) < b.len() }
+/// Whether any of < > | is in it.
+priv fn has_pipe_or_arrow(s: str) -> bool { let b: [u8] = s; b.any({ c => c == '|' || c == '<' || c == '>' }) }
+
+/// The part after the last slash.
+priv fn after_slash(s: str) -> str { let b: [u8] = s; if std.bytes.rfind_byte(b, '/') is .Some(at) { s[(at + 1)..b.len()].clone() } else { s.clone() } }
+
+/// The name of a program, without its folder and what Windows adds to it.
+priv fn program(word: str) -> str {
+    let b: [u8] = word
+    let from = b.len()
+    while from > 0 && b[from - 1] != '/' && b[from - 1] != '\\' { from -= 1 }
+    let n = low_case(word[from..b.len()].clone())
+    if n.ends_with(".exe") || n.ends_with(".cmd") || n.ends_with(".bat") { n[0..(n.len() - 4)].clone() } else { n }
+}
+
+/// All on one line, with one space where there were more.
+priv fn squeezed(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = past_ws(b, 0)
+    while i < b.len() {
+        let end = i
+        while end < b.len() && !is_ws(b[end]) { end += 1 }
+        out.push_bytes(b[i..end])
+        i = past_ws(b, end)
+        if i < b.len() { out.push_byte(32) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn number_in(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }

@@ -1,3 +1,351 @@
 namespace nicify
 
 test "a line without a command says nothing" { assert nicify("").text == "" }
+
+test "a line is cut into its commands" {
+    assert commands_of("cd /a && ls; echo 'a;b' || true\nmake") == ["cd /a", "ls", "echo 'a;b'", "true", "make"]
+    assert commands_of("(cd a; ls) && b") == ["(cd a; ls)", "b"]
+    assert commands_of("cat <<'EOF' > a.txt\none; two\nEOF\nls -l") == ["cat <<'EOF' > a.txt\none; two\nEOF", "ls -l"]
+    assert commands_of("serve > a.log 2>&1 & sleep 1") == ["serve > a.log 2>&1", "sleep 1"]
+    assert commands_of("ls # it's all\nmake") == ["ls", "make"]
+    assert commands_of("echo \"$$(printf \"a;b\"; ls)\"; make") == ["echo \"$$(printf \"a;b\"; ls)\"", "make"]
+    assert pipes_of("cat a | grep 'x|y' | wc -l || b") == ["cat a", "grep 'x|y'", "wc -l || b"]
+}
+
+test "a command is cut into its words" {
+    assert words_of("rg -n \"a b\" 'c\"d' e\\ f $$(ls -l a) \"\"") == ["rg", "-n", "a b", "c\"d", "e f", "$$(ls -l a)"]
+    assert words_of("a \\\n  b") == ["a", "b"]
+    assert words_of("a $$(f \"(\" (b) c) d") == ["a", "$$(f \"(\" (b) c)", "d"]
+}
+
+/// The first command that isn't said as it should be, with what it says, or nothing.
+priv fn wrong(cases: [(str, str)]) -> str {
+    for c in cases { let said = nicify(c.0).text; if said != c.1 { return "${c.0}\nsays   $said\nwanted ${c.1}" } }
+    ""
+}
+
+test "reading a file says which lines" {
+    let cases: Vec<(str, str)> = [
+        ("sed -n '60,155p' src/scene.js", "Read scene.js:60-155"),
+        ("head -185 src/App.svelte", "Read App.svelte:1-185"),
+        ("head -c 700 src/app.js", "Read app.js first 700 bytes"),
+        ("cat 'src/my file.ts'|head -85", "Read my file.ts:1-85"),
+        ("nl -ba src/model.js | sed -n '414,424p'", "Read model.js:414-424"),
+        ("nl -ba src/mesh.cpp | sed -n '520,690p;2484,2507p'", "Read mesh.cpp:520-690, mesh.cpp:2484-2507"),
+        ("sed -n '1,80p' src/routes/one/+page.svelte && sed -n '1,80p' src/routes/two/+page.svelte", "Read one/+page.svelte:1-80, two/+page.svelte:1-80"),
+        ("cat packages/ui/package.json", "Read ui/package.json"),
+        ("printf '%s\\n' '--- top ---'; sed -n '1,80p' README.md; printf '%s\\n' '--- rules ---'; sed -n '1,120p' RULES.md", "Read README.md:1-80, RULES.md:1-120"),
+        ("cat /dev/null", "Read /dev/null"),
+        ("ls -l build/status.json docs/MATRIX.md", "Read status.json, MATRIX.md"),
+        ("ls -l /tmp/shop --block-size K", "Read shop"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "the end of a log is a log" {
+    let cases: Vec<(str, str)> = [
+        ("cat target/build.log|tail -45", "Read logs build.log last 45"),
+        ("tail -40 target/test.log|cut -c1-200", "Read logs test.log last 40 · first 200 columns"),
+        ("tail -n20 a.log", "Read logs a.log last 20"),
+        ("tail --pid 123 -f app.log", "Read logs app.log"),
+        ("sleep 3; lsof -nP -iTCP:55173 -sTCP:LISTEN || true; tail -n 50 logs/shop.log", "Wait for 3s · Check port 55173 · Read logs shop.log last 50"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "a search says for what and where" {
+    let cases: Vec<(str, str)> = [
+        ("rg -n \"shop-web|Image to 3D\" index.html app.html | sed -n \"1,180p\"", "Search index.html, app.html for \"shop-web|Image to 3D\""),
+        ("rg --max-count 2 cart src", "Search src for \"cart\""),
+        ("rg --color always cart src", "Search src for \"cart\""),
+        ("grep -r cart src", "Search src for \"cart\""),
+        ("git grep --max-count 2 cart src", "Search git files for \"cart\" in src"),
+        ("rg --files --max-filesize 10M /tmp -g '*.ts'", "Find *.ts in tmp"),
+        ("rg -n 'get(By|AllBy)(Text|Role).*name:' packages/ui/test", "Search test for \"get(By|AllBy)(Text|Role).*name:\""),
+        ("rg -n key a.txt || rg -n key b.txt", "Search a.txt for \"key\" · Search b.txt for \"key\""),
+        ("rg 'a|b' source.log > result.log", "Search source.log for \"a|b\""),
+        ("rg -n 'plugin|error' logs/storm.log | tail -30\ngit status --short", "Search storm.log for \"plugin|error\" · Check git status"),
+        ("git show HEAD:src/Shop.svelte | rg -n 'cartKey'", "Search Shop.svelte from HEAD for \"cartKey\""),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "git says what is looked at or changed" {
+    let cases: Vec<(str, str)> = [
+        ("git status --short", "Check git status"),
+        ("git diff --stat", "Review diff stats"),
+        ("git diff --cached --stat", "Review staged diff stats"),
+        ("git diff --check", "Check diff whitespace"),
+        ("git diff -- src/Shop.svelte src/stream.ts", "Review diff Shop.svelte, stream.ts"),
+        ("git diff --unified 3 -- src/a.ts", "Review diff a.ts"),
+        ("git add -- domain.ts store.ts", "Stage domain.ts, store.ts"),
+        ("git rev-list --count origin/main..HEAD", "Count commits origin/main..HEAD"),
+        ("git remote -v", "Check git remotes"),
+        ("git log --oneline -5", "Show recent commits"),
+        ("git show --format full abc123", "Show abc123"),
+        ("git ls-files tests/fixtures | head -80", "List tracked files in tests/fixtures"),
+        ("git check-ignore -v assets/Kitchen assets/Kitchen.usda || true", "Check git ignore for Kitchen, Kitchen.usda"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "tests and checks say what runs them" {
+    let cases: Vec<(str, str)> = [
+        ("npm test", "Run npm tests"),
+        ("pnpm run test:package", "Run pnpm tests test:package"),
+        ("yarn test", "Run yarn tests"),
+        ("npm --prefix shop run test:package", "Run npm tests test:package"),
+        ("bun test packages/ui/test/stream.test.ts --grep loads", "Run Bun tests stream.test.ts"),
+        ("npx vitest run src/lib/a.test.js src/lib/b.test.js", "Run Vitest tests a.test.js, b.test.js"),
+        ("uv run --project server --group dev pytest server/tests/test_app.py", "Run Pytest tests test_app.py"),
+        ("python -m pytest --maxfail 1 tests/test_a.py", "Run Pytest tests test_a.py"),
+        ("npx playwright test --workers 4 test/a.spec.ts", "Run Playwright tests a.spec.ts"),
+        ("npx tsc --noEmit", "Run TypeScript check"),
+        ("npx svelte-check --fail-on-warnings=false", "Run Svelte check"),
+        ("cargo --color always test --jobs 4 shop_core", "Run Cargo test shop_core"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "a script is said with its language" {
+    let cases: Vec<(str, str)> = [
+        ("node tools/scan.mjs --days 1 --json", "Run JavaScript script scan.mjs --days 1 --json"),
+        ("bash scripts/setup.sh --dry-run", "Run Shell script setup.sh --dry-run"),
+        ("python3 scripts/count.py --input a.json", "Run Python script count.py --input a.json"),
+        ("swift scripts/render.swift --preview", "Run Swift script render.swift --preview"),
+        ("python3 bin/render -c config.yml --help", "Run Python script render -c config.yml --help"),
+        ("python3 -V", "Check Python version"),
+        ("python3 -v", ""),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "files that are made, moved and changed" {
+    let cases: Vec<(str, str)> = [
+        ("rm -rf /tmp/shop && mkdir -p /tmp/shop && touch /tmp/shop/ready.txt", "Delete folder shop · Create folder shop · Create file ready.txt"),
+        ("cp src/App.svelte /tmp/Old.svelte", "Copy App.svelte -> Old.svelte"),
+        ("mv old.ts new.ts", "Move old.ts -> new.ts"),
+        ("cp --target-directory dest source.txt", "Copy source.txt -> dest"),
+        ("mkdir --mode 755 build", "Create folder build"),
+        ("magick /tmp/a.png -crop 900x650+575+135 -resize 420x303 /tmp/b.png", "Convert image a.png -> b.png"),
+        ("set -euo pipefail; mkdir -p .git/info; exclude=.git/info/exclude; touch \"$$exclude\"", "Create folder info · Create file $$exclude"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "looks at the computer" {
+    let cases: Vec<(str, str)> = [
+        ("ps -axo pid,ppid,command | rg 'matrix|playwright test --'", "Check processes for \"matrix|playwright test --\""),
+        ("pgrep -af 'ssh -N -L 45600:127.0.0.1:45600 build-win' || true", "Check processes for \"ssh -N -L 45600:127.0.0.1:45600 build-win\""),
+        ("command -v agent-browser || npx agent-browser --version; lsof -ti tcp:3000; lsof -ti tcp:5173", "Check port 3000 · Check port 5173"),
+        ("kill 60465 60466 || true", "Stop processes 60465, 60466"),
+        ("screen -ls | sed -n '1,80p'", "List screen sessions"),
+        ("tmux list-sessions", "List tmux sessions"),
+        ("df -h /Users/ada/git", "Check disk space git"),
+        ("df -h /", "Check disk space /"),
+        ("stat -f '%z %Sm' package.json", "Check file metadata package.json"),
+        ("file -b /tmp/render.png", "Identify file render.png"),
+        ("readlink -f node_modules/.bin/vite", "Resolve link vite"),
+        ("command -v agent-browser", "Find command agent-browser"),
+        ("hostname && uname -a", "Check host name · Check system info"),
+        ("wc -l src/A.svelte src/B.svelte", "Count lines in A.svelte, B.svelte"),
+        ("wc -c < bookmarklet.txt", "Count bytes in bookmarklet.txt"),
+        ("du -sh assets/Kitchen assets/Garden", "Check size of Kitchen, Garden"),
+        ("jq '.scripts' package.json", "Query JSON package.json .scripts"),
+        ("cat package.json | jq '.scripts'", "Query JSON package.json .scripts"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "the network, containers and other computers" {
+    let cases: Vec<(str, str)> = [
+        ("curl -sS -D - -o /tmp/in.html --max-time 10 http://192.0.2.4:46100/shop/sign-in", "Fetch 192.0.2.4:46100/shop/sign-in to in.html"),
+        ("for i in {1..30}; do curl -fsS http://192.0.2.4:18088/health && exit 0; sleep 2; done; exit 1", "Wait for 192.0.2.4:18088/health"),
+        ("ssh -N -L 45101:127.0.0.1:45100 build-win", "Open tunnel localhost:45101 -> build-win:45100"),
+        ("ssh -fN -L 0.0.0.0:45101:localhost:45100 ada@build-win", "Open tunnel *:45101 -> build-win:45100"),
+        ("scp -q -i '/Users/ada/My Drive/key' /tmp/in.html root@192.0.2.7:/tmp/in.html", "Upload in.html to 192.0.2.7:in.html"),
+        ("scp -P 2222 deploy@staging:/var/log/app.log ./app.log", "Download app.log from staging:app.log"),
+        ("docker ps --format '{{.Names}} {{.Image}}' | rg 'web|db'", "Check containers for \"web|db\""),
+        ("docker logs --tail 100 app", "Run Docker logs app"),
+        ("docker compose up --timeout 30 web", "Run Docker Compose up web"),
+        ("docker exec -i shop-db psql -U ada -d shop -Atc \"select id from orders where at > now() - interval '3 hours'\"", "Query PostgreSQL shop select id from orders where at > now() - interval '3 hours'"),
+        ("sqlite3 data/auth.sqlite '.tables'", "Query SQLite auth.sqlite .tables"),
+        ("mysql -u root -D app -e 'show tables'", "Query MySQL app show tables"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "what a browser is told" {
+    let cases: Vec<(str, str)> = [
+        ("npx agent-browser --session shop click @e8 && npx agent-browser --session shop snapshot -i", "Click browser element @e8 · Capture browser snapshot (interactive)"),
+        ("npx --yes agent-browser --session shop upload @e20 /Users/ada/a/06.png", "Upload 06.png to @e20"),
+        ("agent-browser wait 110000", "Wait for browser 110s"),
+        ("agent-browser get text '#status'", "Read browser #status text"),
+        ("agent-browser mouse move 1134 870", "Move browser mouse to 1134,870"),
+        ("agent-browser tab new\nagent-browser tab list\nagent-browser errors", "Open browser tab · List browser tabs · Check browser errors"),
+        ("agent-browser find role button click --name Pay", "Click browser button \"Pay\""),
+        ("agent-browser --help", "Show agent-browser help"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "installing and building" {
+    let cases: Vec<(str, str)> = [
+        ("npm install --prefix /tmp/app lodash", "Install npm package lodash"),
+        ("npm install 2>&1 | tail -3", "Install npm dependencies"),
+        ("npm view --registry https://registry.example pkg version", "Inspect npm package pkg"),
+        ("cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release", "Configure CMake . -> build"),
+        ("cmake --build build --target install", "Build CMake build"),
+        ("PORT=5199 npm run start", "npm run start"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "what's around a command isn't said" {
+    let cases: Vec<(str, str)> = [
+        ("/bin/zsh -lc 'git status --short'", "Check git status"),
+        ("/usr/bin/env bash -lc 'git diff --stat'", "Review diff stats"),
+        ("zsh -lc 'git status --short' 'name && git diff --stat'", "Check git status"),
+        ("sudo -u root sh -c 'git status --short' 'a && git diff'", "Check git status"),
+        ("wsl -d Ubuntu -- sh -c 'git status --short'", "Check git status"),
+        ("env -u A zsh -lc \"env -u B rg --files src\"", "Read directory src"),
+        ("ssh host 'docker exec app sh -lc \"npm view pkg version && cargo check\"'", "Inspect npm package pkg · Run Cargo check"),
+        ("cmd.exe /d /s /c \"type packages\\ui\\src\\message.ts\"", "Read message.ts"),
+        ("powershell -NoProfile -Command \"Remove-Item -Recurse -Force C:\\Users\\ada\\demo -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force C:\\Users\\ada\\demo\"", "Delete folder demo · Create folder demo"),
+        ("ssh build-win 'Get-Process -Id 23836 | Select-Object Id,CPU | Format-List'", "Check process 23836"),
+        ("ssh build-win 'Get-PSDrive -PSProvider FileSystem | Format-Table Name,Used'", "Check Windows drives"),
+        ("ssh build-win 'Get-ChildItem -Path C:\\,D:\\,E:\\ -Directory -ErrorAction SilentlyContinue | Select-Object FullName'", "Read directories C:, D:, E:"),
+        ("powershell -Command \"Get-ChildItem C:\\git,D:\\ -ErrorAction SilentlyContinue\"", "Read git, D:"),
+        ("docker compose -f a/docker-compose.yaml exec -T web sh -lc \"cd /var/www && sed -n '450,525p' lib/Config.php\"", "Read Config.php:450-525"),
+        ("sleep 30; ssh -o BatchMode=yes staging 'cd /srv/app && sed -n \"1,40p\" logs/current.log'", "Wait for 30s · Read current.log:1-40"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "what isn't understood is shown next to what is" {
+    let cases: Vec<(str, str)> = [
+        ("git status --short && frobnicate --all", "Check git status · frobnicate --all"),
+        ("frobnicate --all", ""),
+        ("umask -S; git status", "Check default file permissions · Check git status"),
+        ("git status; umask 027", "Check git status · Set default file permissions (umask 027)"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "where a command reads from and writes to isn't what it works on" {
+    let cases: Vec<(str, str)> = [
+        ("cargo build > /tmp/b.log 2>&1 && git status", "Run Cargo build · Check git status"),
+        ("df -h / 2>/dev/null | tail -1", "Check disk space /"),
+        ("cp a.txt b.txt 2>/dev/null", "Copy a.txt -> b.txt"),
+        ("mkdir -p a && cd a && ls -l b > list.txt", "Create folder a · Read b"),
+        ("git diff --stat <(sort a.txt) | head", "Review diff stats <(sort a.txt)"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "commands in the background, in ( ) and after a comment are said one by one" {
+    let cases: Vec<(str, str)> = [
+        ("(npm test | tail -3) & (npx tsc --noEmit; git status) & wait", "Run npm tests · Run TypeScript check · Check git status · wait"),
+        ("git status # what's new\ngit diff --stat", "Check git status · Review diff stats"),
+        ("ssh build-win 'cd /d E:\\shop && git status --short && git log --oneline -1'", "Check git status · Show recent commits"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "a loop is what it does, and how often" {
+    let cases: Vec<(str, str)> = [
+        ("for i in 1 2 3; do git status; done", "Check git status · 3 runs"),
+        ("for i in $$(seq 2 6); do git status; done", "Check git status · 5 runs"),
+        ("for u in a b; do curl -s https://example.com/$$u; done; git status", "for u in a b · do curl -s https://example.com/$$u · done · Check git status"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "a line knows where it runs" {
+    let n = nicify("PORT=5199 ssh -o BatchMode=yes ada@staging 'docker exec app sh -lc \"git status\"'")
+    assert n.host == "docker app" && n.whole
+    assert n.env == [Setting { name: "PORT", value: "5199" }]
+    // A tunnel, or something else before it, runs here.
+    assert nicify("ssh -f -N -L 1:127.0.0.1:1 staging 2>/dev/null; curl -s https://example.com").host == ""
+    assert nicify("zsh -lc \"ssh staging 'git status'\"").layers == [Layer { kind: "shell", label: "Zsh" }]
+}
+
+test "settings are kept, without what ends them" {
+    let n = nicify("A=1; export B='two words'; git status; export C=3; sed -n '5,10p' a.ts")
+    assert n.text == "Check git status · Read a.ts:5-10" && n.whole
+    assert n.env == [Setting { name: "A", value: "1" }, Setting { name: "B", value: "two words" }, Setting { name: "C", value: "3" }]
+    for p in ["env -u A", "env --unset A", "env --unset=A", "/usr/bin/env -u A --", "env -uA"] {
+        let e = nicify("$p rg --files src")
+        assert e.text == "Read directory src" && e.whole && e.env == [Setting { name: "A", value: "", unset: true }]
+    }
+    // On its own env lists them.
+    for p in ["env", "env A=1", "env -u A", "env --unknown bash -lc 'git status'"] { assert !nicify(p).whole }
+}
+
+test "a path is shown short and kept whole" {
+    assert nicify("sed -n '1,20p' src/lib/a.ts").parts == [Part.Text("Read "), Part.Path { text: "a.ts:1-20", path: "src/lib/a.ts", range: ":1-20" }]
+    let parts = nicify("node tools/scan.mjs --days 1").parts
+    assert parts[1] == Part.Path { text: "scan.mjs", path: "tools/scan.mjs", range: "" } && parts[2] == Part.Text(" --days 1")
+}
+
+test "git names are no paths" {
+    let n = nicify("bash -lc 'git fetch --no-tags shop +refs/heads/main:refs/remotes/shop/main ^refs/heads/private/*'")
+    assert n.parts.contains(Part.Ref { text: "main → shop/main", ref: "+refs/heads/main:refs/remotes/shop/main", operation: "fetch", remote: "shop" })
+    assert n.parts.contains(Part.Ref { text: "exclude private/*", ref: "^refs/heads/private/*", operation: "fetch", remote: "shop" })
+    assert !n.parts.any({ p => p is .Path { .. } })
+    assert nicify("git push origin :refs/heads/old").parts.contains(Part.Ref { text: "(delete) → old", ref: ":refs/heads/old", operation: "push", remote: "origin" })
+    assert nicify("git diff -- refs/heads/main").parts.any({ p => p is .Path { path: "refs/heads/main", .. } })
+}
+
+test "a script that's written in the command is shown" {
+    let n = nicify("python3 - <<'PY'\nimport json\nprint(json.dumps({'ok': True}))\nPY")
+    assert n.language == "python" && n.script == "import json\nprint(json.dumps({'ok': True}))" && n.kinds == ["inline-script"]
+    assert n.text == "import json print(json.dumps({'ok': True}))"
+    assert nicify("python3.12 -Ic'print(42)'").script == "print(42)"
+    assert nicify("node -e \"console.log(1)\"").language == "js"
+    assert nicify("python3 bin/render -c a.yml").script == ""
+    assert nicify("printf '%s' python3 -Ic'print(42)'").script == ""
+}
+
+test "PowerShell's Base64 is read" {
+    let n = nicify("zsh -lc \"ssh build-win 'pwsh -enc JABtACAAPQAgACcARwByAPwA3wBlACAAPNgy3zsAIABvAG4AZQAnAAoAVwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAkAG0A'\"")
+    assert n.language == "powershell" && n.script == "$$m = 'Grüße 🌲; one'\nWrite-Output $$m" && n.host == "build-win"
+    assert n.layers == [Layer { kind: "shell", label: "Zsh" }, Layer { kind: "shell", label: "PowerShell" }]
+    for bad in ["not-base64!", "QQ==", "ANg=", ""] { assert nicify("powershell -EncodedCommand $bad").script == "" }
+}
+
+test "no text is too odd" {
+    let pieces = ["$$(", "(", ")", "'", "\"", "<<A\n", "<<", "\nA\n", "\\", ";", "&", "|", "||", ">", "<(", "`", "#", " ", "é", "🌲", "for i in a; do ", "; done", "sleep 1; ", "git diff ", "ssh h ", "node ", "python3 -c ", "sed -n ", "'1,2p' ", "curl http://", "env -u ", "docker exec ", "cd /", "C:\\", "{1..", "}", "=", "A=", "-", "0"]
+    let seed: u64 = 7
+    for _ in 0..4000 {
+        let line = ""
+        for _ in 0..12 { seed = (seed * 1103515245 + 12345) % 2147483648; line.push(pieces[(seed / 65536) % pieces.len()]) }
+        let n = nicify(line)
+        assert n.text == plain(n.parts)
+    }
+}
+
+test "a long line of the same thing is read in little time" {
+    for piece in ["$$(", "(", "<<A ", "<<A\n", "sleep 1; ", "for i in a; do ", "node ", "a|", "git status; ", "cat a.txt\n", "\"$$(", "((a) ", "A=1 ", "env ", "sudo ", "<(", "curl http://a ", "bash -c '"] {
+        let line = ""
+        while line.len() < 20000 { line.push(piece) }
+        let n = nicify(line)
+        assert n.text == plain(n.parts)
+    }
+}

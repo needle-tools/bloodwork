@@ -1,0 +1,186 @@
+/// What agent-browser is told to do with a browser.
+namespace nicify
+
+priv const BROWSER_TAKES: str = "--namespace --session --session-name --profile --state --download-path --screenshot-dir --screenshot-format --screenshot-quality --selector --timeout --browser --user-data-dir --cdp --cdp-url --executable-path --extension --args --init-script"
+
+/// Which word tells the browser what to do. It's the length when there's none, and none when no browser is told anything.
+priv fn browser_verb(words: [str]) -> Option<u64> {
+    let .Some(b) = words.find_index({ w => w.contains("agent-browser") && program(w) == "agent-browser" }) else { return .None }
+    let i = b + 1
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" { i += 1; break }
+        if !w.starts_with("-") { break }
+        i += if among(w, BROWSER_TAKES) { 2 } else { 1 }
+    }
+    .Some(std.num.min(i, words.len()))
+}
+
+/// The first word from `at` that isn't an option.
+priv fn first_plain(words: [str], at: u64) -> u64 {
+    let i = at
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" { return i + 1 }
+        if !w.starts_with("-") { return i }
+        i += if among(w, BROWSER_TAKES) { 2 } else { 1 }
+    }
+    words.len()
+}
+
+priv fn browser(action: str, target: str, detail: str) -> Option<Did> { .Some(.Browser { action: action.clone(), target: target.clone(), label: "", detail: detail.clone() }) }
+
+/// A script that a browser is told to run.
+priv fn browser_script(command: str) -> Option<str> {
+    if !command.contains("agent-browser") { return .None }
+    let words = words_of(command)
+    let .Some(at) = browser_verb(words) else { return .None }
+    if has_word(words, "--help") || !among(low_case(word_at(words, at)), "eval evaluate evaluate_script") { return .None }
+    some_text(word_at(words, first_plain(words, at + 1)))
+}
+
+/// Which of its own help is read, for a search through it.
+priv fn browser_help(words: [str]) -> str {
+    let .Some(at) = browser_verb(words) else { return "" }
+    if word_at(words, at) == "skills" && !has_word(words, "--help") {
+        let k = index_of_word(words, "get") ?? words.len()
+        let skill = word_at(words, k + 1)
+        return if skill == "" { "agent-browser skills" } else { "agent-browser $skill skill" }
+    }
+    if words.any({ w => w == "--help" || w == "-h" || low_case(w) == "help" }) { "agent-browser help" } else { "" }
+}
+
+priv fn browser_did(words: [str]) -> Option<Did> {
+    let .Some(at) = browser_verb(words) else { return .None }
+    if has_word(words, "--help") { return browser("help", "", "") }
+    if at >= words.len() { return .None }
+    let verb = low_case(words[at])
+    let args = words[(at + 1)..words.len()]
+    let k = first_plain(args, 0)
+    let first = word_at(args, k)
+    let second = word_at(args, first_plain(args, std.num.min(k + 1, args.len())))
+    let how = if has_word(args, "-i") || has_word(args, "--interactive") { "interactive" } else if has_word(args, "--full") { "full page" } else if has_word(args, "--annotate") { "annotated" } else { "" }
+    match verb {
+        "open" | "goto" | "navigate" => browser("open", first, "")
+        "close" | "console" | "pages" | "reload" | "errors" | "doctor" | "install" | "help" => browser(verb, "", "")
+        "find" => found_in_browser(args)
+        "snapshot" => browser(verb, "", how)
+        "screenshot" => browser(verb, first, how)
+        "click" => browser(verb, first, "")
+        "dblclick" | "doubleclick" => browser("click", first, "double")
+        "hover" => browser(verb, first, "")
+        "upload" => uploaded(args)
+        "download" => browser(verb, first, second)
+        "fill" | "type" | "select" => browser("fill", first, verb)
+        "press" => browser(verb, first, "")
+        "keyboard" => browser("press", first, second)
+        "wait" => browser(verb, awaited(args), "")
+        "get" => browser(verb, if first == "text" && second == "body" { "body text" } else if first == "cdp-url" { "CDP URL" } else if second != "" { "$second $first" } else { first }, "")
+        "scroll" => browser(verb, with_word(first, second), "")
+        "scrollintoview" => browser("scroll", first, "into-view")
+        "drag" => browser("mouse", first, "drag")
+        "mouse" => {
+            let what = low_case(word_at(args, 0))
+            browser("mouse", if what == "move" && args.len() > 2 { "${args[1]},${args[2]}" } else { word_at(args, first_plain(args, std.num.min(1u64, args.len()))) }, what)
+        }
+        "network" => { let what = low_case(word_at(args, 0)); browser(verb, if what.starts_with("-") { "" } else { what }, "") }
+        "tab" => { let what = low_case(first); browser("tabs", if what == "new" || what == "list" { "" } else { what }, what) }
+        "session" => if low_case(first) == "list" { browser("sessions", "", "") } else { .None }
+        "viewport" => browser("emulate", size_words(args, 0), "")
+        "addinitscript" => browser("init-script", first, "")
+        "record" | "trace" | "profiler" => browser(if verb == "profiler" { "profile" } else { verb }, second, low_case(first))
+        "eval" | "evaluate" | "evaluate_script" => browser("script", "", "")
+        "set" => { let what = low_case(word_at(args, 0)); if what == "viewport" { browser("emulate", size_words(args, 1), "") } else if what == "device" { browser("emulate", word_at(args, first_plain(args, 1)), "") } else { .None } }
+        _ => .None
+    }
+}
+
+priv fn size_words(args: [str], from: u64) -> str { let (a, b) = (word_at(args, from), word_at(args, from + 1)); if b == "" { a } else { "${a}x$b" } }
+
+priv fn found_in_browser(args: [str]) -> Option<Did> {
+    let by = low_case(word_at(args, 0))
+    let end = args.len()
+    let twice = false
+    for i in 1..args.len() { if among(args[i], "click dblclick doubleclick") { end = i; twice = args[i] != "click"; break } }
+    let name = value_after(args, "--name")
+    let label = if by == "role" { let r = if end > 1 { args[1].clone() } else { "element" }; if name == "" { r } else { "$r \"$name\"" } }
+        else { "${if by == "" { "element" } else { by }} \"${std.text.join([a.clone() for a in args[std.num.min(1u64, end)..end] if !a.starts_with("-")], " ")}\"" }
+    .Some(.Browser { action: if end < args.len() { "click" } else { "find" }, target: "", label, detail: if twice { "double" } else { "" } })
+}
+
+/// Whether a word names an element as the browser counts them: @e12, e3_4 or 7.
+priv fn is_element(word: str) -> bool {
+    let b: [u8] = word
+    let i: u64 = 0
+    if i < b.len() && b[i] == '@' { i += 1 }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') { i += 1 }
+    let end = past_digits(b, i)
+    if end == i { return false }
+    if end < b.len() && b[end] == '_' { let more = past_digits(b, end + 1); return more > end + 1 && more == b.len() }
+    end == b.len()
+}
+
+priv fn uploaded(args: [str]) -> Option<Did> {
+    let plain = [a.clone() for a in args if a != "" && !a.starts_with("-")]
+    if plain.find_index({ a => low_case(a) == "to" }) is .Some(i) { if i > 0 { return browser("upload", word_at(plain, i + 1), plain[i - 1]) } }
+    let target = ""
+    for a in plain { if is_element(a) { target = a.clone(); break } }
+    let file = ""
+    for a in plain { if a != target && is_image(a) { file = a.clone(); break } }
+    if file == "" { for a in plain { if a != target { file = a.clone(); break } } }
+    browser("upload", target, file)
+}
+
+/// What a browser waits for.
+priv fn awaited(args: [str]) -> str {
+    for i in 0..args.len() {
+        let a = args[i]
+        let next = word_at(args, i + 1)
+        if next != "" {
+            if a == "--load" { return "load $next" }
+            if a == "--url" { return "URL $next" }
+            if a == "--text" { return next }
+            if a == "--fn" { return "function" }
+        }
+        if all_digits(a) { let ms = number_in(a); return if ms == 0 { a.clone() } else if ms < 1000 { "${ms}ms" } else if ms % 1000 == 0 { "${ms / 1000}s" } else { "${tenths(ms.to_f64() / 1000.0)}s" } }
+        if !a.starts_with("-") { return a.clone() }
+    }
+    ""
+}
+
+priv fn say_browser(mut out: Vec<Part>, d: Did) {
+    let .Browser { action, target, label, detail } = d else { return }
+    let what = if label != "" { label.clone() } else { target.clone() }
+    match action {
+        "open" => put(mut out, "Open browser ${if target == "" { "page" } else { short_url(target) }}")
+        "close" => put(mut out, "Close browser")
+        "snapshot" => put(mut out, if detail == "" { "Capture browser snapshot" } else { "Capture browser snapshot ($detail)" })
+        "screenshot" => { put(mut out, if detail == "" { "Capture browser screenshot" } else { "Capture browser screenshot ($detail)" }); put_one(mut out, " ", target) }
+        "click" => put(mut out, with_word("${if detail == "double" { "Double-click" } else { "Click" }} browser${if label == "" { " element" } else { "" }}", what))
+        "hover" => put(mut out, with_word("Hover browser element", what))
+        "find" => put(mut out, "Find browser ${if what == "" { "element" } else { what }}")
+        "upload" => { put(mut out, "Upload "); if detail == "" { put(mut out, "file") } else { put_path(mut out, detail) }; if what != "" { put(mut out, " to $what") } }
+        "download" => { put(mut out, "Download from browser"); if detail != "" { put_one(mut out, " to ", detail) } else if target != "" { put(mut out, " $target") } }
+        "fill" => put(mut out, with_word("${if detail == "type" { "Type into" } else if detail == "select" { "Select in" } else { "Fill" }} browser element", what))
+        "press" => put(mut out, with_word("Press browser key", target))
+        "wait" => put(mut out, with_word("Wait for browser", target))
+        "get" => put(mut out, with_word("Read browser", target))
+        "scroll" => put(mut out, if detail == "into-view" && target != "" { "Scroll browser element $target into view" } else { with_word("Scroll browser", target) })
+        "mouse" => put(mut out, if detail == "move" { if target == "" { "Move browser mouse" } else { "Move browser mouse to $target" } } else if detail == "drag" { with_word("Drag browser element", target) } else if detail == "" { "Use browser mouse" } else { with_word("Use browser mouse $detail", target) })
+        "console" => put(mut out, "Check console messages")
+        "network" => put(mut out, if target == "requests" { "Check network requests" } else { with_word("Check network", target) })
+        "pages" => put(mut out, "List browser pages")
+        "reload" => put(mut out, "Reload page")
+        "tabs" => put(mut out, if detail == "new" { "Open browser tab" } else if detail == "list" { "List browser tabs" } else if target == "" { "Switch browser tab" } else { "Switch to browser tab $target" })
+        "sessions" => put(mut out, "List browser sessions")
+        "errors" => put(mut out, "Check browser errors")
+        "doctor" => put(mut out, "Check browser setup")
+        "install" => put(mut out, "Install browser")
+        "help" => put(mut out, "Show agent-browser help")
+        "init-script" => { put(mut out, "Load browser init script"); put_one(mut out, " ", target) }
+        "record" | "trace" | "profile" => { put(mut out, "${if detail == "stop" { "Stop" } else { "Start" }} browser ${if action == "record" { "recording" } else if action == "profile" { "profiler" } else { "trace" }}"); put_one(mut out, " to ", target) }
+        "emulate" => put(mut out, if target == "" { "Emulate browser" } else { "Emulate $target" })
+        "script" => put(mut out, "Run browser script")
+        _ => put(mut out, "Use browser")
+    }
+}

@@ -1,0 +1,253 @@
+/// How a line for the shell is put together: commands, what's between them, and their words.
+namespace nicify
+
+/// The words of a command, without quotes. What's in $( ) stays one word.
+pub fn words_of(command: str) -> Vec<str> { let at: Vec<u64> = []; words_from(command, mut at, false) }
+
+/// The words, and where each starts. With `stop` they end where the command does.
+priv fn words_from(command: str, mut at: Vec<u64>, stop: bool) -> Vec<str> {
+    let b: [u8] = command
+    let out: Vec<str> = []
+    let now = std.bytes.Bytes.new()
+    let closes = true
+    let (quote, inner, from, i): (u8, u64, u64, u64) = (0, 0, b.len(), 0)
+    while i < b.len() {
+        let c = b[i]
+        if from == b.len() && !is_ws(c) { from = i }
+        if is_plain(c) {
+            let end = i + 1
+            while end < b.len() && is_plain(b[end]) { end += 1 }
+            now.push_bytes(b[i..end])
+            i = end
+            continue
+        }
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if quote != 39 && c == '$' && next == '(' && closes {
+            if past_inner(b, i + 1) is .Some(end) { now.push_bytes(b[i..end]); i = end; continue }
+            closes = false
+        }
+        if quote != 39 && c == '$' && next == '(' { inner += 1; now.push_str("$("); i += 2; continue }
+        if inner > 0 && c == ')' { inner -= 1; now.push_byte(c); i += 1; continue }
+        if c == '\\' && quote != 39 && i + 1 < b.len() && escapes(next, quote != 0) {
+            // A line that goes on in the next one.
+            if next != 10 { now.push_byte(next) } else if now.is_empty() { from = b.len() }
+            i += 2
+            continue
+        }
+        if quote != 0 { if c == quote { quote = 0 } else { now.push_byte(c) }; i += 1; continue }
+        if inner > 0 { now.push_byte(c); i += 1; continue }
+        if c == 39 || c == 34 { quote = c; i += 1; continue }
+        if stop && (c == 10 || c == ';' || c == '&' || c == '|' || c == '<' || c == '>') {
+            // The number in front of an arrow belongs to the arrow.
+            if (c == '<' || c == '>') && from < i && all_digits(command[from..i]) { now.clear() }
+            break
+        }
+        if is_ws(c) {
+            if !now.is_empty() { out.push(std.text.from_utf8_lossy(now)); at.push(from); now.clear() }
+            from = b.len()
+        } else { now.push_byte(c) }
+        i += 1
+    }
+    if !now.is_empty() { out.push(std.text.from_utf8_lossy(now)); at.push(from) }
+    out
+}
+
+/// Whether it means only itself, wherever it is.
+priv fn is_plain(c: u8) -> bool { is_wordy(c) || (c >= '+' && c <= '/') || c == ':' || c == '=' || c >= 128 }
+
+priv fn escapes(c: u8, quoted: bool) -> bool {
+    if c == 34 || c == '\\' || c == '$' || c == '`' { return true }
+    !quoted && (is_ws(c) || c == 39 || c == '|' || c == '&' || c == ';' || c == '<' || c == '>')
+}
+
+/// The words of the first command before a pipe, without where it reads from and writes to. With `reads` the file it reads stays.
+priv fn own_words(command: str, reads: bool) -> Vec<str> {
+    let b: [u8] = command
+    if !b.any({ c => c == '|' || c == '<' || c == '>' }) { return words_of(command) }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let closes = true
+    let (quote, inner, i): (u8, u64, u64) = (0, 0, 0)
+    while i < b.len() {
+        let c = b[i]
+        if quote != 39 && c == '$' && closes && i + 1 < b.len() && b[i + 1] == '(' {
+            if past_inner(b, i + 1) is .Some(end) { out.push_bytes(b[i..end]); i = end; continue }
+            closes = false
+        }
+        if c == '\\' && quote != 39 { out.push_byte(c); if i + 1 < b.len() { out.push_byte(b[i + 1]) }; i += 2; continue }
+        if quote != 39 && c == '$' && i + 1 < b.len() && b[i + 1] == '(' { inner += 1 } else if inner > 0 && c == ')' { inner -= 1 }
+        if quote != 0 { if c == quote { quote = 0 }; out.push_byte(c); i += 1; continue }
+        if c == 39 || c == 34 { quote = c }
+        if inner > 0 || !(c == '|' || c == '<' || c == '>') { out.push_byte(c); i += 1; continue }
+        if c == '|' { break }
+        // A number or & right before belongs to it.
+        let n = out.len()
+        while n > 0 && is_num(out.view_of()[n - 1]) { n -= 1 }
+        if n > 0 && out.view_of()[n - 1] == '&' { n -= 1 }
+        if n == 0 || is_ws(out.view_of()[n - 1]) { out.resize(n, 0) }
+        let from = i
+        while i < b.len() && (b[i] == '<' || b[i] == '>' || b[i] == '&') { i += 1 }
+        // <( ) is a word, and what's typed in ends the command.
+        if i < b.len() && b[i] == '(' { i = push_inner(mut out, b, from); continue }
+        if i >= from + 2 && c == '<' && b[from + 1] == '<' && !(i == from + 3) { break }
+        i = past_blank(b, i)
+        out.push_byte(' ')
+        if reads && c == '<' { continue }
+        while i < b.len() && !is_ws(b[i]) && b[i] != '|' && b[i] != ';' {
+            if b[i] == 39 || b[i] == 34 { i = std.num.min(b.len(), std.bytes.find_byte(b, i + 1, b.len(), b[i]) + 1) } else if b[i] == '\\' { i = std.num.min(b.len(), i + 2) } else { i += 1 }
+        }
+    }
+    words_of(std.text.from_utf8_lossy(out))
+}
+
+/// Past the ( … ) that starts here, which has quotes, more of them and typed in texts of its own. It's none when it doesn't end.
+priv fn past_inner(b: [u8], at: u64) -> Option<u64> {
+    // The quote around each ( that's open.
+    let open: Vec<u8> = []
+    let (quote, i): (u8, u64) = (0, at)
+    let lost: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && quote != 39 { i += 2; continue }
+        if quote == 39 { if c == 39 { quote = 0 }; i += 1; continue }
+        if c == 34 { quote = if quote == 34 { 0 } else { 34 }; i += 1; continue }
+        if quote == 34 {
+            if c == '$' && i + 1 < b.len() && b[i + 1] == '(' { open.push(quote); quote = 0; i += 1 }
+            i += 1
+            continue
+        }
+        if c == 39 { quote = 39 } else if c == '(' { open.push(0) } else if c == ')' {
+            quote = open.pop() ?? 0
+            if open.is_empty() { return .Some(i + 1) }
+        } else if c == '<' && lost < 8 && i + 1 < b.len() && b[i + 1] == '<' {
+            if past_typed(b, i) is .Some(end) { i = end; continue }
+            lost += 1
+            i += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Past the text that's typed in from here.
+priv fn past_typed(b: [u8], at: u64) -> Option<u64> {
+    let .Some(t) = next_typed(b, at) else { return .None }
+    if t.open != at { return .None }
+    let start = std.bytes.find_byte(b, t.after, b.len(), 10)
+    if start >= b.len() { return .None }
+    let .Some(found) = closing_line(b, start + 1, b[t.name..t.name_end]) else { return .None }
+    .Some(found.1)
+}
+
+/// Adds a <( … ) so that it's read as one word, and says where it ends.
+priv fn push_inner(mut out: std.bytes.Bytes, b: [u8], from: u64) -> u64 {
+    let (quote, depth, i): (u8, u64, u64) = (0, 0, from)
+    out.push_byte(' ')
+    while i < b.len() {
+        let c = b[i]
+        if escapes(c, false) { out.push_byte('\\') }
+        out.push_byte(c)
+        i += 1
+        if quote != 0 { if c == quote { quote = 0 } } else if c == 39 || c == 34 { quote = c } else if c == '(' { depth += 1 } else if c == ')' { depth -= 1; if depth == 0 { break } }
+    }
+    i
+}
+
+/// The commands of a line that run one after the other, each with its pipes.
+pub fn commands_of(line: str) -> Vec<str> { parts_of(line, false) }
+/// The commands of one with pipes, in order.
+pub fn pipes_of(command: str) -> Vec<str> { parts_of(command, true) }
+
+priv fn parts_of(line: str, pipes: bool) -> Vec<str> {
+    let b: [u8] = line
+    let out: Vec<str> = []
+    let texts = if pipes { [] } else { typed_in(b) }
+    let closes = true
+    let (quote, inner, from, i, t): (u8, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    while i < b.len() {
+        while t < texts.len() && i > texts[t].0 { t += 1 }
+        if t < texts.len() && i == texts[t].0 { i = texts[t].1; t += 1; continue }
+        let c = b[i]
+        if quote != 39 && c == '$' && closes && i + 1 < b.len() && b[i + 1] == '(' {
+            if past_inner(b, i + 1) is .Some(end) { i = end; continue }
+            closes = false
+        }
+        if c == '\\' && quote != 39 { i += 2; continue }
+        if quote != 0 { if c == quote { quote = 0 }; i += 1; continue }
+        if c == 39 || c == 34 { quote = c; i += 1; continue }
+        // A comment, which may have a quote in it.
+        if c == '#' && !pipes && (i == 0 || is_ws(b[i - 1])) {
+            if inner == 0 { add_part(mut out, line, from, i) }
+            i = std.bytes.find_byte(b, i, b.len(), 10)
+            if inner == 0 { from = i }
+            continue
+        }
+        if c == '(' { inner += 1 } else if c == ')' && inner > 0 { inner -= 1 }
+        if inner > 0 { i += 1; continue }
+        let twice = (c == '&' || c == '|') && i + 1 < b.len() && b[i + 1] == c
+        let behind = c == '&' && !twice && !(i > 0 && (b[i - 1] == '>' || b[i - 1] == '<')) && !(i + 1 < b.len() && b[i + 1] == '>')
+        let ends = if pipes { c == '|' && !twice && (i == 0 || b[i - 1] != '|') } else { c == ';' || c == 10 || twice || behind }
+        if ends {
+            add_part(mut out, line, from, i)
+            if twice { i += 1 }
+            from = i + 1
+        }
+        i += 1
+    }
+    add_part(mut out, line, from, b.len())
+    out
+}
+
+priv fn add_part(mut out: Vec<str>, line: str, from: u64, to: u64) {
+    if from >= to { return }
+    let part: view str = std.text.trim_view(line[from..to])
+    if part.len() > 0 { out.push(part.to_owned()) }
+}
+
+/// A text that's typed into a command, such as <<EOF: where the opening is, where its name is, where its lines start, and where the closing name starts and ends.
+@derive(Copy)
+priv struct Typed { open: u64, name: u64, name_end: u64, after: u64 }
+
+/// The next <<NAME at or after `at`.
+priv fn next_typed(b: [u8], at: u64) -> Option<Typed> {
+    let i = std.bytes.find(b, at, b.len(), b"<<")
+    while i < b.len() {
+        let k = i + 2
+        if k < b.len() && b[k] == '-' { k += 1 }
+        k = past_ws(b, k)
+        let quoted = k < b.len() && (b[k] == 39 || b[k] == 34)
+        if quoted { k += 1 }
+        let end = past_name(b, k)
+        if end > k { return .Some(Typed { open: i, name: k, name_end: end, after: if end < b.len() && (b[end] == 39 || b[end] == 34) { end + 1 } else { end } }) }
+        i = std.bytes.find(b, i + 1, b.len(), b"<<")
+    }
+    .None
+}
+
+/// Where the line with only this name on it is, from its start to its end.
+priv fn closing_line(b: [u8], from: u64, name: [u8]) -> Option<(u64, u64)> {
+    let at = from
+    while at < b.len() {
+        let k = if b[at] == 9 { at + 1 } else { at }
+        if k + name.len() <= b.len() && std.bytes.starts_with(b[k..b.len()], name) {
+            let end = past_blank(b, k + name.len())
+            if end == b.len() || b[end] == 10 || b[end] == 13 { return .Some((at, end)) }
+        }
+        at = std.bytes.find_byte(b, at, b.len(), 10) + 1
+    }
+    .None
+}
+
+/// Where texts typed into commands are, with the name that ends each. What's in one isn't looked at.
+priv fn typed_in(b: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (at, lost): (u64, u64) = (0, 0)
+    // Looking for an end that isn't there takes a while, so that's done only a few times.
+    while lost < 20 {
+        let .Some(t) = next_typed(b, at) else { break }
+        at = t.after
+        let start = std.bytes.find_byte(b, t.after, b.len(), 10)
+        if start >= b.len() { break }
+        if closing_line(b, start + 1, b[t.name..t.name_end]) is .Some(found) { out.push((start, found.1)); at = found.1 } else { lost += 1 }
+    }
+    out
+}

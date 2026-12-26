@@ -1,0 +1,560 @@
+/// What commands of programs with words of their own do: git, packages, containers, tests, databases and the like.
+namespace nicify
+
+// Git.
+
+priv const GIT_TAKES: str = "-b -B -C -G -S -U -X --author --branch --conflict --diff-filter --dst-prefix --exclude --exclude-from --exclude-per-directory --format --git-dir --grep --line-prefix --max-count --message --onto --orphan --output --pretty --since --src-prefix --stat-width --strategy --strategy-option --until --unified --word-diff-regex --work-tree -m"
+priv const GIT_VERBS: str = "restore checkout switch stash worktree fetch pull push merge rebase tag config submodule lfs symbolic-ref cherry-pick ls-tree for-each-ref ls-remote"
+
+/// Which word says what git is to do.
+priv fn git_verb(words: [str]) -> u64 {
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i]
+        if among(w, "-C -c --git-dir --work-tree") { i += 2; continue }
+        if !(w.starts_with("-C") || w.starts_with("-c") || w.starts_with("--git-dir=") || w.starts_with("--work-tree=")) { return i }
+        i += 1
+    }
+    1
+}
+
+priv fn git_names(words: [str], from: u64, to: u64, head: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    let rest = false
+    while i < to {
+        let w = words[i]
+        i += 1
+        if w == "--" { rest = true; continue }
+        if !rest && w.starts_with("-") { if among(w, GIT_TAKES) { i += 1 }; continue }
+        if has_byte(w, '|') || has_byte(w, '>') { break }
+        if w != "." && (head || w != "HEAD") { out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn git(action: str, targets: Vec<str>) -> Did { .Git { action: action.clone(), targets: targets.clone(), revisions: [], rev: "", pattern: "", staged: false } }
+
+/// Whether a word of git diff says which commit, and not which file.
+priv fn is_revision(w: str) -> bool {
+    if w.starts_with("refs/") || w == "HEAD" || w.starts_with("HEAD~") || w.starts_with("HEAD^") { return true }
+    let b: [u8] = w
+    b.len() >= 7 && b.len() <= 40 && !b.any({ c => !(is_num(c) || (c >= 'a' && c <= 'f')) })
+}
+
+priv fn git_did(words: [str]) -> Option<Did> {
+    let at = git_verb(words)
+    let verb = low_case(word_at(words, at))
+    let n = words.len()
+    if among(verb, "status remote log branch rev-parse commit") { return .Some(git(verb, [])) }
+    if verb == "diff" {
+        let split = n
+        for i in (at + 1)..n { if words[i] == "--" { split = i; break } }
+        let before = git_names(words, at + 1, split, true)
+        let revisions = before.filter({ w => split < n || is_revision(w) })
+        let targets = if split < n { [w.clone() for w in words[(split + 1)..n]] } else { before.filter({ w => !is_revision(w) }) }
+        let staged = has_word(words, "--cached") || has_word(words, "--staged")
+        let action = if has_word(words, "--check") { "diff-check" } else if has_word(words, "--stat") || has_word(words, "--name-status") { "diff-stat" } else { "diff" }
+        return .Some(.Git { action, targets, revisions, rev: "", pattern: "", staged })
+    }
+    if verb == "show" {
+        let args = git_names(words, at + 1, n, false)
+        for a in args {
+            let b: [u8] = a
+            let c = std.bytes.find_byte(b, 0, b.len(), ':')
+            if c == 0 || c + 1 >= b.len() || b[0..c].any({ x => is_ws(x) }) { continue }
+            return .Some(.Git { action: "show-file", targets: [a[(c + 1)..b.len()].clone()], revisions: [], rev: a[0..c].clone(), pattern: "", staged: false })
+        }
+        return .Some(git("show", if args.len() > 0 { [args[0].clone()] } else { [] }))
+    }
+    if verb == "rev-list" && has_word(words, "--count") {
+        let range = paths_in(words, at + 1, "--max-count --since --until")
+        return .Some(git("rev-list-count", if range.len() > 0 { [range[0].clone()] } else { [] }))
+    }
+    if verb == "clone" { return .Some(git(verb, paths_in(words, at + 1, "-b --branch -c --config --depth --filter -j --jobs -o --origin --reference --reference-if-able --separate-git-dir --server-option --template -u --upload-pack"))) }
+    if verb == "grep" {
+        let args = git_names(words, at + 1, n, false)
+        return .Some(.Git { action: verb, targets: if args.len() > 1 { args.slice(1, args.len()) } else { [] }, revisions: [], rev: "", pattern: word_at(args, 0), staged: false })
+    }
+    if among(verb, "ls-files check-ignore add") || among(verb, GIT_VERBS) { return .Some(git(verb, git_names(words, at + 1, n, false))) }
+    .None
+}
+
+// Packages, containers and languages.
+
+priv fn package_did(words: [str], manager: str) -> Option<Did> {
+    if manager != "npm" && manager != "npx" { return .None }
+    let first = word_at(words, 1)
+    if first == "-v" || first == "--version" { return .Some(.Package { manager: manager.clone(), action: "version", targets: [] }) }
+    let i = if manager == "npm" { past_options(words, 1, NPM_TAKES) } else { past_npx(words) }
+    let verb = word_at(words, i)
+    if verb == "" { return .None }
+    let rest = names_in(words, i + 1, NPM_TAKES)
+    if manager == "npm" && among(verb, "view info") { return .Some(.Package { manager: manager.clone(), action: "inspect", targets: if rest.len() > 0 { [rest[0].clone()] } else { [] } }) }
+    if manager == "npm" && among(verb, "install i ci") { return .Some(.Package { manager: manager.clone(), action: "install", targets: rest }) }
+    let targets: Vec<str> = [verb]
+    targets.append_move(move rest)
+    .Some(.Package { manager: manager.clone(), action: "run", targets })
+}
+
+/// Which word of npx is the program it runs, or 0.
+priv fn past_npx(words: [str]) -> u64 {
+    let i: u64 = 1
+    while i < words.len() {
+        if among(words[i], "--yes -y --no-install") { i += 1; continue }
+        if among(words[i], "--package -p") { i += 2; continue }
+        return i
+    }
+    0
+}
+
+priv fn python_did(words: [str]) -> Option<Did> {
+    let action = match python_of(words) {
+        .File(d) => return .Some(d.clone())
+        .Module { name, rest } => {
+            if name == "pytest" { return .Some(.Test { runner: "Pytest", targets: tested(words, rest), check: false }) }
+            return .Some(.Runtime { runtime: "Python", action: "module", targets: [name.clone()] })
+        }
+        .Eval(_) => "eval", .Version => "version", .Help => "help", .Other => return .None
+    }
+    .Some(.Runtime { runtime: "Python", action, targets: [] })
+}
+
+priv fn node_did(words: [str]) -> Option<Did> {
+    let first = word_at(words, 1)
+    let action = if first == "-v" || first == "--version" { "version" } else if has_word(words, "--help") || has_word(words, "-h") { "help" } else {
+        let how = ""
+        for w in words { if among(w, "-p -e --eval -c") { how = w.clone(); break } }
+        if how != "" && how != "-c" { "eval" } else if first == "--check" { "check" } else { return .None }
+    }
+    let targets = if action == "check" { names_in(words, 2, "") } else { [] }
+    .Some(.Runtime { runtime: "Node", action, targets })
+}
+
+priv const DOCKER_TAKES: str = "--config --context --env --env-file --entrypoint --file --filter --format --host --label --log-driver --log-level --name --network --parallel --platform --profile --progress --project-directory --project-name --publish --scale --timeout --tail --tag --user --volume --workdir -e -h -l -p -u -v -w"
+
+priv fn docker_did(words: [str], name: str) -> Option<Did> {
+    let i = if name == "docker" { past_options(words, 1, DOCKER_TAKES) } else { 1u64 }
+    let compose = name != "docker" || word_at(words, i) == "compose"
+    if compose && name == "docker" { i += 1 }
+    let file = ""
+    while i < words.len() && words[i].starts_with("-") {
+        if words[i] == "-f" || words[i] == "--file" { file = word_at(words, i + 1); i += 2 } else { i += if among(words[i], "--env-file --project-name --project-directory --profile --parallel -p") { 2 } else { 1 } }
+    }
+    let action = word_at(words, i)
+    if action == "" { return .None }
+    .Some(.Docker { action: if compose { "compose:$action" } else { action }, targets: names_in(words, i + 1, DOCKER_TAKES), file })
+}
+
+priv const CARGO_TAKES: str = "--color --config --exclude --features --jobs --manifest-path --message-format --package --profile --target --target-dir --timings --version -j -p -z"
+
+priv fn cargo_did(words: [str]) -> Option<Did> {
+    let i = past_options(words, 1, CARGO_TAKES)
+    let action = word_at(words, i)
+    if action == "" { .None } else { .Some(.Cargo { action, targets: names_in(words, i + 1, CARGO_TAKES) }) }
+}
+
+/// What's tested: words that aren't options.
+priv fn tested(words: [str], from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < words.len() {
+        let w = words[i]
+        i += 1
+        if w == "--" { continue }
+        if w.starts_with("-") { if among(w, "--basetemp --confcutdir --environment --grep-invert --grep --import-mode --max-concurrency --max-workers --maxWorkers --maxfail --min-workers --minWorkers --pool --test-name-pattern --project --reporter --repeat-each --retries --rootdir --shard --tb --config --timeout --testTimeout --workers -t -c -j -k -m") { i += 1 }; continue }
+        if has_byte(w, '|') || has_byte(w, '>') { break }
+        out.push(w.clone())
+    }
+    out
+}
+
+priv fn test_did(words: [str], name: str) -> Option<Did> {
+    if among(name, "bash dash ksh sh zsh") && has_word(words, "-n") { return .Some(.Test { runner: "Shell", targets: tested(words, 1), check: true }) }
+    if name == "bun" && word_at(words, 1) == "test" { return .Some(.Test { runner: "Bun", targets: tested(words, 2), check: false }) }
+    if name == "node" { if index_of_word(words, "--test") is .Some(i) { return .Some(.Test { runner: "Node", targets: tested(words, i + 1), check: false }) } }
+    if among(name, "npm pnpm yarn") { if package_verb(words, name) is .Some(i) {
+        if words[i] == "test" { return .Some(.Test { runner: name.clone(), targets: tested(words, i + 1), check: false }) }
+        let script = word_at(words, i + 1)
+        if among(words[i], "run run-script") && (script == "test" || script.starts_with("test:")) {
+            let targets: Vec<str> = [script]
+            targets.append_move(tested(words, i + 2))
+            return .Some(.Test { runner: name.clone(), targets, check: false })
+        }
+    } }
+    let at = if name == "npx" || name == "bunx" { past_npx(words) } else { 0 }
+    let by = if at > 0 { program(words[at]) } else { "" }
+    let next = word_at(words, at + 1)
+    if by == "vitest" { return .Some(.Test { runner: "Vitest", targets: tested(words, if next == "run" { at + 2 } else { at + 1 }), check: false }) }
+    if by == "playwright" && next == "test" { return .Some(.Test { runner: "Playwright", targets: tested(words, at + 2), check: false }) }
+    if by == "tsx" && next == "--test" { return .Some(.Test { runner: "TypeScript", targets: tested(words, at + 2), check: false }) }
+    if by == "tsc" || name == "tsc" { return .Some(.Test { runner: "TypeScript", targets: [], check: true }) }
+    if by == "svelte-check" || name == "svelte-check" { return .Some(.Test { runner: "Svelte", targets: [], check: true }) }
+    for i in 0..words.len() { if words[i].contains("pytest") && program(words[i]) == "pytest" { return .Some(.Test { runner: "Pytest", targets: tested(words, i + 1), check: false }) } }
+    .None
+}
+
+// The computer, and others.
+
+priv fn umask_did(words: [str]) -> Option<Did> {
+    if words.len() == 1 { return .Some(.Umask { mask: "" }) }
+    if words.len() > 2 { return .None }
+    let m = words[1].clone()
+    if m == "-S" || m == "-p" { return .Some(.Umask { mask: "" }) }
+    let b: [u8] = m
+    if b.len() <= 4 && !b.any({ c => c < '0' || c > '7' }) && (b.len() < 4 || b[0] == '0') { return .Some(.Umask { mask: m }) }
+    for part in m.split(",") {
+        let p: [u8] = part
+        let i: u64 = 0
+        while i < p.len() && (p[i] == 'u' || p[i] == 'g' || p[i] == 'o' || p[i] == 'a') { i += 1 }
+        if i == p.len() || !(p[i] == '=' || p[i] == '+' || p[i] == '-') { return .None }
+        if p[(i + 1)..p.len()].any({ c => c != 'r' && c != 'w' && c != 'x' }) { return .None }
+    }
+    .Some(.Umask { mask: m })
+}
+
+priv fn looked(probe: Probe, targets: Vec<str>) -> Option<Did> { if targets.len() == 0 { .None } else { .Some(.Look { probe, targets: targets.clone() }) } }
+
+priv fn look_did(words: [str], name: str) -> Option<Did> {
+    match name {
+        "df" => { let t = plain_words(words, "-B --block-size"); t.retain({ x => x != "." }); looked(.Space, if t.len() > 0 { t } else { ["."] }) }
+        "stat" => looked(.Facts, plain_words(words, "-f -c --format --printf"))
+        "file" => looked(.Type, plain_words(words, "-m -F"))
+        "readlink" | "realpath" => looked(.Link, plain_words(words, ""))
+        "which" | "where" => looked(.Which, plain_words(words, ""))
+        "command" => if word_at(words, 1) == "-v" && words.len() > 2 { looked(.Which, [words[2].clone()]) } else { .None }
+        "get-command" => {
+            let end = index_of_word(words, "|") ?? words.len()
+            let out: Vec<str> = []
+            for w in plain_words(words[0..end], "-ErrorAction -WarningAction") { for t in w.split(",") { if t != "" { out.push(t.clone()) } } }
+            looked(.Which, out)
+        }
+        "shasum" | "sha256sum" | "md5sum" => { let t = plain_words(words, "-a"); t.retain({ x => !all_digits(x) }); looked(.Checksum, t) }
+        _ => .None
+    }
+}
+
+priv fn workflow_did(words: [str], name: str) -> Option<Did> {
+    let a = low_case(word_at(words, 1))
+    let b = low_case(word_at(words, 2))
+    let c = word_at(words, 3)
+    if name == "tmux" { return if a == "ls" || a == "list-sessions" { .Some(.Sessions) } else { .None } }
+    if name == "tailscale" { return if a == "status" { .Some(.Workflow { tool: "Tailscale", action: "Check Tailscale status" }) } else if a == "ip" { .Some(.Workflow { tool: "Tailscale", action: "Check Tailscale IP" }) } else { .None } }
+    if name == "gh" {
+        let action = if (a == "pr" || a == "issue") && b == "view" { with_word("Inspect GitHub ${if a == "pr" { "PR" } else { "ISSUE" }}", c) }
+            else if (a == "pr" || a == "issue") && b == "list" { if a == "pr" { "List GitHub PRs" } else { "List GitHub issues" } }
+            else if a == "run" { "Inspect GitHub Actions runs" } else { return .None }
+        return .Some(.Workflow { tool: "GitHub", action })
+    }
+    let action = if a == "config" && b == "get-value" { with_word("Check Google Cloud", if c == "" { "config" } else { c }) }
+        else if a == "run" && b == "services" && low_case(c) == "list" { with_word("List Google Cloud Run services", value_of(words, "--region")) }
+        else if a == "projects" && b == "list" { "List Google Cloud projects" } else { return .None }
+    .Some(.Workflow { tool: "Google Cloud", action })
+}
+
+priv fn with_word(text: str, word: str) -> str { if word == "" { text.clone() } else { "$text $word" } }
+
+/// The value of an option, after it or after its =.
+priv fn value_of(words: [str], option: str) -> str {
+    let start = "$option="
+    for i in 0..words.len() { if words[i] == option { return word_at(words, i + 1) }; if words[i].starts_with(start) { return words[i][start.len()..words[i].len()].clone() } }
+    ""
+}
+
+/// Ports of another computer that are opened here.
+priv fn tunnel_did(words: [str]) -> Option<Did> {
+    let specs: Vec<str> = []
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" { i += 1; continue }
+        if w == "-L" { if i + 1 < words.len() { specs.push(words[i + 1].clone()) }; i += 2; continue }
+        if w.starts_with("-L") { specs.push(w[2..w.len()].clone()); i += 1; continue }
+        if !w.starts_with("-") { break }
+        i += if among(w, SSH_TAKES) { 2 } else { 1 }
+    }
+    if specs.len() == 0 || i >= words.len() { return .None }
+    let p = specs[specs.len() - 1].split(":")
+    if p.len() < 3 || p.len() > 4 || p.any({ x => x == "" }) { return .None }
+    let k = p.len() - 3
+    let here = if k == 1 { near_name(p[0], true) } else { "localhost" }
+    let there = near_name(p[k + 1], false)
+    let host = host_name(words[i])
+    .Some(.Tunnel { near: "$here:${p[k]}", far: if there == "localhost" { "$host:${p[k + 2]}" } else { "$host:$there:${p[k + 2]}" }, count: specs.len(), host })
+}
+
+priv fn near_name(host: str, here: bool) -> str {
+    let h = host_name(host)
+    if among(low_case(h), "localhost 127.0.0.1 ::1") { return "localhost" }
+    if here && among(h, "0.0.0.0 :: *") { return "*" }
+    h
+}
+
+/// scp, when one side is another computer.
+priv fn copy_far(words: [str]) -> Option<Did> {
+    let ends = plain_words(words, "-B -c -D -F -i -J -l -o -P -S")
+    if ends.len() < 2 { return .None }
+    let (a, b) = (ends[0].clone(), ends[ends.len() - 1].clone())
+    let (x, y) = (far_end(a), far_end(b))
+    if x.is_some() == y.is_some() { return .None }
+    if y is .Some(to) { return .Some(.Transfer { upload: true, host: to.0.clone(), near: a, far: to.1.clone() }) }
+    if x is .Some(from) { return .Some(.Transfer { upload: false, host: from.0.clone(), near: b, far: from.1.clone() }) }
+    .None
+}
+
+/// "ada@example.com:/tmp/a", cut into the computer and the path there.
+priv fn far_end(place: str) -> Option<(str, str)> {
+    let b: [u8] = place
+    if b.len() > 2 && is_letter(b[0]) && b[1] == ':' && is_slash(b[2]) { return .None }
+    let c = std.bytes.find_byte(b, 0, b.len(), ':')
+    if c == 0 || c + 1 >= b.len() || has_byte(place[0..c], 32) { return .None }
+    .Some((host_name(place[0..c]), place[(c + 1)..b.len()].clone()))
+}
+
+priv fn fetch_did(words: [str]) -> Option<Did> {
+    let wget = started_by(words) == "wget"
+    let long = if wget { "--output-document" } else { "--output" }
+    let (letter, before): (u8, str) = if wget { ('O', "qv") } else { ('o', "fsSL") }
+    let url = ""
+    let output = ""
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i]
+        i += 1
+        let b: [u8] = w
+        if w == "--" { continue }
+        if b.len() > 1 && b[0] == '-' {
+            let k: u64 = 1
+            while k < b.len() && has_byte(before, b[k]) { k += 1 }
+            if k < b.len() && b[k] == letter { if k + 1 < b.len() { output = w[(k + 1)..b.len()].clone() } else { output = word_at(words, i); i += 1 }; continue }
+            if w == long { output = word_at(words, i); i += 1; continue }
+            if w.starts_with(long) && b[long.len()] == '=' { output = w[(long.len() + 1)..b.len()].clone(); continue }
+            if among(w, "-A --user-agent -b --cookie -c --cookie-jar -d --data --data-raw --data-binary -e --referer -H --header -m --max-time --connect-timeout --retry -u --user -X --request") || (wget && among(w, "-o --output-file")) { i += 1 }
+            continue
+        }
+        if has_at(b, 0, b"http://") || has_at(b, 0, b"https://") { url = w.clone() }
+    }
+    if url == "" { .None } else { .Some(.Fetch { url, output }) }
+}
+
+// Files.
+
+priv fn remove_did(words: [str]) -> Option<Did> {
+    let targets = paths_in(words, 1, SHELL_TAKES)
+    if targets.len() == 0 { return .None }
+    let deep = started_by(words) == "rmdir" || words.any({ w => among(low_case(w), "-r -rf -fr --recursive -recurse") })
+    .Some(.Files { work: .Delete, target: if deep { .Folder } else { .Path }, targets })
+}
+
+priv fn create_did(words: [str]) -> Option<Did> {
+    let head = started_by(words)
+    let kind = low_case(option_value(words, "-itemtype"))
+    let takes = if head == "mkdir" || head == "md" { "$SHELL_TAKES -m --mode" } else if head == "touch" { "$SHELL_TAKES -d --date -r --reference -t --time" } else { SHELL_TAKES.clone() }
+    let targets = paths_in(words, 1, takes)
+    if targets.len() == 0 { return .None }
+    .Some(.Files { work: .Create, target: if head == "mkdir" || head == "md" || kind == "directory" { .Folder } else if head == "touch" || kind == "file" { .File } else { .Path }, targets })
+}
+
+priv fn move_did(words: [str]) -> Option<Did> {
+    let head = started_by(words)
+    let targets = paths_in(words, 1, if among(head, "cp copy mv move") { "$SHELL_TAKES -S --suffix -t --target-directory" } else { SHELL_TAKES.clone() })
+    let folder = value_after(words, "-t")
+    if folder == "" { folder = value_of(words, "--target-directory") }
+    if folder != "" { targets.push(folder) }
+    if targets.len() < 2 { return .None }
+    .Some(.Files { work: if among(head, "mv move move-item") { .Move } else { .Copy }, target: .File, targets })
+}
+
+priv fn is_image(path: str) -> bool {
+    let b: [u8] = path
+    let end = b.len()
+    for i in 0..b.len() { if b[i] == '?' || b[i] == '#' { end = i; break } }
+    among(ending(path[0..end].clone()), "avif bmp gif heic heif jpg jpeg png svg tif tiff webp")
+}
+
+priv fn image_did(words: [str]) -> Option<Did> {
+    let paths = [w.clone() for w in words[1..words.len()] if !w.starts_with("-") && is_image(w)]
+    if paths.len() < 2 { .None } else { .Some(.Image { from: paths[0].clone(), to: paths[paths.len() - 1].clone() }) }
+}
+
+priv fn cmake_did(words: [str]) -> Option<Did> {
+    if has_word(words, "--build") { return .Some(.Cmake { build_only: true, source: "", build: value_after(words, "--build") }) }
+    if cmake_flags(words).len() == 0 { return .None }
+    .Some(.Cmake { build_only: false, source: value_after(words, "-S"), build: value_after(words, "-B") })
+}
+
+priv fn cmake_flags(words: [str]) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i]
+        i += 1
+        if w == "-S" || w == "-B" || w == "-G" {
+            let v = word_at(words, i)
+            if v != "" && !v.starts_with("-") { out.push(Setting { name: if w == "-S" { "SOURCE" } else if w == "-B" { "BUILD" } else { "GENERATOR" }, value: v }); i += 1 }
+            continue
+        }
+        let v = if w == "-D" { i += 1; word_at(words, i - 1) } else if w.starts_with("-D") { w[2..w.len()].clone() } else { "" }
+        if v == "" { continue }
+        let b: [u8] = v
+        let eq = std.bytes.find_byte(b, 0, b.len(), '=')
+        out.push(if eq < b.len() { Setting { name: v[0..eq].clone(), value: v[(eq + 1)..b.len()].clone() } } else { Setting { name: v.clone(), value: "ON" } })
+    }
+    out
+}
+
+/// The settings that a line gives to a build with CMake.
+pub fn build_settings(line: str) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    for p in commands_of(inside(line).command) { let words = words_of(inside(p).command); if started_by(words) == "cmake" { out.append_move(cmake_flags(words)) } }
+    out
+}
+
+// Databases.
+
+priv fn is_sql(text: str) -> bool {
+    let t: view str = std.text.trim_start_view(text)
+    let b: [u8] = t
+    if b.len() > 1 && b[0] == '\\' && is_letter(b[1]) { return true }
+    for w in ["select", "with", "insert", "update", "delete", "create", "alter", "drop", "show", "describe", "desc", "pragma", "vacuum"] { let word: [u8] = w; if has_at(b, 0, word) { return true } }
+    false
+}
+
+priv fn database_did(words: [str], name: str) -> Did {
+    let lite = name == "sqlite3"
+    let post = name == "psql"
+    let database = ""
+    let query = ""
+    let takes = if lite { "-cmd -init -separator -nullvalue" } else if post { "-h --host -p --port -u --username -f --file --pset -v --set --variable" } else { "--host -h --port -p --socket -s --user -u --password --defaults-file --defaults-extra-file" }
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i]
+        i += 1
+        let low = low_case(w)
+        if w == "--" { continue }
+        if !lite && w.starts_with("-") {
+            if low == "-d" || low == "--dbname" || low == "--database" { if i < words.len() { database = words[i].clone() }; i += 1; continue }
+            if low.starts_with("--dbname=") || low.starts_with("--database=") { database = w[(std.bytes.find_byte(w, 0, w.len(), '=') + 1)..w.len()].clone(); continue }
+            if w.starts_with(if post { "-d" } else { "-D" }) { database = w[2..w.len()].clone(); continue }
+            let ask = if post { low == "--command" || is_flags_with(low, 'c') } else { low == "-e" || low == "--execute" }
+            if ask { let q = joined(words, i); if q != "" { query = q }; break }
+            if low.starts_with("--command=") || low.starts_with("--execute=") { query = w[10..w.len()].clone(); continue }
+        }
+        if w.starts_with("-") { if !has_byte(w, '=') && among(low, takes) { i += 1 }; continue }
+        if database == "" { if lite || !is_sql(w) { database = w.clone() } } else if lite && query == "" { query = w.clone() }
+    }
+    let q = squeezed(query)
+    while q.ends_with(";") { q = std.text.trim_end(q[0..(q.len() - 1)]) }
+    .Database { engine: if lite { "SQLite" } else if post { "PostgreSQL" } else if name == "mysql" { "MySQL" } else { "MariaDB" }, database, query: q }
+}
+
+// What runs on the computer.
+
+priv fn asked_processes(l: Line) -> Option<Did> {
+    let name = low_case(after_slash(unwrapped(word_at(words_of(word_at(l.pipes, 0)), 0))))
+    if name == "get-process" || name == "gps" { let clean: Vec<str> = [unwrapped(w) for w in words_of(l.pipes[0])]; return .Some(.Processes { pattern: "", pids: shell_ids(clean) }) }
+    if among(name, "get-ciminstance gcim get-wmiobject gwmi") {
+        for w in l.words[1..l.words.len()] { let c = unwrapped(w); if c == "" || c.starts_with("-") { continue }; return if low_case(c) == "win32_process" { .Some(.Processes { pattern: shell_pattern(l.text), pids: [] }) } else { .None } }
+        return .None
+    }
+    let head = started_by(l.words)
+    if head == "pgrep" {
+        let found = paths_in(l.words, 1, "-d --delimiter -g --pgroup -G --group -P --parent -s --session --signal -t --terminal -u --euid -U --uid")
+        return .Some(.Processes { pattern: word_at(found, 0), pids: [] })
+    }
+    if head != "ps" { return .None }
+    let pattern = ""
+    if index_of_word(l.words, "|") is .Some(i) { if among(low_case(after_slash(word_at(l.words, i + 1))), "rg grep") { pattern = pattern_of(l.words[(i + 1)..l.words.len()]) } }
+    .Some(.Processes { pattern, pids: [] })
+}
+
+/// The numbers of processes that PowerShell is asked for.
+priv fn shell_ids(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..words.len() {
+        let low = low_case(words[i])
+        let list = if low == "-id" || low == "-pid" { word_at(words, i + 1) } else if low.starts_with("-id:") { low[4..low.len()].clone() } else if low.starts_with("-pid:") { low[5..low.len()].clone() } else { continue }
+        for p in list.split(",") { if all_digits(p) && !out.contains(p) { out.push(p.clone()) } }
+    }
+    out
+}
+
+/// What PowerShell compares names of processes with.
+priv fn shell_pattern(command: str) -> str {
+    let b: [u8] = command
+    for i in 0..b.len() {
+        if b[i] != '-' || !has_at(b, i, b"-like") { continue }
+        let k = past_ws(b, i + 5)
+        if k == i + 5 { continue }
+        if k < b.len() && (b[k] == 34 || b[k] == 39) { k += 1 }
+        if k < b.len() && b[k] == '*' { k += 1 }
+        let end = k
+        while end < b.len() && !is_ws(b[end]) && b[end] != '*' && b[end] != 34 && b[end] != 39 && b[end] != ')' { end += 1 }
+        if end > k { return command[k..end].clone() }
+    }
+    for p in pipes_of(command) { let words = words_of(p); if is_search(word_at(words, 0)) { return pattern_of(words) } }
+    ""
+}
+
+priv fn asked_containers(l: Line) -> Option<Did> {
+    let words = words_of(word_at(l.pipes, 0))
+    if program(word_at(words, 0)) != "docker" { return .None }
+    let a = low_case(word_at(words, 1))
+    if a != "ps" && !(a == "container" && low_case(word_at(words, 2)) == "ls") { return .None }
+    let filter = words_of(word_at(l.pipes, 1))
+    .Some(.Containers { pattern: if among(started_by(filter), "rg grep") { pattern_of(filter) } else { "" } })
+}
+
+/// lsof, when it's asked who listens.
+priv fn asked_ports(l: Line) -> Option<Did> {
+    let ports: Vec<str> = []
+    let i: u64 = 1
+    while i < l.words.len() {
+        let w = low_case(l.words[i])
+        i += 1
+        for start in ["tcp:", "-i:", "-itcp:", ":"] { if w.starts_with(start) { add_port(mut ports, w[start.len()..w.len()].clone()) } }
+        if (w == "-i" || w == "-itcp") && i < l.words.len() {
+            let n = low_case(l.words[i])
+            i += 1
+            add_port(mut ports, if n.starts_with("tcp:") { n[4..n.len()].clone() } else if n.starts_with(":") { n[1..n.len()].clone() } else { n.clone() })
+        }
+    }
+    let b: [u8] = l.text
+    for k in 0..b.len() {
+        if k > 0 && (is_wordy(b[k - 1]) || b[k - 1] == '/') { continue }
+        let from = if b[k] == ':' { k + 1 } else if has_at(b, k, b"tcp:") { k + 4 } else { continue }
+        let end = past_digits(b, from)
+        if end - from >= 2 && end - from <= 5 { add_port(mut ports, l.text[from..end].clone()) }
+    }
+    let terms = listeners_in(l)
+    if terms.len() > 0 { if terms.all({ t => all_digits(t) }) { for t in terms { add_port(mut ports, t) } } else { return .Some(.Listeners { terms }) } }
+    if ports.len() == 0 { .None } else { .Some(.Ports { ports }) }
+}
+
+priv fn add_port(mut ports: Vec<str>, port: str) { if all_digits(port) && !ports.contains(port) { ports.push(port.clone()) } }
+
+/// What the listeners that lsof finds are searched for.
+priv fn listeners_in(l: Line) -> Vec<str> {
+    let out: Vec<str> = []
+    if l.pipes.len() < 2 || !l.words.any({ w => low_case(w).starts_with("-stcp:listen") }) { return out }
+    let right = words_of(l.pipes[1])
+    if !among(started_by(right), "rg grep") { return out }
+    for part in pattern_of(right).split("|") {
+        let t = std.text.trim(part)
+        if t.starts_with("\\b") { t = t[2..t.len()].clone() }
+        if t.ends_with("\\b") { t = t[0..(t.len() - 2)].clone() }
+        if t.starts_with(":") { t = t[1..t.len()].clone() }
+        if t != "" && !out.contains(t) { out.push(t) }
+    }
+    out
+}
+
+priv fn wsl_did(words: [str]) -> Option<Did> {
+    if has_word(words, "--list") || has_word(words, "-l") { return .Some(.Wsl { action: "list", distribution: "", place: "", archive: "" }) }
+    if has_word(words, "--install") {
+        let d = value_after(words, "-d")
+        return .Some(.Wsl { action: "install", distribution: if d == "" { value_after(words, "--distribution") } else { d }, place: value_after(words, "--location"), archive: "" })
+    }
+    if index_of_word(words, "--import") is .Some(i) { return .Some(.Wsl { action: "import", distribution: word_at(words, i + 1), place: word_at(words, i + 2), archive: word_at(words, i + 3) }) }
+    .None
+}
