@@ -195,9 +195,11 @@ pub enum Ask {
     Line { file: str, at: u64, teller: Teller }
     /// What someone asked in these lines of a transcript.
     Chapters { file: str, lines: Vec<u64>, teller: Teller }
+    /// What a session took, with the ones it started.
+    Took { file: str, helpers: Vec<str> }
 }
 
-pub struct Answer { pub to: Ask, pub history: History = History {}, pub text: str = "", pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [], pub texts: Vec<str> = [] }
+pub struct Answer { pub to: Ask, pub history: History = History {}, pub text: str = "", pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [], pub texts: Vec<str> = [], pub took: Took = Took {} }
 
 priv const MOST_HISTORY: u64 = 268_435_456
 priv const MOST_LINE: u64 = 8_388_608
@@ -214,6 +216,7 @@ pub fn answer_to(a: Ask, git: str) -> Answer needs { UnpackSys, std.sys.Fs, std.
             if git_in(git, root, BRANCH_ARGS) is .Some(raw) { out.history.branches = read_branches(raw) }
         }
         .Said(_) => {}
+        .Took { file, helpers } => { out.took = took_of(totals_of(file, helpers)) }
         .Ties { path: _, around: _ } => {}
         .Changes { root, base, head } => { if git_in(git, root, churn_args(base, head, ["--numstat", "-z"])) is .Some(raw) { out.churn = read_churn(raw) } }
         .Work { root, files } => { out.text = work_patch(git, root, files); if out.text == "" { out.text = "These changes are gone." } }
@@ -323,7 +326,7 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
     let look_for_keys = true
     let database: i64 = 0
     let checkouts: Map<str, str> = Map.new<str, str>()
-    if list.len() > 0 { study.with { mut s => s.briefs = brief(list, s.roots); flag(mut s.briefs, s.checked); s.sessions = move list }; tell_menu(study) }
+    if list.len() > 0 { study.with { mut s => s.briefs = brief(list, s.roots); flag(mut s.briefs, s.checked); s.sessions = move list; s.told_of += 1; s.version += 1 }; tell_menu(study) }
     loop {
         let (stop, now_round, roots) = study.with { mut s => (s.stop, s.round, if s.round != round { s.roots.clone() } else { [] }) }
         if stop || (unsaved && std.perf.now_ns() - saved > SAVE_NS) {

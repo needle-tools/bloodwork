@@ -37,7 +37,7 @@ pub enum Cost { Unknown, AtLeast(u64), Whole(u64) }
 priv struct Answer { model: u64, usage: Usage, spent: u64, priced: bool }
 
 /// A tool that runs. When it changes a file, `file` says what it was asked to do.
-priv struct Running { asks: bool, helper: bool, file: Option<FileEdit> }
+priv struct Running { asks: bool, helper: bool, file: Option<FileEdit>, wrote: Vec<FileEdit> = [] }
 
 priv struct Edited { by: u64, file: FileEdit }
 
@@ -191,6 +191,17 @@ fn Totals.ran(mut t: Totals, id: u64) -> Option<Running> {
 fn Totals.drop_tools(mut t: Totals) { t.running.clear(); t.clock.running = 0; t.clock.asking = 0 }
 
 priv fn both(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) { if b is .Some(y) { .Some(sum_of(x, y)) } else { .Some(x) } } else { b } }
+
+/// The files that a command writes, seen from the folder it ran in.
+fn written_by(command: str, folder: str) -> Vec<FileEdit> {
+    if command == "" { return [] }
+    let out: Vec<FileEdit> = []
+    for f in edits_of([Call { name: "Bash", input: .Fields { names: ["command"], values: [.Text(command.clone())] } }]) {
+        let near = !f.path.starts_with("/") && !f.path.starts_with("~") && !f.path.contains(":") && folder != ""
+        out.push(FileEdit { path: if near { "$folder/${if f.path.starts_with("./") { std.text.from_utf8_lossy(std.bytes.of_str(f.path)[2..f.path.len()]) } else { f.path }}" } else { f.path.clone() }, change: f.change, plus: f.plus, minus: f.minus })
+    }
+    out
+}
 
 /// Notes that a tool changed a file. `by` stands for the use of the tool.
 pub fn Totals.edit(mut t: Totals, by: u64, move file: FileEdit) {

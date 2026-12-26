@@ -91,7 +91,7 @@ bloodwork spare                 # packages, build files and caches that can be m
 bloodwork size ~/shop           # how big a folder is, what's in it, and what grew
 bloodwork find "the session where we moved the shop to another host"
 bloodwork keys                  # keys, tokens and passwords that ended up in sessions, and where
-bloodwork session ID            # what happened in a session: questions, answers, files, commits
+bloodwork session ID            # what happened in a session: questions, answers, files, commits, time and cost
 bloodwork session ID --at 1234  # all of what was said there. Searches give the position
 bloodwork changed src/cart.ts   # which sessions changed a file, or something in a folder
 bloodwork project shop          # what it uses, what uses it, and its sessions

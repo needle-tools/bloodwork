@@ -1,0 +1,33 @@
+namespace bloodwork
+
+test "money and tokens are short, and never say nothing for something" {
+    assert cost_text(.Whole(4_204_000_000)) == "$$4.20" && cost_text(.Whole(4_205_000_000)) == "$$4.21"
+    assert cost_text(.Whole(3_000_000)) == "under $$0.01" && cost_text(.Whole(0)) == "$$0"
+    assert cost_text(.Whole(1_234_560_000_000)) == "$$1,235" && cost_text(.AtLeast(12_000_000_000)) == "over $$12.00"
+    assert cost_text(.Unknown) == ""
+    assert token_text(830) == "830" && token_text(41_600) == "42K" && token_text(999_600) == "1.0M" && token_text(1_340_000) == "1.3M" && token_text(250_000_000) == "250M"
+}
+
+/// An answer of a model, ten in the morning and some minutes.
+priv fn answered(id: str, at: str, model: str, out: u64) -> str { "{\"type\":\"assistant\",\"uuid\":\"u$id\",\"sessionId\":\"s\",\"timestamp\":\"2026-12-20T10:0$at.000Z\",\"message\":{\"id\":\"$id\",\"role\":\"assistant\",\"model\":\"$model\",\"content\":[{\"type\":\"text\",\"text\":\"Done\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":$out}}}\n" }
+
+test "a session and the ones it started are added up from their files" {
+    provide { std.sys.Host, UnpackSys } { std.r#test.with_temp_dir("bloodwork-took", |dir: str| {
+        let ask = "{\"type\":\"user\",\"uuid\":\"q\",\"sessionId\":\"s\",\"timestamp\":\"2026-12-20T10:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Bake bread\"}}\n"
+        std.sys.Fs.write("$dir/a.jsonl", std.bytes.of_str("$ask${answered("m1", "2:00", "claude-opus-5-6", 100_000)}"))?
+        std.sys.Fs.write("$dir/b.jsonl", std.bytes.of_str(answered("m2", "1:00", "claude-sonnet-5-6", 100_000)))?
+        let alone = took_of(totals_of("$dir/a.jsonl", []))
+        assert alone.worked == 120_000 && alone.usage.output == 100_000 && cost_text(alone.cost) == "$$2.00"
+        let both = took_of(totals_of("$dir/a.jsonl", ["$dir/b.jsonl"]))
+        assert both.worked == 120_000 && both.usage.output == 200_000 && both.helpers == 1 && cost_text(both.cost) == "$$3.01"
+        assert both.facts()[0] == ("Work", "2 min") && both.facts().any({ f => f == ("At list prices", "$$3.01") })
+        // A file that isn't there took nothing, and says nothing.
+        let none = took_of(totals_of("$dir/none.jsonl", []))
+        assert none.facts().len() == 0 && none.lines().len() == 0
+    })? }
+}
+
+test "what has no price is named" {
+    let t = Took { usage: nicify.Usage { input: 10, output: 5 }, unpriced: ["kiln-1"] }
+    assert t.lines().any({ l => l == "Cost unknown: no known price for kiln-1" }) && !t.facts().any({ f => f.0 == "At list prices" })
+}

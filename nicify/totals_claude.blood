@@ -56,7 +56,8 @@ fn Totals.claude_said(mut t: Totals, line: [u8], h: Head, at: i64) {
         let name = line_text_in(line, v, b"name", 200)
         if !t.use_(id, tool_sort(name)) || !asked { continue }
         let file: Option<FileEdit> = if line_field(line, v, b"input") is .Some(i) { claude_edit(line, name, i) } else { .None }
-        t.run(id, Running { asks: tool_asks(name), helper: name == "Task" || name == "Agent", file: move file })
+        let wrote: Vec<FileEdit> = if name == "Bash" { if line_field(line, v, b"input") is .Some(i) { written_by(line_text_in(line, i, b"command", 400_000), line_text_in(line, 0, b"cwd", 4000)) } else { [] } } else { [] }
+        t.run(id, Running { asks: tool_asks(name), helper: name == "Task" || name == "Agent", file: move file, wrote: move wrote })
     } }
     if h.side { return }
     if line_field(line, m, b"stop_reason") is .Some(s) { if line_says(line, s, b"end_turn") || line_says(line, s, b"stop_sequence") || line_says(line, s, b"refusal") { t.drop_tools(); t.clock.stop(at) } }
@@ -134,7 +135,8 @@ fn Totals.claude_was_told(mut t: Totals, line: [u8], h: Head, at: i64) {
         let told = h.result != 0 && answers == 1
         if r.helper && told { t.helper(line_text_in(line, h.result, b"agentId", 200)) }
         if bad { continue }
-        let Running { file, .. } = move r
+        let Running { file, wrote, .. } = move r
+        for f in wrote { t.edit(id, f.clone()) }
         if file is .Some(f) { t.edit(id, if told { claude_changed(line, h.result, f.clone()) } else { f.clone() }) }
     }
 }

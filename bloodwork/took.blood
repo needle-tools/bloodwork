@@ -1,0 +1,93 @@
+/// What a session took: how long it worked, its tokens, and what they'd cost.
+namespace bloodwork
+
+pub struct Took {
+    /// It has been counted.
+    pub known: bool = false
+    /// In milliseconds.
+    pub worked: i64 = 0
+    pub waited: i64 = 0
+    pub usage: nicify.Usage = nicify.Usage {}
+    pub cost: nicify.Cost = .Unknown
+    /// Models whose price isn't known.
+    pub unpriced: Vec<str> = []
+    pub context: nicify.Context = nicify.Context {}
+    pub helpers: u64 = 0
+}
+
+priv fn told_in(file: str) -> nicify.Totals needs { std.sys.Fs, UnpackSys } {
+    let t = nicify.no_totals()
+    if is_packed(file) { let _ = for_pieces(file, |raw: [u8], _base: u64| { let _ = t.hear_lines(raw) }); return t }
+    try {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file))?
+        try { map.advise(.Sequential)? } catch { _ => {} }
+        let _ = t.hear_lines(map.view_of())
+        try { map.close()? } catch { _ => {} }
+    } catch { std.sys.IoError { .. } => {} }
+    t
+}
+
+/// Reads the transcript of a session, and those of the ones it started.
+pub fn totals_of(file: str, helpers: Vec<str>) -> nicify.Totals needs { std.sys.Fs, UnpackSys } {
+    let t = told_in(file)
+    for h in helpers { t.add_helper(told_in(h)) }
+    t
+}
+
+pub fn took_of(t: nicify.Totals) -> Took {
+    let c = t.clock.times
+    Took { known: true, worked: c.worked, waited: c.waited, usage: t.usage(), cost: t.cost(), unpriced: t.unpriced(), context: t.context, helpers: t.helped.count }
+}
+
+/// `$4.20`, or how much at least when a part has no price. Nothing when none has.
+pub fn cost_text(c: nicify.Cost) -> str {
+    match c { .Unknown => "", .Whole(n) => dollar_text(n), .AtLeast(n) => "over ${dollar_text(n)}" }
+}
+
+priv fn dollar_text(billionths: u64) -> str {
+    let cents = billionths / 10_000_000 + (if billionths % 10_000_000 >= 5_000_000 { 1u64 } else { 0u64 })
+    if cents == 0 { return if billionths == 0 { "$$0" } else { "under $$0.01" } }
+    if cents >= 10_000 { return "$$${count_text((cents + 50) / 100)}" }
+    "$$${cents / 100}.${if cents % 100 < 10 { "0" } else { "" }}${cents % 100}"
+}
+
+/// `830`, `42K` or `1.3M`.
+pub fn token_text(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 999_500 { return "${(n + 500) / 1000}K" }
+    let tenths = (n + 50_000) / 100_000
+    if tenths >= 1000 { "${count_text((tenths + 5) / 10)}M" } else { "${tenths / 10}.${tenths % 10}M" }
+}
+
+/// How full its memory is, in percent, when that's known.
+pub fn Took.full(t: Took) -> Option<u64> {
+    let (.Some(used), .Some(room)) = (t.context.used, t.context.room) else { return .None }
+    if room == 0 { .None } else { .Some(std.num.min(100, used * 100 / room)) }
+}
+
+/// What it took as names and values.
+pub fn Took.facts(t: Took) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if t.worked >= 1000 { out.push(("Work", took_text(t.worked))) }
+    if t.waited >= 60_000 { out.push(("Waiting for you", took_text(t.waited))) }
+    if t.usage.input + t.usage.output > 0 { out.push(("Tokens", "${token_text(t.usage.input)} in, ${token_text(t.usage.output)} out")) }
+    let c = cost_text(t.cost)
+    if c != "" { out.push(("At list prices", c)) }
+    if t.full() is .Some(p) { out.push(("Context", "$p% full")) }
+    out
+}
+
+/// The same as lines, with all there is.
+pub fn Took.lines(t: Took) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.worked >= 1000 { out.push("Worked ${took_text(t.worked)}${if t.waited >= 60_000 { ", waited ${took_text(t.waited)} for you" } else { "" }}") }
+    let u = t.usage
+    if u.input + u.output > 0 { out.push("${token_text(u.input)} tokens in, ${token_text(if u.cached > u.input { u.input } else { u.cached })} of them from the cache, and ${token_text(u.output)} out") }
+    let c = cost_text(t.cost)
+    if c != "" || t.unpriced.len() > 0 {
+        let missing = if t.unpriced.len() > 0 { "no known price for ${std.text.join(t.unpriced.map({ m => m.clone() }), ", ")}" } else { "" }
+        out.push(if c == "" { "Cost unknown: $missing" } else { "$c at list prices${if t.helpers > 0 { ", subagents included" } else { "" }}${if missing == "" { "" } else { "; $missing" }}" })
+    }
+    if t.full() is .Some(p) { out.push("Context $p% full${if t.context.compactions > 0 { ", compacted ${if t.context.compactions == 1 { "once" } else { "${t.context.compactions} times" }}" } else { "" }}") }
+    out
+}

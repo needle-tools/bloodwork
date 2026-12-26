@@ -30,6 +30,8 @@ pub struct Tail {
     /// The last uses of tools, and how often anything about them has changed.
     pub deeds: Vec<Deed> = []
     turns: u64 = 0
+    /// What the tools that still run were used for.
+    uses: Vec<(u64, nicify.Use)> = []
 }
 
 /// Somewhere a session has been.
@@ -114,7 +116,7 @@ pub fn question_in(text: str) -> str {
 pub fn short_command(command: str) -> str {
     let c = std.text.trim(command).clone()
     loop {
-        if !c.starts_with("cd ") { break }
+        if !c.starts_with("cd ") && !c.starts_with("export ") { break }
         let raw = std.bytes.of_str(c)
         let cut = std.bytes.find(raw, 0, raw.len(), b"&&")
         let line = std.num.min(std.bytes.find_byte(raw, 0, raw.len(), 10), std.bytes.find_byte(raw, 0, raw.len(), ';'))
@@ -174,6 +176,7 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
             a.tools = a.tools.filter({ p => p.id != mark })
             if change_told(line) is .Some(c) { for d in mut a.deeds { if d.id == mark { d.act = c.0; d.plus = c.1; d.minus = c.2 } } }
             a.end(mark, at, if field(line, v, b"is_error") is .Some(e) { line[e] == 't' } else { false })
+            if a.uses.any({ u => u.0 == mark }) { a.tell(mark, result_in(line, v)) }
             // What it did last stays readable while it thinks about the answer.
             if a.tools.len() > 0 { let p = a.tools[a.tools.len() - 1].clone(); a.now(p.doing, p.what, p.at) } else if a.doing != .Finished { a.doing = .Thinking; a.since = at }
             a.heard = std.num.max(a.heard, at)
@@ -192,6 +195,7 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
         if doing != .Asking {
             let d = deed_of(line, string_in(line, v, b"name", 100), input, a.s.cwd)
             d.id = mark_of(line[id..string_end(line, id)]); d.began = at
+            a.keep(d.id, use_of(line, string_in(line, v, b"name", 100), input, ""))
             a.begin(move d)
         }
         if a.tools.len() < 64 { a.tools.push(Pending { id: mark_of(line[id..string_end(line, id)]), doing, what, at, quick }) }
@@ -220,15 +224,17 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
         let name = string_in(line, p, b"name", 100)
         if !name.starts_with("request_user_input") { if field(line, p, b"call_id") is .Some(id) {
             let given = std.bytes.of_str(string_in(line, p, b"arguments", 40_000))
-            // Only the shell's own words are known now. What the rest did is written down later.
-            let d = if given.len() > 1 && given[0] == '{' { deed_of(given, name, 0, a.s.cwd) } else { Deed {} }
-            d.id = mark_of(line[id..string_end(line, id)]); d.began = at
+            let space = string_in(line, p, b"namespace", 100)
+            let u = if field(line, p, b"input") is .Some(i) { use_of(line, name, i, space) } else { nicify.tool(name, std.text.from_utf8_lossy(given), space) }
+            let d = if given.len() > 1 && given[0] == '{' { deed_of(given, name, 0, a.s.cwd) } else { deed_as(u, a.s.cwd) }
+            d.id = mark_of(line[id..string_end(line, id)]); d.began = at; d.script = given.len() == 0
+            a.keep(d.id, move u)
             a.begin(move d)
         } }
         if name.starts_with("request_user_input") { a.now(.Asking, "", at) } else { a.doing = .Running; a.heard = std.num.max(a.heard, at) }
         return
     }
-    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if field(line, p, b"call_id") is .Some(id) { a.end(mark_of(line[id..string_end(line, id)]), at, false) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
+    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if field(line, p, b"call_id") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, false); a.tell(mark, string_in(line, p, b"output", MOST_RESULT)) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
     if !says(line, t, b"item_completed") { return }
     let .Some(i) = field(line, p, b"item") else { return }
     let .Some(k) = field(line, i, b"type") else { return }
@@ -266,8 +272,8 @@ priv fn Tail.codex_ran(mut a: Tail, line: [u8], item: u64, c: u64, at: i64) {
     let (act, what) = act_of(command)
     if what == "" { what = "Running ${short_command(command)}" }
     let bad = if field(line, item, b"exit_code") is .Some(v) { line[v] != '0' && line[v] != 'n' } else { false }
-    let i = a.deeds.find_index({ d => d.ended == 0 && d.what == "" }) ?? NOWHERE
-    if i != NOWHERE { a.deeds[i].act = act; a.deeds[i].what = what; a.deeds[i].bad = bad; a.turns += 1; return }
+    let i = a.deeds.find_index({ d => d.ended == 0 && (d.what == "" || d.script) }) ?? NOWHERE
+    if i != NOWHERE { a.deeds[i].script = false; a.deeds[i].act = act; a.deeds[i].what = what; a.deeds[i].bad = bad; a.turns += 1; return }
     if a.deeds.any({ d => d.what == what && (d.ended == 0 || at - d.ended < 2000) }) { return }
     a.begin(Deed { id: mark_of(std.bytes.of_str("$what $at")), act, what, began: at, ended: at + 1, bad })
 }

@@ -6,6 +6,7 @@
 
 - Follow agent sessions while they work, all of them or the ones you pick: with L, the button at the top, the Sessions list or Jump to. You see where each one is, what it's doing, and when it's waiting for you. Moving the map stops the view from going along, and F or Follow takes it back.
 - See which tools they use: the last ones are listed with how long they took and how many lines they changed, lines that were added or removed fly out of the file, and a ring turns while a command runs.
+- See what a session took: how long it worked and waited for you, its tokens, what they cost at list prices, and how full its context is. Subagents are included. It's next to the replay, and in `bloodwork session`.
 - Click a live session, in the list or on the map, to follow only that one. The timeline below it goes back to its first question: drag it, or pick a round, and it plays from there. Live takes you back to now. `[` and `]` go from round to round.
 - The menu lists the last three agent sessions, with the projects they worked in. Click one to see on the map where it is now.
 - Find a session by what you remember of it: press ⌘K and write "the session where we converted the models". It looks at everything that was said, and at what questions and answers were about. Misspelt words are fine.
@@ -30,6 +31,7 @@
 - Edit files of up to 16 MB, instead of 1 MB. When a file can't be edited, it says why.
 - Buttons have icons.
 - Older Codex sessions, which Codex compresses, are included.
+- What agents do is said in words more often, for commands, scripts and the tools of MCP servers, and test runs show how many passed and failed.
 - Files that agents change in the terminal are recognized more often, also when a command sets variables or commits right away.
 - Keys and tokens are hidden in what Bloodwork shows of a session.
 - Sessions are listed by the title their agent gave them, or by yours, instead of their first question. All of them are read once more for that after the update.

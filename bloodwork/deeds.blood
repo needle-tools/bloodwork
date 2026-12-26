@@ -26,6 +26,10 @@ pub struct Deed {
     pub began: i64 = 0
     pub ended: i64 = 0
     pub bad: bool = false
+    /// How it went, in a few words, such as "3 failed".
+    pub note: str = ""
+    /// A script of Codex, whose commands are told one by one later.
+    pub script: bool = false
 }
 
 /// The commands that a line for the shell is made of, as their words. What's typed into a program and
@@ -237,8 +241,69 @@ pub fn Tail.begin(mut a: Tail, move d: Deed) {
 pub fn Tail.end(mut a: Tail, id: u64, at: i64, bad: bool) {
     for d in mut a.deeds { if d.id == id && d.ended == 0 { d.ended = std.num.max(at, d.began + 1); d.bad = bad; a.turns += 1 } }
 }
+/// How the one that's just done went, when what it gave back tells.
+fn Tail.tell(mut a: Tail, id: u64, result: str) {
+    let i = a.uses.find_index({ u => u.0 == id }) ?? NOWHERE
+    if i == NOWHERE { return }
+    let (note, bad) = went(a.uses[i].1, result)
+    a.uses = a.uses.filter({ u => u.0 != id })
+    for d in mut a.deeds { if d.id == id { d.note = note.clone(); if bad { d.bad = true }; a.turns += 1 } }
+}
+/// Remembers what a tool was used for until it's done.
+fn Tail.keep(mut a: Tail, id: u64, move u: nicify.Use) {
+    if a.uses.len() >= MOST_DEEDS { a.uses = a.uses[1..a.uses.len()].to_vec() }
+    a.uses.push((id, move u))
+}
 /// Everything is over, whatever was going on.
 pub fn Tail.end_all(mut a: Tail, at: i64) { for d in mut a.deeds { if d.ended == 0 { d.ended = std.num.max(at, d.began + 1); a.turns += 1 } } }
+
+/// What the use of a tool is as a deed. What isn't understood is said the simple way.
+fn deed_as(u: nicify.Use, cwd: str) -> Deed {
+    let d = Deed { act: .Run, what: shorter(first_line(u.text), 80) }
+    if u.command != "" {
+        let (act, what) = act_of(u.command)
+        d.act = act
+        // Of many commands at once, it's the one that matters most.
+        if !u.whole || u.text.char_count() > 60 || u.text == "" { d.what = if what != "" { what } else { "Running ${short_command(u.command)}" } }
+    }
+    let files = nicify.edits_of(u.calls)
+    if files.len() > 0 && (d.act == .Run || d.act == .Read || d.act == .Search || d.act.changes()) {
+        let f = files[0]
+        d.act = match f.change { .Deleted => .Gone, .Added => .New, .Written => .New, .Edited => .Edit }
+        if files.len() == 1 {
+            d.path = full_path(f.path, cwd)
+            d.plus = f.plus ?? 0; d.minus = f.minus ?? 0
+        }
+    }
+    d
+}
+
+/// The text that a tool gave back, as Claude writes it down.
+fn result_in(line: [u8], at: u64) -> str {
+    let .Some(c) = field(line, at, b"content") else { return "" }
+    if line[c] == '"' { return text_at(line, c, MOST_RESULT) }
+    let out = ""
+    if line[c] == '[' { for v in values(line, c) { let t = string_in(line, v, b"text", MOST_RESULT); if t != "" { out = if out == "" { t } else { "$out\n$t" } } } }
+    out
+}
+const MOST_RESULT: u64 = 400_000
+
+/// How it went, by what it gave back: the words for it, and whether it failed.
+priv fn went(u: nicify.Use, result: str) -> (str, bool) {
+    if result == "" { return ("", false) }
+    let all = nicify.badges(u, result)
+    // Other programs run tests, too.
+    if all.len() == 0 && act_of(u.command).0 == .Test { all = nicify.tests_in(result) }
+    let bad = all.any({ b => b.tone == .Danger })
+    (std.text.join(all.filter({ b => !b.label.starts_with("exit ") }).map({ b => b.label.clone() }), " "), bad)
+}
+
+fn use_of(line: [u8], tool: str, input: u64, space: str) -> nicify.Use {
+    let end = std.num.min(line.len(), value_end(line, input))
+    if input >= end { return nicify.tool(tool, "", space) }
+    // A script is a string itself.
+    nicify.tool(tool, if line[input] == '"' { text_at(line, input, MOST_RESULT) } else { std.text.from_utf8_lossy(line[input..end]) }, space)
+}
 
 /// A tool of an agent as a deed, by whichever names it goes.
 priv fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed {
@@ -261,10 +326,13 @@ priv fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed {
     if name == "bash" || name == "shell" || name == "exec_command" || name == "shell_command" {
         let command = string_in(line, input, b"command", 20_000)
         if command == "" { command = string_in(line, input, b"cmd", 20_000) }
-        let (act, what) = act_of(command)
+        let d = deed_as(use_of(line, tool, input, ""), cwd)
         let about = string_in(line, input, b"description", 200)
-        return Deed { act, what: if about != "" { shorter(about, 80) } else if what != "" { what } else { "Running ${short_command(command)}" } }
+        if about != "" { d.what = shorter(about, 80) }
+        return d
     }
+    let d = deed_as(use_of(line, tool, input, ""), cwd)
+    if d.what != "" && !d.what.starts_with("{") { return d }
     // Tools that others add have long names, whose last part says what they do.
     let words = tool.split("__")
     let last = tool.clone()

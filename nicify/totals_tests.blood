@@ -257,3 +257,15 @@ test "broken lines are left out and never stop it" {
         assert t.json().starts_with("{")
     }
 }
+
+fn ran_line(id: str, command: str, bad: str) -> str { r#"{"type":"assistant","cwd":"/w/shop","timestamp":"2026-01-01T00:00:01.000Z","message":{"id":"m@ID","role":"assistant","model":"kiln","content":[{"type":"tool_use","id":"@ID","name":"Bash","input":{"command":"@DO"}}]}}
+{"type":"user","cwd":"/w/shop","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"@ID","is_error":@BAD,"content":"ok"}]}}"#.replace("@ID", id).replace("@DO", command).replace("@BAD", bad) }
+
+test "files that commands write count as changed, and those of failed ones don't" {
+    let lines: Vec<str> = []
+    for (id, command, bad) in [("t1", "echo flour > list.txt", "false"), ("t2", "rm /w/old.txt", "false"), ("t3", "echo salt > never.txt", "true")] {
+        for l in ran_line(id, command, bad).split("\n") { lines.push(l.clone()) }
+    }
+    let t = hear_all(lines)
+    assert t.files.len() == 2 && t.files[0].path == "/w/shop/list.txt" && t.files[1].path == "/w/old.txt" && t.files[1].change == .Deleted
+}

@@ -123,6 +123,11 @@ pub fn App.tell(mut s: App, what: Told, from: u64, live: Mutex<Live>, study: Mut
     s.start(move r, live)
     s.start_live = 0; s.start_beat = .None
     if s.reel.chapters.len() > 0 { s.reel.ask_chapters(study) }
+    if s.reel.what is .One(_) && s.reel.files.len() > 0 {
+        let files = s.reel.files.clone()
+        study.with { mut u => u.ask.push(.Took { file: files[0].clone(), helpers: files[1..files.len()].to_vec() }) }
+        EventSys.nudge()
+    }
 }
 
 /// Shows a reel that has all its beats.
@@ -318,6 +323,7 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
                 s.start(move r, live)
             }
             .Chapters { file, lines, teller: _ } => { s.reel.name_chapters(file, lines, a.texts); s.watch.line.name_chapters(file, lines, a.texts); s.listed += 1 }
+            .Took { file, helpers: _ } => { if s.reel.files.len() > 0 { if s.reel.files[0] == file { s.reel.took = a.took.clone(); s.listed += 1 } } }
             .Said(q) => s.take_said(q, a.goals)
             .Ties { path, around: _ } => s.take_ties(path, a.ties.clone())
             .Patch { root: _, id, base: _, path } => s.show_text(if path == "" { "$id.diff" } else { "${name_part(path)}.diff" }, a.text)
@@ -424,6 +430,11 @@ pub fn App.describe_reel(s: App) -> Panel {
         let t = r.touches[q.to_u64()]
         if t.kind != COMMIT { continue }
         if s.project_at(r.places[t.place.to_u64()]) is .Some(x) { p.rows.push(Row { name: "Show its changes", value: "", go: .Some(.CommitOf(x, b.at)) }); p.rows.push(Row { name: "Show in the history of ${s.full.list[x].name}", value: "", go: .Some(.TellTime(.Past(x), b.at)) }); break }
+    }
+    let took = r.took.facts()
+    if took.len() > 0 {
+        p.heads.push((p.rows.len(), "Took"))
+        for f in took { p.rows.push(Row { name: f.0.clone(), value: f.1.clone() }) }
     }
     let kinds = r.kinds()
     if kinds.len() > 1 {

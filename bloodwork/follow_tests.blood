@@ -5,6 +5,7 @@ priv fn claude_line(kind: str, second: u64, content: str, more: str) -> str {
 }
 priv fn uses(id: str, name: str, input: str) -> str { "[{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":$input}]" }
 priv fn answers(id: str) -> str { "[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"ok\"}]" }
+priv fn answered_with(id: str, text: str, bad: str) -> str { "[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"is_error\":$bad,\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}]" }
 priv fn codex_line(second: u64, payload: str) -> str { "{\"timestamp\":\"2026-01-01T00:00:${if second < 10 { "0" } else { "" }}$second.000Z\",\"type\":\"event_msg\",\"payload\":$payload}" }
 priv const START: i64 = 1_767_225_600_000
 
@@ -88,6 +89,7 @@ test "a Codex session tells the same" {
 test "commands are shortened to what they're about" {
     assert short_command("cd /work/app && bun test") == "bun test"
     assert short_command("cd /work; cd app; make") == "make"
+    assert short_command("export PATH=/opt/bin:$$PATH; bake --hot") == "bake --hot"
     assert short_command("cd /work/app") == "cd /work/app"
     assert short_command("python3 - <<'E'\nprint(1)\nE") == "python3 - <<'E'"
 }
@@ -187,4 +189,21 @@ test "what it asks is its last question" {
 test "a question comes with its answers" {
     let line = b"{\"input\":{\"questions\":[{\"question\":\"Which oven?\",\"options\":[{\"label\":\"Left\"},{\"label\":\"Right\"}]}]}}"
     assert asked_in(line, field(line, 0, b"input") ?? 0) == "Which oven? Left / Right"
+}
+
+test "a test run says how it went, and a failed one is marked" {
+    let a = Tail { s: Session { file: "/t.jsonl" } }
+    let lines: Vec<str> = [claude_line("assistant", 1, uses("t1", "Bash", "{\"command\":\"bun test\"}"), ""), claude_line("user", 4, answered_with("t1", "Exit code 1\\n 3 pass\\n 2 fail\\n", "true"), "")]
+    let _ = a.take(told_lines(lines))
+    assert a.deeds.len() == 1 && a.deeds[0].bad && a.deeds[0].note == "✕2 ✓3"
+    lines.push(claude_line("assistant", 5, uses("t2", "Bash", "{\"command\":\"bun test\"}"), ""))
+    lines.push(claude_line("user", 9, answered_with("t2", " 5 pass\\n 0 fail\\n", "false"), ""))
+    let _ = a.take(told_lines(lines))
+    assert a.deeds[1].note == "✓5" && !a.deeds[1].bad && a.uses.len() == 0
+}
+
+test "a file that a command writes counts as changed" {
+    let a = Tail { s: Session { file: "/t.jsonl" } }
+    let _ = a.take(told_lines([claude_line("assistant", 1, uses("t1", "Bash", "{\"command\":\"echo flour > src/list.txt\"}"), "")]))
+    assert a.deeds[0].act.changes() && a.deeds[0].path == "/work/app/src/list.txt"
 }
