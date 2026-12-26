@@ -1,0 +1,207 @@
+namespace bloodwork
+
+/// Six projects that don't use each other, and what three sessions did in them.
+priv fn office() -> App needs { DesktopSys } {
+    let s = App { mode: .Projects }
+    s.resize(1200.0, 800.0)
+    let full = Projects {}
+    let g = Group { cluster: 0, x: 0.0, y: 0.0, w: 800.0, h: 600.0, nodes: [] }
+    for i in 0..6 {
+        full.list.push(Project { id: (i + 1).to_u32(), path: "/work/p$i", name: "p$i", of: i, phase: i.to_f64() })
+        g.nodes.push(Node { ix: i, x: (i % 3).to_f64() * 200.0 - 200.0, y: (i / 3).to_f64() * 200.0 - 100.0, r: 40.0 })
+    }
+    full.clusters.push(Cluster { name: "work", members: [0, 1, 2, 3, 4, 5] })
+    full.groups.push(move g)
+    full.lay_out()
+    s.full = move full
+    for i in 0..6 { s.by_id.insert((i + 1).to_u32(), i) }
+    s.now_s = 1_000_000
+    s.briefs = [
+        Brief { title: "Bake bread", key: 11, ended: 1_000_000_000, at: [("/work/p0", 5), ("/work/p1", 2)] }
+        Brief { title: "Water plants", key: 12, ended: 999_990_000, at: [("/work/p1", 9), ("/work/p4", 1)], kids: [3] }
+        Brief { title: "Old tale", key: 13, ended: 100_000_000, at: [("/work/p5", 3)] }
+        Brief { title: "Helper", key: 14, ended: 999_990_000, inner: true, at: [("/work/p3", 3)] }
+    ]
+    s.rescope(.All, true)
+    s
+}
+
+priv fn names_on(s: App) -> str {
+    let all = s.projects.list.map({ p => p.name.clone() })
+    all.sort_by({ a, b => a.cmp(b) })
+    let out = ""
+    for n in all { out = if out == "" { n.clone() } else { "$out $n" } }
+    out
+}
+
+test "the map has only what the picked sessions and their helpers touched" {
+    provide { DesktopSys } {
+        let s = office()
+        s.crew.on = true
+        s.crew.pick(11)
+        s.crew_on()
+        assert names_on(s) == "p0 p1"
+        // Another one brings its projects, and those of whoever it started.
+        s.crew.pick(12)
+        s.crew_on()
+        assert names_on(s) == "p0 p1 p3 p4"
+        s.crew.pick(11)
+        s.crew_on()
+        assert names_on(s) == "p1 p3 p4"
+        s.widen()
+        s.crew_on()
+        assert names_on(s) == "p0 p1 p2 p3 p4 p5" && s.scope_ == .All
+    }
+}
+
+test "without any picked it's all in the list, by age and by whether they're at work" {
+    provide { DesktopSys } {
+        let s = office()
+        s.crew.on = true
+        s.crew_on()
+        assert names_on(s) == "p0 p1 p3 p4 p5"
+        s.since_days = 1
+        s.crew_on()
+        assert names_on(s) == "p0 p1 p3 p4"
+        s.since_days = 0; s.sift = "tale"
+        s.crew_on()
+        assert names_on(s) == "p5"
+        s.sift = ""; s.only_live = true; s.briefs[1].ended = 0
+        s.crew_on()
+        assert names_on(s) == "p0 p1"
+    }
+}
+
+test "a project that's touched next appears, and none goes away again" {
+    provide { DesktopSys } {
+        let s = office()
+        s.crew.on = true
+        s.crew.pick(11)
+        s.crew_on()
+        let before = s.projects.list.len()
+        s.briefs[0].at = [("/work/p2", 1)]
+        s.listed += 1
+        s.crew_on()
+        assert before == 2 && names_on(s) == "p0 p1 p2"
+        // Unless it's gone from the disk.
+        s.full.list[1].id = 77u32
+        s.by_id = Map.new<u32, u64>()
+        for i in 0..6 { s.by_id.insert(s.full.list[i].id, i) }
+        s.rescope(.Crew, false)
+        assert names_on(s) == "p0 p2"
+    }
+}
+
+test "sessions that only worked elsewhere leave the map as it is" {
+    provide { DesktopSys } {
+        let s = office()
+        s.briefs[0].at = []
+        s.crew.on = true
+        s.crew.pick(11)
+        s.crew_on()
+        assert s.scope_ == .All && s.projects.list.len() == 6
+    }
+}
+
+test "who worked in a folder: their other projects are there too" {
+    provide { DesktopSys } {
+        let s = office()
+        s.crew.place = "/work/p1"
+        s.crew.among = [11, 12]
+        s.crew.on = true
+        s.crew_on()
+        assert names_on(s) == "p0 p1 p3 p4"
+        assert s.crew_list() == [0u64, 1].to_vec()
+    }
+}
+
+test "a session was in a folder when something it touched is in there" {
+    let q = Session { places: ["/work/p1/src/a.ts", "/work/p10/b.ts", "/work/p2"] }
+    assert q.was_in("/work/p1") && q.was_in("/work/p1/src") && q.was_in("/work") && q.was_in("/work/p2")
+    assert !q.was_in("/work/p1/s") && !q.was_in("/work/p3")
+}
+
+/// What the app would be told.
+priv fn told_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .WatchThis(k) { s.beaten = k }
+    if msg is .WatchOnly(k) { s.beaten = k + 1000 }
+    if msg is .Pick_(k) { s.beaten = k + 1000 }
+    if msg is .Tell(.One(i)) { s.beaten = s.briefs[i].key }
+    cmds
+}
+
+priv fn click_at(mut s: App, x: f32, y: f32) {
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(4096u64, 1200.0, 800.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    w.input_with(mut s, .Down { x, y }, draw_app, told_on)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    w.input_with(mut s, .Up { x, y }, draw_app, told_on)
+}
+
+test "a click on a followed session below the map picks that one, and its dot adds it" {
+    provide { DesktopSys } {
+        let s = office()
+        s.watch = Watch { on: true, much: 1.0 }
+        s.watch.take([
+            Runner { key: 21, root: 21, title: "Bake bread", doing: .Reading, what: "Reading oven.ts", since: 1 }
+            Runner { key: 22, root: 22, title: "Water plants", doing: .Reading, what: "Reading fern.ts", since: 1 }
+        ])
+        let lanes = s.watch.lanes(9)
+        let first = s.watch.tracks[lanes[0]].r.key
+        click_at(mut s, 120.0, 800.0 - 14.0 - 50.0)
+        assert s.beaten == first
+        click_at(mut s, 120.0, 800.0 - 14.0 - 28.0)
+        assert s.beaten == first
+        click_at(mut s, 32.0, 800.0 - 14.0 - 50.0)
+        assert s.beaten == first + 1000
+    }
+}
+
+test "the name of a session on the map is as good as its mark" {
+    provide { DesktopSys } {
+        let s = office()
+        s.watch = Watch { on: true, much: 1.0 }
+        s.watch.tags.push(Tag_ { x: 300.0, y: 200.0, w: 90.0, icon: "", text: "Bake bread", tint: 0u32, alpha: 1.0, key: 0, of: 21 })
+        assert s.mark_at(340.0, 208.0) == 21 && s.mark_at(340.0, 230.0) == 0
+    }
+}
+
+test "a click anywhere on a session in the list plays it, and its ring picks it" {
+    provide { DesktopSys } {
+        let s = office()
+        s.browse = true; s.tales = true
+        let (played, picked): (Vec<u64>, Vec<u64>) = ([], [])
+        for i in 0..70 {
+            let y = 100.0 + i.to_f32() * 6.0
+            s.beaten = 0
+            click_at(mut s, 100.0, y)
+            if s.beaten != 0 && !played.contains(s.beaten) { played.push(s.beaten) }
+            s.beaten = 0
+            click_at(mut s, 27.0, y)
+            if s.beaten > 1000 && !picked.contains(s.beaten - 1000) { picked.push(s.beaten - 1000) }
+        }
+        assert played == [11u64, 12, 13].to_vec() && picked == [11u64, 12, 13].to_vec()
+    }
+}
+
+test "a session stays the same one when the list gets another order" {
+    provide { DesktopSys } {
+        let s = office()
+        s.reel.what = .One(2)
+        s.rounds = [Round { session: 1, project: 0, root: "/work/p0", files: [] }]
+        s.quotes = [Goal { name: "Bread", about: "", icon: "", go: .TellFrom(0, 7) }]
+        // A new one is first, and another one is gone.
+        let next: Vec<Brief> = [Brief { title: "New", key: 15 }, s.briefs[1].clone(), s.briefs[2].clone(), s.briefs[0].clone()]
+        next[1].kids = []
+        s.new_briefs(next)
+        assert s.reel.what == .One(2) && s.rounds[0].session == 1 && s.quotes[0].go == .TellFrom(3, 7)
+        let left: Vec<Brief> = [s.briefs[3].clone()]
+        s.new_briefs(left)
+        assert s.quotes[0].go == .TellFrom(0, 7) && s.rounds.len() == 0
+        // What's replayed isn't in the list any more, and goes on without details.
+        assert s.reel.what == .One(NOWHERE)
+    }
+}

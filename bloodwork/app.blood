@@ -66,6 +66,16 @@ pub enum Msg {
     /// The commit an agent made in a project at a time.
     CommitOf(u64, i64)
     SinceDays(i64)
+    OnlyLive
+    /// Picks a session in the list, by key, or none.
+    Pick_(u64)
+    Unpick
+    /// Only the projects of the sessions, or all.
+    CrewFlip
+    /// The sessions that worked in a folder, or everywhere again.
+    CrewOf(str)
+    Unplace
+    WatchPicked
     Review
     Leaky
     Round_(u64)
@@ -454,6 +464,9 @@ pub struct App {
     heap_due: u64 = 0
     /// The list of sessions: only those of the last days, or what's left to review.
     since_days: i64 = 0
+    only_live: bool = false
+    /// The sessions the map is about.
+    crew: Crew = Crew {}
     reviewing: bool = false
     /// Only sessions with keys in them.
     leaky: bool = false
@@ -987,7 +1000,7 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
     }
     if s.mode == .Projects && project is .None && s.selected == 0u32 && s.heap != "" { for h in s.heaps { if h.kind == s.heap { return s.describe_heap(t, h) } } }
     if s.mode == .Projects && project is .None && s.selected == 0u32 {
-        p.title = if s.scope_ is .Around(k) { "Around ${s.full.list[k].name}" } else { "Projects" }
+        p.title = if s.scope_ == .Crew { s.crew_name() } else if s.scope_ is .Around(k) { "Around ${s.full.list[k].name}" } else { "Projects" }
         p.size = count_text(s.projects.list.len())
         p.facts = "${count_text(s.projects.links.len())} dependencies, ${count_text(s.projects.clusters.len())} clusters"
         let big: Vec<(u64, i64)> = []
@@ -1206,7 +1219,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         s.who_works()
         study.with { mut t => t.set_roots(s.full) }
         // Places in the list may have moved, so a narrower map starts over from all of them.
-        s.rescope(.All, home || s.scope_ != .All)
+        if s.scope_ == .Crew { s.rescope(.Crew, home) } else { s.rescope(.All, home || s.scope_ != .All) }
     }
     s.tell_study(mut l, study)
     let now_ = std.perf.now_ns()
@@ -1221,6 +1234,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.make_room()
     if s.flying { s.fly() }
     s.zoom_on(ms)
+    s.crew_up()
     s.play_on(l.index.tree, l.version, ms)
     if s.caught_up { s.caught_up = false; s.back_live(study) }
     s.watch_on(l.index.tree, l.version, ms, study)
@@ -2018,9 +2032,9 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .GoTo(id) => {
             s.jump = false; s.reader.open = false; s.listed += 1
             // A project that isn't on this map brings back the map of all of them.
-            if s.mode == .Projects && s.scope_ != .All && s.whole_of(id) is .Some(_) && s.project_of(id) is .None { s.rescope(.All, true); s.turn = 1.0 }
+            if s.mode == .Projects && s.scope_ != .All && s.whole_of(id) is .Some(_) && s.project_of(id) is .None { s.widen(); s.rescope(.All, true); s.turn = 1.0 }
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.rescope(.All, true) } else { live.with { mut l =>
+        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
             // Leaving a project's own cell goes back to all of them.
             let top = s.mode == .Projects && s.project_of(s.selected) is .Some(_)
@@ -2082,9 +2096,9 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.jump = false; s.turn_to(.Projects); s.selected = 0u32; s.cluster = .Some(i); s.listed += 1
             s.go_cluster(i)
         }
-        .Isolate(i) => { s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); if i < s.full.list.len() { s.selected = s.full.list[i].id }; s.rescope(.Around(i), true) }
-        .Package(i) => { s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); s.selected = 0u32; s.rescope(.Package(i), true) }
-        .ShowAll => { s.jump = false; s.turn_to(.Projects); s.stay = s.wide; s.wide = .None; s.rescope(.All, true) }
+        .Isolate(i) => { s.widen(); s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); if i < s.full.list.len() { s.selected = s.full.list[i].id }; s.rescope(.Around(i), true) }
+        .Package(i) => { s.widen(); s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); s.selected = 0u32; s.rescope(.Package(i), true) }
+        .ShowAll => { s.widen(); s.jump = false; s.turn_to(.Projects); s.stay = s.wide; s.wide = .None; s.rescope(.All, true) }
         .FiltersOpen => { s.filters_open = !s.filters_open; s.jump = false; s.theme = false; s.turn_to(.Projects) }
         .Keep(k) => { s.filters.state = k; s.listed += 1 }
         .Days(x) => { s.days_at = x.to_f64(); s.filters.days = age_at(s.days_at); s.listed += 1 }
@@ -2111,6 +2125,16 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .OnlyKind(k) => { s.reel.only = if s.reel.only == k { 255u8 } else { k }; s.listed += 1 }
         .CommitOf(i, at) => { if i < s.full.list.len() { let root = s.full.list[i].path.clone(); study.with { mut u => u.ask.push(.CommitAt { root: root.clone(), at }) }; EventSys.nudge() } }
         .SinceDays(d) => { s.since_days = d; s.reviewing = false; s.leaky = false; s.listed += 1 }
+        .OnlyLive => { s.only_live = !s.only_live; s.reviewing = false; s.listed += 1 }
+        .Pick_(key) => {
+            s.crew.pick(key); s.listed += 1
+            if s.crew.keys.len() > 0 { if !s.crew.on { s.crew.on = true; s.turn_to(.Projects) } } else if s.crew.place == "" { s.crew.on = false }
+        }
+        .Unpick => { s.crew.keys = []; s.listed += 1; if s.crew.place == "" { s.crew.on = false } }
+        .CrewFlip => s.crew_flip()
+        .CrewOf(folder) => s.crew_of(folder, study)
+        .Unplace => s.widen()
+        .WatchPicked => { let keys: Vec<u64> = []; for i in s.crew_members() { if s.is_live(s.briefs[i]) { keys.push(s.briefs[i].key) } }; if keys.len() > 0 { s.start_watch(keys, study); s.watch.whole = true } }
         .Leaky => { s.leaky = !s.leaky; s.reviewing = false; s.listed += 1 }
         .Review => { s.leaky = false;  s.reviewing = !s.reviewing; if s.reviewing { s.rounds = study.with { mut u => u.rounds() } }; s.listed += 1 }
         .Round_(k) => { if k < s.rounds.len() { let (root, files) = (s.rounds[k].root.clone(), s.rounds[k].files.clone()); study.with { mut u => u.ask.push(.Work { root: root.clone(), files: files.clone() }) }; EventSys.nudge() } }

@@ -1,0 +1,196 @@
+/// A map of only the projects that some sessions worked in: those that are replayed or followed, the ones
+/// picked in the list, or all that worked in a folder. A project they get to appears, and none goes away
+/// while the sessions are the same.
+namespace bloodwork
+
+pub struct Crew {
+    /// The map is about the sessions in the list.
+    pub on: bool = false
+    /// Someone wants another map while sessions are followed or replayed.
+    pub off: bool = false
+    /// The ones picked, by key, or none for all in the list.
+    pub keys: Vec<u64> = []
+    /// The list has only those that worked in this folder, and who that is, by key.
+    pub place: str = ""
+    pub among: Vec<u64> = []
+    /// The projects that the replay is about, by folder.
+    pub told: Vec<u32> = []
+    /// Who the map is about now, its projects by folder, and what was known then.
+    who: str = ""
+    shown: Vec<u32> = []
+    known_list: u64 = u64.MAX
+    known_news: u64 = u64.MAX
+}
+
+pub fn Crew.pick(mut c: Crew, key: u64) { if c.keys.contains(key) { c.keys = c.keys.filter({ k => k != key }) } else { c.keys.push(key) } }
+
+/// Whether it touched anything in a folder, or the folder itself.
+pub fn Session.was_in(s: Session, folder: str) -> bool {
+    let raw = std.bytes.of_str(folder)
+    s.places.any({ p => p.starts_with(folder) && (p.len() == raw.len() || std.bytes.of_str(p)[raw.len()] == '/') })
+}
+
+/// The sessions that worked in a folder themselves or had others do it, by key.
+pub fn who_was_in(all: Vec<Session>, briefs: Vec<Brief>, folder: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if all.len() != briefs.len() { return out }
+    let there: Vec<bool> = []
+    for q in all { there.push(q.was_in(folder)) }
+    for i in 0..briefs.len() { if !briefs[i].inner && (there[i] || briefs[i].kids.any({ k => there[k] })) { out.push(briefs[i].key) } }
+    out
+}
+
+/// The folder that the list is about, or nothing for all.
+pub fn App.crew_place(s: App) -> str {
+    if s.crew.on || s.crew.place != "" { return s.crew.place.clone() }
+    if s.whole_of(s.selected) is .Some(i) { s.full.list[i].path.clone() } else { "" }
+}
+
+/// What the list of sessions has, by place in `briefs`.
+pub fn App.crew_list(s: App) -> Vec<u64> {
+    let want = words_in(s.sift)
+    let here = s.crew_place()
+    let out: Vec<u64> = []
+    for i in 0..s.briefs.len() {
+        let b = s.briefs[i]
+        if b.inner || b.title == "" { continue }
+        if s.crew.place != "" { if !s.crew.among.contains(b.key) { continue } }
+        else if here != "" && !b.at.any({ a => a.0 == here }) { continue }
+        if want.len() > 0 { let low_ = lower(b.title); if want.any({ w => !low_.contains(w) }) { continue } }
+        if s.since_days > 0 && b.ended / 1000 < s.now_s - s.since_days * 86_400 { continue }
+        if s.only_live && !s.is_live(b) { continue }
+        if s.leaky && b.leaks.len() == 0 { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// The picked ones, or all in the list.
+pub fn App.crew_members(s: App) -> Vec<u64> {
+    if s.crew.keys.len() == 0 { return s.crew_list() }
+    let out: Vec<u64> = []
+    for i in 0..s.briefs.len() { if s.crew.keys.contains(s.briefs[i].key) { out.push(i) } }
+    out
+}
+
+/// The projects some sessions and their helpers worked in, by folder, the most used first.
+priv fn App.worked_by(s: App, who: Vec<u64>) -> Vec<u32> {
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..s.full.list.len() { at.insert(s.full.list[i].path.clone(), i) }
+    let much: Vec<(u64, u64)> = []
+    for i in 0..s.full.list.len() { much.push((i, 0)) }
+    let (left, seen): (Vec<u64>, Vec<bool>) = (who.clone(), Vec.filled(s.briefs.len(), false))
+    while left.len() > 0 {
+        let k = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        if k >= seen.len() || seen[k] { continue }
+        seen[k] = true
+        for a in s.briefs[k].at { if held(at, a.0) is .Some(i) { much[i].1 += a.1 } }
+        for q in s.briefs[k].kids { left.push(q) }
+    }
+    much = much.filter({ m => m.1 > 0 })
+    much.sort_by_key({ m => -m.1.to_i64() })
+    much.map({ m => s.full.list[m.0].id })
+}
+
+/// Who the map should be about, and the projects that takes. Nobody means that it has all of them.
+priv fn App.crew_wants(s: App) -> (str, Vec<u32>) {
+    if !s.crew.off {
+        if s.reel.what is .One(k) { return ("replay ${if k < s.briefs.len() { s.briefs[k].key } else { k }}", s.crew.told.clone()) }
+        if s.reel.what == .Picked { return ("replays", s.crew.told.clone()) }
+        if s.watch.on {
+            let who: Vec<u64> = []
+            for i in 0..s.briefs.len() { if (if s.watch.only.len() == 0 { s.is_live(s.briefs[i]) } else { s.watch.only.contains(s.briefs[i].key) }) { who.push(i) } }
+            let out = s.worked_by(who)
+            // Where they are now may not be written down yet.
+            for k in s.watch.tracks { if s.watch.follows(k.r.root) { for n in 0..(k.been.len() + k.next.len()) {
+                let at = if n < k.been.len() { k.been[n].path.clone() } else { k.next[n - k.been.len()].path.clone() }
+                if s.project_at(at) is .Some(i) { let id = s.full.list[i].id; if !out.contains(id) { out.push(id) } }
+            } } }
+            return ("follow ${keys_text(s.watch.only)}", out)
+        }
+    }
+    if s.reel.what != .Nothing || s.watch.on || !s.crew.on { return ("", []) }
+    ("list ${s.crew.place}|${keys_text(s.crew.keys)}|${if s.crew.keys.len() == 0 { "${s.since_days} ${s.only_live} ${s.leaky} ${s.sift}" } else { "" }}", s.worked_by(s.crew_members()))
+}
+
+priv fn keys_text(all: Vec<u64>) -> str {
+    let k = all.clone()
+    k.sort_by_key({ a => a })
+    let out = ""
+    for a in k { out = "$out$a " }
+    out
+}
+
+/// Works out the map again when there's something new about the sessions.
+pub fn App.crew_up(mut s: App) needs { DesktopSys } {
+    let same = s.crew.known_list == s.listed && s.crew.known_news == s.watch.told
+    if s.mode != .Projects || same && (s.scope_ == .Crew || s.crew.who == "") { return }
+    s.crew_on()
+    s.crew.known_list = s.listed; s.crew.known_news = s.watch.told
+}
+
+/// Shows only the projects of the sessions it's about, or all again.
+pub fn App.crew_on(mut s: App) needs { DesktopSys } {
+    if s.mode != .Projects || s.full.list.len() == 0 { return }
+    let (who, want) = s.crew_wants()
+    let same = who != "" && who == s.crew.who && s.scope_ == .Crew
+    let ids: Vec<u32> = if same { s.crew.shown.clone() } else { [] }
+    for id in want { if !ids.contains(id) && s.whole_of(id) is .Some(_) { ids.push(id) } }
+    if who == "" || ids.len() == 0 {
+        s.crew.who = who; s.crew.shown = []
+        if s.scope_ == .Crew { s.stay = s.wide; s.wide = .None; s.rescope(.All, true) }
+        return
+    }
+    if same && ids.len() == s.crew.shown.len() { return }
+    s.keep_wide()
+    s.crew.who = who; s.crew.shown = move ids
+    s.rescope(.Crew, !same)
+}
+
+/// The projects of the map, by place in the full list. Those that are gone from the disk are left out.
+pub fn App.crew_projects(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in s.crew.shown { if s.whole_of(id) is .Some(i) { out.push(i) } }
+    out
+}
+
+/// Someone asked for another map than that of the sessions.
+pub fn App.widen(mut s: App) { s.crew.on = false; s.crew.off = true; s.crew.keys = []; s.crew.place = ""; s.crew.among = []; s.listed += 1 }
+
+/// Switches between only their projects and all.
+pub fn App.crew_flip(mut s: App) needs { DesktopSys } {
+    let on = s.mode == .Projects && s.scope_ == .Crew
+    s.turn_to(.Projects)
+    if s.reel.what != .Nothing || s.watch.on { s.crew.off = on } else if on { s.widen() } else { s.crew.on = true; s.crew.off = false }
+    s.listed += 1
+    s.crew_on()
+    if !on && s.scope_ != .Crew { s.say("They didn't work in any project here.") }
+}
+
+/// The sessions that worked in a folder, and the map of all their projects.
+pub fn App.crew_of(mut s: App, folder: str, study: Mutex<Study>) needs { DesktopSys } {
+    s.jump = false; s.reader.open = false
+    s.untell(); s.stop_watch(study)
+    s.crew = Crew { on: true, place: folder.clone() }
+    s.crew.among = study.with { mut u => who_was_in(u.sessions, u.briefs, folder) }
+    s.tales = true; s.packs = false; s.browse = true; s.map_only = false; s.reviewing = false; s.leaky = false; s.only_live = false; s.since_days = 0; s.sift = ""
+    s.listed += 1
+    s.turn_to(.Projects)
+    s.rearrange()
+    if s.crew.among.len() == 0 { s.say("No session worked in ${name_part(folder)}.") }
+}
+
+/// What the map is about, in a few words.
+pub fn App.crew_name(s: App) -> str {
+    if s.reel.what != .Nothing { return shorter(s.reel.title, 34) }
+    if s.watch.on {
+        if s.one_key() != 0 { for b in s.briefs { if b.key == s.one_key() { return shorter(b.title, 34) } } }
+        return if s.watch.only.len() == 0 { "Sessions at work" } else { sessions_text(s.watch.only.len()) }
+    }
+    let n = s.crew_members().len()
+    if s.crew.keys.len() == 1 && n == 1 { return shorter(s.briefs[s.crew_members()[0]].title, 34) }
+    if s.crew.place != "" && s.crew.keys.len() == 0 { "${sessions_text(n)} in ${name_part(s.crew.place)}" } else { sessions_text(n) }
+}
+
+pub fn sessions_text(n: u64) -> str { if n == 1 { "1 session" } else { "${count_text(n)} sessions" } }

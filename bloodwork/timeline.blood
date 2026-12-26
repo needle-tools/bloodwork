@@ -4,7 +4,7 @@ namespace bloodwork
 /// A word to click that says how something is set. With a width, what's beside it stays in place when
 /// the word changes.
 priv fn setting(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: ui.Sizing, move msg: Msg) {
-    v.row(key, ui.Box { w, h: .Fixed(24.0), align: .Center, style: quiet(mut v, on) }) { mut v => caption(mut v, "t", label); v.on_click(move msg) }
+    v.row(key, ui.Box { w, h: .Fixed(24.0), align: .Center, style: quiet(mut v, on) }) { mut v => v.on_click(move msg); caption(mut v, "t", label) }
 }
 
 priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
@@ -57,6 +57,7 @@ priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
                 }
             }
             if wide > 520.0 { setting(mut v, "follow", "follow", r.follow, .Hug, .Follow) }
+            if r.what is .One(_) || r.what == .Picked { tool(mut v, "crew", "isolate", "", s.scope_ == .Crew && s.mode == .Projects, TEXT, .CrewFlip) }
             tool(mut v, "why", "file", "", false, TEXT, .Evidence)
             tool(mut v, "close", "close", "", false, TEXT, .Untell)
         }
@@ -120,56 +121,66 @@ priv fn draw_rounds(s: App, mut v: ui.View<Msg>, want: Vec<str>, here: str) {
         many += 1
         let look = v.style(ui.Style { hover_bg: .Some(pane(0xffffffu32, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0) })
         v.col_ix(k, ui.Box { style: look, gap: 2.0 }) { mut v =>
+            v.on_click(.Round_(k))
             v.text_box("title", b, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
             caption(mut v, "about", "$name, ${if r.files.len() == 1 { "1 file" } else { "${r.files.len()} files" }}, ${ago(r.at / 1000, s.now_s)}")
-            v.on_click(.Round_(k))
         }
     }
     if many == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => v.text("t", "Everything is committed", words(mut v, 11.5, ui.FACE_REGULAR, MUTED)) } }
 }
 
+/// A ring that picks something, filled once it's picked.
+pub fn dot_button(mut v: ui.View<Msg>, on: bool, tint: u32, move msg: Msg) {
+    v.row("pick", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: quiet(mut v, false) }) { mut v =>
+        v.on_click(move msg)
+        v.rect("ring", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(pane(tint, if on { 1.0 } else { 0.0 })), border_w: 1.4, border: .Some(pane(tint, if on { 1.0 } else { 0.45 })), radius: 4.0 }) })
+    }
+}
+
 /// Sessions of coding agents, the latest first: all of them, or those of the selected project.
 priv fn draw_tales(s: App, mut v: ui.View<Msg>) {
     let want = words_in(s.sift)
-    let here: str = if s.whole_of(s.selected) is .Some(i) { s.full.list[i].path.clone() } else { "" }
-    let list: Vec<u64> = []
-    for i in 0..s.briefs.len() {
-        let b = s.briefs[i]
-        if b.inner || b.title == "" { continue }
-        if here != "" && !b.at.any({ a => a.0 == here }) { continue }
-        if want.len() > 0 { let low_ = lower(b.title); if want.any({ w => !low_.contains(w) }) { continue } }
-        if s.since_days > 0 && b.ended / 1000 < s.now_s - s.since_days * 86_400 { continue }
-        if s.leaky && b.leaks.len() == 0 { continue }
-        list.push(i)
-    }
+    let here = s.crew_place()
+    let list = s.crew_list()
     let spans: Vec<(str, bool, Msg)> = []
     for d in [0i64, 1, 7, 30] { spans.push((if d == 0 { "All" } else if d == 1 { "Today" } else if d == 7 { "Week" } else { "Month" }, s.since_days == d && !s.reviewing && !s.leaky, .SinceDays(d))) }
+    spans.push(("Live", s.only_live, .OnlyLive))
     spans.push(("To review", s.reviewing, .Review))
     if s.briefs.any({ b => b.leaks.len() > 0 }) { spans.push(("Keys", s.leaky, .Leaky)) }
-    v.row("spans", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 7.0 } }) { mut v => chips(mut v, "c", spans) }
+    v.row("spans", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 7.0 } }) { mut v => chips_in(mut v, "c", spans, BROWSE_W - 36.0) }
     if s.reviewing { draw_rounds(s, mut v, want, here); return }
     v.row("head", ui.Box { align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 5.0 } }) { mut v =>
-        caption(mut v, "t", if here == "" { "Sessions" } else { "Sessions here" })
+        if s.crew.place != "" { v.row("place", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 6.0, style: quiet(mut v, false) }) { mut v => v.on_click(.Unplace); caption(mut v, "t", "In ${shorter(name_part(s.crew.place), 22)}"); icon(mut v, "x", "close", 8.0, MUTED) } }
+        else { caption(mut v, "t", if here == "" { "Sessions" } else { "Sessions here" }) }
         v.spacer("push", .Fill, .Fixed(1.0))
-        caption(mut v, "n", count_text(list.len()))
+        if s.crew.keys.len() > 0 { v.row("picks", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 6.0, style: quiet(mut v, false) }) { mut v => v.on_click(.Unpick); caption(mut v, "t", "${s.crew.keys.len()} picked"); icon(mut v, "x", "close", 8.0, MUTED) } }
+        else { caption(mut v, "n", count_text(list.len())) }
     }
-    if here == "" && s.sift == "" && !s.leaky && list.len() > 0 { draw_entry(mut v, 1_000_001, "live", TEXT, "Follow live", if s.at_work() > 0 { count_text(s.at_work()) } else { "" }, s.watch.on && s.watch.only.len() == 0, .Watch) }
-    if here == "" && s.sift == "" && !s.leaky && list.len() > 0 { draw_entry(mut v, 1_000_000, "play", TEXT, "Everything agents did", "", s.reel.what == .All, if s.reel.what == .All { .Untell } else { .Tell(.All) }) }
+    let some = s.crew.keys.len() > 0 || s.crew.place != ""
+    if list.len() > 0 { draw_entry(mut v, 1_000_002, "isolate", TEXT, "Only their projects", if s.scope_ == .Crew && s.mode == .Projects { count_text(s.projects.list.len()) } else { "" }, s.scope_ == .Crew && s.mode == .Projects, .CrewFlip) }
+    if some && list.len() > 0 {
+        let busy = s.crew_members().filter({ i => s.is_live(s.briefs[i]) }).len()
+        if busy > 0 { draw_entry(mut v, 1_000_001, "live", TEXT, "Follow them live", count_text(busy), s.watch.on, if s.watch.on { .Watch } else { .WatchPicked }) }
+        draw_entry(mut v, 1_000_000, "play", TEXT, "Replay them together", "", s.reel.what == .Picked, if s.reel.what == .Picked { .Untell } else { .Tell(.Picked) })
+    }
+    if !some && here == "" && s.sift == "" && !s.leaky && list.len() > 0 { draw_entry(mut v, 1_000_001, "live", TEXT, "Follow live", if s.at_work() > 0 { count_text(s.at_work()) } else { "" }, s.watch.on && s.watch.only.len() == 0, .Watch) }
+    if !some && here == "" && s.sift == "" && !s.leaky && list.len() > 0 { draw_entry(mut v, 1_000_000, "play", TEXT, "Everything agents did", "", s.reel.what == .All, if s.reel.what == .All { .Untell } else { .Tell(.All) }) }
     for k in 0..list.len() {
         if k >= 250 { break }
         let b = s.briefs[list[k]]
         let on = s.reel.what == .One(list[k])
         let look = v.style(ui.Style { bg: if on { .Some(pane(0xffffffu32, 0.08)) } else { .None }, hover_bg: .Some(pane(0xffffffu32, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0) })
         v.col_ix(list[k], ui.Box { style: look, gap: 2.0 }) { mut v =>
-            v.row("name", ui.Box { h: .Fixed(15.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.on_click(if on { .Untell } else { .Tell(.One(list[k])) })
+            v.row("name", ui.Box { h: .Fixed(15.0), align: .Center, gap: 4.0 }) { mut v =>
+                dot_button(mut v, s.crew.keys.contains(b.key), if s.is_live(b) { s.watch.tint_of(b.key) } else { TEXT }, .Pick_(b.key))
                 v.text_box("title", b.title, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
-                if b.leaks.len() > 0 { v.row("keys", ui.Box { w: .Fixed(22.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: quiet(mut v, false) }) { mut v => icon(mut v, "icon", "key", 12.0, NEEDS_YOU); v.on_click(.Quote(b.leaks[0].0, b.leaks[0].1.line)) } }
+                if b.leaks.len() > 0 { v.row("keys", ui.Box { w: .Fixed(22.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: quiet(mut v, false) }) { mut v => v.on_click(.Quote(b.leaks[0].0, b.leaks[0].1.line)); icon(mut v, "icon", "key", 12.0, NEEDS_YOU) } }
                 // It's at work, and can be followed instead of replayed.
-                if s.is_live(b) { v.row("live", ui.Box { w: .Fixed(24.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: quiet(mut v, s.watch.on && s.watch.only.contains(b.key)) }) { mut v => icon(mut v, "icon", "live", 13.0, s.watch.tint_of(b.key)); v.on_click(.WatchOnly(b.key)) } }
+                if s.is_live(b) { v.row("live", ui.Box { w: .Fixed(24.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: quiet(mut v, s.watch.on && s.watch.only.contains(b.key)) }) { mut v => v.on_click(.WatchOnly(b.key)); icon(mut v, "icon", "live", 13.0, s.watch.tint_of(b.key)) } }
             }
             if s.leaky { v.text_box("keys", leak_text(b.leaks.map({ l => l.1 })), .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, NEEDS_YOU)) }
             caption(mut v, "about", "${ago(b.ended / 1000, s.now_s)}, ${b.teller.name()}${if b.edits > 0 { ", ${if b.edits == 1 { "1 change" } else { "${count_text(b.edits)} changes" }}" } else { "" }}")
-            v.on_click(if on { .Untell } else { .Tell(.One(list[k])) })
         }
     }
     if list.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => v.text("t", if s.briefs.len() == 0 { "Reading sessions" } else { "No sessions" }, words(mut v, 11.5, ui.FACE_REGULAR, MUTED)) } }

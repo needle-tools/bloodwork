@@ -93,7 +93,27 @@ pub fn App.tell(mut s: App, what: Told, from: u64, live: Mutex<Live>, study: Mut
     }
     let r = Reel { what }
     let root = live.with { mut l => std.text.from_utf8_lossy(l.index.tree.root) }
-    if what is .One(i) { r = s.reel_of_one(i, root, study) }
+    if what is .One(i) {
+        // The study may have another order by now.
+        let key = if i < s.briefs.len() { s.briefs[i].key } else { 0 }
+        let known = s.told_of
+        let news: Option<Vec<Brief>> = study.with { mut u => if u.told_of != known { known = u.told_of; .Some(u.briefs.clone()) } else { .None } }
+        if news is .Some(b) { s.told_of = known; s.new_briefs(b) }
+        let k = s.briefs.find_index({ b => b.key == key }) ?? i
+        r = s.reel_of_one(k, root, study)
+    }
+    else if what == .Picked {
+        let (left, seen): (Vec<u64>, Vec<bool>) = (s.crew_members(), Vec.filled(s.briefs.len(), false))
+        r.title = s.crew_name()
+        study.with { mut u => while left.len() > 0 {
+            let k = left[left.len() - 1]
+            left.truncate(left.len() - 1)
+            if k >= u.sessions.len() || k >= seen.len() || seen[k] { continue }
+            seen[k] = true
+            r.add_session(u.sessions[k], k.to_u32(), root)
+            for q in s.briefs[k].kids { left.push(q) }
+        } }
+    }
     else { study.with { mut u =>
         r.title = "Everything agents did"
         for k in 0..u.sessions.len() { r.add_session(u.sessions[k], k.to_u32(), root) }
@@ -133,6 +153,8 @@ pub fn App.start(mut s: App, move r: Reel, live: Mutex<Live>) {
         }
     }
     for i in 0..s.projects.list.len() { if s.projects.list[i].of < part.len() { s.cast[i] = part[s.projects.list[i].of] } }
+    s.crew.told = []; s.crew.off = false
+    for i in 0..part.len() { if part[i] { s.crew.told.push(s.full.list[i].id) } }
     s.awaited = .Nothing
     s.beaten = u64.MAX
     s.selected = 0u32; s.file = ""
@@ -244,6 +266,35 @@ pub fn App.evidence(mut s: App, study: Mutex<Study>) needs { EventSys } {
     EventSys.nudge()
 }
 
+/// Takes a new list of sessions. What's about one of them stays about the same one.
+pub fn App.new_briefs(mut s: App, all: Vec<Brief>) {
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..all.len() { at.insert(all[i].key, i) }
+    let to: Vec<u64> = s.briefs.map({ b => at.get(b.key) ?? NOWHERE })
+    if s.reel.what is .One(k) { if k < to.len() { s.reel.what = .One(to[k]) } }
+    if s.awaited is .One(k) { if k < to.len() { s.awaited = .One(to[k]) } }
+    let rounds: Vec<Round> = []
+    for r in s.rounds { if r.session < to.len() && to[r.session] != NOWHERE { let q = r.clone(); q.session = to[r.session]; rounds.push(move q) } }
+    s.rounds = move rounds
+    for a in mut s.reel.along { if a.session < to.len() { a.session = to[a.session] } }
+    for g in mut s.quotes { g.go = moved_to(g.go, to) }
+    for g in mut s.found { g.go = moved_to(g.go, to) }
+    s.briefs = all.clone()
+    s.who_works()
+    s.listed += 1
+}
+
+/// What a message is about, in a new list of sessions.
+priv fn moved_to(m: Msg, to: Vec<u64>) -> Msg {
+    match m {
+        .Tell(.One(i)) if i < to.len() => .Tell(.One(to[i]))
+        .TellFrom(i, line) if i < to.len() => .TellFrom(to[i], line)
+        .Quote(i, line) if i < to.len() => .Quote(to[i], line)
+        .TellTime(.One(i), at) if i < to.len() => .TellTime(.One(to[i]), at)
+        _ => m.clone()
+    }
+}
+
 /// Takes what the study read for the window.
 pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { LexSys } {
     let known = s.told_of
@@ -252,7 +303,7 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
         (std.mem.take(mut u.answers), b, u.told_of)
     }
     s.told_of = told_of
-    if fresh is .Some(b) { s.briefs = b.clone(); s.who_works(); s.listed += 1 }
+    if fresh is .Some(b) { s.new_briefs(b); if s.crew.place != "" { let at = s.crew.place.clone(); s.crew.among = study.with { mut u => who_was_in(u.sessions, u.briefs, at) } } }
     for a in got {
         match a.to {
             .Commits { project, root, branch } => {

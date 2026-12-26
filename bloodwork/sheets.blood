@@ -19,18 +19,19 @@ priv fn git_short(g: Git) -> str {
 priv fn chip(mut v: ui.View<Msg>, ix: u64, label: str, on: bool, move msg: Msg) {
     let look = v.style(ui.Style { bg: .Some(pane(0xffffffu32, if on { 0.2 } else { 0.05 })), hover_bg: .Some(pane(0xffffffu32, 0.12)), radius: 11.0, pad: ui.Insets.xy(9.0, 0.0) })
     v.row_ix(ix, ui.Box { w: .Hug, h: .Fixed(22.0), style: look, align: .Center }) { mut v =>
-        v.text("t", label, words(mut v, 11.0, ui.FACE_REGULAR, TEXT))
         v.on_click(move msg)
+        v.text("t", label, words(mut v, 11.0, ui.FACE_REGULAR, TEXT))
     }
 }
 
 /// Chips in rows, as many in each as fit.
-priv fn chips(mut v: ui.View<Msg>, key: str, all: Vec<(str, bool, Msg)>) {
+priv fn chips(mut v: ui.View<Msg>, key: str, all: Vec<(str, bool, Msg)>) { chips_in(mut v, key, all, FILTERS_W - 22.0) }
+fn chips_in(mut v: ui.View<Msg>, key: str, all: Vec<(str, bool, Msg)>, most: f32) {
     let rows: Vec<Vec<u64>> = [[]]
     let used: f32 = 0.0
     for i in 0..all.len() {
         let w = all[i].0.len().to_f32() * 6.2 + 26.0
-        if used + w > FILTERS_W - 22.0 && used > 0.0 { rows.push([]); used = 0.0 }
+        if used + w > most && used > 0.0 { rows.push([]); used = 0.0 }
         rows[rows.len() - 1].push(i)
         used += w
     }
@@ -44,7 +45,7 @@ priv fn draw_filters(s: App, mut v: ui.View<Msg>) {
     v.col("panel", ui.Box { w: .Fixed(FILTERS_W), style: back, gap: 11.0 }) { mut v =>
         v.row("head", ui.Box { align: .Center }) { mut v =>
             v.text_box("t", "${count_text(s.kept)} of ${count_text(s.projects.list.len())} projects", .Fill, .Fixed(16.0), words(mut v, 12.0, ui.FACE_MEDIUM, TEXT))
-            v.row("clear", ui.Box { w: .Hug, style: v.style(ui.Style { opacity: if s.filters.count() > 0 { 1.0 } else { 0.35 } }) }) { mut v => v.text("t", "Clear", words(mut v, 11.5, ui.FACE_REGULAR, TEXT)); if s.filters.count() > 0 { v.on_click(.KeepAll) } }
+            v.row("clear", ui.Box { w: .Hug, style: v.style(ui.Style { opacity: if s.filters.count() > 0 { 1.0 } else { 0.35 } }) }) { mut v => if s.filters.count() > 0 { v.on_click(.KeepAll) }; v.text("t", "Clear", words(mut v, 11.5, ui.FACE_REGULAR, TEXT)) }
         }
         let states: Vec<(str, bool, Msg)> = []
         for k in STATES { states.push((k.1.clone(), s.filters.state == k.0, .Keep(k.0))) }
@@ -86,10 +87,10 @@ priv fn draw_packages(s: App, mut v: ui.View<Msg>) {
         let k = s.full.packages[list[i]]
         let look = v.style(ui.Style { bg: if s.scope_ == .Package(list[i]) { .Some(pane(0xffffffu32, 0.08)) } else { .None }, hover_bg: .Some(pane(0xffffffu32, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0) })
         v.col_ix(list[i], ui.Box { style: look, gap: 1.0 }) { mut v =>
+            v.on_click(if s.scope_ == .Package(list[i]) { .ShowAll } else { .Package(list[i]) })
             v.text_box("name", k.name, .Fill, .Fixed(16.0), words(mut v, 12.5, ui.FACE_REGULAR, TEXT))
             v.text_box("about", "${if k.versions.len() == 1 { k.versions[0].value.clone() } else { "${k.versions.len()} versions" }} in ${k.users} ${if k.users == 1 { "project" } else { "projects" }}", .Fill, .Fixed(14.0), words(mut v, 10.5, ui.FACE_REGULAR, if k.split { GREW } else { MUTED }))
             // Another click shows all projects again.
-            v.on_click(if s.scope_ == .Package(list[i]) { .ShowAll } else { .Package(list[i]) })
         }
     }
 }
@@ -161,9 +162,9 @@ priv fn draw_file(mut v: ui.View<Msg>, i: u64, r: Reader, file: u32) {
     let on = path == r.path
     let look = v.style(ui.Style { bg: if on { .Some(pane(0x2a363cu32, 0.8)) } else { .None }, hover_bg: .Some(pane(0x232d32u32, 0.8)), pad: ui.Insets.xy(10.0, 0.0) })
     v.row_ix(i, ui.Box { h: .Fixed(FILE_H.to_f32()), style: look, align: .Center, gap: 7.0 }) { mut v =>
+        v.on_click(.Read(r.project, file))
         v.text("name", std.text.from_utf8_lossy(raw[at..raw.len()]), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
         if at > 1 { v.text_box("dir", std.text.from_utf8_lossy(raw[0..(at - 1)]), .Fill, .Fixed(14.0), words(mut v, 10.5, ui.FACE_REGULAR, MUTED)) }
-        v.on_click(.Read(r.project, file))
     }
 }
 
