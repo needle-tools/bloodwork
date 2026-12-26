@@ -15,10 +15,12 @@
 
 // Past this, the oldest news is worthless: say "look at everything" instead of growing.
 #define BUFFER_MAX (64u << 20)
+// The lane is in the highest byte of an event's flags, where macOS has none.
+#define LANES 64
 
 static struct {
     pthread_mutex_t  mu;
-    FSEventStreamRef stream;
+    FSEventStreamRef streams[LANES];  // one per chosen place, mostly just the first
     dispatch_queue_t queue;
     uint8_t         *buf;
     size_t           len, cap;
@@ -46,18 +48,19 @@ static void put(uint64_t id, uint32_t flags, const char *path, uint32_t n) {
 }
 
 static void on_events(ConstFSEventStreamRef s, void *ctx, size_t count, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
-    (void)s; (void)ctx;
+    (void)s;
+    const uint32_t lane = (uint32_t)(uintptr_t)ctx << 24;
     char **names = paths;
     pthread_mutex_lock(&g.mu);
     bool was_empty = g.len == 0 && !g.overflow;
-    for (size_t i = 0; i < count; i++) put(ids[i], flags[i], names[i], (uint32_t)strlen(names[i]));
+    for (size_t i = 0; i < count; i++) put(ids[i], (flags[i] & 0xFFFFFFu) | lane, names[i], (uint32_t)strlen(names[i]));
     pthread_mutex_unlock(&g.mu);
     if (was_empty) { ssize_t ignored = write(g.fds[1], "e", 1); (void)ignored; }
 }
 
 // Starts watching 'path' from event 'since', or from now when it's 0. Returns 1 when it started.
-uint64_t bloodwork_events_start(const uint8_t *path, size_t len, uint64_t since, uint64_t latency_ms) {
-    if (g.stream) return 0;
+uint64_t bloodwork_events_start_lane(uint64_t lane, const uint8_t *path, size_t len, uint64_t since, uint64_t latency_ms) {
+    if (lane >= LANES || g.streams[lane]) return 0;
     if (g.fds[0] < 0) {
         if (pipe(g.fds) != 0) return 0;
         for (int i = 0; i < 2; i++) { fcntl(g.fds[i], F_SETFL, O_NONBLOCK); fcntl(g.fds[i], F_SETFD, FD_CLOEXEC); }
@@ -66,27 +69,36 @@ uint64_t bloodwork_events_start(const uint8_t *path, size_t len, uint64_t since,
     if (!p) return 0;
     CFArrayRef all = CFArrayCreate(NULL, (const void **)&p, 1, &kCFTypeArrayCallBacks);
     CFRelease(p);
-    g.stream = FSEventStreamCreate(NULL, on_events, NULL, all, since ? since : kFSEventStreamEventIdSinceNow,
+    FSEventStreamContext which = { .info = (void *)(uintptr_t)lane };
+    FSEventStreamRef s = FSEventStreamCreate(NULL, on_events, &which, all, since ? since : kFSEventStreamEventIdSinceNow,
                                    (double)latency_ms / 1000.0, kFSEventStreamCreateFlagWatchRoot);
     CFRelease(all);
-    if (!g.stream) return 0;
+    if (!s) return 0;
     if (!g.queue) g.queue = dispatch_queue_create("tools.needle.bloodwork.events", DISPATCH_QUEUE_SERIAL);
-    FSEventStreamSetDispatchQueue(g.stream, g.queue);
-    if (FSEventStreamStart(g.stream)) return 1;
-    FSEventStreamInvalidate(g.stream);
-    FSEventStreamRelease(g.stream);
-    g.stream = NULL;
+    FSEventStreamSetDispatchQueue(s, g.queue);
+    if (FSEventStreamStart(s)) { g.streams[lane] = s; return 1; }
+    FSEventStreamInvalidate(s);
+    FSEventStreamRelease(s);
     return 0;
 }
 
-void bloodwork_events_stop(void) {
-    if (!g.stream) return;
-    FSEventStreamStop(g.stream);
-    FSEventStreamInvalidate(g.stream);
-    FSEventStreamRelease(g.stream);
-    g.stream = NULL;
+uint64_t bloodwork_events_start(const uint8_t *path, size_t len, uint64_t since, uint64_t latency_ms) {
+    return bloodwork_events_start_lane(0, path, len, since, latency_ms);
+}
+
+void bloodwork_events_stop_lane(uint64_t lane) {
+    if (lane >= LANES || !g.streams[lane]) return;
+    FSEventStreamStop(g.streams[lane]);
+    FSEventStreamInvalidate(g.streams[lane]);
+    FSEventStreamRelease(g.streams[lane]);
+    g.streams[lane] = NULL;
     // The queue is serial, so after this no callback is still running.
     dispatch_sync(g.queue, ^{});
+}
+
+void bloodwork_events_stop(void) {
+    if (!g.queue) return;
+    for (uint64_t i = 0; i < LANES; i++) bloodwork_events_stop_lane(i);
     pthread_mutex_lock(&g.mu);
     g.len = 0;
     g.overflow = false;
@@ -198,6 +210,7 @@ uint64_t bloodwork_beside_take(uint8_t *out, size_t cap, uint64_t all) {
 }
 
 uint64_t bloodwork_events_now(void) { return FSEventsGetCurrentEventId(); }
+uint64_t bloodwork_events_now_at(const uint8_t *path, size_t len) { (void)path; (void)len; return FSEventsGetCurrentEventId(); }
 
 // The id of the volume's event log, 16 bytes. Saved positions only mean something in the same log.
 uint64_t bloodwork_events_log_id(const uint8_t *path, size_t len, uint8_t *out, size_t cap) {

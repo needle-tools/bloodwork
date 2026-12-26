@@ -1,0 +1,61 @@
+namespace bloodwork
+
+priv fn refused(a: Allow, args: [str]) -> str {
+    let words: Vec<str> = []
+    for x in args { words.push(x.clone()) }
+    let .Some(q) = command_in(words) else { return "not a command" }
+    a.refusal(q.what, q.words.len() > 0) ?? ""
+}
+
+test "everything is allowed until someone says otherwise" {
+    let a = Allow.parse("")
+    for args in [["disk", ""], ["size", "/x"], ["session", "abc"], ["keys", "abc"], ["left", "abc"], ["project", "shop"], ["changed", "/x"], ["sessions", "w"], ["find", "w"]] { assert refused(a, args) == "" }
+}
+
+test "each switch turns off its own commands, and says which one it was" {
+    for (power, args) in [(Power.Sizes, ["disk"]), (Power.Sizes, ["spare"]), (Power.Projects, ["project"]), (Power.Sessions, ["sessions"]), (Power.Sessions, ["left"]), (Power.Said, ["session"]), (Power.Keys, ["keys"])] {
+        let a = Allow {}
+        a.flip(power)
+        let said = a.refusal(args[0], true) ?? ""
+        assert said.contains(power.name()) && said.contains("Settings")
+        a.flip(power)
+        assert a.refusal(args[0], true) is .None
+    }
+}
+
+test "what isn't allowed doesn't stop the rest" {
+    let a = Allow {}
+    a.flip(.Keys)
+    a.flip(.Said)
+    assert refused(a, ["disk"]) == "" && refused(a, ["sessions"]) == "" && refused(a, ["find", "shop"]) == ""
+    assert refused(a, ["session", "abc"]) != "" && refused(a, ["help"]) == "" && refused(a, ["version"]) == ""
+    // A search goes on with what's left of it, unless there's nothing left.
+    a.flip(.Sessions)
+    assert refused(a, ["find", "shop"]) == ""
+    a.flip(.Projects)
+    assert refused(a, ["find", "shop"]) != ""
+}
+
+test "the commands for developers go by the same switches" {
+    let a = Allow {}
+    for (command, power) in [("scan", Power.Sizes), ("watch", Power.Sizes), ("projects", Power.Projects), ("read-sessions", Power.Sessions), ("said", Power.Said)] {
+        assert a.refusal(command, true) is .None
+        a.flip(power)
+        assert a.refusal(command, true) is .Some(_)
+        a.flip(power)
+    }
+}
+
+test "switches come back as they were" {
+    let a = Allow {}
+    a.flip(.Said)
+    a.flip(.Sizes)
+    assert Allow.parse(a.text()) == a
+    assert Allow.parse("nonsense\nsaid maybe\nkeys off") == Allow { keys: false }
+}
+
+test "without what was said, sessions are found by their titles" {
+    let all: Vec<Session> = [Session { title: "Move the shop", ended: 5 }, Session { title: "Shop: move prices", ended: 9 }, Session { title: "Blog" , ended: 7 }]
+    assert titled(all, "move SHOP") == [1, 0]
+    assert titled(all, "prices blog").len() == 0
+}

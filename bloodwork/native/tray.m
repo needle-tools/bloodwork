@@ -58,6 +58,11 @@ static NSArray<NSString *> *g_sessions;
 static NSString *g_session;
 static void fill_recent(void);
 
+static bool g_settings;
+static bool is_settings(NSWindow *w) { return (w.styleMask & NSWindowStyleMaskTitled) && [w.title isEqualToString:@"Settings"]; }
+static bool is_map(NSWindow *w) { return (w.styleMask & NSWindowStyleMaskTitled) && [w.title isEqualToString:@"Bloodwork"]; }
+static bool settings_open(void) { for (NSWindow *w in NSApp.windows) if (w.visible && is_settings(w)) return true; return false; }
+
 @interface BloodworkMenu : NSObject <NSMenuDelegate>
 @end
 @implementation BloodworkMenu
@@ -66,6 +71,13 @@ static void fill_recent(void);
 - (void)pickNamed:(NSMenuItem *)item { g_session = item.representedObject; bloodwork_ui_send((uint8_t)item.tag); }
 // The times in it are as old as the last time it was filled.
 - (void)menuWillOpen:(NSMenu *)menu { (void)menu; atomic_store(&g_opened, true); g_over = -1; g_pin = 0; fill_movers(); fill_recent(); }
+// Activating the app usually opens the map. Settings asked for in the menu bar come without it.
+- (void)pickSettings:(NSMenuItem *)item {
+    (void)item;
+    g_settings = !NSApp.active;
+    for (NSWindow *w in NSApp.windows) if (w.visible && is_settings(w)) [w makeKeyAndOrderFront:nil];
+    bloodwork_ui_send('s');
+}
 - (void)quit:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply { (void)event; (void)reply; bloodwork_ui_send('q'); }
 @end
 static BloodworkMenu *g_menu;
@@ -102,7 +114,7 @@ static void fill_app_menu(void) {
         g_update_top.tag = 'w';
     }
     [menu insertItem:NSMenuItem.separatorItem atIndex:at++];
-    NSMenuItem *settings = [menu insertItemWithTitle:@"Settings…" action:@selector(pick:) keyEquivalent:@"," atIndex:at++];
+    NSMenuItem *settings = [menu insertItemWithTitle:@"Settings…" action:@selector(pickSettings:) keyEquivalent:@"," atIndex:at++];
     settings.target = g_menu;
     settings.tag = 's';
     [menu insertItem:NSMenuItem.separatorItem atIndex:at];
@@ -165,6 +177,7 @@ void bloodwork_tray_open(uint64_t window) {
         menu.delegate = g_menu;
         [menu addItem:NSMenuItem.separatorItem];
         add(menu, @"Open Bloodwork", @"", 'o');
+        add(menu, @"Settings…", @",", 's').action = @selector(pickSettings:);
         [menu addItem:NSMenuItem.separatorItem];
         g_update = add(menu, @"Check for Updates…", @"", 'w');
         add(menu, @"Quit Bloodwork", @"q", 'q');
@@ -178,11 +191,11 @@ void bloodwork_tray_open(uint64_t window) {
         [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:nil
             usingBlock:^(NSNotification *note) {
                 NSWindow *window = note.object;
-                if (window.styleMask & NSWindowStyleMaskTitled) bloodwork_ui_send(window.occlusionState & NSWindowOcclusionStateVisible ? 'v' : 'h');
+                if (is_map(window)) bloodwork_ui_send(window.occlusionState & NSWindowOcclusionStateVisible ? 'v' : 'h');
             }];
         // Opening the app again brings its window back, also when the menu bar has no room for the item.
         [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
-            usingBlock:^(NSNotification *note) { (void)note; bloodwork_ui_send('a'); if (!g_updating) bloodwork_ui_send('o'); }];
+            usingBlock:^(NSNotification *note) { (void)note; bloodwork_ui_send('a'); if (!g_updating && !g_settings && !settings_open()) bloodwork_ui_send('o'); g_settings = false; }];
         [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil
             usingBlock:^(NSNotification *note) { (void)note; bloodwork_ui_send('i'); }];
         // Logging out or shutting down: save and leave.
@@ -193,7 +206,7 @@ void bloodwork_tray_open(uint64_t window) {
         if (!NSApp.active) bloodwork_ui_send('i');
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
             for (NSWindow *window in NSApp.windows)
-                if (window.styleMask & NSWindowStyleMaskTitled) bloodwork_ui_send(window.occlusionState & NSWindowOcclusionStateVisible ? 'v' : 'h');
+                if (is_map(window)) bloodwork_ui_send(window.occlusionState & NSWindowOcclusionStateVisible ? 'v' : 'h');
         });
         if (getenv("BLOODWORK_TRACE")) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -212,6 +225,7 @@ static NSString *text(const uint8_t *p, uint64_t n) {
 static NSTimer *g_scan;
 static NSString *g_shown;
 static void show_icon(void);
+static uint64_t g_shows = 6;
 static void set_scanning(bool on) {
     if (!g_item || on == (g_scan != nil)) return;
     g_shown = nil;
@@ -243,6 +257,7 @@ static void show_icon(void) {
     NSString *now = [NSString stringWithFormat:@"%ld %d %@", lround(g_growth.alarm * 50), g_growth.easing, [grown componentsJoinedByString:@" "]];
     if (g_item && !g_scan && ![now isEqualToString:g_shown]) { g_shown = now; g_item.button.image = icon_of(g_growth.alarm, grown); }
     NSString *free = g_growth.words.firstObject ?: @"", *more = grown.count == 0 ? @"Nothing grew much lately" : grown.count == 1 ? @"One place grew lately" : [NSString stringWithFormat:@"%lu places grew lately", (unsigned long)grown.count];
+    g_item.button.title = g_shows & 1 && free.length ? [@" " stringByAppendingString:free] : @"";
     g_item.button.toolTip = [NSString stringWithFormat:@"%@\n%@", free, more];
     g_item.button.accessibilityLabel = [NSString stringWithFormat:@"Bloodwork, %@. %@.", free, more];
 }
@@ -323,7 +338,7 @@ static NSString *list_head(double shown) {
 // Shows the list that belongs to the span of the diagram, or to what's picked in it.
 static void fill_movers(void) {
     const double shown = time_shown();
-    NSString *head = list_head(shown);
+    NSString *head = g_shows & 2 ? list_head(shown) : nil;
     NSArray<NSArray<NSString *> *> *rows = head ? list_rows(shown) : @[];
     g_head.hidden = !head;
     if (head) g_head.title = head;
@@ -362,7 +377,7 @@ static NSString *ago(double at) {
 
 static void fill_recent(void) {
     for (NSUInteger i = 0; i < 3; i++) {
-        NSArray<NSString *> *f = i < g_sessions.count ? [g_sessions[i] componentsSeparatedByString:@"\t"] : @[];
+        NSArray<NSString *> *f = (g_shows & 4) && i < g_sessions.count ? [g_sessions[i] componentsSeparatedByString:@"\t"] : @[];
         g_recent[i].hidden = f.count != 4;
         if (f.count != 4) continue;
         NSString *when = ago(f[1].doubleValue);
@@ -384,6 +399,10 @@ void bloodwork_tray_recent(const uint8_t *lines, uint64_t len) {
 
 uint64_t bloodwork_tray_session(uint8_t *out, uint64_t room) { @autoreleasepool { return put_text(g_session, out, room); } }
 uint64_t bloodwork_tray_opened(void) { return atomic_exchange(&g_opened, false); }
+
+void bloodwork_tray_shows(uint64_t which) {
+    @autoreleasepool { g_shows = which; if (!g_item) return; show_icon(); fill_movers(); fill_recent(); }
+}
 
 void bloodwork_tray_movers(const uint8_t *lists, uint64_t len) {
     @autoreleasepool {
@@ -449,7 +468,7 @@ static uint64_t g_choice;
 static void hear_right_clicks(void) {
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown handler:^NSEvent *(NSEvent *e) {
         NSView *view = e.window.contentView;
-        if (!view || e.window.level != NSNormalWindowLevel) return e;
+        if (!view || e.window.level != NSNormalWindowLevel || is_settings(e.window)) return e;
         g_right = e.locationInWindow; g_right_in = view;
         bloodwork_ui_send('r');
         return nil;

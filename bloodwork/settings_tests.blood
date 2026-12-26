@@ -1,0 +1,110 @@
+namespace bloodwork
+
+priv fn home_app() -> App {
+    let s = App { home: "/Users/ada" }
+    s.prefs.volumes = [Volume { path: "/", name: "Main", size: 1000, free: 100, kind: "internal", id: "id-main", box: "" }]
+    s.prefs.cover.spots.push(Site { path: "/Users/ada" })
+    s
+}
+
+test "the settings are a window of their own, there as long as they're open" {
+    provide { DesktopSys } {
+        let s = home_app()
+        let sh = ui.app.Shell.new<Window, Msg>()
+        shell(s, mut sh)
+        assert sh.len() == 1
+        s.prefs.open = true
+        sh.clear()
+        shell(s, mut sh)
+        assert sh.len() == 2
+    }
+}
+
+test "rules reach the index, places wait for the clicks to stop" {
+    provide { DiskSys, DesktopSys, EventSys, std.sys.Host } {
+        let s = home_app()
+        s.shown = true
+        let live = Mutex.new(Live { index: Index { tree: Tree.new("/Users/ada"), dev: 0u32 }, place: Place {} })
+        s.set(.AddRule("node_modules", false), live)
+        assert live.with({ mut l => l.orders.sift is .Some(_) }) && s.prefs.save && s.prefs.reopen_at == 0
+        s.set(.AddSpot("/srv/films"), live)
+        assert s.prefs.reopen_at > 0 && s.next_root == ""
+        s.set(.Reopen, live)
+        assert s.prefs.reopen_at == 0 && s.next_root != ""
+        let _ = Mutex.into_inner(move live)
+    }
+}
+
+test "a snapshot isn't changed by rules" {
+    provide { DiskSys, DesktopSys, EventSys, std.sys.Host } {
+        let s = home_app()
+        s.shot = "/tmp/a.bloodwork"
+        let live = Mutex.new(Live { index: Index { tree: Tree.new("/Users/ada"), dev: 0u32 }, place: Place {} })
+        s.set(.AddRule("node_modules", false), live)
+        assert live.with({ mut l => l.orders.sift is .None }) && s.prefs.save
+        let _ = Mutex.into_inner(move live)
+    }
+}
+
+test "settings are written and read again" {
+    provide { DiskSys, std.sys.Host } {
+        try { std.r#test.with_temp_dir("prefs", { dir: str =>
+            assert read_prefs(dir, "/Users/ada").sites().len() == 1
+            let s = home_app()
+            let _ = s.prefs.turn(.AddRule("~/Films", false), "/Users/ada")
+            let _ = s.prefs.turn(.Power(.Said), "/Users/ada")
+            assert s.prefs.write(dir)
+            let back = read_prefs(dir, "/Users/ada")
+            assert back.cover.text() == s.prefs.cover.text() && back.allow == s.prefs.allow
+        })? } catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+priv fn set_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { if msg is .Set(.Page(p)) { s.prefs.pane = p }; cmds }
+
+test "a click on any part of a line in the sidebar opens its pane" {
+    provide { DesktopSys } { for x in [24.0f32, 60.0, 160.0] {
+        let s = home_app()
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(4096u64, SET_W, SET_H)
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+        w.input_with(mut s, .Down { x, y: 16.0 + 32.0 + 15.0 }, draw_settings, set_on)
+        w.input_with(mut s, .Up { x, y: 16.0 + 32.0 + 15.0 }, draw_settings, set_on)
+        assert s.prefs.pane == DRAWERS[1]
+    } }
+}
+
+priv fn note_click(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { s.quotes.push(Goal { name: "", about: "", icon: "", go: msg }); cmds }
+
+/// How many places of a grid over the window do what `msg` says when they're clicked.
+priv fn clicks_on(s: App, msg: Msg) -> u64 { let n: u64 = 0; for q in s.quotes { if q.go == msg { n += 1 } }; n }
+
+/// Clicks everywhere in a pane, with nothing changing in between.
+priv fn click_all(mut s: App, pane: Drawer) needs { DesktopSys } {
+    s.prefs.pane = pane
+    s.quotes = []
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(4096u64, SET_W, SET_H)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+    for row in 0..48u64 { for col in 0..60u64 {
+        let (x, y) = ((col * 12 + 6).to_f32(), (row * 12 + 6).to_f32())
+        w.input_with(mut s, .Down { x, y }, draw_settings, note_click)
+        w.input_with(mut s, .Up { x, y }, draw_settings, note_click)
+    } }
+}
+
+test "every button of the rules and the disks can be clicked on its whole area" {
+    provide { DesktopSys } {
+        let s = home_app()
+        s.prefs.cover.rules = [Rule { text: "node_modules" }]
+        s.prefs.left = [LeftOut { bytes: 10, folders: 3, unknown: 2 }]
+        click_all(mut s, .Rules)
+        assert clicks_on(s, .Set(.RuleOn(0))) >= 1 && clicks_on(s, .Set(.RuleKeep(0))) >= 6 && clicks_on(s, .Set(.RuleGone(0))) >= 2
+        assert clicks_on(s, .Set(.Measure)) >= 6
+        for p in DRAWERS { assert clicks_on(s, .Set(.Page(p))) >= 20 }
+        click_all(mut s, .Places)
+        assert clicks_on(s, .Set(.ChooseSpot)) >= 4
+    }
+}

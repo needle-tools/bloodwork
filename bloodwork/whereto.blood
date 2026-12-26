@@ -306,7 +306,7 @@ pub fn Nearby.catch_up(mut b: Nearby, path: str, study: Mutex<Study>) -> u64 nee
     while b.places[i].ix.busy() {
         if study.with({ mut s => s.stop }) { return NOWHERE }
         let jobs = b.places[i].ix.deal()
-        let pieces = read_round(jobs, b.places[i].ix.dev, 1)
+        let pieces = read_round(jobs, b.places[i].ix.sieve, b.places[i].ix.dev, 1)
         let _ = b.places[i].ix.settle(pieces)
         std.time.sleep(std.time.millis(1))
     }
@@ -319,7 +319,7 @@ priv struct Found_ { parents: Vec<str>, sizes: Vec<(str, i64)>, skipped: Vec<str
 /// Looks at all places. Those inside the index are known already.
 priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, mut beside: Nearby, study: Mutex<Study>) -> Option<Found_> needs { DiskSys, EventSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let (parents, sizes): (Vec<str>, Vec<(str, i64)>) = ([], [])
-    let root = live.with { mut l => std.text.from_utf8_lossy(l.index.tree.root) }
+    let (root, tops) = live.with { mut l => (l.main_path(), l.tops()) }
     let below = if root == "/" { root.clone() } else { "$root/" }
     let alone = hidden_ones(home)
     let all = growing_parents(home, temp)
@@ -332,22 +332,22 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, mut bes
     // What's in the index's own folder, or in the home folder when that's inside of it.
     all.push(if home.starts_with(below) { home.clone() } else { root.clone() })
     let outside: Vec<str> = []
-    for path in all { if path != root && !path.starts_with(below) && !outside.contains(path) { outside.push(path.clone()) } }
+    for path in all { if !in_one(path, tops) && !outside.contains(path) { outside.push(path.clone()) } }
     beside.keep(outside)
     beside.hear(true)
     for i in 0..all.len() {
         let path = all[i]
         if study.with({ mut s => s.stop }) { return .None }
         let single = alone.contains(path)
-        if path == root || path.starts_with(below) {
+        if in_one(path, tops) {
             let found = live.with { mut l =>
                 let t = l.index.tree
                 let (id, whole) = t.locate(std.bytes.of_str(path))
                 let out: Vec<(str, i64)> = []
-                if whole && single { out.push((path.clone(), t.dirs[id.to_u64()].total)) }
+                if whole && single { out.push((path.clone(), t.weight_of(id))) }
                 else if whole {
                     let kid = t.dirs[id.to_u64()].first
-                    while kid != NONE { if t.dirs[kid.to_u64()].total >= LEAST_PLACE { out.push((path_str(t, kid), t.dirs[kid.to_u64()].total)) }; kid = t.dirs[kid.to_u64()].next }
+                    while kid != NONE { if t.weight_of(kid) >= LEAST_PLACE { out.push((path_str(t, kid), t.weight_of(kid))) }; kid = t.dirs[kid.to_u64()].next }
                 }
                 out
             }

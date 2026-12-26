@@ -1,0 +1,48 @@
+/// The disks that are there.
+namespace bloodwork
+
+@derive(Eq)
+pub struct Volume {
+    pub path: str
+    pub name: str
+    pub size: i64
+    pub free: i64
+    /// internal, external or network.
+    pub kind: str
+    /// Tells it from another disk that has its name.
+    pub id: str
+    /// What it shares its free space with.
+    pub box: str
+}
+
+pub fn read_volumes(text: str) -> Vec<Volume> {
+    let out: Vec<Volume> = []
+    for line in text.split("\n") {
+        let p = line.split("\t")
+        if p.len() == 7 { out.push(Volume { path: p[0].clone(), name: p[1].clone(), size: (p[2].parse_u64() ?? 0).to_i64(), free: (p[3].parse_u64() ?? 0).to_i64(), kind: p[4].clone(), id: p[5].clone(), box: p[6].clone() }) }
+    }
+    // The system's own disk first, then the others by name.
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out.sort_by_key({ v => if v.path == whole_disk() { 0i64 } else if v.kind == "network" { 2i64 } else { 1i64 } })
+    out
+}
+
+pub fn volumes() -> Vec<Volume> needs { DiskSys } {
+    let raw = std.bytes.Bytes.zeroed(65536)
+    let n = DiskSys.volumes(mut raw.slice_mut(0, 65536))
+    read_volumes(std.text.from_utf8_lossy(raw.view_of()[0..n]))
+}
+
+/// The volume that `path` is on, or "" when that can't be told.
+pub fn volume_id(path: str) -> str needs { DiskSys } {
+    let raw = std.bytes.Bytes.zeroed(2048)
+    let n = DiskSys.volume_id(std.bytes.of_str(path), mut raw.slice_mut(0, 2048))
+    std.text.from_utf8_lossy(raw.view_of()[0..n])
+}
+
+/// Volumes that share their free space with this one.
+pub fn sharing(all: Vec<Volume>, v: Volume) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in all { if v.box != "" && o.box == v.box && o.path != v.path { out.push(o.name.clone()) } }
+    out
+}

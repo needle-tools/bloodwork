@@ -1,0 +1,387 @@
+/// Several disks and folders in one index. Each chosen place is a folder right below a root without a
+/// name, and its own name is its whole path. On disk every place keeps the snapshot it has when it's
+/// the only one, so choosing another place, or leaving one out for a while, reads nothing again.
+namespace bloodwork
+
+/// One chosen place while there are several.
+pub struct Seat {
+    pub id: u32
+    pub path: str
+    pub volume: str = ""
+    /// Where its snapshot is.
+    pub file: str = ""
+    pub place: Place = Place {}
+    pub phase: Phase = .Scanning
+    /// Its disk isn't there. Its sizes are the last ones known.
+    pub away: bool = false
+    /// Every event from before has arrived.
+    pub replayed: bool = false
+    /// How far it's been heard.
+    pub heard: u64 = 0
+    pub dirty: bool = false
+}
+
+/// Whether there are several places below the root.
+pub fn Tree.many(t: Tree) -> bool { t.root.len() == 0 }
+
+/// The deepest indexed folder on `path`, when each place has its own.
+pub fn Tree.locate_in(t: Tree, path: [u8]) -> (u32, bool) {
+    let (best, most) = (NONE, 0u64)
+    let kid = t.dirs[0].first
+    while kid != NONE {
+        let name = t.name(kid)
+        let n = name.len()
+        if n > most && path.len() >= n && std.bytes.eq(path[0..n], name) && (path.len() == n || name[n - 1] == '/' || path[n] == '/') { best = kid; most = n }
+        kid = t.dirs[kid.to_u64()].next
+    }
+    if best == NONE { return if path.len() == 0 { (0u32, true) } else { (NONE, false) } }
+    t.locate_from(best, path, most)
+}
+
+/// The place a folder is in.
+pub fn Tree.top_of(t: Tree, id: u32) -> u32 {
+    let at = id
+    while at != 0u32 && at != NONE && t.dirs[at.to_u64()].up != 0u32 { at = t.dirs[at.to_u64()].up }
+    at
+}
+
+/// The volume a folder is on, or 0 when there's only one place or its disk is away.
+pub fn Index.dev_of(ix: Index, id: u32) -> u32 {
+    if ix.devs.len() == 0 { return 0u32 }
+    let top = ix.tree.top_of(id)
+    for d in ix.devs { if d.0 == top { return d.1 } }
+    0u32
+}
+
+priv fn moved_id(l: u32, top: u32, by: u32) -> u32 { if l == NONE { NONE } else if l == 0u32 { top } else { l + by } }
+
+/// Adds a whole tree as a place, or an empty one.
+pub fn Tree.graft(mut t: Tree, path: str, more: Option<Tree>) -> u32 {
+    let id = add_dir(mut t, 0u32, std.bytes.of_str(path))
+    // Places keep the order they were chosen in.
+    if t.dirs[0].first == NONE { t.dirs[0].first = id } else {
+        let last = t.dirs[0].first
+        while t.dirs[last.to_u64()].next != NONE { last = t.dirs[last.to_u64()].next }
+        t.dirs[last.to_u64()].next = id
+    }
+    let .Some(m) = more else { return id }
+    let (by, names) = (t.dirs.len().to_u32() - 1u32, t.names.len().to_u32())
+    for b in m.names { t.names.push(b) }
+    let top = m.dirs[0]
+    let at = id.to_u64()
+    t.dirs[at].total = top.total; t.dirs[at].base = top.base; t.dirs[at].files = top.files; t.dirs[at].flags = top.flags; t.dirs[at].first = moved_id(top.first, id, by)
+    for i in 1..m.dirs.len() {
+        let d = m.dirs[i]
+        d.up = moved_id(d.up, id, by); d.first = moved_id(d.first, id, by); d.next = moved_id(d.next, id, by); d.name_at = d.name_at + names
+        t.dirs.push(d)
+    }
+    for f in m.free { t.free.push(f + by) }
+    t.live += m.live - 1
+    t.files += m.files
+    t.blocked += m.blocked
+    t.dirs[0].total += top.total
+    t.dirs[0].base += top.base
+    id
+}
+
+/// One place as an index of its own, as it's saved.
+pub fn Tree.part(t: Tree, id: u32) -> Tree {
+    let out = Tree { root: std.slice.to_vec(t.name(id)) }
+    let top = t.dirs[id.to_u64()]
+    out.dirs.push(Dir { total: top.total, base: top.base, files: top.files, flags: top.flags })
+    out.live = 1
+    out.files = top.counted()
+    if (top.flags & BLOCKED) != 0u8 { out.blocked = 1 }
+    let todo: Vec<(u32, u32)> = [(id, 0u32)]
+    let next: u64 = 0
+    while next < todo.len() {
+        let (from, to) = todo[next]
+        next += 1
+        let kid = t.dirs[from.to_u64()].first
+        let last: u32 = NONE
+        while kid != NONE {
+            let d = t.dirs[kid.to_u64()]
+            let made = out.dirs.len().to_u32()
+            out.dirs.push(Dir { total: d.total, base: d.base, up: to, name_at: out.names.len().to_u32(), files: d.files, name_len: d.name_len, flags: d.flags })
+            for b in t.name(kid) { out.names.push(b) }
+            if last == NONE { out.dirs[to.to_u64()].first = made } else { out.dirs[last.to_u64()].next = made }
+            last = made
+            out.live += 1
+            out.files += d.counted()
+            if (d.flags & BLOCKED) != 0u8 { out.blocked += 1 }
+            if d.first != NONE { todo.push((kid, made)) }
+            kid = d.next
+        }
+    }
+    out
+}
+
+/// Opens the index of several places. `file` says where the snapshot of each is.
+pub fn Live.open_many(sites: Vec<Site>, home: str, file: |str| -> str, now_s: i64) -> Live needs { DiskSys, EventSys, std.sys.Fs } {
+    let l = Live { index: Index { tree: Tree.new(""), dev: 0u32 }, place: Place {} }
+    for s in sites {
+        let kept = file(s.path)
+        let raw = map_file(kept)
+        let old = Tree.load(raw.view_of())
+        unmap(move raw)
+        let seat = Seat { id: 0u32, path: s.path.clone(), volume: s.volume.clone(), file: kept, away: true }
+        if old is .Some((tree, place)) {
+            if std.bytes.eq(tree.root, std.bytes.of_str(s.path)) { seat.id = l.index.tree.graft(s.path, .Some(tree)); seat.place = place; seat.phase = .CatchingUp }
+        }
+        if seat.id == 0u32 { seat.id = l.index.tree.graft(s.path, .None); seat.place.based = now_s }
+        l.index.devs.push((seat.id, 0u32))
+        l.seats.push(move seat)
+    }
+    l.main = l.seats.find_index({ s => s.path == home || is_below(home, s.path) }) ?? 0
+    for k in 0..l.seats.len() { l.look_for(k) }
+    l.sum_up()
+    l
+}
+
+/// Looks whether the disk of a place is there, and takes it up again when it came back.
+priv fn Live.look_for(mut l: Live, k: u64) needs { DiskSys, EventSys } {
+    let path = std.bytes.of_str(l.seats[k].path)
+    let here = volume_id(l.seats[k].path)
+    let z = std.slice.to_vec(path)
+    z.push(0u8)
+    let dev = if l.seats[k].volume != "" && here != l.seats[k].volume { Option<u32>.None } else { device(z) }
+    let was = l.seats[k].away
+    l.seats[k].away = dev is .None
+    l.index.devs[k] = (l.seats[k].id, dev ?? 0u32)
+    if was == l.seats[k].away { return }
+    l.version += 1
+    if !was {
+        // Events after this one are heard again once it's back.
+        EventSys.stop_lane(k)
+        return
+    }
+    let (log_a, log_b) = log_id(path)
+    let p = l.seats[k].place
+    l.seats[k].replayed = false
+    l.seats[k].heard = 0
+    if l.seats[k].phase != .Scanning && p.event != 0 && log_a != 0 && p.log_a == log_a && p.log_b == log_b { l.seats[k].phase = .CatchingUp }
+    else {
+        l.seats[k].place.log_a = log_a
+        l.seats[k].place.log_b = log_b
+        l.scan_seat(k, EventSys.now_at(path))
+    }
+    l.seats[k].heard = l.seats[k].place.event
+}
+
+/// Hears about a place from where it stands, or from `from` when that's earlier.
+priv fn Live.listen(l: Live, k: u64, from: u64) needs { EventSys } {
+    if l.seats[k].away { return }
+    let e = l.seats[k].place.event
+    let _ = EventSys.start_lane(k, std.bytes.of_str(l.seats[k].path), if from != 0 && from < e && (k == l.main || !on_windows()) && l.seats[k].phase == .CatchingUp { from } else { e }, LATENCY_MS)
+}
+
+/// Starts hearing about all places.
+pub fn Live.listen_all(l: Live, from: u64) needs { EventSys } { for k in 0..l.seats.len() { l.listen(k, from) } }
+
+/// Finds out which disks came and went. True when any did.
+pub fn Live.roll_call(mut l: Live) -> bool needs { DiskSys, EventSys } {
+    let changed = false
+    for k in 0..l.seats.len() {
+        let was = l.seats[k].away
+        l.look_for(k)
+        if was != l.seats[k].away { changed = true; if was { l.listen(k, 0) } }
+    }
+    if changed { l.sum_up() }
+    changed
+}
+
+/// Reads all of a place, now or when its disk is back.
+priv fn Live.scan_seat(mut l: Live, k: u64, event: u64) {
+    let id = l.seats[k].id
+    let left: Vec<u32> = []
+    for d in l.index.deep { if l.index.tree.is_free(d) || l.index.tree.top_of(d) != id { left.push(d) } }
+    left.push(id)
+    l.index.deep = move left
+    l.seats[k].place.event = event
+    l.seats[k].phase = .Scanning
+    l.version += 1
+}
+
+/// Reads everything again, wherever that's possible.
+pub fn Live.scan_seats(mut l: Live) needs { EventSys } {
+    l.index.again.clear()
+    l.index.listed = 0
+    for k in 0..l.seats.len() { if !l.seats[k].away { l.scan_seat(k, EventSys.now_at(std.bytes.of_str(l.seats[k].path))) } }
+    l.sum_up()
+}
+
+/// Takes in what the lanes heard. The lane is in the highest byte of the flags.
+pub fn Live.hear_seats(mut l: Live, raw: [u8]) needs { EventSys } {
+    let at: u64 = 0
+    while at + 16 <= raw.len() {
+        let id = std.bytes.load_u64_le(raw, at)
+        let flags = std.bytes.load_u32_le(raw, at + 8)
+        let n = std.bytes.load_u32_le(raw, at + 12).to_u64()
+        let path = raw[(at + 16)..(at + 16 + n)]
+        at += 16 + n
+        let k = (flags >> 24u32).to_u64()
+        if k >= l.seats.len() || l.seats[k].away { continue }
+        if (flags & HISTORY_DONE) != 0u32 { l.seats[k].replayed = true; continue }
+        // The place itself went away or was replaced. Whether its disk is there is looked at apart.
+        if (flags & RESET_FLAGS) != 0u32 { l.scan_seat(k, EventSys.now_at(std.bytes.of_str(l.seats[k].path))); continue }
+        if id > l.seats[k].heard { l.seats[k].heard = id }
+        if (flags & SO_FAR) != 0u32 { continue }
+        let (from, to) = plain_path(path)
+        let (folder, _exact) = if from == to { l.index.tree.locate("/") } else { l.index.tree.locate(path[from..to]) }
+        let deep = (flags & DEEP_FLAGS) != 0u32
+        if folder == NONE || folder == 0u32 {
+            if deep && above(path[from..to], std.bytes.of_str(l.seats[k].path)) { l.index.ask_again(l.seats[k].id) }
+        } else if l.index.can_read(folder) { l.index.queue(folder, deep) }
+    }
+}
+
+/// Everything heard about has been measured.
+pub fn Live.settle_seats(mut l: Live, now_s: i64) {
+    let changed = false
+    for k in 0..l.seats.len() {
+        if l.seats[k].away { continue }
+        let (id, phase, replayed, heard) = (l.seats[k].id, l.seats[k].phase, l.seats[k].replayed, l.seats[k].heard)
+        if phase == .Scanning {
+            // The first complete scan is what growth is measured from.
+            if l.index.tree.dirs[id.to_u64()].base == 0 { l.index.tree.rebase_at(id); l.seats[k].place.based = now_s }
+            l.seats[k].phase = .Live
+            l.seats[k].dirty = true
+            l.save_now = true
+            l.seek = true
+            l.all_changed = true
+            changed = true
+        } else if phase == .CatchingUp && replayed { l.seats[k].phase = .Live; changed = true }
+        if heard > l.seats[k].place.event { l.seats[k].place.event = heard; l.seats[k].dirty = true; l.dirty = true }
+    }
+    if changed { l.version += 1; l.dirty = true; l.index.hasty = false }
+    l.sum_up()
+}
+
+/// What holds for all places together. One that's away changes nothing, so it isn't waited for.
+priv fn Live.sum_up(mut l: Live) {
+    let (all, some, late) = (true, false, false)
+    for s in l.seats {
+        if s.away { continue }
+        some = true
+        if s.phase != .Scanning { all = false }
+        if s.phase != .Live { late = true }
+    }
+    l.place = l.seats[l.main].place
+    l.phase = if !some { .Live } else if all { .Scanning } else if late { .CatchingUp } else { .Live }
+}
+
+/// Growth counts from now on.
+pub fn Live.rebased(mut l: Live, now_s: i64) {
+    l.index.tree.rebase()
+    l.place.based = now_s
+    for s in mut l.seats { s.place.based = now_s; s.dirty = true }
+    l.dirty = true
+    l.version += 1
+}
+
+/// Saves every place that changed and has been read to the end. The index is free again while it's written.
+pub fn save_seats(live: Mutex<Live>) -> bool needs { std.sys.Fs } {
+    let fine = true
+    for k in 0..live.with({ mut l => l.seats.len() }) {
+        let part: Option<(Tree, Place, str)> = live.with { mut l =>
+            if !l.seats[k].dirty || l.seats[k].phase == .Scanning { .None } else {
+                l.seats[k].dirty = false
+                .Some((l.index.tree.part(l.seats[k].id), l.seats[k].place, l.seats[k].file.clone()))
+            }
+        }
+        if part is .Some((tree, place, file)) { if !tree.save_to(place, file) { fine = false; live.with { mut l => l.seats[k].dirty = true } } }
+    }
+    fine
+}
+
+/// The place that stands for all of them: the one with the home folder in it, or the first.
+pub fn Live.main_path(l: Live) -> str { if l.seats.len() == 0 { std.text.from_utf8_lossy(l.index.tree.root) } else { l.seats[l.main].path.clone() } }
+
+/// Reads everything again.
+pub fn Live.scan_again(mut l: Live) needs { EventSys } { if l.seats.len() > 0 { l.scan_seats() } else { l.start_scan(EventSys.now()) } }
+
+/// Goes on measuring what rules leave out, one round at a time.
+pub fn measure_aside(live: Mutex<Live>) needs { DiskSys, std.tasks.Tasks } {
+    let next = live.with { mut l =>
+        while l.aside_of == NONE && l.to_measure.len() > 0 {
+            let id = l.to_measure.pop() ?? NONE
+            if !l.index.tree.is_free(id) && l.index.tree.shut(id) { l.aside_of = id }
+        }
+        if l.aside_of == NONE { l.measuring = false; l.version += 1; "" } else if l.aside.busy() { "" } else { path_str(l.index.tree, l.aside_of) }
+    }
+    if next != "" {
+        let ix = Index.open(std.bytes.of_str(next)) ?? Index { tree: Tree.new(std.bytes.of_str(next)), dev: 0u32 }
+        ix.shy = true
+        live.with { mut l => std.mem.swap(mut l.aside, mut ix) }
+    }
+    let (jobs, dev) = live.with { mut l => (l.aside.deal(), l.aside.dev) }
+    let pieces = read_round(jobs, Sieve {}, dev, list_lanes())
+    live.with { mut l =>
+        let _ = l.aside.settle(pieces)
+        if l.aside_of != NONE && !l.aside.busy() { l.index.tree.note_size(l.aside_of, l.aside.tree.dirs[0].total); l.aside_of = NONE; l.version += 1; l.trim_dirty() }
+    }
+}
+
+/// What's known about left-out folders is saved, too.
+priv fn Live.trim_dirty(mut l: Live) { l.dirty = true; for s in mut l.seats { if !s.away { s.dirty = true } } }
+
+/// Whether a folder is in a place that's still being read, which says nothing about changes.
+pub fn Live.new_to(l: Live, id: u32) -> bool {
+    if l.seats.len() == 0 { return false }
+    let top = l.index.tree.top_of(id)
+    l.seats.any({ s => s.id == top && s.phase == .Scanning })
+}
+
+/// Takes on other rules.
+pub fn Live.sift(mut l: Live, move sieve: Sieve) {
+    if !l.index.sift(move sieve) { return }
+    l.trim_dirty()
+    l.all_changed = true
+    l.seek = true
+    l.version += 1
+}
+
+pub fn read_cover(dir: str) -> Cover needs { std.sys.Fs } { Cover.parse(try { std.sys.Fs.read_text("$dir/cover.txt")? } catch { _ => "" }) }
+
+/// The folder that was looked at before there was a choice of several.
+pub fn old_root(dir: str, home: str) -> str needs { std.sys.Fs } {
+    try { std.text.trim(std.sys.Fs.read_text("$dir/root.txt")?).clone() } catch { _ => if on_windows() { whole_disk() } else { home.clone() } }
+}
+
+/// What's measured: what the settings say, or the one folder from before.
+pub fn chosen_sites(dir: str, home: str) -> Vec<Site> needs { DiskSys, std.sys.Fs } {
+    let c = read_cover(dir)
+    let all = c.chosen(volumes().map({ v => v.path.clone() }))
+    if all.len() > 0 { all } else { [Site { path: old_root(dir, home) }] }
+}
+
+/// The place whose files stand for all of them.
+pub fn main_of(sites: Vec<Site>, home: str) -> str {
+    for s in sites { if s.path == home || is_below(home, s.path) { return s.path.clone() } }
+    sites[0].path.clone()
+}
+
+/// Whether they need a root above them: there are several, or the only one can be unplugged.
+pub fn needs_seats(sites: Vec<Site>, there: Vec<Volume>) -> bool {
+    sites.len() > 1 || (!on_windows() && there.len() > 0 && mount_of(sites[0].path, there.map({ v => v.path.clone() })) != whole_disk())
+}
+
+/// All chosen places as they were saved last, without looking at the disk.
+pub fn kept_tree(dir: str, home: str) -> Option<Tree> needs { DiskSys, std.sys.Fs } {
+    let sites = chosen_sites(dir, home)
+    let many = needs_seats(sites, volumes())
+    let all = Tree.new("")
+    let found = false
+    for s in sites {
+        let m = map_file(snapshot_path(dir, s.path))
+        let got = Tree.load(m.view_of())
+        unmap(move m)
+        if got is .Some((tree, _place)) { if !many { return .Some(move tree) }; found = true; let _ = all.graft(s.path, .Some(tree)) }
+    }
+    if found { .Some(move all) } else { .None }
+}
+
+/// Where the index has its places.
+pub fn Live.tops(l: Live) -> Vec<str> { if l.seats.len() == 0 { [l.main_path()] } else { l.seats.map({ s => s.path.clone() }) } }
+
+pub fn in_one(path: str, tops: Vec<str>) -> bool { tops.any({ t => path == t || is_below(path, t) }) }

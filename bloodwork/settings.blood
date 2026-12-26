@@ -1,0 +1,239 @@
+/// The settings window.
+namespace bloodwork
+
+/// The windows there are.
+@derive(Copy, Eq)
+pub enum Window { Main, Settings }
+
+pub const SET_W: f32 = 720.0
+pub const SET_H: f32 = 580.0
+priv const SIDE_W: f32 = 176.0
+/// What a pane has for its lines.
+priv const LINE_W: f32 = 496.0
+/// The columns at the right end of a line stay as wide, whatever they say.
+priv const SIZE_W: f32 = 150.0
+priv const KEEP_W: f32 = 76.0
+
+pub fn draw_settings(s: App, mut v: ui.View<Msg>) {
+    v.row("settings", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(0x0d1215u32)) }) }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, gap: 2.0, style: v.style(ui.Style { bg: .Some(ink(PANEL)), pad: ui.Insets { left: 10.0, top: 16.0, right: 10.0 } }) }) { mut v =>
+            for i in 0..DRAWERS.len() {
+                let p = DRAWERS[i]
+                let on = s.prefs.pane == p
+                let look = v.style(ui.Style { bg: .Some(ink(if on { 0x222c31u32 } else { PANEL })), hover_bg: .Some(ink(if on { 0x222c31u32 } else { 0x151b1fu32 })), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 9.0, style: look }) { mut v =>
+                    v.on_click(.Set(.Page(p)))
+                    icon(mut v, "icon", p.icon(), 15.0, if on { TEXT } else { MUTED })
+                    v.text_box("name", p.name(), .Fill, .Fixed(16.0), words(mut v, 12.5, ui.FACE_REGULAR, TEXT))
+                }
+            }
+        }
+        v.scroll("pane", ui.Box.fill()) { mut v => v.col(s.prefs.pane.name(), ui.Box { w: .Fill, gap: 18.0, pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 24.0 } }) { mut v =>
+            match s.prefs.pane {
+                .General => draw_general(s, mut v)
+                .Map => draw_look(s, mut v)
+                .Places => draw_places(s, mut v)
+                .Rules => draw_rules(s, mut v)
+                .Terminal => draw_terminal(s, mut v)
+                .Menu => draw_menu(s, mut v)
+            }
+        } }
+    }
+    v.key(.Escape, ui.Mods {}, .Set(.Shut))
+    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Set(.Shut))
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Set(.Shut))
+}
+
+/// Lines that belong together, under what they're about.
+priv fn section(mut v: ui.View<Msg>, key: str, title: str) -> (ui.Group, ui.Group) {
+    let all = v.open_col(key, ui.Box { w: .Fixed(LINE_W), gap: 7.0 })
+    v.text("title", title, words(mut v, 11.5, ui.FACE_REGULAR, MUTED))
+    let lines = v.open_col("box", ui.Box { w: .Fill, gap: 12.0, style: v.style(ui.Style { bg: .Some(ink(0x151c20u32)), radius: 8.0, pad: ui.Insets.all(13.0) }) })
+    (move all, move lines)
+}
+
+priv fn close(mut v: ui.View<Msg>, move g: (ui.Group, ui.Group)) {
+    let (all, lines) = move g
+    v.end(move lines)
+    v.end(move all)
+}
+
+priv fn right_text(mut v: ui.View<Msg>, key: str, text: str, w: f32, rgb: u32) {
+    v.text_box(key, text, .Fixed(w), .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(ink(rgb)) }))
+}
+
+/// The box of a line, on its own.
+priv fn box(mut v: ui.View<Msg>, on: bool, counts: bool, move msg: Msg) {
+    let look = v.style(ui.Style { bg: .Some(ink(if on { TEXT } else { DARK })), border_w: 1.0, border: .Some(ink(if on { TEXT } else { 0x4d5a60u32 })), radius: 4.0, opacity: if counts { 1.0 } else { 0.35 } })
+    v.row("tick", ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), style: look, align: .Center, justify: .Center }) { mut v =>
+        if counts { v.on_click(move msg) }
+        if on { icon(mut v, "check", "check", 12.0, 0x10180fu32) }
+    }
+}
+
+/// Takes a line away, or puts it back.
+priv fn cross(mut v: ui.View<Msg>, gone: bool, there: bool, move msg: Msg) {
+    v.row("gone", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: if there { 0.55 } else { 0.0 }, hover_opacity: .Some(if there { 1.0 } else { 0.0 }), radius: 5.0 }) }) { mut v =>
+        if there { v.on_click(move msg) }
+        icon(mut v, "icon", if gone { "undo" } else { "close" }, if gone { 13.0 } else { 9.0 }, TEXT)
+    }
+}
+
+priv fn draw_general(s: App, mut v: ui.View<Msg>) {
+    let g1 = section(mut v, "start", "App")
+    tick(mut v, "login", "Open at login", s.login, true, .Login)
+    if s.version != "" {
+        tick(mut v, "updates", "Check for updates automatically", s.updates, true, .AutoUpdate)
+        tick(mut v, "installs", "Install them when Bloodwork quits", s.installs, s.updates, .AutoInstall)
+        v.row("version", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text_box("this", "Version ${s.version}", .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, MUTED))
+            tool(mut v, "update", "", if s.ready { "Restart into ${s.newest}" } else if s.newest != "" { "Update to ${s.newest}…" } else { "Check now" }, s.newest != "", TEXT, .Update)
+        }
+    }
+    close(mut v, move g1)
+    let g2 = section(mut v, "sound", "Sound")
+    let c = s.settings
+    slide(mut v, "sound", "Instrument sound", if c.sound == 0.0 { "Off" } else { "${c.sound.to_u64()}%" }, c.sound, 100.0, 5.0, LINE_W - 26.0, { x => .Sound(x) })
+    close(mut v, move g2)
+    let g3 = section(mut v, "sessions", "Sessions")
+    draw_mind(s, mut v)
+    close(mut v, move g3)
+}
+
+priv fn draw_look(s: App, mut v: ui.View<Msg>) {
+    let c = s.settings
+    let wide = LINE_W - 26.0
+    let g1 = section(mut v, "cells", "Cells")
+    slide(mut v, "optics", "Microscope optics", if c.optics == 0.0 { "Off" } else { "${c.optics.to_u64()}%" }, c.optics, 100.0, 5.0, wide, { x => .Optics(x) })
+    let size = (c.size * 100.0 + 0.5).to_u64()
+    slide(mut v, "size", "Size response", if size == 0 { "Equal" } else if size == 50 { "Logarithmic" } else if size == 100 { "Linear" } else { "$size%" }, c.size * 100.0, 100.0, 5.0, wide, { x => .Size(x) })
+    tick(mut v, "rims", "Cell double rims", c.rims, true, .Rims)
+    close(mut v, move g1)
+    let g2 = section(mut v, "files", "Files")
+    tick(mut v, "contents", "Files show what's in them", c.contents, true, .Contents)
+    tick(mut v, "wrap", "Wrap long lines", c.wrap, c.contents, .Wrap)
+    close(mut v, move g2)
+    let g3 = section(mut v, "ties", "Connections")
+    let tenths = (c.growth_ms / 100.0 + 0.5).to_u64()
+    slide(mut v, "growth", "Connection growth", if tenths == 0 { "Off" } else { "${tenths / 10}.${tenths % 10} s" }, c.growth_ms, GROWTH_MOST.to_f32(), 100.0, wide, { x => .Growth(x) })
+    close(mut v, move g3)
+}
+
+/// A disk or a folder: its box, its name with a line about it, and how big it is.
+priv fn place_line(mut v: ui.View<Msg>, at: u64, name: str, about: str, size: str, below: str, on: bool, counts: bool, gone: bool, last: bool, removes: bool, path: str) {
+    v.row_ix(at, ui.Box { w: .Fill, h: .Fixed(33.0), align: .Center, gap: 10.0, style: v.style(ui.Style { opacity: if gone { 0.45 } else { 1.0 } }) }) { mut v =>
+        box(mut v, on, counts, .Set(.Spot(path.clone())))
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text_box("name", name, .Fill, .Fixed(16.0), words(mut v, 12.5, ui.FACE_REGULAR, TEXT))
+            v.text_box("about", about, .Fill, .Fixed(14.0), words(mut v, 10.5, ui.FACE_REGULAR, MUTED))
+        }
+        v.col("much", ui.Box { w: .Fixed(SIZE_W), gap: 2.0 }) { mut v =>
+            right_text(mut v, "size", size, SIZE_W, TEXT)
+            right_text(mut v, "below", below, SIZE_W, MUTED)
+        }
+        if !removes { v.spacer("none", .Fixed(24.0), .Fixed(1.0)) } else { cross(mut v, gone, !last, .Set(.SpotGone(path.clone()))) }
+    }
+}
+
+/// How much was found in a place.
+priv fn found_text(p: Prefs, path: str, on: bool, away: bool) -> str {
+    let s = p.of(path)
+    if !on || p.within(path) != "" { return "" }
+    if s.id == 0u32 && s.bytes == 0 { return if away { "Away" } else { "Opening" } }
+    if away || s.away { "${size_text(s.bytes)}, away" } else if s.reading { "${size_text(s.bytes)}, reading" } else { size_text(s.bytes) }
+}
+
+priv fn draw_places(s: App, mut v: ui.View<Msg>) {
+    let p = s.prefs
+    let g1 = section(mut v, "disks", "Disks")
+    let all = p.disks()
+    for i in 0..all.len() {
+        let d = all[i]
+        let kind = match d.kind { "internal" => "Internal", "external" => "External", "network" => "Network", _ => "Not connected" }
+        let about = if d.shared.len() > 0 { "$kind, shares its free space with ${std.text.join(d.shared, ", ")}" } else { kind }
+        place_line(mut v, i, d.name, about, found_text(p, d.path, d.on, d.away), if d.size > 0 { "${size_text(d.free)} of ${size_text(d.size)} free" } else { "" }, d.on, !d.on || p.others(d.path), false, false, false, d.path)
+    }
+    close(mut v, move g1)
+    let g2 = section(mut v, "folders", "Folders")
+    let all = p.folders()
+    for i in 0..all.len() {
+        let f = all[i]
+        let up = p.within(f.path)
+        let last = f.on && !p.others(f.path)
+        place_line(mut v, i, if f.path == s.home { "Home" } else { name_part(f.path) }, folder_text(f.path, s.home), found_text(p, f.path, f.on, false), if f.gone { "Removed" } else if up != "" { "Part of ${p.title_of(up, s.home).0}" } else { "" }, f.on, !last, f.gone, last, true, f.path)
+    }
+    v.row("add", ui.Box { pad: ui.Insets { left: 19.0 } }) { mut v => tool(mut v, "folder", "folder", "Add folder…", false, TEXT, .Set(.ChooseSpot)) }
+    close(mut v, move g2)
+}
+
+priv fn left_text(l: LeftOut) -> str {
+    if l.folders == 0 { return "Nothing" }
+    let many = "${count_text(l.folders)} ${if l.folders == 1 { "folder" } else { "folders" }}"
+    if l.unknown == l.folders { many } else { "${if l.unknown > 0 { "over " } else { "" }}${size_text(l.bytes)} in $many" }
+}
+
+priv fn draw_rules(s: App, mut v: ui.View<Msg>) {
+    let p = s.prefs
+    let sum = LeftOut {}
+    for l in p.left { sum.bytes += l.bytes; sum.folders += l.folders; sum.unknown += l.unknown }
+    let g1 = section(mut v, "rules", "Folders by path or pattern")
+    for i in 0..p.cover.rules.len() {
+        let r = p.cover.rules[i]
+        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, gap: 10.0, style: v.style(ui.Style { opacity: if r.gone { 0.4 } else { 1.0 } }) }) { mut v =>
+            box(mut v, r.on, !r.gone, .Set(.RuleOn(i)))
+            v.text_box("text", r.text, .Fill, .Fixed(16.0), words(mut v, 12.0, ui.FACE_MONO, TEXT))
+            right_text(mut v, "left", if r.keep || r.gone || !r.on || i >= p.left.len() { "" } else { left_text(p.left[i]) }, SIZE_W, MUTED)
+            v.row("keep", ui.Box { w: .Fixed(KEEP_W), h: .Fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ink(if r.keep { 0x2f4a3au32 } else { 0x232c31u32 })), hover_bg: .Some(ink(0x34414au32)), radius: 11.0 }) }) { mut v =>
+                if !r.gone { v.on_click(.Set(.RuleKeep(i))) }
+                v.text("t", if r.keep { "Included" } else { "Left out" }, words(mut v, 11.0, ui.FACE_REGULAR, TEXT))
+            }
+            cross(mut v, r.gone, true, .Set(.RuleGone(i)))
+        }
+    }
+    let fine = Rule { text: p.typed.clone() }.valid(s.home)
+    v.row("add", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+        small_field(mut v, "typed", "node_modules, ~/Films or **/build/cache", p.typed, { move q => .Set(.Typed(q)) })
+        v.on_key(.Enter, ui.Mods {}, .Set(.AddRule("", false)))
+        v.row("skip", ui.Box { w: .Hug, style: v.style(ui.Style { opacity: if fine { 1.0 } else { 0.35 } }) }) { mut v => tool(mut v, "do", "", "Leave out", true, TEXT, .Set(.AddRule("", false))) }
+        v.row("keep", ui.Box { w: .Hug, style: v.style(ui.Style { opacity: if fine { 1.0 } else { 0.35 } }) }) { mut v => tool(mut v, "do", "", "Include", true, TEXT, .Set(.AddRule("", true))) }
+        tool(mut v, "folder", "folder", "", false, TEXT, .Set(.ChooseRule))
+    }
+    v.text("how", "The rule closest to a folder decides. A path beats a pattern.", words(mut v, 10.5, ui.FACE_REGULAR, MUTED))
+    close(mut v, move g1)
+    let g2 = section(mut v, "sum", "Left out")
+    v.row("line", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v =>
+        v.text_box("much", left_text(sum), .Fill, .Fixed(16.0), words(mut v, 12.5, ui.FACE_REGULAR, TEXT))
+        if p.measuring { caption(mut v, "busy", "Measuring") }
+        else if sum.unknown > 0 { tool(mut v, "measure", "", "Measure ${count_text(sum.unknown)} ${if sum.unknown == 1 { "folder" } else { "folders" }}", true, TEXT, .Set(.Measure)) }
+    }
+    close(mut v, move g2)
+}
+
+priv fn draw_terminal(s: App, mut v: ui.View<Msg>) {
+    let g1 = section(mut v, "may", "What bloodwork may do in a terminal")
+    for i in 0..POWERS.len() {
+        let w = POWERS[i]
+        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(33.0), align: .Center, gap: 10.0 }) { mut v =>
+            box(mut v, s.prefs.allow.may(w), true, .Set(.Power(w)))
+            v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text_box("name", w.name(), .Fill, .Fixed(16.0), words(mut v, 12.5, ui.FACE_REGULAR, TEXT))
+                v.text_box("about", w.about(), .Fill, .Fixed(14.0), words(mut v, 10.5, ui.FACE_REGULAR, MUTED))
+            }
+        }
+    }
+    close(mut v, move g1)
+    v.text_box("limits", "Applies to the bloodwork command. Other programs can read the same files.", .Fixed(LINE_W), .Fixed(15.0), words(mut v, 10.5, ui.FACE_REGULAR, MUTED))
+}
+
+priv fn draw_menu(s: App, mut v: ui.View<Msg>) {
+    let c = s.settings
+    let g1 = section(mut v, "menu", "Menu")
+    tick(mut v, "changes", "What changed most", c.changes, true, .Set(.Changes))
+    tick(mut v, "recent", "Recent sessions", c.recent, true, .Set(.Recent))
+    close(mut v, move g1)
+    // Windows has no room for words there.
+    if on_windows() { return }
+    let g2 = section(mut v, "bar", "Icon")
+    tick(mut v, "free", "Free space beside the icon", c.free, true, .Set(.Free))
+    close(mut v, move g2)
+}

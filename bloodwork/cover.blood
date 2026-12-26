@@ -1,0 +1,207 @@
+/// What's measured: which disks and folders, and what's left out of them. Kept as lines of text.
+namespace bloodwork
+
+/// A disk or folder that was chosen, now or before.
+@derive(Eq)
+pub struct Site {
+    pub path: str
+    /// Which volume it's on, so another disk with the same name isn't taken for it.
+    pub volume: str = ""
+    pub on: bool = true
+    /// Taken away, as with rules.
+    pub gone: bool = false
+}
+
+pub struct Rule {
+    pub text: str
+    /// Counts what another rule would leave out.
+    pub keep: bool = false
+    pub on: bool = true
+    /// Taken away. It keeps its line until the settings close, so a click there brings it back.
+    pub gone: bool = false
+}
+
+pub struct Cover {
+    pub spots: Vec<Site> = []
+    pub rules: Vec<Rule> = []
+}
+
+pub fn Cover.text(c: Cover) -> str {
+    let out = ""
+    for s in c.spots { if s.gone { continue }; out = "${out}spot ${if s.on { "on" } else { "off" }} ${if s.volume == "" { "-" } else { s.volume.replace(" ", "_") }} ${s.path}\n" }
+    for r in c.rules { if !r.gone { out = "$out${if r.keep { "keep" } else { "skip" }} ${if r.on { "on" } else { "off" }} ${r.text}\n" } }
+    out
+}
+
+pub fn Cover.parse(text: str) -> Cover {
+    let c = Cover {}
+    for line in text.split("\n") {
+        let (kind, rest) = cut_word(line)
+        let (on, more) = cut_word(rest)
+        if more == "" || (on != "on" && on != "off") { continue }
+        if kind == "spot" { let (volume, path) = cut_word(more); if path != "" { c.spots.push(Site { path, volume: if volume == "-" { "" } else { volume }, on: on == "on" }) } }
+        else if kind == "skip" || kind == "keep" { c.rules.push(Rule { text: more, keep: kind == "keep", on: on == "on" }) }
+    }
+    c
+}
+
+/// The first word of a line, and what's after it.
+priv fn cut_word(line: str) -> (str, str) {
+    let raw = std.bytes.of_str(line)
+    let end = std.bytes.find_byte(raw, 0, raw.len(), ' ')
+    (std.text.from_utf8_lossy(raw[0..end]), if end < raw.len() { std.text.from_utf8_lossy(raw[(end + 1)..raw.len()]) } else { "" })
+}
+
+/// A path as the index has it.
+pub fn plain_site(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let (from, to) = plain_path(raw)
+    if from == to { "/" } else { std.text.from_utf8_lossy(raw[from..to]) }
+}
+
+/// Whether `path` is below `up`.
+pub fn is_below(path: str, up: str) -> bool { path != up && path.starts_with(if up.ends_with("/") { up.clone() } else { "$up/" }) }
+
+/// The volume a path is on, out of where volumes are mounted.
+pub fn mount_of(path: str, mounted: Vec<str>) -> str {
+    let best = ""
+    for m in mounted { if (m == path || is_below(path, m)) && m.len() > best.len() { best = m.clone() } }
+    // One that isn't there now is still no part of the system's disk.
+    if best.len() <= 1 && path.starts_with("/Volumes/") { "/Volumes/${path.split("/")[2]}" } else { best }
+}
+
+/// The chosen place that has this one in it already, if there is one.
+pub fn Cover.within(c: Cover, i: u64, mounted: Vec<str>) -> str {
+    let s = c.spots[i]
+    for o in c.spots { if o.on && is_below(s.path, o.path) && mount_of(s.path, mounted) == mount_of(o.path, mounted) { return o.path.clone() } }
+    ""
+}
+
+/// What's to be measured, each byte once.
+pub fn Cover.chosen(c: Cover, mounted: Vec<str>) -> Vec<Site> {
+    let out: Vec<Site> = []
+    for i in 0..c.spots.len() { if c.spots[i].on && c.within(i, mounted) == "" && !out.any({ o => o.path == c.spots[i].path }) { out.push(c.spots[i].clone()) } }
+    out
+}
+
+// What rules say about a folder.
+pub const COUNTED: u8 = 0u8
+pub const LEFT_OUT: u8 = 1u8
+/// Left out, but there's a folder below it that isn't.
+pub const ON_THE_WAY: u8 = 2u8
+
+/// A rule taken apart: one part per folder of the path. `**` is any number of folders.
+priv struct Line { parts: Vec<Vec<u8>>, plain: bool, keep: bool, rule: u64, exact: u64 }
+
+/// All rules that are on, ready to be asked.
+pub struct Sieve { lines: Vec<Line> = [] }
+
+pub fn Sieve.idle(s: Sieve) -> bool { s.lines.len() == 0 }
+
+pub fn Sieve.of(rules: Vec<Rule>, home: str) -> Sieve {
+    let s = Sieve {}
+    for i in 0..rules.len() { let r = rules[i]; if r.on && !r.gone { if take_apart(r, i, home) is .Some(l) { s.lines.push(l.clone()) } } }
+    s
+}
+
+pub fn Rule.valid(r: Rule, home: str) -> bool { take_apart(r, 0, home) is .Some(_) }
+
+priv fn take_apart(r: Rule, at: u64, home: str) -> Option<Line> {
+    let text = std.text.trim(r.text).clone()
+    if text == "~" || text.starts_with("~/") { text = "$home${std.text.from_utf8_lossy(std.bytes.of_str(text)[1..text.len()])}" }
+    let whole = text.starts_with("/") || on_drive(text)
+    let parts: Vec<Vec<u8>> = []
+    if !whole { parts.push(std.slice.to_vec(std.bytes.of_str("**"))) }
+    for p in text.split("/") {
+        if p == "" || (p == "**" && parts.len() > 0 && std.bytes.eq(parts[parts.len() - 1], "**")) { continue }
+        parts.push(std.slice.to_vec(std.bytes.of_str(lower(p))))
+    }
+    while parts.len() > 0 && std.bytes.eq(parts[parts.len() - 1], "**") { parts.truncate(parts.len() - 1) }
+    if parts.len() == 0 { return .None }
+    let exact: u64 = 0
+    for p in parts { if !wild(p) { exact += 1 } }
+    .Some(Line { plain: exact == parts.len(), exact, parts: move parts, keep: r.keep, rule: at })
+}
+
+priv fn wild(p: [u8]) -> bool { for b in p { if b == '*' || b == '?' { return true } }; false }
+
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+
+/// Whether a folder's name fits a part, where `*` is any letters and `?` is one.
+priv fn name_fits(part: [u8], name: [u8]) -> bool {
+    let (p, n) = (0u64, 0u64)
+    let (star, from) = (NOWHERE, 0u64)
+    while n < name.len() {
+        if p < part.len() && part[p] == '*' { star = p; from = n; p += 1 }
+        else if p < part.len() && (part[p] == '?' || part[p] == small(name[n])) { p += 1; n += 1 }
+        else if star != NOWHERE { p = star + 1; from += 1; n = from }
+        else { return false }
+    }
+    while p < part.len() && part[p] == '*' { p += 1 }
+    p == part.len()
+}
+
+/// Whether the parts up to `many` fit the path up to `end`, from the back.
+priv fn Line.fits(l: Line, many: u64, path: [u8], end: u64) -> bool {
+    let to = end
+    while to > 0 && path[to - 1] == '/' { to -= 1 }
+    if many == 0 { return to == 0 }
+    let part = l.parts[many - 1].view_of()
+    let from = to
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    if std.bytes.eq(part, "**") {
+        if l.fits(many - 1, path, to) { return true }
+        return to > 0 && l.fits(many, path, from)
+    }
+    to > 0 && name_fits(part, path[from..to]) && l.fits(many - 1, path, from)
+}
+
+/// The rule that's about exactly this folder. With several, a path beats a pattern, then the one with
+/// more names in it, then the one that keeps.
+priv fn Sieve.about(s: Sieve, up: [u8], name: [u8], above: bool) -> u64 {
+    let best = NOWHERE
+    let path: Vec<u8> = []
+    for i in 0..s.lines.len() {
+        let l = s.lines[i]
+        if !name_fits(l.parts[l.parts.len() - 1], name) || (above && l.keep && !l.plain) { continue }
+        if path.len() == 0 { path = std.slice.to_vec(up); path.push('/'); for b in name { path.push(b) } }
+        if !l.fits(l.parts.len(), path, path.len()) { continue }
+        if best == NOWHERE { best = i; continue }
+        let b = s.lines[best]
+        if l.plain != b.plain { if l.plain { best = i } }
+        else if l.exact != b.exact { if l.exact > b.exact { best = i } }
+        else if l.keep && !b.keep { best = i }
+    }
+    best
+}
+
+/// Whether the folder `name` in `up` counts. `above` says that `up` doesn't.
+pub fn Sieve.kid(s: Sieve, up: [u8], name: [u8], above: bool) -> u8 {
+    if s.lines.len() == 0 { return COUNTED }
+    let at = s.about(up, name, above)
+    if if at == NOWHERE { !above } else { s.lines[at].keep } { return COUNTED }
+    let depth = 1u64
+    for i in 0..up.len() { if up[i] != '/' && (i == 0 || up[i - 1] == '/') { depth += 1 } }
+    for l in s.lines { if l.keep && l.plain && l.parts.len() > depth {
+        // Its first parts have to be this very folder.
+        let path = std.slice.to_vec(up)
+        path.push('/')
+        for b in name { path.push(b) }
+        if l.fits(depth, path, path.len()) { return ON_THE_WAY }
+    } }
+    LEFT_OUT
+}
+
+/// The rule that leaves out `path`, by its place in the settings. `top` is the chosen place it's in,
+/// which always counts.
+pub fn Sieve.who(s: Sieve, path: str, top: str) -> u64 {
+    let raw = std.bytes.of_str(path)
+    let (at, out) = (if top == "/" { 0u64 } else { top.len() }, NOWHERE)
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at + 1, raw.len(), '/')
+        let k = s.about(raw[0..at], raw[(at + 1)..end], out != NOWHERE)
+        if k != NOWHERE { out = if s.lines[k].keep { NOWHERE } else { s.lines[k].rule } }
+        at = end
+    }
+    out
+}

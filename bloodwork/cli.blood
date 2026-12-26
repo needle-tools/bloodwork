@@ -284,7 +284,9 @@ priv fn show_sessions(a: Asked, dir: str, home: str, model: Model, now: i64, mut
     let folder = if a.folder == "" { "" } else { full_folder(a.folder) }
     let found: Vec<Recalled> = []
     let fits = FITS
-    if query != "" {
+    if query != "" && !read_allow(dir).said {
+        for i in titled(t.all, query) { found.push(Recalled { session: i, inside: i, line: 0, score: MEANT }) }
+    } else if query != "" {
         let want = want_of(query)
         let ask = model.encode(if want.words.len() > 0 { spaced(std.text.join(want.words, " ")) } else { query })
         let _ = UnpackSys.meaning_at(std.bytes.of_str("${helper_path()}\n${model_in(dir)}"))
@@ -693,17 +695,13 @@ priv fn show_scratch(a: Asked, all: Vec<Session>, open: Map<str, bool>, now: i64
 }
 
 /// The app's index: the folder it's of, all sizes in it, and when it was saved.
-priv fn index_now(dir: str, home: str) -> Option<(Tree, i64, str)> needs { std.sys.Fs } {
-    let root = try { std.text.trim(std.sys.Fs.read_text("$dir/root.txt")?) } catch { _ => home.clone() }
-    let path = snapshot_path(dir, root)
+priv fn index_now(dir: str, home: str) -> Option<(Tree, i64, str)> needs { DiskSys, std.sys.Fs } {
+    let path = snapshot_path(dir, main_of(chosen_sites(dir, home), home))
     let at = try { std.sys.Fs.stat(path)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => return .None }
-    let m = map_file(path)
-    let got = Tree.load(m.view_of())
-    unmap(move m)
-    if got is .Some((tree, _place)) { .Some((move tree, at, path)) } else { .None }
+    if kept_tree(dir, home) is .Some(tree) { .Some((move tree, at, path)) } else { .None }
 }
 
-priv fn show_disk(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DesktopSys, std.sys.Stdio, std.sys.Fs } {
+priv fn show_disk(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys, DesktopSys, std.sys.Stdio, std.sys.Fs } {
     let raw = std.bytes.Bytes.zeroed(16)
     if DesktopSys.room(std.bytes.of_str(home), mut raw.slice_mut(0, 16)) == 0 { return refuse(a, "Can't ask the disk how full it is") }
     let (size, free) = (std.bytes.load_u64_le(raw.view_of(), 0).to_i64(), std.bytes.load_u64_le(raw.view_of(), 8).to_i64())
@@ -759,8 +757,11 @@ priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys
         return 0u8
     }
     let .Some(ix) = Index.open(std.bytes.of_str(path)) else { return refuse(a, "Can't read $path") }
+    // What the settings leave out isn't counted here either, except when it's what was asked for.
+    ix.sieve = Sieve.of(read_cover(dir).rules, home)
     ix.drain()
     let t = ix.tree
+    let skipped_ = ix.left_out()
     let before = index_now(dir, home)
     let most = if a.limit > 0 { a.limit } else { 12 }
     // Down to where it splits up, so one long chain of folders isn't the whole answer.
@@ -785,10 +786,10 @@ priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys
         let (out, fs): (Vec<str>, Vec<str>) = ([], [])
         for k in 0..std.num.min(most, rows.len()) { let p = path_str(t, rows[k].0); let o = was_then(before, p); out.push(object([("path", jtext(p)), ("bytes", "${rows[k].1}"), ("grew", if o < 0 { "null" } else { "${t.dirs[rows[k].0.to_u64()].total - o}" })])) }
         for k in 0..std.num.min(most, files.len()) { fs.push(object([("path", jtext("$path/${files[k].name}")), ("bytes", "${files[k].bytes}")])) }
-        put(object([("path", jtext(path)), ("bytes", "${t.dirs[0].total}"), ("frees", "$frees"), ("folders", "${t.live}"), ("files", "${t.files}"), ("unreadable", "${t.blocked}"), ("grew", if old < 0 { "null" } else { "${t.dirs[0].total - old}" }), ("inside", array(out)), ("own_files", array(fs))]))
+        put(object([("path", jtext(path)), ("bytes", "${t.dirs[0].total}"), ("frees", "$frees"), ("folders", "${t.live}"), ("files", "${t.files}"), ("unreadable", "${t.blocked}"), ("left_out", "$skipped_"), ("grew", if old < 0 { "null" } else { "${t.dirs[0].total - old}" }), ("inside", array(out)), ("own_files", array(fs))]))
         return 0u8
     }
-    put("${size_text(t.dirs[0].total)}  $path\n${t.files} files in ${t.live} folders${if old >= 0 && t.dirs[0].total != old { ", ${growth_text(t.dirs[0].total - old)} since Bloodwork started counting" } else { "" }}${if t.blocked > 0 { ", ${t.blocked} can't be read" } else { "" }}\n")
+    put("${size_text(t.dirs[0].total)}  $path\n${t.files} files in ${t.live} folders${if old >= 0 && t.dirs[0].total != old { ", ${growth_text(t.dirs[0].total - old)} since Bloodwork started counting" } else { "" }}${if t.blocked > 0 { ", ${t.blocked} can't be read" } else { "" }}${if skipped_ > 0 { ", $skipped_ left out by your rules" } else { "" }}\n")
     for k in 0..std.num.min(most, rows.len()) {
         if rows[k].1 == 0 { break }
         let p = path_str(t, rows[k].0)
@@ -812,7 +813,7 @@ priv fn projects_now(t: Tree, path: str) -> Projects needs { std.sys.Fs, std.tas
 
 priv fn no_index(a: Asked) -> u8 needs { std.sys.Stdio } { refuse(a, "Bloodwork hasn't looked at the disk yet. Open it once: open -a Bloodwork") }
 
-priv fn show_spare(a: Asked, dir: str, home: str, now: i64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+priv fn show_spare(a: Asked, dir: str, home: str, now: i64) -> u8 needs { DiskSys, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let .Some((t, at, path)) = index_now(dir, home) else { return no_index(a) }
     let all = projects_now(t, path)
     let gits: Map<str, Git> = Map.new<str, Git>()
@@ -887,7 +888,7 @@ priv fn why(all: Projects, l: Link, other: u32, json: bool) -> str {
     if json { object([("path", jtext(path)), ("file", jtext(file)), ("name", jtext(name))]) } else { "$path${if file == "" { ", a submodule" } else { ", $name in $file" }}" }
 }
 
-priv fn show_project(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 needs { UnpackSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+priv fn show_project(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 needs { DiskSys, UnpackSys, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let .Some((t, _at, path)) = index_now(dir, home) else { return no_index(a) }
     let all = projects_now(t, path)
     let name = std.text.join(a.words, " ")
@@ -899,7 +900,7 @@ priv fn show_project(a: Asked, dir: str, home: str, model: Model, now: i64) -> u
     let (uses, used): (Vec<str>, Vec<str>) = ([], [])
     for l in all.links { if l.user.to_u64() == i { uses.push(why(all, l, l.used, a.json)) }; if l.used.to_u64() == i { used.push(why(all, l, l.user, a.json)) } }
     let git = read_git(find_git(), p.path)
-    let told = sessions_now(dir, home, model, false)
+    let told = if read_allow(dir).sessions { sessions_now(dir, home, model, false) } else { Told_ { all: [], words: [] } }
     let there: Vec<u64> = []
     for k in 0..told.all.len() { if told.all[k].parent == "" && told.all[k].title != "" && worked_in(told.all[k], p.path) { there.push(k) } }
     there.sort_by_key({ k => -told.all[k].ended })
@@ -923,7 +924,7 @@ priv fn show_project(a: Asked, dir: str, home: str, model: Model, now: i64) -> u
 }
 
 /// Projects and files, by name and by what they're about.
-priv fn find_places(a: Asked, dir: str, home: str, model: Model, mut json: Vec<(str, str)>) -> u64 needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs } {
+priv fn find_places(a: Asked, dir: str, home: str, model: Model, mut json: Vec<(str, str)>) -> u64 needs { DiskSys, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs } {
     let .Some((t, _at, path)) = index_now(dir, home) else {
         // Finding nothing would mean something else.
         if a.json { json.push(("not_searched", "[\"projects\",\"files\"]")) } else { grumble("Projects and files weren't searched: Bloodwork hasn't looked at the disk yet. Open it once: open -a Bloodwork") }
@@ -966,6 +967,8 @@ pub fn run_command(a: Asked) -> u8 needs { UnpackSys, DiskSys, EventSys, Desktop
     let home = home_path()
     let dir = saving_folder(std.sys.Env.var("BLOODWORK_DATA") ?? "", home)
     let now = std.time.wall_ns() / 1_000_000_000
+    let allow = read_allow(dir)
+    if allow.refusal(a.what, a.words.len() > 0) is .Some(text) { return refuse(a, text) }
     if a.what == "disk" { return show_disk(a, dir, home, now) }
     if a.what == "size" { return show_size(a, dir, home, now) }
     if a.what == "spare" { return show_spare(a, dir, home, now) }
@@ -978,8 +981,8 @@ pub fn run_command(a: Asked) -> u8 needs { UnpackSys, DiskSys, EventSys, Desktop
     if a.what == "project" { return show_project(a, dir, home, model, now) }
     if a.folder != "" { let f = full_folder(a.folder); let known = try { std.sys.Fs.stat(f)?; true } catch { std.sys.IoError { .. } => false }; if !known { grumble("There's no folder $f any more. Sessions that worked there are still found.") } }
     let json: Vec<(str, str)> = []
-    let n = show_sessions(a, dir, home, model, now, mut json)
-    if a.what == "find" { n += find_places(a, dir, home, model, mut json) }
+    let n: u64 = if allow.sessions { show_sessions(a, dir, home, model, now, mut json) } else { 0 }
+    if a.what == "find" && allow.projects { n += find_places(a, dir, home, model, mut json) }
     if a.json { put(object(json)) } else if n == 0 { put("Nothing found. Fewer or other words may help.") }
     if n > 0 { 0u8 } else { 1u8 }
 }

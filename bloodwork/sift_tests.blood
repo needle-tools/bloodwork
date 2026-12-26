@@ -1,0 +1,132 @@
+namespace bloodwork
+
+priv fn rules_of(list: [(str, bool)]) -> Sieve {
+    let all: Vec<Rule> = []
+    for r in list { all.push(Rule { text: r.0.clone(), keep: r.1 }) }
+    Sieve.of(all, "/Users/ada")
+}
+
+/// A folder to measure: shop with packages, a blog, and films.
+priv fn make_files(dir: str) needs { std.sys.Fs } {
+    for d in ["shop", "shop/node_modules", "shop/node_modules/pad", "shop/src", "blog", "blog/node_modules", "films", "films/new", "films/new/best"] {
+        try { std.sys.Fs.create_dir("$dir/$d")? } catch { std.sys.IoError { .. } => assert false }
+    }
+    let sizes: Vec<(str, u64)> = [("shop/a", 5000), ("shop/node_modules/b", 9000), ("shop/node_modules/pad/c", 70000), ("shop/src/d", 20000), ("blog/node_modules/e", 13000), ("films/f", 90000), ("films/new/g", 30000), ("films/new/best/h", 50000)]
+    for f in sizes { try { std.sys.Fs.write("$dir/${f.0}", Vec.filled(f.1, 7u8))? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+priv fn read_all(dir: str, move s: Sieve) -> Index needs { DiskSys, std.tasks.Tasks } {
+    let .Some(ix) = Index.open(std.bytes.of_str(dir)) else { return Index { tree: Tree.new("/"), dev: 0u32 } }
+    ix.sieve = move s
+    ix.drain()
+    ix
+}
+
+priv fn size_at(ix: Index, path: str) -> i64 {
+    let (id, whole) = ix.tree.locate(std.bytes.of_str(path))
+    if !whole { -1i64 } else { ix.tree.dirs[id.to_u64()].total }
+}
+
+/// Every total is the sum of what's in it, and the counts are right.
+priv fn sound(t: Tree) -> bool {
+    let (live, files, blocked) = (0u64, 0u64, 0u64)
+    for i in 0..t.dirs.len() {
+        let d = t.dirs[i]
+        if (d.flags & FREE) != 0u8 { continue }
+        live += 1
+        files += d.counted()
+        if (d.flags & BLOCKED) != 0u8 { blocked += 1 }
+        if t.shut(i.to_u32()) && (d.total != 0 || d.first != NONE) { return false }
+        if (d.flags & OUT) != 0u8 && t.own(i.to_u32()) != 0 { return false }
+    }
+    live == t.live && files == t.files && blocked == t.blocked
+}
+
+test "what's left out isn't counted, and what's kept in it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        make_files(dir)
+        let all = read_all(dir, Sieve {})
+        let ix = read_all(dir, rules_of([("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]))
+        assert sound(ix.tree)
+        assert size_at(ix, "$dir/shop/node_modules") == 0
+        assert size_at(ix, "$dir/films/new/best") == size_at(all, "$dir/films/new/best")
+        assert size_at(ix, "$dir/films") == size_at(all, "$dir/films/new/best")
+        let gone = size_at(all, "$dir/shop/node_modules") + size_at(all, "$dir/blog/node_modules") + size_at(all, "$dir/films") - size_at(all, "$dir/films/new/best")
+        assert ix.tree.dirs[0].total == all.tree.dirs[0].total - gone
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "another rule reads only what it brings back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        make_files(dir)
+        let ix = read_all(dir, Sieve {})
+        ix.tree.rebase()
+        let whole = ix.tree.dirs[0].total
+        let packages = size_at(ix, "$dir/shop/node_modules") + size_at(ix, "$dir/blog/node_modules")
+        let films = size_at(ix, "$dir/films")
+        ix.listed = 0
+        assert ix.sift(rules_of([("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]))
+        ix.drain()
+        assert ix.listed == 0 && sound(ix.tree)
+        // It isn't there any more, which is no shrinking.
+        assert ix.tree.dirs[0].total == ix.tree.dirs[0].base
+        let told = ix.tally(3)
+        assert told[0] == LeftOut { bytes: packages, folders: 2, unknown: 0 }
+        assert told[1].bytes == films - size_at(ix, "$dir/films/new/best") && told[1].unknown == 0
+        assert told[2] == LeftOut {}
+        // The same rules once more change nothing.
+        assert !ix.sift(rules_of([("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]))
+        // Without the first one, two folders are read and what's in them, and nothing else.
+        assert ix.sift(rules_of([("$dir/films", false)]))
+        ix.drain()
+        ix.greet()
+        assert ix.listed == 3 && sound(ix.tree)
+        assert ix.tree.dirs[0].total == whole - films && ix.tree.dirs[0].total == ix.tree.dirs[0].base
+        assert ix.sift(Sieve {})
+        ix.drain()
+        ix.greet()
+        assert sound(ix.tree) && ix.tree.dirs[0].total == whole && ix.tree.dirs[0].base == whole
+        assert ix.tree.files == read_all(dir, Sieve {}).tree.files
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "a snapshot keeps what's left out and how big it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        make_files(dir)
+        let ix = read_all(dir, Sieve {})
+        let _ = ix.sift(rules_of([("**/node_modules", false)]))
+        let before = ix.tally(1)
+        let .Some((back, _place)) = Tree.load(ix.tree.save(Place {}).view_of()) else { assert false; return }
+        assert sound(back) && back.files == ix.tree.files && back.dirs[0].total == ix.tree.dirs[0].total
+        let again = Index { tree: move back, dev: ix.dev }
+        assert !again.sift(rules_of([("**/node_modules", false)]))
+        assert again.tally(1) == before
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "nothing that's left out is listened to, and new folders in it aren't found" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        make_files(dir)
+        let ix = read_all(dir, rules_of([("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]))
+        let total = ix.tree.dirs[0].total
+        try { std.sys.Fs.create_dir("$dir/films/other")?; std.sys.Fs.write("$dir/films/other/x", Vec.filled(60000, 1u8))?; std.sys.Fs.write("$dir/films/y", Vec.filled(60000, 1u8))?; std.sys.Fs.write("$dir/shop/node_modules/z", Vec.filled(60000, 1u8))? } catch { std.sys.IoError { .. } => assert false }
+        let raw = std.bytes.Bytes.new()
+        event(mut raw, 1, 0u32, "$dir/shop/node_modules/pad")
+        event(mut raw, 2, 0u32, "$dir/shop/node_modules")
+        let _ = ix.hear(raw.view_of())
+        assert !ix.busy()
+        event(mut raw, 3, 0u32, "$dir/films")
+        event(mut raw, 4, 0u32, "$dir/films/other")
+        let _ = ix.hear(raw.view_of())
+        ix.drain()
+        assert sound(ix.tree) && ix.tree.dirs[0].total == total
+        // A project made later in a place that counts has its packages left out as well.
+        try { std.sys.Fs.create_dir("$dir/new")?; std.sys.Fs.create_dir("$dir/new/node_modules")?; std.sys.Fs.write("$dir/new/node_modules/x", Vec.filled(60000, 1u8))? } catch { std.sys.IoError { .. } => assert false }
+        let more = std.bytes.Bytes.new()
+        event(mut more, 5, 0u32, dir)
+        let _ = ix.hear(more.view_of())
+        ix.drain()
+        assert sound(ix.tree) && ix.tree.dirs[0].total == total && size_at(ix, "$dir/new/node_modules") == 0
+        assert ix.tally(3)[0] == LeftOut { bytes: 0, folders: 3, unknown: 3 }
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

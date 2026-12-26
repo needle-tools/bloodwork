@@ -1,0 +1,118 @@
+namespace bloodwork
+
+priv fn sieve_of(rules: [(str, bool)]) -> Sieve {
+    let all: Vec<Rule> = []
+    for r in rules { all.push(Rule { text: r.0.clone(), keep: r.1 }) }
+    Sieve.of(all, "/Users/ada")
+}
+
+/// The verdict for a whole path, folder by folder from `/`.
+priv fn verdict(s: Sieve, path: str) -> u8 {
+    let (at, above): (str, bool) = ("", false)
+    let last = COUNTED
+    for part in path.split("/") {
+        if part == "" { continue }
+        if last == LEFT_OUT { return LEFT_OUT }
+        last = s.kid(std.bytes.of_str(at), std.bytes.of_str(part), above)
+        above = last != COUNTED
+        at = "$at/$part"
+    }
+    last
+}
+
+test "a pattern leaves out every folder it names, and a path only its own" {
+    let s = sieve_of([("**/node_modules/**", false), ("~/Movies", false), ("*.photoslibrary", false), ("/opt/*/logs", false)])
+    assert verdict(s, "/Users/ada/shop/node_modules") == LEFT_OUT
+    assert verdict(s, "/Users/ada/shop/node_modules/left-pad") == LEFT_OUT
+    assert verdict(s, "/Users/ada/shop/node_modules2") == COUNTED
+    assert verdict(s, "/Users/ada/Movies/2020") == LEFT_OUT
+    assert verdict(s, "/Users/bob/Movies") == COUNTED
+    assert verdict(s, "/Users/ada/Pictures/Old.photoslibrary") == LEFT_OUT
+    assert verdict(s, "/opt/web/logs") == LEFT_OUT
+    assert verdict(s, "/opt/web/more/logs") == COUNTED
+    // Disks on a Mac don't tell big letters from small ones.
+    assert verdict(s, "/users/ADA/movies") == LEFT_OUT
+}
+
+test "the more specific rule wins" {
+    let s = sieve_of([("**/node_modules", false), ("/Users/ada/shop/node_modules", true)])
+    assert verdict(s, "/Users/ada/shop/node_modules") == COUNTED
+    assert verdict(s, "/Users/ada/blog/node_modules") == LEFT_OUT
+    // Whatever order they're in.
+    let t = sieve_of([("/Users/ada/shop/node_modules", true), ("**/node_modules", false)])
+    assert verdict(t, "/Users/ada/shop/node_modules") == COUNTED
+    // A pattern inside a kept folder is closer than the path that keeps it.
+    assert verdict(t, "/Users/ada/shop/node_modules/a/node_modules") == LEFT_OUT
+    let u = sieve_of([("**/build", true), ("**/web/build", false)])
+    assert verdict(u, "/x/web/build") == LEFT_OUT && verdict(u, "/x/app/build") == COUNTED
+}
+
+test "a kept folder inside one that's left out is reached, and nothing beside it" {
+    let s = sieve_of([("/Users/ada/Library", false), ("/Users/ada/Library/Caches/shop", true)])
+    assert verdict(s, "/Users/ada/Library") == ON_THE_WAY
+    assert verdict(s, "/Users/ada/Library/Caches") == ON_THE_WAY
+    assert verdict(s, "/Users/ada/Library/Caches/shop") == COUNTED
+    assert verdict(s, "/Users/ada/Library/Caches/shop/images") == COUNTED
+    assert verdict(s, "/Users/ada/Library/Caches/blog") == LEFT_OUT
+    assert verdict(s, "/Users/ada/Library/Mail") == LEFT_OUT
+    // A pattern would have to look everywhere, so it doesn't reach into what's left out.
+    let t = sieve_of([("/Users/ada/Library", false), ("**/shop", true)])
+    assert verdict(t, "/Users/ada/Library") == LEFT_OUT
+}
+
+test "a pattern can have any folders in the middle" {
+    let s = sieve_of([("/Users/**/target", false)])
+    assert verdict(s, "/Users/target") == LEFT_OUT
+    assert verdict(s, "/Users/ada/a/b/target") == LEFT_OUT
+    assert verdict(s, "/opt/target") == COUNTED
+}
+
+test "rules that say nothing are no rules" {
+    for text in ["", "  ", "/", "**", "/**"] { assert !Rule { text: text.clone() }.valid("/Users/ada") }
+    assert sieve_of([("", false), ("**", false)]).idle()
+    assert Rule { text: "target" }.valid("/Users/ada")
+}
+
+test "who left a folder out" {
+    let s = sieve_of([("**/node_modules", false), ("/Users/ada/Library", false), ("/Users/ada/Library/Caches", true)])
+    assert s.who("/Users/ada/a/node_modules", "/") == 0
+    assert s.who("/Users/ada/Library/Mail", "/") == 1
+    assert s.who("/Users/ada/a", "/") == NOWHERE
+}
+
+test "what's chosen comes back as it was written" {
+    let c = Cover {}
+    c.spots.push(Site { path: "/Users/ada", volume: "A-1", on: true })
+    c.spots.push(Site { path: "/Volumes/Big Disk", volume: "B-2", on: false })
+    c.rules.push(Rule { text: "**/node_modules" })
+    c.rules.push(Rule { text: "~/a b/keep", keep: true, on: false })
+    c.rules.push(Rule { text: "~/gone", gone: true })
+    let back = Cover.parse(c.text())
+    assert back.spots == c.spots
+    assert back.rules.len() == 2 && back.rules[0].text == "**/node_modules" && !back.rules[0].keep && back.rules[0].on
+    assert back.rules[1].text == "~/a b/keep" && back.rules[1].keep && !back.rules[1].on
+    // A line from a newer version is left alone.
+    assert Cover.parse("nonsense\nspot on - /x\n").spots.len() == 1
+}
+
+test "a folder inside a chosen one on the same disk isn't counted again" {
+    let mounted: Vec<str> = ["/", "/Volumes/Ext"]
+    let c = Cover { spots: [site("/"), site("/Users/ada"), site("/Volumes/Ext"), site("/Volumes/Ext/films")] }
+    assert c.within(1, mounted) == "/" && c.within(3, mounted) == "/Volumes/Ext"
+    assert c.within(0, mounted) == "" && c.within(2, mounted) == ""
+    assert c.chosen(mounted).map({ s => s.path.clone() }) == ["/", "/Volumes/Ext"]
+    // Also while its disk is away.
+    assert c.within(2, ["/"]) == "" && c.within(3, ["/"]) == "/Volumes/Ext"
+    // Not in it by name alone.
+    let d = Cover { spots: [site("/Users/ada"), site("/Users/adam")] }
+    assert d.within(1, mounted) == ""
+    c.spots[0].on = false
+    assert c.within(1, mounted) == ""
+}
+
+test "the data volume is the disk it belongs to" {
+    assert plain_site("/System/Volumes/Data/Users/ada/") == "/Users/ada"
+    assert plain_site("/System/Volumes/Data") == "/"
+    assert plain_site("/") == "/"
+    assert plain_site("/Volumes/Ext/") == "/Volumes/Ext"
+}

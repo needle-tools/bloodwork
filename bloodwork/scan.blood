@@ -32,6 +32,12 @@ pub struct Index {
     /// When the last such reading began, 0 when it's over, and when the next may.
     again_began: u64 = 0
     pub again_from: u64 = 0
+    /// What the rules leave out.
+    pub sieve: Sieve = Sieve {}
+    /// Folders that a rule left out until now. Growth doesn't count what they had all along.
+    pub fresh: Vec<u32> = []
+    /// The volumes of the chosen places when there are several, by the folder of each. 0 is one that's away.
+    pub devs: Vec<(u32, u32)> = []
 }
 
 pub fn Index.open(root: [u8]) -> Option<Index> needs { DiskSys } {
@@ -88,7 +94,7 @@ pub fn Index.busy(ix: Index) -> bool { ix.deep.len() > 0 || ix.shallow.len() > 0
 priv fn take_job(ix: Index, id: u32, deep: bool) -> Job {
     let path = std.bytes.Bytes.with_capacity(256)
     ix.tree.path(id, mut path)
-    Job { id, path: std.bytes.Bytes.into_vec(move path), deep, shy: ix.shy, close: if deep { !ix.hasty } else { (ix.tree.dirs[id.to_u64()].flags & ODD) != 0u8 } }
+    Job { id, path: std.bytes.Bytes.into_vec(move path), deep, dev: ix.dev_of(id), out: (ix.tree.dirs[id.to_u64()].flags & OUT) != 0u8, shy: ix.shy, close: if deep { !ix.hasty } else { (ix.tree.dirs[id.to_u64()].flags & ODD) != 0u8 } }
 }
 
 /// Takes the next round of work off the queues.
@@ -100,20 +106,20 @@ pub fn Index.deal(mut ix: Index) -> Vec<Job> {
         ix.shallow.truncate(ix.shallow.len() - 1)
         if ix.tree.is_free(id) { continue }
         ix.tree.dirs[id.to_u64()].flags = ix.tree.dirs[id.to_u64()].flags & ~QUEUED
-        jobs.push(take_job(ix, id, false))
+        if ix.can_read(id) { jobs.push(take_job(ix, id, false)) }
     }
     let deep: u64 = 0
     while ix.deep.len() > 0 && deep < DEEP_JOBS {
         let id = ix.deep[ix.deep.len() - 1]
         ix.deep.truncate(ix.deep.len() - 1)
-        if !ix.tree.is_free(id) { jobs.push(take_job(ix, id, true)); deep += 1 }
+        if !ix.tree.is_free(id) && ix.can_read(id) { jobs.push(take_job(ix, id, true)); deep += 1 }
     }
     jobs
 }
 
 /// Reads one round from disk. Doesn't touch the index, so it can run without holding its lock.
 /// Lanes take the next job when they finish one, so a big folder holds up only its own lane.
-pub fn read_round(jobs: Vec<Job>, dev: u32, lanes: u64) -> Vec<Vec<Piece>> needs { DiskSys, std.tasks.Tasks } {
+pub fn read_round(jobs: Vec<Job>, sieve: Sieve, dev: u32, lanes: u64) -> Vec<Vec<Piece>> needs { DiskSys, std.tasks.Tasks } {
     let budget = if jobs.len() < list_lanes() * 4 { FIRST_BUDGET } else { JOB_BUDGET }
     let next = std.sync.Atomic.new(0u64)
     std.tasks.run_workers<Vec<Piece>>(if jobs.len() < lanes { jobs.len() } else { lanes }, { _lane =>
@@ -122,7 +128,7 @@ pub fn read_round(jobs: Vec<Job>, dev: u32, lanes: u64) -> Vec<Vec<Piece>> needs
         loop {
             let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
             if i >= jobs.len() { break }
-            out.push(read_lane(jobs[i..(i + 1)], dev, budget, mut buf))
+            out.push(read_lane(jobs[i..(i + 1)], sieve, if jobs[i].dev != 0u32 { jobs[i].dev } else { dev }, budget, mut buf))
         }
         out
     })
@@ -133,6 +139,8 @@ pub fn Index.settle(mut ix: Index, pieces: Vec<Vec<Piece>>) -> i64 {
     let delta: i64 = 0
     for lane in pieces {
         for p in lane {
+            // Its disk was taken away meanwhile, so an empty folder says nothing.
+            if p.ids.len() > 0 && !ix.can_read(p.ids[0]) { continue }
             ix.listed += p.listed
             delta += ix.tree.merge(p, mut ix.deep)
         }
@@ -158,7 +166,7 @@ pub fn Index.drain(mut ix: Index) needs { DiskSys, std.tasks.Tasks } {
     if ix.drive() is .Some(letter) { ix.take_drive(read_drive(letter, 0u32, TABLE_LANES)) }
     while ix.busy() {
         let jobs = ix.deal()
-        let pieces = read_round(jobs, ix.dev, list_lanes())
+        let pieces = read_round(jobs, ix.sieve, ix.dev, list_lanes())
         let _ = ix.settle(pieces)
     }
 }

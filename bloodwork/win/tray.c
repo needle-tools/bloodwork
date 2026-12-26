@@ -156,6 +156,7 @@ static wchar_t *piece_at(int range, double t, double *since, double *until) {
 }
 
 static void short_time(double at, int range, wchar_t *out, int room);
+static uint64_t g_shows = 6;
 
 // With `shown`, the list is about the piece of time it's in. That gets as many rows as the span has,
 // each as high, so nothing moves while the pointer goes over the diagram.
@@ -167,8 +168,8 @@ static void fill(Sheet *s, int range, double shown) {
     if (!s->raw) { free(piece); return; }
     wchar_t *w = s->raw, *m = w + a, *r = m + b, *l = r + c, *q = l + d, *lists[3], *lines[ROWS + 2], *f[6];
     if (g_said.words) wcscpy(w, g_said.words);
-    if (g_said.moved) wcscpy(m, g_said.moved);
-    if (g_said.recent) wcscpy(r, g_said.recent);
+    if (g_said.moved && g_shows & 2) wcscpy(m, g_said.moved);
+    if (g_said.recent && g_shows & 4) wcscpy(r, g_said.recent);
     if (g_said.line) wcscpy(l, g_said.line);
     if (piece) wcscpy(q, piece);
     free(piece);
@@ -408,6 +409,9 @@ static double lay(Pen *p, Sheet *s, int range, double over, double shown, int ho
     GAP();
     SPOT(30, 'o', NULL);
     if (p) words(p, L"Open Bloodwork", PAD, y + 5, 200, BODY, p->look->text, DT_LEFT);
+    y += 30;
+    SPOT(30, 's', NULL);
+    if (p) words(p, L"Settings…", PAD, y + 5, 200, BODY, p->look->text, DT_LEFT);
     y += 30;
     GAP();
     SPOT(30, 'q', NULL);
@@ -677,6 +681,7 @@ void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t s
 void bloodwork_tray_movers(const uint8_t *lists, uint64_t len) { AcquireSRWLockExclusive(&g_mu); take(&g_said.moved, lists, len); ReleaseSRWLockExclusive(&g_mu); tell(); }
 void bloodwork_tray_steps(const uint8_t *lists, uint64_t len) { AcquireSRWLockExclusive(&g_mu); take(&g_said.steps, lists, len); ReleaseSRWLockExclusive(&g_mu); tell(); }
 void bloodwork_tray_recent(const uint8_t *lines, uint64_t len) { AcquireSRWLockExclusive(&g_mu); take(&g_said.recent, lines, len); ReleaseSRWLockExclusive(&g_mu); tell(); }
+void bloodwork_tray_shows(uint64_t which) { AcquireSRWLockExclusive(&g_mu); g_shows = which; ReleaseSRWLockExclusive(&g_mu); tell(); }
 uint64_t bloodwork_tray_opened(void) { return atomic_exchange(&g_opened, false); }
 uint64_t bloodwork_tray_session(uint8_t *out, uint64_t room) {
     AcquireSRWLockShared(&g_mu);

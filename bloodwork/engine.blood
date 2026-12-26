@@ -13,7 +13,6 @@ pub enum Phase {
 }
 
 /// What the window asks of the engine.
-@derive(Copy)
 pub struct Orders {
     pub rescan: bool = false
     pub rebase: bool = false
@@ -22,10 +21,14 @@ pub struct Orders {
     pub projects: bool = false
     /// How project sizes turn into area, for `projects`.
     pub size: f64 = 0.5
+    /// Go by these rules from now on.
+    pub sift: Option<Sieve> = .None
+    /// Find out how big the folders are that rules leave out.
+    pub measure: bool = false
 }
 
 /// Something was asked that hasn't been done.
-pub fn Orders.waiting(o: Orders) -> bool { o.rescan || o.rebase || o.stop || o.projects }
+pub fn Orders.waiting(o: Orders) -> bool { o.rescan || o.rebase || o.stop || o.projects || o.measure || o.sift is .Some(_) }
 
 pub struct Live {
     pub index: Index
@@ -59,6 +62,16 @@ pub struct Live {
     pub save_now: bool = false
     /// Every event from before this run has arrived.
     replayed: bool = false
+    /// The chosen places when there are several, in the order of their lanes.
+    pub seats: Vec<Seat> = []
+    main: u64 = 0
+    /// A new place has been read, and there may be projects in it.
+    seek: bool = false
+    /// A folder that rules leave out, while it's being measured, and which one it is.
+    aside: Index = Index { tree: Tree.new("/"), dev: 0u32 }
+    aside_of: u32 = NONE
+    pub measuring: bool = false
+    to_measure: Vec<u32> = []
 }
 
 /// How long macOS may hold events back to deliver them together.
@@ -89,7 +102,7 @@ pub fn Live.open(root: [u8], saved: [u8], now_s: i64) -> Option<Live> needs { Di
 }
 
 /// Starts over from an empty queue, keeping the growth baseline of folders that still exist.
-priv fn Live.start_scan(mut l: Live, event: u64) {
+pub fn Live.start_scan(mut l: Live, event: u64) {
     l.index.deep.clear()
     l.index.again.clear()
     l.index.deep.push(0u32)
@@ -110,6 +123,8 @@ pub fn Live.take_events(mut l: Live, raw: [u8], heard_to: u64, now_event: u64) -
 
 /// Everything heard about has been measured, so the log up to `heard_to` is accounted for.
 pub fn Live.settled(mut l: Live, heard_to: u64, now_s: i64) {
+    l.index.greet()
+    if l.seats.len() > 0 { l.settle_seats(now_s); return }
     if l.phase == .Scanning {
         l.index.hasty = false
         // The first complete scan is what growth is measured from.
@@ -191,23 +206,23 @@ priv fn look_at_disk(live: Mutex<Live>, root: [u8], dir: str, mut kept: str) nee
 pub fn Live.renew(mut l: Live, now_s: i64) -> bool {
     let top = l.index.tree.dirs[0]
     if l.phase != .Live || top.base <= 0 || top.total > top.base - 1_000_000_000 { return false }
-    l.index.tree.rebase()
-    l.place.based = now_s
-    l.dirty = true
-    l.version += 1
+    l.rebased(now_s)
     true
 }
 
 /// Runs until told to stop. `path` is where the snapshot goes, and `keep` the projects. Somebody who
 /// needs to hear about more than what the snapshot misses says from where on.
 pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u64) needs { DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let (root, since, dev) = live.with { mut l => (l.index.tree.root.clone(), if from != 0 && from < l.place.event && l.phase == .CatchingUp { from } else { l.place.event }, l.index.dev) }
-    let _ = EventSys.start(root, since, LATENCY_MS)
+    let (root, since, dev) = live.with { mut l => (std.slice.to_vec(std.bytes.of_str(l.main_path())), if from != 0 && from < l.place.event && l.phase == .CatchingUp { from } else { l.place.event }, l.index.dev) }
+    let many = live.with { mut l => if l.seats.len() > 0 { l.listen_all(from) }; l.seats.len() > 0 }
+    if !many { let _ = EventSys.start(root, since, LATENCY_MS) }
+    let mounted = EventSys.mounts()
     defer { EventSys.stop() }
     let raw = std.bytes.Bytes.zeroed(EVENT_BYTES)
     let heard_to: u64 = 0
     let saved = std.time.Timer.start()
     let told: u64 = 0
+    // Projects on other disks go by their whole path.
     let root_ = std.text.from_utf8_lossy(root)
     let size: f64 = 0.5
     let kept: Vec<u8> = try { std.sys.Fs.read(keep)? } catch { std.sys.IoError { .. } => [] }
@@ -220,10 +235,11 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         if clock - sampled >= SAMPLE_S || clock < sampled { sampled = clock; look_at_disk(live, root, dir, mut growth_at); let _ = live.with { mut l => l.renew(clock) }; DesktopSys.trim() }
         told = tell(live, told)
         let orders = live.with { mut l =>
-            let o = l.orders
-            l.orders = Orders {}
-            if o.rebase { l.index.tree.rebase(); l.place.based = std.time.wall_ns() / 1_000_000_000; l.dirty = true; l.version += 1 }
-            if o.rescan { l.start_scan(EventSys.now()) }
+            let o = std.mem.replace(mut l.orders, Orders {})
+            if o.rebase { l.rebased(std.time.wall_ns() / 1_000_000_000) }
+            if o.sift is .Some(s) { l.sift(s.clone()) }
+            if o.measure { l.measuring = true; l.to_measure = l.index.tree.unmeasured() }
+            if o.rescan { l.scan_again() }
             o
         }
         if orders.rescan && kept.len() > 0 { check = true }
@@ -237,8 +253,11 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             show_projects(live, move all, root_, size)
         }
         let n = EventSys.take(mut raw.slice_mut(0, EVENT_BYTES))
-        if n == EVENTS_LOST { live.with { mut l => l.start_scan(EventSys.now()) } }
-        else if n > 0 { heard_to = live.with { mut l => l.take_events(raw.view_of()[0..n], heard_to, EventSys.now()) } }
+        if n == EVENTS_LOST { live.with { mut l => l.scan_again() } }
+        else if n > 0 { heard_to = live.with { mut l => if many { l.hear_seats(raw.view_of()[0..n]); heard_to } else { l.take_events(raw.view_of()[0..n], heard_to, EventSys.now()) } } }
+
+        // A disk came or went.
+        if many { let m = EventSys.mounts(); if m != mounted { mounted = m; live.with { mut l => let _ = l.roll_call() } } }
 
         // On Windows, a whole drive is read at once if that's allowed.
         let drive = live.with { mut l => if !l.index.hasty && !orders.stop { l.index.drive() } else { Option<u8>.None } }
@@ -247,22 +266,26 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             live.with { mut l => l.index.take_drive(move read); l.version += 1; l.changed.clear(); l.all_changed = true }
         }
 
-        let (jobs, lanes) = live.with { mut l =>
+        let (jobs, lanes, sieve) = live.with { mut l =>
             l.index.start_again(std.perf.now_ns() / 1_000_000)
             let lanes: u64 = if l.index.rereading() && l.phase == .Live { 1 } else { list_lanes() }
             let out: Vec<Job> = if l.index.busy() { l.index.deal() } else { [] }
-            if l.phase == .Scanning || l.changed.len() + out.len() > 5000 { l.changed.clear(); l.all_changed = true }
-            else { for j in out { l.changed.push(j.id) } }
-            (out, lanes)
+            if l.phase == .Scanning || l.changed.len() + (if many { 0 } else { out.len() }) > 5000 { l.changed.clear(); l.all_changed = true }
+            else { for j in out { if !l.new_to(j.id) { l.changed.push(j.id) } } }
+            (out, lanes, l.index.sieve.clone())
         }
         if jobs.len() > 0 && !orders.stop {
-            let pieces = read_round(jobs, dev, lanes)
+            let pieces = read_round(jobs, sieve, dev, lanes)
+            // What was read while a disk went away says nothing about it.
+            if many { let m = EventSys.mounts(); if m != mounted { mounted = m; live.with { mut l => let _ = l.roll_call() } } }
             live.with { mut l =>
                 let _ = l.index.settle(pieces)
                 l.version += 1
             }
             continue
         }
+        if live.with({ mut l => l.measuring }) && !orders.stop { measure_aside(live); continue }
+        if live.with({ mut l => l.phase == .Live && std.mem.take(mut l.seek) }) { check = true }
         if check && !orders.stop && live.with({ mut l => l.phase == .Live }) {
             check = false
             checked = true
@@ -275,9 +298,10 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(heard_to, std.time.wall_ns() / 1_000_000_000) }
             // A half-read index is never saved: it would pass for a complete one.
             let due = l.dirty && l.phase != .Scanning && !l.index.busy() && (orders.stop || orders.rebase || l.save_now || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else { SAVE_EVERY_MS }))
-            if due { l.dirty = false; l.save_now = false; .Some(l.index.tree.save_to(l.place, path)) } else { .None }
+            if due { l.dirty = false; l.save_now = false; .Some(if many { true } else { l.index.tree.save_to(l.place, path) }) } else { .None }
         }
-        if save is .Some(fine) {
+        if save is .Some(kept_) {
+            let fine = if many { save_seats(live) } else { kept_ }
             // Losing a snapshot costs a rescan at the next start, nothing more, so carry on.
             if !fine { std.sys.Stdio.eprintln("Couldn't save the index to $path") }
             // It's tried again after a while, and the window says so until then.

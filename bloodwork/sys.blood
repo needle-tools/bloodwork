@@ -18,6 +18,8 @@ pub shareable extern service DiskSys {
     fn open_folder(path: [u8], close: u64) -> u64 = "bloodwork_folder_open";
     fn next_files(folder: u64, mut out: [u8]) -> i64 = "bloodwork_folder_next";
     fn close_folder(folder: u64) = "bloodwork_folder_close";
+    fn volumes(mut out: [u8]) -> u64 = "bloodwork_volumes";
+    fn volume_id(path: [u8], mut out: [u8]) -> u64 = "bloodwork_volume_id";
     fn volume_of(path: [u8]) -> u64 = "bloodwork_volume_of";
     fn open_table(letter: u32, mut about: [u64], mut pieces: [u64]) -> u64 = "bloodwork_table_open";
     fn read_table(drive: u64, at: u64, mut out: [u8]) -> u64 = "bloodwork_table_read";
@@ -60,6 +62,8 @@ pub struct Found {
     pub blocked: bool = false
     /// Has files with several names or streams, which a plain listing gets wrong.
     pub odd: bool = false
+    /// What the rules say about it, one of COUNTED, LEFT_OUT and ON_THE_WAY.
+    pub out: u8 = 0u8
 }
 
 /// A folder to list. `deep` also lists everything below it, even where the index has it already.
@@ -71,6 +75,10 @@ pub struct Job {
     pub shy: bool = false
     /// Looks at every file itself, for its names and streams. Only on Windows, where listing doesn't tell.
     pub close: bool = false
+    /// Its volume, when there are several.
+    pub dev: u32 = 0u32
+    /// A rule leaves it out, and it's only on the way to something that counts.
+    pub out: bool = false
 }
 
 /// What one lane read. The first `jobs.len()` rows are the jobs themselves, in order.
@@ -279,7 +287,7 @@ pub fn list_files(path: [u8]) -> Vec<Leaf> needs { DiskSys } {
 
 /// Lists `jobs` and, for deep jobs, what's below them until `budget` folders have been read.
 /// Folders it didn't get to stay unlisted, and the caller queues them.
-pub fn read_lane(jobs: [Job], dev: u32, budget: u64, mut buf: std.bytes.Bytes) -> Piece needs { DiskSys } {
+pub fn read_lane(jobs: [Job], sieve: Sieve, dev: u32, budget: u64, mut buf: std.bytes.Bytes) -> Piece needs { DiskSys } {
     let p = Piece {}
     let stack: Vec<u64> = []
     for i in 0..jobs.len() {
@@ -301,9 +309,10 @@ pub fn read_lane(jobs: [Job], dev: u32, budget: u64, mut buf: std.bytes.Bytes) -
             p.rows[at].blocked = true
             continue
         }
+        if !sieve.idle() { p.mark(at, path.view_of()[0..(path.len() - 1)], sieve, if at < jobs.len() { jobs[at].out } else { p.rows[at].out != COUNTED }) }
         // A shallow job reads only its own folder. The index decides which subfolders are new.
         if at < jobs.len() && !jobs[at].deep { continue }
-        for k in p.rows[at].kids_from..p.rows[at].kids_to { stack.push(k.to_u64()) }
+        for k in p.rows[at].kids_from..p.rows[at].kids_to { if p.rows[k.to_u64()].out != LEFT_OUT { stack.push(k.to_u64()) } }
     }
     p
 }

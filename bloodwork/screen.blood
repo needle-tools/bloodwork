@@ -167,13 +167,12 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
             // The disk has nothing to filter.
             if disk { v.row("filters", ui.Box { w: .Fixed(TOOL_W), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: 0.2 }) }) { mut v => icon(mut v, "icon", "filter", 15.0, TEXT) } }
             else { tool(mut v, "filters", "filter", "", s.filters_open || s.filters.count() > 0, TEXT, .FiltersOpen) }
-            tool(mut v, "theme", "theme", "", s.theme, TEXT, .Theme)
+            tool(mut v, "theme", "gear", "", s.prefs.open, TEXT, .Theme)
             tool(mut v, "picture", "camera", "", false, TEXT, .Picture)
             tool(mut v, "only", "maponly", "", false, TEXT, .MapOnly)
             tool(mut v, "peek", "sidebar", "", s.has_panel(), TEXT, .Peek)
         }
         if s.filters_open { v.row("sieve", ui.Box { justify: .End, pad: ui.Insets { right } }) { mut v => draw_filters(s, mut v) } }
-        if s.theme { v.row("under", ui.Box { justify: .End, pad: ui.Insets { right } }) { mut v => draw_theme(s, mut v) } }
     }
 }
 
@@ -184,42 +183,6 @@ priv fn slide(mut v: ui.View<Msg>, key: str, label: str, shown: str, value: f64,
             v.text("value", shown, words(mut v, 11.0, ui.FACE_REGULAR, MUTED))
         }
         ui.kit.slider(mut v, "slide", label, value.to_f32(), .{ max: most, step, width }, .Dark, change)
-    }
-}
-
-priv fn draw_theme(s: App, mut v: ui.View<Msg>) {
-    let back = sheet(mut v, 13.0)
-    v.col("panel", ui.Box { w: .Fixed(THEME_W), style: back, gap: 11.0 }) { mut v =>
-        let c = s.settings
-        slide(mut v, "optics", "Microscope optics", if c.optics == 0.0 { "Off" } else { "${c.optics.to_u64()}%" }, c.optics, 100.0, 5.0, THEME_W - 26.0, { x => .Optics(x) })
-        tick(mut v, "rims", "Cell double rims", c.rims, true, .Rims)
-        tick(mut v, "contents", "Files show what's in them", c.contents, true, .Contents)
-        tick(mut v, "wrap", "Wrap long lines", c.wrap, c.contents, .Wrap)
-        let size = (c.size * 100.0 + 0.5).to_u64()
-        slide(mut v, "size", "Size response", if size == 0 { "Equal" } else if size == 50 { "Logarithmic" } else if size == 100 { "Linear" } else { "$size%" }, c.size * 100.0, 100.0, 5.0, THEME_W - 26.0, { x => .Size(x) })
-        let tenths = (c.growth_ms / 100.0 + 0.5).to_u64()
-        slide(mut v, "growth", "Connection growth", if tenths == 0 { "Off" } else { "${tenths / 10}.${tenths % 10} s" }, c.growth_ms, GROWTH_MOST.to_f32(), 100.0, THEME_W - 26.0, { x => .Growth(x) })
-        slide(mut v, "sound", "Instrument sound", if c.sound == 0.0 { "Off" } else { "${c.sound.to_u64()}%" }, c.sound, 100.0, 5.0, THEME_W - 26.0, { x => .Sound(x) })
-        v.col("where", ui.Box { gap: 3.0 }) { mut v =>
-            v.row("words", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                v.text("label", "Looks at", words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
-                v.text_box("value", s.folder, .Fill, .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(ink(MUTED)) }))
-            }
-            v.row("do", ui.Box { gap: 4.0 }) { mut v =>
-                tool(mut v, "folder", "folder", "Folder…", false, TEXT, .ChooseFolder)
-                tool(mut v, "disk", "disk", folder_text(whole_disk(), ""), s.folder == folder_text(whole_disk(), ""), TEXT, .WholeDisk)
-            }
-        }
-        draw_mind(s, mut v)
-        tick(mut v, "login", "Open at login", s.login, true, .Login)
-        if s.version != "" {
-            tick(mut v, "updates", "Check for updates automatically", s.updates, true, .AutoUpdate)
-            tick(mut v, "installs", "Install them when Bloodwork quits", s.installs, s.updates, .AutoInstall)
-            v.row("version", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                v.text_box("this", "Version ${s.version}", .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, MUTED))
-                tool(mut v, "update", "", if s.ready { "Restart into ${s.newest}" } else if s.newest != "" { "Update to ${s.newest}…" } else { "Check now" }, s.newest != "", TEXT, .Update)
-            }
-        }
     }
 }
 
@@ -538,13 +501,18 @@ priv fn is_press(m: Msg) -> bool {
     }
 }
 
-priv fn shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) needs { DesktopSys } {
-    sh.window_with(ui.app.MAIN, "Bloodwork", ui.app.WindowSpec {
+priv fn shell(s: App, mut sh: ui.app.Shell<Window, Msg>) needs { DesktopSys } {
+    let settings = ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(SET_W, SET_H), min: .Some(ui.app.Size.new(SET_W, 360.0)) }, capacity: 2048 }
+    // A picture of the settings has only them in it.
+    if s.headless && s.prefs.open { sh.window_with(.Settings, "Settings", settings); sh.every("frame", std.time.millis(16), .Refresh); return }
+    sh.window_with(.Main, "Bloodwork", ui.app.WindowSpec {
         kind: .Standard { initial_size: ui.app.Size.new(1240.0, 800.0), min: .Some(ui.app.Size.new(760.0, 480.0)), visible: s.shown }
         capacity: 8192
     })
     sh.on_change({ i => .Resized { w: i.w, h: i.h } })
     if s.headless { sh.every("frame", std.time.millis(16), .Refresh) } else { sh.on_close(.Close) }
+    if s.prefs.open { sh.window_with(.Settings, "Settings", settings); sh.on_close(.Set(.Shut)) }
+    if s.prefs.reopen_at != 0 { sh.at("places", s.prefs.reopen_at, .Set(.Reopen)) }
     sh.fd(DesktopSys.wake_fd(), .Wake)
     if s.due != 0 { sh.at("refresh", s.due, .Refresh) }
     if s.toast_until != 0 { sh.at("hush", s.toast_until, .Hush) }
@@ -597,11 +565,10 @@ pub fn run_app(args: Vec<str>) -> u8
     needs { UnpackSys, DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let dir = home_folder()
     let home_dir = home_path()
-    let root = if on_windows() { whole_disk() } else { home_dir.clone() }
+    let prefs = read_prefs(dir, home_dir)
     let homes = agent_homes(home_dir, dir)
     let temp = temp_path()
-    try { root = std.text.trim(std.sys.Fs.read_text("$dir/root.txt")?) } catch { _ => {} }
-    let s = App { home: home_dir.clone() }
+    let s = App { home: home_dir.clone(), prefs: move prefs }
     s.drafts_at = "$dir/drafts"
     if read_start(s.drafts_at, 64_000_000, false) is .Some(raw) { s.drafts = unpack_drafts(raw) }
     try { s.settings = Settings.parse(std.sys.Fs.read_text("$dir/look.txt")?) } catch { _ => {} }
@@ -634,7 +601,9 @@ pub fn run_app(args: Vec<str>) -> u8
     let model = read_model(model_path)
     if model.dim == 0 { std.sys.Stdio.eprintln("Without its text model at $model_path Bloodwork can't search by meaning") }
     for i in 0..args.len() {
-        if args[i] == "--root" && i + 1 < args.len() { root = args[i + 1].clone() }
+        if args[i] == "--root" && i + 1 < args.len() { s.prefs.only(args[i + 1]) }
+        // For images: one of the settings, by its place in the list.
+        if args[i] == "--settings" && i + 1 < args.len() { s.mode = .Disk; s.prefs.open = true; s.prefs.pane = DRAWERS[(args[i + 1].parse_u64() ?? 0) % DRAWERS.len()] }
         if args[i] == "--projects" { s.mode = .Projects; chosen = true }
         if args[i] == "--disk" { s.mode = .Disk; chosen = true }
         if args[i] == "--select" && i + 1 < args.len() { select = args[i + 1].clone() }
@@ -685,7 +654,6 @@ pub fn run_app(args: Vec<str>) -> u8
         if args[i] == "--list" { s.browse = true }
         if args[i] == "--filters" { s.filters_open = true }
         if args[i] == "--map-only" { s.map_only = true }
-        if args[i] == "--theme" { s.theme = true }
         if args[i] == "--jump" { s.jump = true }
         if args[i] == "--bench" { bench = true }
         if args[i] == "--headless-render" { s.headless = true }
@@ -700,12 +668,14 @@ pub fn run_app(args: Vec<str>) -> u8
         if DesktopSys.only_one(std.bytes.of_str("$dir/bloodwork.lock")) == 0 { std.sys.Stdio.eprintln("Bloodwork is running already. For what it can do in a terminal: bloodwork help"); return 0u8 }
     }
     if !s.headless { DesktopSys.set_volume(s.settings.sound / 100.0) }
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    let r = ui.app.Runner.open<Window, Msg>()
     defer r.close()
     r.set_quit_policy(if s.headless { .LastWindowClosed } else { .Explicit })
     let first = true
     let stand_in = false
+    let sites = s.prefs.sites()
     while !s.quit {
+        let root = main_of(sites, home_dir)
         let path = snapshot_path(dir, root)
         // A snapshot stands in for the disk, and nothing about it is saved.
         let parts: Vec<Vec<u8>> = []
@@ -716,15 +686,16 @@ pub fn run_app(args: Vec<str>) -> u8
         let still_: Option<Live> = if parts.len() > 0 { Live.of_shot(parts[0]) } else { .None }
         if parts.len() > 0 && still_ is .None { parts = []; s.shot = ""; s.say("That snapshot is damaged.") }
         let frozen = s.shot != ""
-        let .Some(opened) = if frozen { still_ } else { open_live(path, root) } else {
+        let .Some(opened) = if frozen { still_ } else if needs_seats(sites, s.prefs.volumes) { Option<Live>.Some(Live.open_many(sites, home_dir, { p => snapshot_path(dir, p) }, std.time.wall_ns() / 1_000_000_000)) } else { open_live(path, root) } else {
             std.sys.Stdio.eprintln("Can't read $root")
             if s.headless || root == home_dir { return 1u8 }
             // On a disk that's not plugged in, perhaps. The choice stays for the next start.
             s.say("Can't read $root, so this is your home folder.")
-            root = home_dir.clone(); stand_in = true
+            sites = [Site { path: home_dir.clone() }]; stand_in = true
             continue
         }
         if !frozen && !stand_in { try { std.sys.Fs.write_atomic("$dir/root.txt", std.bytes.of_str(root))? } catch { std.sys.IoError { .. } => {} } }
+        if !frozen { opened.sift(Sieve.of(s.prefs.cover.rules, home_dir)) }
         // The first time there are no projects to show before everything has been read.
         if opened.phase == .Scanning && s.mode == .Projects && !chosen { s.mode = .Disk; s.waiting = true }
         // Git's answers from the last time hold until something changes, if everything since then is told.
@@ -859,7 +830,7 @@ pub fn run_app(args: Vec<str>) -> u8
                 std.sys.Stdio.eprintln("search ${steps[0]} us, isolate ${steps[1]} us, show all ${steps[2]} us")
             }
             while !s.quit && s.next_root == "" && s.next_shot == "" {
-                let on = r.next(mut s, { st, mut sh => shell(st, mut sh) }, { _id, st, mut v => draw_app(st, mut v) }, { mut st, move msg, mut c =>
+                let on = r.next(mut s, { st, mut sh => shell(st, mut sh) }, { id, st, mut v => if id == .Settings { draw_settings(st, mut v) } else { draw_app(st, mut v) } }, { mut st, move msg, mut c =>
                     let asks = msg == .OpenJump
                     let moves = msg is .Walk(_) || msg == .Focus
                     let (before, pressed) = (st.ear(), is_press(msg))
@@ -873,6 +844,10 @@ pub fn run_app(args: Vec<str>) -> u8
                     s.save = false
                     try { std.sys.Fs.write_atomic("$dir/look.txt", std.bytes.of_str(s.settings.text()))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Couldn't save the settings to $dir/look.txt") }
                 }
+                if s.prefs.save {
+                    s.prefs.save = false
+                    if !s.prefs.write(dir) { std.sys.Stdio.eprintln("Couldn't save the settings to $dir") }
+                }
                 if s.export {
                     s.export = false
                     let raw = std.bytes.Bytes.zeroed(4096)
@@ -880,7 +855,7 @@ pub fn run_app(args: Vec<str>) -> u8
                     if n > 0 { s.say(if export_shot(std.text.from_utf8_lossy(raw.view_of()[0..n]), live, s, study) { "Snapshot saved." } else { "Couldn't save the snapshot." }) }
                 }
                 if s.redraw { s.redraw = false; r.invalidate_all() }
-                if first && !s.headless { DesktopSys.open_tray(if s.shown { 1 } else { 0 }) }
+                if first && !s.headless { DesktopSys.open_tray(if s.shown { 1 } else { 0 }); s.show_menu() }
                 first = false
             }
             live.with { mut l => l.orders.stop = true }
@@ -901,9 +876,9 @@ pub fn run_app(args: Vec<str>) -> u8
         let _ = Mutex.into_inner(move live)
         let _ = Mutex.into_inner(move study)
         if s.next_root != "" || s.next_shot != "" {
-            if s.next_root != "" { root = s.next_root.clone(); stand_in = false }
+            if s.next_root != "" { sites = s.prefs.sites(); stand_in = false }
             let shot = if s.next_root != "" || s.next_shot == "-" { "" } else { s.next_shot.clone() }
-            s = App { w: s.w, h: s.h, shown: s.shown, mode: s.mode, settings: s.settings, browse: s.browse, map_only: s.map_only, shot, home: s.home }
+            s = App { w: s.w, h: s.h, shown: s.shown, mode: s.mode, settings: s.settings, browse: s.browse, map_only: s.map_only, shot, home: s.home, prefs: std.mem.replace(mut s.prefs, Prefs {}) }
             s.resize(s.w, s.h)
         }
     }

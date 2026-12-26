@@ -1,0 +1,159 @@
+namespace bloodwork
+
+priv fn site(path: str) -> Site { Site { path: path.clone() } }
+
+priv fn write_file(path: str, size: u64) needs { std.sys.Fs } { try { std.sys.Fs.write(path, Vec.filled(size, 3u8))? } catch { std.sys.IoError { .. } => assert false } }
+priv fn make_dir(path: str) needs { std.sys.Fs } { try { std.sys.Fs.create_dir(path)? } catch { std.sys.IoError { .. } => assert false } }
+
+/// Two folders with something in them, `$dir/one` and `$dir/two`.
+priv fn two_places(dir: str) needs { std.sys.Fs } {
+    for d in ["one", "one/a", "one/a/deep", "two", "two/b"] { make_dir("$dir/$d") }
+    write_file("$dir/one/a/x", 40000)
+    write_file("$dir/one/a/deep/y", 9000)
+    write_file("$dir/two/b/z", 70000)
+}
+
+priv fn total_at(t: Tree, path: str) -> i64 { let (id, whole) = t.locate(std.bytes.of_str(path)); if whole { t.dirs[id.to_u64()].total } else { -1i64 } }
+
+priv fn heard(mut out: std.bytes.Bytes, id: u64, lane: u32, flags: u32, path: str) {
+    out.push_u64_le(id); out.push_u32_le(flags | (lane << 24u32)); out.push_u32_le(path.len().to_u32()); out.push_bytes(std.bytes.of_str(path))
+}
+
+test "several places are one index, with each folder at its own path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        two_places(dir)
+        let l = Live.open_many([site("$dir/one"), site("$dir/two")], "/nowhere", { p => "$p.bin" }, 100)
+        assert l.phase == .Scanning
+        l.index.drain()
+        let t = l.index.tree
+        assert total_at(t, "$dir/one/a") > 0 && total_at(t, "$dir/two/b") > 0
+        assert t.dirs[0].total == total_at(t, "$dir/one") + total_at(t, "$dir/two")
+        let (deep, whole) = t.locate(std.bytes.of_str("$dir/one/a/deep"))
+        assert whole && path_str(t, deep) == "$dir/one/a/deep"
+        assert t.locate(std.bytes.of_str("$dir/three")) == (NONE, false)
+        assert t.locate(std.bytes.of_str("$dir/oneself")) == (NONE, false)
+        // Each is as big as on its own.
+        let .Some(alone) = Index.open(std.bytes.of_str("$dir/one")) else { assert false; return }
+        alone.drain()
+        assert alone.tree.dirs[0].total == total_at(t, "$dir/one")
+        l.settle_seats(100)
+        assert l.phase == .Live && l.index.tree.dirs[0].base == l.index.tree.dirs[0].total
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "each place keeps the snapshot it has on its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        two_places(dir)
+        // First there's only one, as it is for everyone until now.
+        let .Some(alone) = Live.open(std.bytes.of_str("$dir/one"), [], 100) else { assert false; return }
+        alone.index.drain()
+        alone.settled(0, 100)
+        assert alone.index.tree.save_to(alone.place, "$dir/one.bin")
+        let l = Live.open_many([site("$dir/one"), site("$dir/two")], "/nowhere", { p => "$p.bin" }, 200)
+        // Only the new one is to be read.
+        assert l.index.deep == [l.seats[1].id] && l.seats[0].phase == .CatchingUp && l.seats[1].phase == .Scanning
+        assert total_at(l.index.tree, "$dir/one") == alone.index.tree.dirs[0].total
+        l.index.drain()
+        l.settle_seats(200)
+        assert l.seats[0].place.based == 100 && l.seats[1].place.based == 200
+        let all = Mutex.new(move l)
+        assert save_seats(all)
+        let l2 = Mutex.into_inner(move all)
+        // Back to one, whichever it is.
+        for name in ["one", "two"] {
+            let raw: Vec<u8> = try { std.sys.Fs.read("$dir/$name.bin")? } catch { std.sys.IoError { .. } => [] }
+            let .Some(back) = Live.open(std.bytes.of_str("$dir/$name"), raw, 300) else { assert false; return }
+            assert back.phase == .CatchingUp && back.index.tree.dirs[0].total == total_at(l2.index.tree, "$dir/$name")
+        }
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "events go to their place, and only a place that lost track is read again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        two_places(dir)
+        let l = Live.open_many([site("$dir/one"), site("$dir/two")], "/nowhere", { _p => "$dir/none.bin" }, 100)
+        l.index.drain()
+        l.settle_seats(100)
+        // The disk goes on meanwhile, so they may have started at different events.
+        let first = l.seats[0].place.event
+        let start = std.num.max(first, l.seats[1].place.event)
+        write_file("$dir/two/b/more", 50000)
+        let was = total_at(l.index.tree, "$dir/two")
+        let raw = std.bytes.Bytes.new()
+        heard(mut raw, start + 5, 1u32, 0u32, "$dir/two/b")
+        l.hear_seats(raw.view_of())
+        assert l.index.shallow.len() == 1
+        l.index.drain()
+        l.settle_seats(100)
+        assert total_at(l.index.tree, "$dir/two") > was
+        assert l.seats[1].place.event == start + 5 && l.seats[0].place.event == first
+        // Lost track of everything on the disk that the first one is on.
+        let lost = std.bytes.Bytes.new()
+        heard(mut lost, start + 6, 0u32, 1u32, "/")
+        l.hear_seats(lost.view_of())
+        assert l.index.again == [l.seats[0].id]
+        let reset = std.bytes.Bytes.new()
+        heard(mut reset, start + 7, 1u32, 8u32, "/")
+        l.hear_seats(reset.view_of())
+        assert l.seats[1].phase == .Scanning && l.seats[0].phase == .Live && l.index.deep == [l.seats[1].id]
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "a place whose disk is away keeps its sizes, and catches up when it's back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        two_places(dir)
+        let l = Live.open_many([site("$dir/one"), site("$dir/two")], "/nowhere", { _p => "$dir/none.bin" }, 100)
+        l.index.drain()
+        l.settle_seats(100)
+        let (size, event) = (total_at(l.index.tree, "$dir/two"), l.seats[1].place.event)
+        // Taking the folder away does what pulling a plug does.
+        try { std.sys.Fs.rename("$dir/two", "$dir/drawer")? } catch { std.sys.IoError { .. } => assert false }
+        let raw = std.bytes.Bytes.new()
+        heard(mut raw, event + 9, 1u32, 0u32, "$dir/two/b")
+        l.hear_seats(raw.view_of())
+        // Read before anyone noticed.
+        let pieces = read_round(l.index.deal(), Sieve {}, 0u32, 1)
+        assert l.roll_call() && l.seats[1].away
+        let _ = l.index.settle(pieces)
+        l.settle_seats(100)
+        assert l.phase == .Live && total_at(l.index.tree, "$dir/two") == size && l.index.tree.blocked == 0
+        assert l.seats[1].place.event == event
+        l.index.queue(l.seats[1].id, false)
+        assert l.index.deal().len() == 0
+        try { std.sys.Fs.rename("$dir/drawer", "$dir/two")? } catch { std.sys.IoError { .. } => assert false }
+        assert l.roll_call() && !l.seats[1].away && l.seats[1].phase == .CatchingUp
+        assert l.index.deep.len() == 0
+        // Another disk in its place isn't it.
+        l.seats[1].volume = "SOME-OTHER-DISK"
+        assert l.roll_call() && l.seats[1].away
+        EventSys.stop()
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "one that's away from the start shows what was saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-places", |dir: str| {
+        two_places(dir)
+        let .Some(ix) = Index.open(std.bytes.of_str("$dir/two")) else { assert false; return }
+        ix.drain()
+        assert ix.tree.save_to(Place { event: 3, log_a: 1, log_b: 1 }, "$dir/two.bin")
+        let gone = Site { path: "$dir/two", volume: "SOME-OTHER-DISK" }
+        let l = Live.open_many([site("$dir/one"), gone], "/nowhere", { p => if p.ends_with("two") { "$dir/two.bin" } else { "$dir/none" } }, 100)
+        assert l.seats[1].away && total_at(l.index.tree, "$dir/two") == ix.tree.dirs[0].total
+        assert l.index.deep == [l.seats[0].id]
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "disks as the system tells them" {
+    let all = read_volumes("/Volumes/Zoo\tZoo\t2000\t900\texternal\tZ\t\n/Volumes/Share\tShare\t10\t5\tnetwork\t//host/share\t\n/\tMain\t500\t100\tinternal\tM\tdisk3\n/Volumes/Two\tTwo\t500\t100\tinternal\tT\tdisk3\nbroken\n")
+    assert all.map({ v => v.name.clone() }) == ["Main", "Two", "Zoo", "Share"]
+    assert sharing(all, all[0]) == ["Two"] && sharing(all, all[2]).len() == 0
+}
+
+test "what a session touched is found in each of several places" {
+    let t = Tree.new("")
+    let one = t.graft("/work/one", .Some(Tree.new("/work/one")))
+    let two = t.graft("/srv/two", .Some(Tree.new("/srv/two")))
+    let r = Reel { places: ["/work/one/new.ts", "/srv/two", "/elsewhere/x"] }
+    r.settle(t)
+    assert r.spots[0].0 == one && r.spots[1].0 == two && r.spots[2].0 == NONE
+}

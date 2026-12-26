@@ -1,0 +1,85 @@
+/// What `bloodwork` may do in a terminal. The settings decide, and the command itself keeps to it.
+/// A program that runs as the same person can still read the same files on its own.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Power { Sizes, Projects, Sessions, Said, Keys }
+
+pub const POWERS: [Power; 5] = [.Sizes, .Projects, .Sessions, .Said, .Keys]
+
+@derive(Copy, Eq)
+pub struct Allow {
+    pub sizes: bool = true
+    pub projects: bool = true
+    pub sessions: bool = true
+    pub said: bool = true
+    pub keys: bool = true
+}
+
+pub fn Power.name(p: Power) -> str {
+    match p { .Sizes => "Disk and folder sizes", .Projects => "Projects and files", .Sessions => "List of sessions", .Said => "What was said in sessions", .Keys => "Keys in sessions" }
+}
+
+/// What it covers.
+pub fn Power.about(p: Power) -> str {
+    match p {
+        .Sizes => "disk, size, spare"
+        .Projects => "project, and names of projects and files in find"
+        .Sessions => "sessions, changed, left, and titles in find"
+        .Said => "session, and search in questions and answers"
+        .Keys => "keys: which session has one, never the key"
+    }
+}
+
+priv fn Power.word(p: Power) -> str { match p { .Sizes => "sizes", .Projects => "projects", .Sessions => "sessions", .Said => "said", .Keys => "keys" } }
+
+pub fn Allow.may(a: Allow, p: Power) -> bool { match p { .Sizes => a.sizes, .Projects => a.projects, .Sessions => a.sessions, .Said => a.said, .Keys => a.keys } }
+
+pub fn Allow.flip(mut a: Allow, p: Power) {
+    match p { .Sizes => { a.sizes = !a.sizes }, .Projects => { a.projects = !a.projects }, .Sessions => { a.sessions = !a.sessions }, .Said => { a.said = !a.said }, .Keys => { a.keys = !a.keys } }
+}
+
+pub fn Allow.text(a: Allow) -> str {
+    let out = ""
+    for p in POWERS { out = "$out${p.word()} ${if a.may(p) { "on" } else { "off" }}\n" }
+    out
+}
+
+pub fn Allow.parse(text: str) -> Allow {
+    let a = Allow {}
+    for line in text.split("\n") { for p in POWERS { if std.text.trim(line) == "${p.word()} off" && a.may(p) { a.flip(p) } } }
+    a
+}
+
+pub fn read_allow(dir: str) -> Allow needs { std.sys.Fs } { Allow.parse(try { std.sys.Fs.read_text("$dir/terminal.txt")? } catch { _ => "" }) }
+
+/// What a command needs. A search needs only one of its parts.
+priv fn powers_of(what: str) -> Vec<Power> {
+    match what {
+        "disk" | "size" | "spare" | "scan" | "watch" | "places" | "menu" => [.Sizes]
+        "project" | "projects" | "ties" | "study" | "lex" | "embed" => [.Projects]
+        "sessions" | "changed" | "read-sessions" => [.Sessions]
+        "left" => [.Sessions, .Sizes]
+        "session" | "said" | "learn" => [.Sessions, .Said]
+        "keys" => [.Sessions, .Keys]
+        _ => []
+    }
+}
+
+priv fn off_text(p: Power) -> str { "“${p.name()}” is off. It can be turned on in Bloodwork, under Settings, Command Line." }
+
+/// Why a command may not run, or nothing when it may.
+pub fn Allow.refusal(a: Allow, what: str, words: bool) -> Option<str> {
+    if what == "find" && words && !a.sessions && !a.projects { return .Some(off_text(.Sessions)) }
+    for p in powers_of(what) { if !a.may(p) { return .Some(off_text(p)) } }
+    .None
+}
+
+/// Sessions with all words in their titles, the last ones first.
+pub fn titled(all: Vec<Session>, query: str) -> Vec<u64> {
+    let words = lower(query).split(" ").filter({ w => w != "" })
+    let out: Vec<u64> = []
+    for i in 0..all.len() { let t = lower(all[i].title); if words.all({ w => t.contains(w) }) { out.push(i) } }
+    out.sort_by_key({ i => -all[i].ended })
+    out
+}

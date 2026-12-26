@@ -18,12 +18,19 @@ static struct {
     uint8_t *buf;
     size_t len, cap;
     bool overflow, poked;
+} g = { .mu = SRWLOCK_INIT, .news = CONDITION_VARIABLE_INIT };
+
+// One per drive that's followed. Its number is in the highest byte of the flags of what it tells.
+#define LANES 26
+typedef struct {
     HANDLE drive, thread, end;
     bool all;           // may read everything, as an administrator
     USN from;
     DWORDLONG journal;
     uint64_t latency;
-} g = { .mu = SRWLOCK_INIT, .news = CONDITION_VARIABLE_INIT };
+    uint32_t mark;
+} Lane;
+static Lane g_lanes[LANES];
 
 static HANDLE open_drive(wchar_t letter, DWORD access, DWORD flags) {
     wchar_t path[] = L"\\\\.\\?:";
@@ -93,7 +100,7 @@ static bool add(Set *s, FILE_ID_128 id) {
 }
 
 // Says where the folders are now. One that's gone needs no word: its parent changed as well.
-static void tell_folders(Set *s, USN last) {
+static void tell_folders(const Lane *l, Set *s, USN last) {
     static const FILE_ID_128 none;
     wchar_t *path = malloc(33000 * 2);
     uint8_t *plain = malloc(99000);
@@ -105,15 +112,15 @@ static void tell_folders(Set *s, USN last) {
         memcpy(&high, s->ids[i].Identifier + 8, 8);
         if (high) { which.Type = ExtendedFileIdType; which.ExtendedFileId = s->ids[i]; } else { which.Type = FileIdType; memcpy(&which.FileId, &s->ids[i], 8); }
         ReleaseSRWLockExclusive(&g.mu);
-        HANDLE f = OpenFileById(g.drive, &which, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, FILE_FLAG_BACKUP_SEMANTICS);
+        HANDLE f = OpenFileById(l->drive, &which, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, FILE_FLAG_BACKUP_SEMANTICS);
         DWORD n = f == INVALID_HANDLE_VALUE ? 0 : GetFinalPathNameByHandleW(f, path, 33000, VOLUME_NAME_DOS);
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
         size_t len = n && n < 33000 ? win_plain(path, n, plain, 99000) : 0;
         AcquireSRWLockExclusive(&g.mu);
-        if (len) put((uint64_t)last, 0, plain, (uint32_t)len);
+        if (len) put((uint64_t)last, l->mark, plain, (uint32_t)len);
     }
     // Even if nothing here matters, this is how far it's been read.
-    put((uint64_t)last, SO_FAR, NULL, 0);
+    put((uint64_t)last, SO_FAR | l->mark, NULL, 0);
     ReleaseSRWLockExclusive(&g.mu);
     WakeAllConditionVariable(&g.news);
     free(path);
@@ -122,37 +129,37 @@ static void tell_folders(Set *s, USN last) {
     s->count = 0;
 }
 
-static DWORD WINAPI follow(void *none) {
-    (void)none;
+static DWORD WINAPI follow(void *which) {
+    Lane *const l = which;
     enum { ROOM = 1 << 20 };
     uint8_t *raw = malloc(ROOM);
     Set set = { 0 };
-    USN at = g.from, was = 0;
+    USN at = l->from, was = 0;
     USN_JOURNAL_DATA_V0 j;
     bool caught_up = false;
-    USN goal = journal_of(g.drive, &j) ? j.NextUsn : at;
+    USN goal = journal_of(l->drive, &j) ? j.NextUsn : at;
     OVERLAPPED o = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
     while (raw && o.hEvent) {
         if (!caught_up && at >= goal) {
-            if (set.count) tell_folders(&set, at);
-            tell((uint64_t)at, DONE, NULL, 0);
+            if (set.count) tell_folders(l, &set, at);
+            tell((uint64_t)at, DONE | l->mark, NULL, 0);
             caught_up = true;
         }
-        READ_USN_JOURNAL_DATA_V1 ask = { .StartUsn = at, .ReasonMask = CARE, .BytesToWaitFor = caught_up ? 1 : 0, .UsnJournalID = g.journal, .MinMajorVersion = 2, .MaxMajorVersion = 3 };
+        READ_USN_JOURNAL_DATA_V1 ask = { .StartUsn = at, .ReasonMask = CARE, .BytesToWaitFor = caught_up ? 1 : 0, .UsnJournalID = l->journal, .MinMajorVersion = 2, .MaxMajorVersion = 3 };
         DWORD n = 0;
         ResetEvent(o.hEvent);
-        BOOL ok = DeviceIoControl(g.drive, g.all ? FSCTL_READ_USN_JOURNAL : FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, &ask, sizeof ask, raw, ROOM, NULL, &o);
+        BOOL ok = DeviceIoControl(l->drive, l->all ? FSCTL_READ_USN_JOURNAL : FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, &ask, sizeof ask, raw, ROOM, NULL, &o);
         if (!ok && GetLastError() == ERROR_IO_PENDING) {
-            HANDLE both[2] = { g.end, o.hEvent };
-            if (WaitForMultipleObjects(2, both, FALSE, INFINITE) == WAIT_OBJECT_0) { CancelIoEx(g.drive, &o); GetOverlappedResult(g.drive, &o, &n, TRUE); break; }
+            HANDLE both[2] = { l->end, o.hEvent };
+            if (WaitForMultipleObjects(2, both, FALSE, INFINITE) == WAIT_OBJECT_0) { CancelIoEx(l->drive, &o); GetOverlappedResult(l->drive, &o, &n, TRUE); break; }
             ok = TRUE;
         }
-        if (ok) ok = GetOverlappedResult(g.drive, &o, &n, TRUE);
+        if (ok) ok = GetOverlappedResult(l->drive, &o, &n, TRUE);
         if (!ok || n < sizeof(USN)) {
             // Its start was cut off, or it was deleted and made again.
-            tell((uint64_t)at, RESET, NULL, 0);
-            if (!state_of(L'\0', &j) && !journal_of(g.drive, &j)) break;
-            g.journal = j.UsnJournalID;
+            tell((uint64_t)at, RESET | l->mark, NULL, 0);
+            if (!state_of(L'\0', &j) && !journal_of(l->drive, &j)) break;
+            l->journal = j.UsnJournalID;
             at = j.NextUsn;
             goal = at;
             continue;
@@ -170,14 +177,14 @@ static DWORD WINAPI follow(void *none) {
         }
         if (!caught_up) { if (at == was) { goal = at; } continue; }
         // What comes in the next moment is told together, so a busy folder is listed once.
-        if (WaitForSingleObject(g.end, (DWORD)g.latency) == WAIT_OBJECT_0) break;
+        if (WaitForSingleObject(l->end, (DWORD)l->latency) == WAIT_OBJECT_0) break;
         for (int i = 0; i < 64; i++) {
             READ_USN_JOURNAL_DATA_V1 more = ask;
             more.StartUsn = at;
             more.BytesToWaitFor = 0;
             ResetEvent(o.hEvent);
-            ok = DeviceIoControl(g.drive, g.all ? FSCTL_READ_USN_JOURNAL : FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, &more, sizeof more, raw, ROOM, NULL, &o) || GetLastError() == ERROR_IO_PENDING;
-            if (!ok || !GetOverlappedResult(g.drive, &o, &n, TRUE) || n <= sizeof(USN)) { if (ok && n == sizeof(USN)) memcpy(&at, raw, sizeof at); break; }
+            ok = DeviceIoControl(l->drive, l->all ? FSCTL_READ_USN_JOURNAL : FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, &more, sizeof more, raw, ROOM, NULL, &o) || GetLastError() == ERROR_IO_PENDING;
+            if (!ok || !GetOverlappedResult(l->drive, &o, &n, TRUE) || n <= sizeof(USN)) { if (ok && n == sizeof(USN)) memcpy(&at, raw, sizeof at); break; }
             memcpy(&at, raw, sizeof at);
             for (size_t p = sizeof(USN); p + sizeof(USN_RECORD_COMMON_HEADER) <= n;) {
                 const USN_RECORD_COMMON_HEADER *h = (const void *)(raw + p);
@@ -189,7 +196,7 @@ static DWORD WINAPI follow(void *none) {
                 p += h->RecordLength;
             }
         }
-        if (set.count) tell_folders(&set, at);
+        if (set.count) tell_folders(l, &set, at);
     }
     if (o.hEvent) CloseHandle(o.hEvent);
     free(raw);
@@ -197,34 +204,45 @@ static DWORD WINAPI follow(void *none) {
     return 0;
 }
 
-uint64_t bloodwork_events_start(const uint8_t *path, size_t len, uint64_t since, uint64_t latency_ms) {
-    if (g.thread) return 0;
+uint64_t bloodwork_events_start_lane(uint64_t lane, const uint8_t *path, size_t len, uint64_t since, uint64_t latency_ms) {
+    if (lane >= LANES || g_lanes[lane].thread) return 0;
+    Lane *const l = &g_lanes[lane];
+    l->mark = (uint32_t)lane << 24;
     const wchar_t letter = letter_of(path, len);
     USN_JOURNAL_DATA_V0 j;
     if (!letter) return 0;
-    g.all = true;
-    g.drive = open_drive(letter, GENERIC_READ, FILE_FLAG_OVERLAPPED);
-    if (g.drive == INVALID_HANDLE_VALUE) { g.all = false; g.drive = open_drive(letter, FILE_TRAVERSE, FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS); }
-    if (g.drive == INVALID_HANDLE_VALUE) return 0;
-    if (!journal_of(g.drive, &j)) { CloseHandle(g.drive); return 0; }
-    g.journal = j.UsnJournalID;
-    g.latency = latency_ms;
-    g.from = since ? (USN)since : j.NextUsn;
+    l->all = true;
+    l->drive = open_drive(letter, GENERIC_READ, FILE_FLAG_OVERLAPPED);
+    if (l->drive == INVALID_HANDLE_VALUE) { l->all = false; l->drive = open_drive(letter, FILE_TRAVERSE, FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS); }
+    if (l->drive == INVALID_HANDLE_VALUE) return 0;
+    if (!journal_of(l->drive, &j)) { CloseHandle(l->drive); return 0; }
+    l->journal = j.UsnJournalID;
+    l->latency = latency_ms;
+    l->from = since ? (USN)since : j.NextUsn;
     // What it no longer knows can't be told.
-    if (g.from < j.FirstUsn || g.from > j.NextUsn) { tell((uint64_t)j.NextUsn, RESET, NULL, 0); g.from = j.NextUsn; }
-    g.end = CreateEventW(NULL, TRUE, FALSE, NULL);
-    g.thread = CreateThread(NULL, 0, follow, NULL, 0, NULL);
-    return g.thread != NULL;
+    if (l->from < j.FirstUsn || l->from > j.NextUsn) { tell((uint64_t)j.NextUsn, RESET | l->mark, NULL, 0); l->from = j.NextUsn; }
+    l->end = CreateEventW(NULL, TRUE, FALSE, NULL);
+    l->thread = CreateThread(NULL, 0, follow, l, 0, NULL);
+    return l->thread != NULL;
+}
+
+uint64_t bloodwork_events_start(const uint8_t *path, size_t len, uint64_t since, uint64_t latency_ms) {
+    return bloodwork_events_start_lane(0, path, len, since, latency_ms);
+}
+
+void bloodwork_events_stop_lane(uint64_t lane) {
+    if (lane >= LANES || !g_lanes[lane].thread) return;
+    Lane *const l = &g_lanes[lane];
+    SetEvent(l->end);
+    WaitForSingleObject(l->thread, INFINITE);
+    CloseHandle(l->thread);
+    CloseHandle(l->end);
+    CloseHandle(l->drive);
+    l->thread = NULL;
 }
 
 void bloodwork_events_stop(void) {
-    if (!g.thread) return;
-    SetEvent(g.end);
-    WaitForSingleObject(g.thread, INFINITE);
-    CloseHandle(g.thread);
-    CloseHandle(g.end);
-    CloseHandle(g.drive);
-    g.thread = NULL;
+    for (uint64_t i = 0; i < LANES; i++) bloodwork_events_stop_lane(i);
     AcquireSRWLockExclusive(&g.mu);
     g.len = 0;
     g.overflow = false;
@@ -262,14 +280,16 @@ uint64_t bloodwork_events_log_id(const uint8_t *path, size_t len, uint8_t *out, 
 
 // The drive's table is read as it is on the drive, and what was changed just now is still on its way there.
 // So this is a little while ago: what's in the journal from there on is looked at once more.
-uint64_t bloodwork_events_now(void) {
+static uint64_t now_of(wchar_t letter) {
     USN_JOURNAL_DATA_V0 j;
-    if (!state_of(g_letter, &j)) return 0;
+    if (!state_of(letter, &j)) return 0;
     enum { BACK = 1 << 20 };
     // Records never cross a page, so one begins there.
     USN at = (j.NextUsn - BACK) & ~4095ll;
     return (uint64_t)(at > j.FirstUsn ? at : j.FirstUsn);
 }
+uint64_t bloodwork_events_now(void) { return now_of(g_letter); }
+uint64_t bloodwork_events_now_at(const uint8_t *path, size_t len) { return now_of(letter_of(path, len)); }
 
 void bloodwork_events_wait(uint64_t ms) {
     AcquireSRWLockExclusive(&g.mu);

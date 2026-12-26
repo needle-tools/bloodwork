@@ -138,68 +138,81 @@ priv fn folders_of(t: Tree) -> Vec<(u32, str)> {
 /// The nearest folder of `path` that's still there, which is where the index looks for changes.
 priv fn there_of(t: Tree, path: str) -> u32 { t.locate(std.bytes.of_str(path)).0 }
 
-test "whenever git's answer about a project changes, the project counts as touched" {
+/// Changes projects step by step and checks after each that whoever has another answer from git was told.
+/// Both halves of the steps are checked on their own, since git is asked hundreds of times.
+priv fn follow_git(later: bool) needs { DiskSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
     if on_windows() { return }
-    provide { DiskSys, std.sys.Host, std.tasks.PoolTasks } {
-        std.r#test.with_temp_dir("bloodwork-holds", |given: str| {
-            let dir = if given.starts_with("/var/") { "/private$given" } else { given.clone() }
-            for d in ["lib", "shop", "shop/inner", "shop/src"] { std.sys.Fs.make_dir_all("$dir/$d")? }
-            for r in ["lib", "shop", "shop/inner"] {
-                run_git("$dir/$r", ["init", "-q", "-b", "main"])
-                std.sys.Fs.write("$dir/$r/a.txt", std.bytes.of_str("a"))?
-                if r != "shop/inner" { run_git("$dir/$r", ["add", "a.txt"]); run_git("$dir/$r", ["commit", "-qm", "One"]) }
+    let (changed, quiet, missed) = std.r#test.with_temp_dir("bloodwork-holds", |given: str| {
+        let dir = if given.starts_with("/var/") { "/private$given" } else { given.clone() }
+        for d in ["lib", "shop", "shop/inner", "shop/src"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+        for r in ["lib", "shop", "shop/inner"] {
+            run_git("$dir/$r", ["init", "-q", "-b", "main"])
+            std.sys.Fs.write("$dir/$r/a.txt", std.bytes.of_str("a"))?
+            if r != "shop/inner" { run_git("$dir/$r", ["add", "a.txt"]); run_git("$dir/$r", ["commit", "-qm", "One"]) }
+        }
+        // Its names are those of folders that only git and its helpers use.
+        run_git("$dir/shop", ["submodule", "add", "-q", "$dir/lib", "lfs"])
+        run_git("$dir/shop", ["commit", "-qm", "Two"])
+        run_git("$dir/shop", ["clone", "-q", "$dir/shop", "$dir/copy"])
+        let roots: Vec<str> = ["$dir/lib", "$dir/shop", "$dir/shop/inner", "$dir/shop/lfs", "$dir/copy"]
+        let steps: Vec<(str, Vec<str>)> = [
+            ("shop", ["checkout", "-qb", "lfs/objects"]), ("shop", ["branch", "other"]), ("shop", ["commit", "-qm", "Empty", "--allow-empty"]),
+            ("shop/lfs", ["checkout", "-qb", "more"]), ("shop/lfs", ["commit", "-qm", "In it", "--allow-empty"]), ("shop", ["add", "lfs"]), ("shop", ["commit", "-qm", "Moved"]),
+            ("shop/inner", ["add", "a.txt"]), ("shop/inner", ["commit", "-qm", "First"]), ("shop/inner", ["commit", "-qm", "Second", "--allow-empty"]),
+            ("copy", ["fetch", "-q"]), ("copy", ["checkout", "-q", "-b", "mine", "origin/main"]), ("copy", ["branch", "--unset-upstream"]), ("copy", ["config", "user.email", "bob@example.com"]),
+            ("copy", ["reset", "-q", "--hard", "HEAD~1"]), ("copy", ["pack-refs", "--all"]), ("copy", ["gc", "-q"]), ("shop", ["worktree", "add", "-q", "$dir/tree"]), ("tree", ["commit", "-qm", "There", "--allow-empty"]),
+            ("shop", ["stash", "-u", "-q"]), ("shop", ["stash", "pop", "-q"]), ("shop", ["tag", "v1"]), ("shop", ["checkout", "-q", "main"]), ("shop", ["merge", "-q", "lfs/objects"]), ("shop", ["submodule", "deinit", "-f", "-q", "lfs"]),
+        ]
+        let files: Vec<str> = ["shop/src/b.txt", "shop/a.txt", "shop/.gitignore", "shop/.git/info/exclude", "shop/lfs/new.txt", "shop/inner/b/c.txt", "lib/x/y/z.txt", "copy/a.txt", "shop/tmp/deep/er.txt"]
+        // Files are written and removed between git's steps, in an order that's the same every time.
+        let dice: u64 = 42
+        let (changed, quiet, missed): (u64, u64, u64) = (0, 0, 0)
+        let half = steps.len() / 2 * 2
+        let before = scanned(dir)
+        let was: Map<str, u64> = Map.new<str, u64>()
+        let said: Vec<Git> = []
+        for i in 0..(if later { steps.len() * 2 } else { half }) {
+            if i == (if later { half } else { 0 }) {
+                before = scanned(dir)
+                for f in folders_of(before) { was.insert(f.1.clone(), looks_like(f.1)) }
+                for r in roots { said.push(read_git("git", r)) }
             }
-            // Its names are those of folders that only git and its helpers use.
-            run_git("$dir/shop", ["submodule", "add", "-q", "$dir/lib", "lfs"])
-            run_git("$dir/shop", ["commit", "-qm", "Two"])
-            run_git("$dir/shop", ["clone", "-q", "$dir/shop", "$dir/copy"])
-            let roots: Vec<str> = ["$dir/lib", "$dir/shop", "$dir/shop/inner", "$dir/shop/lfs", "$dir/copy"]
-            let steps: Vec<(str, Vec<str>)> = [
-                ("shop", ["checkout", "-qb", "lfs/objects"]), ("shop", ["branch", "other"]), ("shop", ["commit", "-qm", "Empty", "--allow-empty"]),
-                ("shop/lfs", ["checkout", "-qb", "more"]), ("shop/lfs", ["commit", "-qm", "In it", "--allow-empty"]), ("shop", ["add", "lfs"]), ("shop", ["commit", "-qm", "Moved"]),
-                ("shop/inner", ["add", "a.txt"]), ("shop/inner", ["commit", "-qm", "First"]), ("shop/inner", ["commit", "-qm", "Second", "--allow-empty"]),
-                ("copy", ["fetch", "-q"]), ("copy", ["checkout", "-q", "-b", "mine", "origin/main"]), ("copy", ["branch", "--unset-upstream"]), ("copy", ["config", "user.email", "bob@example.com"]),
-                ("copy", ["reset", "-q", "--hard", "HEAD~1"]), ("copy", ["pack-refs", "--all"]), ("copy", ["gc", "-q"]), ("shop", ["worktree", "add", "-q", "$dir/tree"]), ("tree", ["commit", "-qm", "There", "--allow-empty"]),
-                ("shop", ["stash", "-u", "-q"]), ("shop", ["stash", "pop", "-q"]), ("shop", ["tag", "v1"]), ("shop", ["checkout", "-q", "main"]), ("shop", ["merge", "-q", "lfs/objects"]), ("shop", ["submodule", "deinit", "-f", "-q", "lfs"]),
-            ]
-            let files: Vec<str> = ["shop/src/b.txt", "shop/a.txt", "shop/.gitignore", "shop/.git/info/exclude", "shop/lfs/new.txt", "shop/inner/b/c.txt", "lib/x/y/z.txt", "copy/a.txt", "shop/tmp/deep/er.txt"]
-            // Files are written and removed between git's steps, in an order that's the same every time.
-            let dice: u64 = 42
-            let (changed, quiet): (u64, u64) = (0, 0)
-            let before = scanned(dir)
-            let was: Map<str, u64> = Map.new<str, u64>()
-            for f in folders_of(before) { was.insert(f.1.clone(), looks_like(f.1)) }
-            let said: Vec<Git> = []
-            for r in roots { said.push(read_git("git", r)) }
-            for i in 0..(steps.len() * 2) {
-                if i % 2 == 0 { run_git("$dir/${steps[i / 2].0}", steps[i / 2].1) }
-                else {
-                    dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
-                    let f = "$dir/${files[(dice >> 33) % files.len()]}"
-                    if (dice >> 50) % 3 == 0 { try { std.sys.Fs.remove(f)? } catch { std.sys.IoError { .. } => {} } }
-                    else { let up = std.text.from_utf8_lossy(std.bytes.of_str(f)[0..(std.bytes.rfind_byte(std.bytes.of_str(f), '/') ?? 0)]); std.sys.Fs.make_dir_all(up)?; std.sys.Fs.write(f, std.bytes.of_str("line $i\n"))? }
-                }
-                let t = scanned(dir)
-                let now: Map<str, u64> = Map.new<str, u64>()
-                let ids: Vec<u32> = []
-                for f in folders_of(t) { let k = looks_like(f.1); now.insert(f.1.clone(), k); if (held(was, f.1) ?? 0) != k { ids.push(f.0) } }
-                for f in folders_of(before) { if !now.contains(f.1) { ids.push(there_of(t, f.1)) } }
-                let at: Map<u32, u64> = Map.new<u32, u64>()
-                let places: Vec<u32> = []
-                for r in 0..roots.len() { let (id, exact) = t.locate(std.bytes.of_str(roots[r])); places.push(id); if exact { at.insert(id, r) } }
-                let (touched, _outside) = touched_by(t, at, places, said.map({ g => g.known && g.head == "" }), ids)
-                for r in 0..roots.len() {
-                    let g = read_git("git", roots[r])
-                    if g == said[r] { if !touched.contains(r) { quiet += 1 }; continue }
-                    changed += 1
-                    if !touched.contains(r) { std.sys.Stdio.eprintln("step $i: ${roots[r]} changed and nobody was told") }
-                    assert touched.contains(r)
-                    said[r] = g.clone()
-                }
-                before = t.clone(); was = now.clone()
+            if i % 2 == 0 { run_git("$dir/${steps[i / 2].0}", steps[i / 2].1) }
+            else {
+                dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+                let f = "$dir/${files[(dice >> 33) % files.len()]}"
+                if (dice >> 50) % 3 == 0 { try { std.sys.Fs.remove(f)? } catch { std.sys.IoError { .. } => {} } }
+                else { let up = std.text.from_utf8_lossy(std.bytes.of_str(f)[0..(std.bytes.rfind_byte(std.bytes.of_str(f), '/') ?? 0)]); std.sys.Fs.make_dir_all(up)?; std.sys.Fs.write(f, std.bytes.of_str("line $i\n"))? }
             }
-            // Many answers changed, and even more didn't have to be asked for.
-            assert changed > 25 && quiet > changed
-        })?
-    }
+            if later && i < half { continue }
+            let t = scanned(dir)
+            let now: Map<str, u64> = Map.new<str, u64>()
+            let ids: Vec<u32> = []
+            for f in folders_of(t) { let k = looks_like(f.1); now.insert(f.1.clone(), k); if (held(was, f.1) ?? 0) != k { ids.push(f.0) } }
+            for f in folders_of(before) { if !now.contains(f.1) { ids.push(there_of(t, f.1)) } }
+            let at: Map<u32, u64> = Map.new<u32, u64>()
+            let places: Vec<u32> = []
+            for r in 0..roots.len() { let (id, exact) = t.locate(std.bytes.of_str(roots[r])); places.push(id); if exact { at.insert(id, r) } }
+            let (touched, _outside) = touched_by(t, at, places, said.map({ g => g.known && g.head == "" }), ids)
+            for r in 0..roots.len() {
+                let g = read_git("git", roots[r])
+                if g == said[r] { if !touched.contains(r) { quiet += 1 }; continue }
+                changed += 1
+                if !touched.contains(r) { missed += 1; std.sys.Stdio.eprintln("step $i: ${roots[r]} changed and nobody was told") }
+                said[r] = g.clone()
+            }
+            before = t.clone(); was = now.clone()
+        }
+        (changed, quiet, missed)
+    })?
+    assert missed == 0
+    // Many answers changed, and even more didn't have to be asked for.
+    assert changed > 10 && quiet > changed
+}
+
+test "whenever git's answer about a project changes, the project counts as touched" {
+    provide { DiskSys, std.sys.Host, std.tasks.PoolTasks } { follow_git(false)? }
+}
+test "it counts as touched after stashing, merging and what else comes later, too" {
+    provide { DiskSys, std.sys.Host, std.tasks.PoolTasks } { follow_git(true)? }
 }

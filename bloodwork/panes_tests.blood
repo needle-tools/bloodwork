@@ -1,0 +1,95 @@
+namespace bloodwork
+
+priv fn volume_like(path: str, name: str) -> Volume { Volume { path: path.clone(), name: name.clone(), size: 1000, free: 100, kind: if path == "/" { "internal" } else { "external" }, id: "id-$name", box: "" } }
+
+priv fn some_prefs() -> Prefs {
+    let p = Prefs { volumes: [volume_like("/", "Main"), volume_like("/Volumes/Films", "Films")] }
+    p.cover.spots.push(Site { path: "/Users/ada" })
+    p
+}
+
+priv fn disk_lines(p: Prefs) -> Vec<str> { p.disks().map({ d => "${d.path} ${d.on}" }) }
+
+test "every control undoes itself at the same place" {
+    let p = some_prefs()
+    let _ = p.turn(.AddRule("**/node_modules", false), "/Users/ada")
+    let _ = p.turn(.AddRule("~/Films", false), "/Users/ada")
+    for t in [Turn.Spot("/Volumes/Films"), Turn.RuleOn(0), Turn.RuleKeep(1), Turn.RuleGone(0), Turn.Power(.Keys)] {
+        let (before, rows) = (p.cover.text(), disk_lines(p))
+        let (n, allow) = (p.cover.rules.len(), p.allow)
+        let _ = p.turn(t.clone(), "/Users/ada")
+        assert p.cover.text() != before || p.allow != allow
+        assert p.cover.rules.len() == n && disk_lines(p).len() == rows.len()
+        let _ = p.turn(t.clone(), "/Users/ada")
+        assert p.allow == allow && disk_lines(p) == rows
+        // Turned off, a disk is still known, which changes nothing about what's measured.
+        assert p.cover.chosen(["/", "/Volumes/Films"]).len() == 1 && Cover.parse(p.cover.text()).rules.len() == n
+    }
+}
+
+test "another disk is offered, not chosen" {
+    let p = some_prefs()
+    assert disk_lines(p) == ["/ false", "/Volumes/Films false"]
+    assert p.turn(.Spot("/Volumes/Films"), "/Users/ada") == .Places
+    assert p.cover.chosen(["/", "/Volumes/Films"]).map({ s => s.path.clone() }) == ["/Users/ada", "/Volumes/Films"]
+    // It's known by more than its name. The system's own disk isn't: a new one takes its place.
+    assert p.cover.spots[1].volume == "id-Films"
+    let _ = p.turn(.Spot("/"), "/Users/ada")
+    assert p.cover.spots[2].volume == ""
+}
+
+test "the last place stays chosen" {
+    let p = some_prefs()
+    assert p.turn(.Spot("/Users/ada"), "/Users/ada") == .Nothing && p.cover.spots[0].on
+    assert p.turn(.SpotGone("/Users/ada"), "/Users/ada") == .Nothing && !p.cover.spots[0].gone
+    let _ = p.turn(.Spot("/"), "/Users/ada")
+    assert p.turn(.Spot("/Users/ada"), "/Users/ada") == .Places && !p.cover.spots[0].on
+    assert p.turn(.Spot("/"), "/Users/ada") == .Nothing
+}
+
+test "a disk that's away keeps its line" {
+    let p = some_prefs()
+    let _ = p.turn(.Spot("/Volumes/Films"), "/Users/ada")
+    p.volumes.truncate(1)
+    let all = p.disks()
+    assert all.len() == 2 && all[1].path == "/Volumes/Films" && all[1].on && all[1].away && all[1].name == "Films"
+    assert p.folders().map({ s => s.path.clone() }) == ["/Users/ada"]
+}
+
+test "a rule only counts when it's one, and once" {
+    let p = some_prefs()
+    assert p.turn(.AddRule("  ", false), "/Users/ada") == .Nothing
+    assert p.turn(.AddRule("/", false), "/Users/ada") == .Nothing
+    let _ = p.turn(.Typed(" build "), "/Users/ada")
+    assert p.turn(.AddRule("", false), "/Users/ada") == .Rules && p.typed == ""
+    assert p.cover.rules.len() == 1 && p.cover.rules[0].text == "build"
+    let _ = p.turn(.RuleGone(0), "/Users/ada")
+    assert p.turn(.AddRule("build", true), "/Users/ada") == .Rules
+    assert p.cover.rules.len() == 1 && p.cover.rules[0].keep && !p.cover.rules[0].gone
+}
+
+test "what was taken away is gone once the settings close" {
+    let p = some_prefs()
+    let _ = p.turn(.AddRule("build", false), "/Users/ada")
+    let _ = p.turn(.AddSpot("/Users/ada/Shop"), "/Users/ada")
+    let _ = p.turn(.RuleGone(0), "/Users/ada")
+    let _ = p.turn(.SpotGone("/Users/ada/Shop"), "/Users/ada")
+    assert p.cover.rules.len() == 1 && p.folders().len() == 2
+    let _ = p.turn(.Shut, "/Users/ada")
+    assert p.cover.rules.len() == 0 && p.folders().len() == 1
+}
+
+test "looking only at one folder keeps the others for later" {
+    let p = some_prefs()
+    p.only("/Users/ada/Shop")
+    assert p.cover.chosen(["/"]).map({ s => s.path.clone() }) == ["/Users/ada/Shop"] && p.folders().len() == 2
+}
+
+test "names of what's right below the root" {
+    let p = some_prefs()
+    let _ = p.turn(.Spot("/Volumes/Films"), "/Users/ada")
+    assert p.title_of("/Volumes/Films", "/Users/ada") == ("Films", "100 B free")
+    assert p.title_of("/Users/ada", "/Users/ada") == ("Home", "")
+    p.volumes.truncate(1)
+    assert p.title_of("/Volumes/Films", "/Users/ada") == ("Films", "away")
+}

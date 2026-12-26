@@ -10,6 +10,10 @@ pub const FREE: u8 = 4u8
 pub const QUEUED: u8 = 8u8
 /// Has files that a plain listing gets wrong, because of second names or streams. Only on Windows.
 pub const ODD: u8 = 16u8
+/// A rule leaves it out. It counts for nothing, and `files` is how big it is instead, in blocks.
+pub const OUT: u8 = 32u8
+/// Left out, but not something below it.
+pub const WAY: u8 = 64u8
 
 @derive(Copy)
 @repr(C)
@@ -71,7 +75,7 @@ pub fn Tree.path(t: Tree, id: u32, mut out: std.bytes.Bytes) {
     while at != 0u32 && at != NONE { chain.push(at); at = t.dirs[at.to_u64()].up }
     out.push_bytes(t.root)
     for k in 0..chain.len() {
-        if out.byte(out.len() - 1) != '/' { out.push_byte('/') }
+        if out.len() > 0 && out.byte(out.len() - 1) != '/' { out.push_byte('/') }
         out.push_bytes(t.name(chain[chain.len() - 1 - k]))
     }
 }
@@ -88,13 +92,19 @@ pub fn Tree.child(t: Tree, up: u32, name: [u8]) -> u32 {
 /// The deepest indexed folder on `path`, and whether that is the whole path.
 /// `NONE` when the path is outside the indexed root.
 pub fn Tree.locate(t: Tree, path: [u8]) -> (u32, bool) {
+    if t.many() { return t.locate_in(path) }
     let n = t.root.len()
     if path.len() < n || !std.bytes.eq(path[0..n], t.root) { return (NONE, false) }
     let i = n
     if i < path.len() && t.root[n - 1] != '/' {
         if path[i] != '/' { return (NONE, false) }
     }
-    let at: u32 = 0
+    t.locate_from(0u32, path, i)
+}
+
+/// The same from a folder on, whose path ends before `from`.
+pub fn Tree.locate_from(t: Tree, up: u32, path: [u8], from: u64) -> (u32, bool) {
+    let (at, i) = (up, from)
     loop {
         while i < path.len() && path[i] == '/' { i += 1 }
         if i >= path.len() { return (at, true) }
@@ -124,7 +134,7 @@ priv fn drop_tree(mut t: Tree, id: u32) {
         let d = t.dirs[at.to_u64()]
         let kid = d.first
         while kid != NONE { stack.push(kid); kid = t.dirs[kid.to_u64()].next }
-        t.files -= d.files.to_u64()
+        t.files -= d.counted()
         if (d.flags & BLOCKED) != 0u8 { t.blocked -= 1 }
         t.live -= 1
         t.dirs[at.to_u64()] = Dir { flags: FREE }
@@ -174,9 +184,10 @@ pub fn Tree.merge(mut t: Tree, p: Piece, mut more: Vec<u32>) -> i64 {
         if row.blocked { continue }
         t.dirs[at].flags = if row.odd { t.dirs[at].flags | ODD } else { t.dirs[at].flags & ~ODD }
         let shallow = r < p.deep.len() && !p.deep[r]
-        t.files = t.files + row.files.to_u64() - t.dirs[at].files.to_u64()
-        t.dirs[at].files = row.files
-        let delta = row.own - t.own(id)
+        let out = (t.dirs[at].flags & OUT) != 0u8
+        t.files = t.files + (if out { 0 } else { row.files.to_u64() }) - t.dirs[at].counted()
+        t.dirs[at].files = if out { blocks_of(row.own) } else { row.files }
+        let delta = (if out { 0i64 } else { row.own }) - t.own(id)
         // Relink the children in listing order. An unchanged folder lists in the same order as last
         // time, so the next old child is almost always the match.
         let hint = t.dirs[at].first
@@ -195,12 +206,11 @@ pub fn Tree.merge(mut t: Tree, p: Piece, mut more: Vec<u32>) -> i64 {
                 t.dirs[found.to_u64()].flags = t.dirs[found.to_u64()].flags | SEEN
                 kept.push(found)
                 // A shallow job leaves known subfolders alone.
-                if !shallow { ids[k] = found }
+                if !shallow && kid.out != LEFT_OUT { ids[k] = found }
             } else {
                 let made = add_dir(mut t, id, name)
-                ids[k] = made
+                if kid.out == COUNTED { t.dirs[made.to_u64()].flags = SEEN; ids[k] = made } else { ids[k] = t.leave_out(made, kid.out, SEEN) }
                 kept.push(made)
-                t.dirs[made.to_u64()].flags = SEEN
             }
         }
         let gone = old_first

@@ -1,0 +1,190 @@
+/// What the rules do to the index: a folder that's left out stays as a mark, with how big it is.
+namespace bloodwork
+
+/// How big one that's left out is, when nobody knows.
+priv const NOT_KNOWN: u32 = 0xFFFF_FFFFu32
+priv const BLOCK: i64 = 4096
+
+pub fn blocks_of(bytes: i64) -> u32 { std.num.min((bytes + BLOCK - 1) / BLOCK, 0xFFFF_FFF0i64).to_u32() }
+
+/// How many files of its own it counts for.
+pub fn Dir.counted(d: Dir) -> u64 { if (d.flags & OUT) != 0u8 { 0 } else { d.files.to_u64() } }
+
+/// Nothing in it counts, so it isn't looked at.
+pub fn Tree.shut(t: Tree, id: u32) -> bool { (t.dirs[id.to_u64()].flags & (OUT | WAY)) == OUT }
+
+/// Turns a new folder into one that's left out. Gives the number to read it by, if it's to be read.
+pub fn Tree.leave_out(mut t: Tree, id: u32, how: u8, more: u8) -> u32 {
+    let at = id.to_u64()
+    t.dirs[at].files = if how == LEFT_OUT { NOT_KNOWN } else { 0u32 }
+    t.dirs[at].flags = more | OUT | (if how == LEFT_OUT { 0u8 } else { WAY })
+    if how == LEFT_OUT { NONE } else { id }
+}
+
+/// Whether there's any use in reading a folder: it counts, and its disk is there.
+pub fn Index.can_read(ix: Index, id: u32) -> bool {
+    if ix.tree.many() && (id == 0u32 || ix.dev_of(id) == 0u32) { return false }
+    !ix.tree.shut(id)
+}
+
+/// Says for everything found in a folder whether it counts.
+pub fn Piece.mark(mut p: Piece, at: u64, path: [u8], sieve: Sieve, above: bool) {
+    for k in p.rows[at].kids_from.to_u64()..p.rows[at].kids_to.to_u64() {
+        let r = p.rows[k]
+        p.rows[k].out = sieve.kid(path, p.names.view_of()[r.name_at.to_u64()..(r.name_at + r.name_len).to_u64()], above)
+    }
+}
+
+/// Takes away the subfolders, and what the folder counts for.
+priv fn Tree.empty_out(mut t: Tree, id: u32) {
+    let at = id.to_u64()
+    let kid = t.dirs[at].first
+    while kid != NONE { let after = t.dirs[kid.to_u64()].next; drop_tree(mut t, kid); kid = after }
+    t.dirs[at].first = NONE
+    t.files -= t.dirs[at].counted()
+    t.shift(id, -t.dirs[at].total, -t.dirs[at].base)
+}
+
+/// Changes the size and the baseline of a folder and all above it.
+priv fn Tree.shift(mut t: Tree, id: u32, total: i64, base: i64) {
+    let at = id
+    while at != NONE { t.dirs[at.to_u64()].total += total; t.dirs[at.to_u64()].base += base; at = t.dirs[at.to_u64()].up }
+}
+
+/// Makes the current sizes of a folder and all in it their baseline.
+pub fn Tree.rebase_at(mut t: Tree, id: u32) {
+    let by = t.dirs[id.to_u64()].total - t.dirs[id.to_u64()].base
+    let up = t.dirs[id.to_u64()].up
+    if up != NONE { t.shift(up, 0, by) }
+    let todo: Vec<u32> = [id]
+    while todo.len() > 0 {
+        let at = (todo.pop() ?? 0u32).to_u64()
+        t.dirs[at].base = t.dirs[at].total
+        let kid = t.dirs[at].first
+        while kid != NONE { todo.push(kid); kid = t.dirs[kid.to_u64()].next }
+    }
+}
+
+/// The chosen places as folders of the index.
+pub fn Tree.tops(t: Tree) -> Vec<u32> {
+    if !t.many() { return [0u32] }
+    let out: Vec<u32> = []
+    let kid = t.dirs[0].first
+    while kid != NONE { out.push(kid); kid = t.dirs[kid.to_u64()].next }
+    out
+}
+
+/// Goes by other rules from now on. Only what they bring back has to be read.
+pub fn Index.sift(mut ix: Index, move sieve: Sieve) -> bool {
+    ix.sieve = move sieve
+    if ix.sieve.idle() && !ix.tree.dirs.any({ d => (d.flags & OUT) != 0u8 }) { return false }
+    let changed = false
+    let path: Vec<u8> = []
+    // A folder, how much of `path` is the one above it, and whether that one is left out.
+    let todo: Vec<(u32, u64, bool)> = []
+    for top in ix.tree.tops() {
+        path = std.slice.to_vec(std.bytes.of_str(path_str(ix.tree, top)))
+        ix.tree.kids_to(top, path.len(), false, mut todo)
+        while todo.len() > 0 {
+            let (id, up, above) = todo.pop() ?? { break }
+            path.truncate(up)
+            let how = ix.sieve.kid(path, ix.tree.name(id), above)
+            if path.len() == 0 || path[path.len() - 1] != '/' { path.push('/') }
+            for b in ix.tree.name(id) { path.push(b) }
+            if ix.turn(id, how) { changed = true }
+            if how != LEFT_OUT { ix.tree.kids_to(id, path.len(), how == ON_THE_WAY, mut todo) }
+        }
+    }
+    changed
+}
+
+priv fn Tree.kids_to(t: Tree, id: u32, up: u64, above: bool, mut todo: Vec<(u32, u64, bool)>) {
+    let kid = t.dirs[id.to_u64()].first
+    while kid != NONE { todo.push((kid, up, above)); kid = t.dirs[kid.to_u64()].next }
+}
+
+/// Does to one folder what the rules say now.
+priv fn Index.turn(mut ix: Index, id: u32, how: u8) -> bool {
+    let at = id.to_u64()
+    let was = ix.tree.dirs[at].flags & (OUT | WAY)
+    let want = if how == COUNTED { 0u8 } else if how == LEFT_OUT { OUT } else { OUT | WAY }
+    if was == want { return false }
+    let own = ix.tree.own(id)
+    if want == OUT {
+        // Its size is known, unless it was only on the way: then what's left out of it isn't.
+        let size = if was == 0u8 { blocks_of(ix.tree.dirs[at].total) } else { NOT_KNOWN }
+        ix.tree.empty_out(id)
+        ix.tree.dirs[at].files = size
+    } else if want == 0u8 || was == OUT {
+        // The rest of it has to be read, and what counted before stays until then.
+        if want == 0u8 && was == (OUT | WAY) { ix.tree.shift(id, ix.tree.dirs[at].files.to_i64() * BLOCK, 0) }
+        ix.tree.dirs[at].files = 0u32
+        ix.deep.push(id)
+        if want == 0u8 { ix.fresh.push(id) }
+    } else {
+        // What's right in it is known. Its folders have their turn next.
+        let base = ix.tree.dirs[at].base
+        let kid = ix.tree.dirs[at].first
+        while kid != NONE { base -= ix.tree.dirs[kid.to_u64()].base; kid = ix.tree.dirs[kid.to_u64()].next }
+        ix.tree.files -= ix.tree.dirs[at].files.to_u64()
+        ix.tree.shift(id, -own, -base)
+        ix.tree.dirs[at].files = blocks_of(own)
+    }
+    ix.tree.dirs[at].flags = (ix.tree.dirs[at].flags & ~(OUT | WAY)) | want
+    true
+}
+
+/// What came back has been read, so it's no growth.
+pub fn Index.greet(mut ix: Index) { for id in std.mem.take(mut ix.fresh) { if !ix.tree.is_free(id) && ix.tree.dirs[0].base > 0 { ix.tree.rebase_at(id) } } }
+
+/// What one rule leaves out, as far as it's known.
+@derive(Copy, Eq)
+pub struct LeftOut {
+    pub bytes: i64 = 0
+    pub folders: u64 = 0
+    /// How many of them were never measured.
+    pub unknown: u64 = 0
+}
+
+/// What each rule leaves out, by its place in the settings.
+pub fn Index.tally(ix: Index, rules: u64) -> Vec<LeftOut> {
+    let out: Vec<LeftOut> = Vec.filled(rules, LeftOut {})
+    if ix.sieve.idle() { return out }
+    let tops = ix.tree.tops().map({ id => path_str(ix.tree, id) })
+    for i in 0..ix.tree.dirs.len() {
+        let d = ix.tree.dirs[i]
+        if (d.flags & OUT) == 0u8 || (d.flags & FREE) != 0u8 { continue }
+        let path = path_str(ix.tree, i.to_u32())
+        let top = ""
+        for t in tops { if is_below(path, t) && t.len() > top.len() { top = t.clone() } }
+        let k = ix.sieve.who(path, top)
+        if k >= rules { continue }
+        if (d.flags & WAY) == 0u8 { out[k].folders += 1 }
+        if d.files == NOT_KNOWN { out[k].unknown += 1 } else { out[k].bytes += d.files.to_i64() * BLOCK }
+    }
+    out
+}
+
+/// The folders that are left out and were never measured.
+pub fn Tree.unmeasured(t: Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..t.dirs.len() { let d = t.dirs[i]; if (d.flags & (OUT | WAY | FREE)) == OUT && d.files == NOT_KNOWN { out.push(i.to_u32()) } }
+    out
+}
+
+/// Notes how big it is.
+pub fn Tree.note_size(mut t: Tree, id: u32, bytes: i64) { if t.shut(id) { t.dirs[id.to_u64()].files = blocks_of(bytes) } }
+
+/// How many folders rules leave out.
+pub fn Index.left_out(ix: Index) -> u64 {
+    let n: u64 = 0
+    if ix.sieve.idle() { return n }
+    for i in 0..ix.tree.dirs.len() { if ix.tree.shut(i.to_u32()) && !ix.tree.is_free(i.to_u32()) { n += 1 } }
+    n
+}
+
+/// How big a folder is, also when rules leave it out. Then it's what was known last, which is no change.
+pub fn Tree.weight_of(t: Tree, id: u32) -> i64 {
+    let d = t.dirs[id.to_u64()]
+    if t.shut(id) { if d.files == NOT_KNOWN { 0 } else { d.files.to_i64() * BLOCK } } else { d.total }
+}

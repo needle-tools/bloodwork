@@ -517,6 +517,8 @@ static bool time_gpu(uint64_t since) {
 static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEncoder pass, WGPUTextureFormat format,
                  uint32_t width, uint32_t height, float scale) {
     (void)ctx;
+    // The settings window has no map. The main one is never as narrow.
+    if ((float)width / scale < 750) return;
     prepare(device, queue, format);
     fit_scene(width, height);
     trace_frame(M.dirty);
