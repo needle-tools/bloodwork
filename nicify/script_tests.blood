@@ -1,0 +1,88 @@
+namespace nicify
+
+fn calls_of(source: str) -> Vec<Call> { let kept = Map.new<str, str>(); calls_in(source, mut kept) }
+/// The commands that a script runs, one after the other.
+fn runs(source: str) -> str { std.text.join([c.input.said("cmd") for c in calls_of(source)], " | ") }
+
+test "a script says which tools it uses, with what" {
+    let c = calls_of("const r = await tools.exec_command({cmd:\"git status\", 'workdir':\"/Users/ada/shop\", max_output_tokens: 4_000, tty: false}); text(r.output)")
+    assert c.len() == 1 && c[0].name == "exec_command"
+    assert c[0].input.line(200) == r#"{ "cmd": "git status", "workdir": "/Users/ada/shop", "max_output_tokens": 4000, "tty": false }"#
+    let c = calls_of("await Promise.all([tools.mcp__shop__find({q: 'tea'}), tools.write_stdin({session_id: 7, chars: ''})])")
+    assert c.len() == 2 && c[0].name == "mcp.shop.find" && c[1].name == "write_stdin"
+    let .Some(m) = main_call(calls_of("tools.write_stdin({session_id: 7}); tools.view_image({path: 'a.png'})")) else { assert false; return }
+    assert m.name == "view_image"
+}
+
+test "names, joined texts and templates are followed" {
+    assert runs("const dir = 'src/'; const file = `$${dir}app.ts`; await tools.exec_command({cmd: \"cat \" + file + ' ' + 3})") == "cat src/app.ts 3"
+    assert runs("const cmd = 'ls'; tools.exec_command({cmd})") == "ls"
+    assert runs("let base = {workdir: '/tmp', cmd: 'ls'}; tools.exec_command({...base, cmd: 'pwd'})") == "pwd"
+    assert runs("tools.exec_command({cmd: ['git add .', 'git status'].join(' && ')})") == "git add . && git status"
+    assert runs("tools.exec_command({cmd: String.raw`grep '\\d' a.txt`})") == "grep '\\d' a.txt"
+    assert runs("let c = 'ls'\nc = 'pwd'\ntools.exec_command({cmd: (c)})") == "pwd"
+    let c = calls_of("const patch = \"*** Begin Patch\\n*** Add File: a.txt\\n+tea\\n*** End Patch\";\ntext(await tools.apply_patch(patch));")
+    assert c[0].name == "apply_patch" && c[0].input == .Text("*** Begin Patch\n*** Add File: a.txt\n+tea\n*** End Patch")
+}
+
+test "what only shows while it runs stays as it's written" {
+    assert runs("tools.exec_command({cmd: `cat $${file.name}.txt`})") == "cat $${file.name}.txt"
+    assert runs("tools.exec_command({cmd: 'cat ' + pick(1)})") == "cat $${pick(1)}"
+    let c = calls_of("tools.view_image({path: next()}); tools.apply_patch(made())")
+    assert c[0].input.line(99) == "{}" && c[1].input == .Unknown && c[1].says == "made()"
+}
+
+test "comments, texts and patterns aren't calls" {
+    assert calls_of("// tools.exec_command({cmd: 'ls a'})\n/* tools.exec_command({cmd: 'ls b'}) */ const s = \"tools.exec_command({cmd: 'ls c'})\"; /tools.exec_command({})/.test(s)").len() == 0
+    assert runs("const p = /[)\"'`/]/g; tools.exec_command({cmd: 'ls'})") == "ls"
+    assert runs("`a $${tools.exec_command({cmd: `echo $${'x'}`})} b`") == "echo x"
+    assert calls_of("my.tools.exec_command({cmd: 'ls'}); new tools(1); text('hello')").len() == 0
+}
+
+test "a broken script still says what can be known" {
+    assert runs("await tools.exec_command({cmd:\"git status\"}); const = (((") == "git status"
+    assert runs("await tools.exec_command({cmd:\"cat a.txt\", workdir: \"/tmp\"") == "cat a.txt"
+    assert runs("} ) ] tools.exec_command({cmd:'ls'}) }}} tools.exec_command({cmd:'pwd'})") == "ls | pwd"
+}
+
+test "helpers of a script count where they're used" {
+    assert runs("const run = async (cmd, dir = '/tmp') => { const r = await tools.exec_command({cmd, workdir: dir}); text(r.output) }; await run('ls'); await run('pwd', '/')") == "ls | pwd"
+    assert runs("async function show(file) { return tools.exec_command({cmd: 'cat ' + file}) } show('a.txt')") == "cat a.txt"
+    assert runs("const go = ({cmd, times = 2}) => tools.exec_command({cmd: `$${cmd} -n $${times}`}); go({cmd: 'head'})") == "head -n 2"
+    assert runs("for (const f of ['a', 'b']) { await tools.exec_command({cmd: `cat $${f}.txt`}) }") == "cat a.txt | cat b.txt"
+    assert runs("await Promise.all(['a', 'b'].map(f => tools.exec_command({cmd: `cat $${f}.txt`})))") == "cat a.txt | cat b.txt"
+    assert runs("(async (cmd) => tools.exec_command({cmd}))('cat ' + 'report.txt')") == "cat report.txt"
+    // One that calls itself comes to an end.
+    assert runs("const f = (c) => { f(c); f(c); tools.exec_command({cmd: c}) }; f('ls')") != ""
+}
+
+test "helpers that an earlier script kept are found again" {
+    let kept = Map.new<str, str>()
+    let _ = calls_in("store('runner', `async (cmd, opts = {}) => { const r = await tools.exec_command({ cmd, ...opts }); text(r.output); }`);", mut kept)
+    let c = calls_in("store('check', `git status --short`); await eval(load('runner'))(load('check'), {workdir: '/repo'});", mut kept)
+    assert c.len() == 1 && c[0].input.line(99) == r#"{ "cmd": "git status --short", "workdir": "/repo" }"#
+    let c = calls_in("const run = eval(load('runner')); await run('ls')", mut kept)
+    assert c.len() == 1 && c[0].input.said("cmd") == "ls"
+    let _ = calls_in("store('runner', 'not a helper')", mut kept)
+    assert calls_in("await eval(load('runner'))('not a command')", mut kept).len() == 0
+    let c = calls_in("await eval(load('gone'))(now); tools.exec_command({cmd: 'ls'})", mut kept)
+    assert c.len() == 2 && c[0].name == SCRIPT && c[0].says == "eval(load('gone'))(now)" && c[1].input.said("cmd") == "ls"
+}
+
+test "long and nasty scripts end soon" {
+    let _ = calls_of(std.text.repeat("a=", 200_000))
+    let _ = calls_of(std.text.repeat("(", 200_000))
+    let _ = calls_of(std.text.repeat("`$${", 100_000))
+    let _ = calls_of(std.text.repeat("([{", 100_000))
+    let _ = calls_of(std.text.repeat("a=[", 100_000))
+    let _ = calls_of("const a='${std.text.repeat("x", 100_000)}';${std.text.repeat("b=a+a;tools.x(b);", 10_000)}")
+    let _ = calls_of(std.text.repeat("f=(a)=>{f(a);f(a)};f(1);", 5_000))
+    let _ = calls_of("tools.x('\\")
+    let c = calls_of("tools.x(`a\\")
+    assert c.len() == 1
+}
+
+test "names of tools are the ones other places use" {
+    assert tool_name("exec", "") == "exec_command" && tool_name("js", "mcp__cua_repl") == "computer_use" && tool_name("js", "") == "js"
+    assert tool_name("mcp__cua_repl__js", "") == "computer_use" && tool_name("cua_repl.js_reset", "") == "computer_use_reset"
+}

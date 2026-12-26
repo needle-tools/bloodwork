@@ -1,0 +1,259 @@
+/// What the use of a tool says in words, for the tools of Claude Code, Codex, opencode and pi, and those of MCP servers.
+namespace nicify
+
+pub struct Use {
+    /// The tool it is. For a script that uses tools, it's the one that says best what the script is for.
+    pub name: str = ""
+    pub text: str = ""
+    pub icon: str = ""
+    pub parts: Vec<Part> = []
+    /// The line for the shell, when it runs one, and what that does.
+    pub command: str = ""
+    /// Everything in the command was understood, so `did` is all it does.
+    pub whole: bool = false
+    pub did: Vec<Did> = []
+    /// Everything that a script uses, in order. For another tool that's only itself. `edits_of` says which files they change.
+    pub calls: Vec<Call> = []
+}
+
+/// The longest line that something gets which isn't said in words.
+priv const LONGEST: u64 = 2000
+
+/// What the use of a tool says. `input` is JSON, or JavaScript for Codex's `exec`.
+pub fn tool(name: str, input: str, namespace_: str) -> Use { let kept = Map.new<str, str>(); tool_after(name, input, namespace_, mut kept) }
+
+/// The same in a session, where scripts keep helpers for later ones in `kept`.
+pub fn tool_after(name: str, input: str, namespace_: str, mut kept: Map<str, str>) -> Use {
+    let calls = calls_of_tool(name, input, namespace_, mut kept)
+    let c = main_call(calls) ?? calls[0].clone()
+    let u = Use { name: c.name.clone(), command: command_of(c), calls }
+    say_tool(mut u, c)
+    u.text = plain(u.parts)
+    u.icon = icon_of(u.name, u.text)
+    u
+}
+
+/// The tools that one use of a tool comes to. There's always at least one.
+priv fn calls_of_tool(name: str, input: str, namespace_: str, mut kept: Map<str, str>) -> Vec<Call> {
+    let known = tool_name(name, namespace_)
+    let v = read_json(input)
+    if name == "exec" && (v.is_none() || v is .Some(.Text(_))) {
+        let source = match v { .Some(.Text(t)) => t.clone(), _ => input.clone() }
+        let calls = calls_in(source, mut kept)
+        return if calls.len() > 0 { calls } else { [Call { name: SCRIPT, says: source }] }
+    }
+    let says = if v.is_none() { input.clone() } else { "" }
+    [Call { name: known, input: v.unwrap_or(Val.Unknown), says }]
+}
+
+/// The line for the shell that a tool runs, or "".
+fn command_of(c: Call) -> str {
+    for name in ["cmd", "command"] {
+        let t = c.input.said(name)
+        if t != "" { return t }
+        if c.input.field(name) is .Some(.List(_)) {
+            let words = c.input.texts(name)
+            // As in ["bash", "-lc", "ls"].
+            if words.len() == 3 && (words[1] == "-lc" || words[1] == "-c") { return words[2].clone() }
+            if words.len() > 0 { return std.text.join(words, " ") }
+        }
+    }
+    let text = match c.input { .Text(t) => std.text.trim(t), .Unknown => std.text.trim(c.says), _ => "" }
+    if text == "" || c.name == SCRIPT { return "" }
+    if low_case(c.name).contains("exec") { text } else { "" }
+}
+
+/// The name of a tool without its server: "click" for mcp__browser__click, in lower case.
+fn bare_name(name: str) -> str {
+    let n = low_case(name)
+    let b: [u8] = n
+    let from = b.len()
+    while from > 0 && b[from - 1] != '.' && !(from > 1 && b[from - 1] == '_' && b[from - 2] == '_') { from -= 1 }
+    if from == 0 || from == b.len() { n } else { n[from..b.len()].clone() }
+}
+
+fn say_tool(mut u: Use, c: Call) {
+    let v = c.input
+    let bare = bare_name(c.name)
+    if c.name == "computer_use" || c.name == "computer_use_reset" { put(mut u.parts, computer_words(c.name, v)); return }
+    if c.name == SCRIPT { put(mut u.parts, script_words(c.says)); return }
+    if among(bare, "run web_run web__run") && low_case(c.name).contains("web") && v.is_fields() { let t = web_words(v); if t != "" { put(mut u.parts, t); return } }
+    if v.is_fields() {
+        if bare.contains("evaluate_script") && v.said("function") != "" { put(mut u.parts, cut_line(squeezed(v.said("function")), LONGEST)); return }
+        if say_known(mut u.parts, bare, v) { return }
+    } else if bare == "curr_time" { put(mut u.parts, "Check current time"); return }
+    if u.command != "" {
+        let n = nicify(u.command)
+        u.did = n.did.clone(); u.whole = n.whole
+        if n.parts.len() > 0 { u.parts = n.parts.clone() } else { put(mut u.parts, cut_line(squeezed(u.command), LONGEST)) }
+        return
+    }
+    if say_edits(mut u.parts, c) { return }
+    if v.is_fields() && say_agent(mut u.parts, bare, v) { return }
+    say_other(mut u.parts, c)
+}
+
+/// Tools that read, look for something, or work in a browser.
+fn say_known(mut out: Vec<Part>, name: str, v: Val) -> bool {
+    if name == "curr_time" { put(mut out, "Check current time"); return true }
+    if name == "wait" && v.said("cell_id") != "" { put(mut out, "Wait for background tool"); return true }
+    if name == "sleep" { if v.count_of("duration_ms") is .Some(ms) { put(mut out, "Wait ${seconds_of(ms)}s"); return true } }
+    if name == "send_message_to_user_async" {
+        let line = first_line(v.said("message")).replace("**", "")
+        put(mut out, if line == "" { "Update user" } else { "Update user · ${cut_line(line, 120)}" })
+        return true
+    }
+    if name == "write_stdin" {
+        let id = match v.field("session_id") { .Some(.Num(n)) => n.clone(), .Some(.Text(t)) => t.clone(), _ => "" }
+        if id == "" { return false }
+        put(mut out, "${if (v.exactly("chars") ?? "") == "" { "Wait for terminal output" } else { "Send input to terminal" }} #$id")
+        return true
+    }
+    if makes_images(name) { put(mut out, "Generate image"); return true }
+    if name == "read_thread_terminal" { put(mut out, "Read terminal output"); return true }
+    if say_browser_tool(mut out, name, v) { return true }
+    let path = v.said_any("file_path path filePath")
+    if path != "" && (among(name, "read notebookread") || name.contains("read_file") || name.contains("view_file")) {
+        put(mut out, "Read "); put_path(mut out, with_lines(path, v))
+        return true
+    }
+    if name == "glob" || (name == "find" && v.said("pattern") != "") {
+        let root = v.said_any("path cwd")
+        if root == "" { put(mut out, "Find ${v.said("pattern")}") } else { out.append_move(Did.Find { root, patterns: [v.said("pattern")] }.say()) }
+        return true
+    }
+    if among(name, "ls list list_dir") && path != "" { out.append_move(Did.Folder { targets: [path] }.say()); return true }
+    let pattern = v.said_any("pattern query")
+    if pattern != "" && (name.contains("grep") || name.contains("search") || name.contains("rg")) {
+        let paths: Vec<str> = []
+        for at in ["path", "cwd", "workdir"] { let p = v.said(at); if p != "" { paths.push(p) } }
+        out.append_move(Did.Search { pattern, paths, source: "" }.say())
+        return true
+    }
+    if among(name, "webfetch web_fetch fetch") && v.said("url") != "" { put(mut out, "Fetch ${cut_url(v.said("url"))}"); return true }
+    false
+}
+
+fn makes_images(name: str) -> bool { name.contains("image_generation") || name.contains("imagegeneration") }
+
+/// 1.5 for 1500.
+priv fn seconds_of(ms: u64) -> str { plain_number("${ms / 1000}.${if ms % 1000 < 100 { "0" } else { "" }}${if ms % 1000 < 10 { "0" } else { "" }}${ms % 1000}") }
+
+/// A path with the lines of it that are read.
+priv fn with_lines(path: str, v: Val) -> str {
+    let .Some(from) = v.count_any("line start_line startLine offset") else { return path.clone() }
+    let end: u64 = from
+    if v.count_any("end_line endLine") is .Some(e) { end = e } else if v.count_of("limit") is .Some(n) { if n > 0 { end = from + n - 1 } }
+    if end == from { "$path:$from" } else { "$path:$from-$end" }
+}
+
+priv fn first_line(t: str) -> str { let b: [u8] = t; std.text.trim(t[0..std.bytes.find_byte(b, 0, b.len(), 10)]) }
+
+/// At most `most` characters, with … at the end when there were more.
+fn cut_line(t: str, most: u64) -> str {
+    if t.len() <= most { return t.clone() }
+    let b: [u8] = t
+    let (n, at): (u64, u64) = (0, 0)
+    for i in 0..b.len() {
+        if b[i] >= 128 && b[i] < 192 { continue }
+        if n == most - 1 { at = i }
+        n += 1
+        if n > most { return "${t[0..at]}…" }
+    }
+    t.clone()
+}
+
+fn cut_url(url: str) -> str { if url.len() <= 96 { url.clone() } else { "${url[0..url.floor_char_boundary(93)]}..." } }
+
+/// What a tool that changes files does. What it writes isn't shown.
+priv fn say_edits(mut out: Vec<Part>, c: Call) -> bool {
+    let files = edits_of_call(c)
+    if files.len() == 0 { return false }
+    let same = files.filter({ f => f.change == files[0].change }).len() == files.len()
+    put(mut out, if !same { "Edit " } else { match files[0].change { .Added | .Written => "Write ", .Deleted => "Delete ", .Edited => "Edit " } })
+    let shown: Vec<str> = [f.path.clone() for f in files]
+    shown.truncate(3)
+    put_paths(mut out, shown)
+    if files.len() > 3 { put(mut out, ", +${files.len() - 3} more") }
+    true
+}
+
+/// Tools for helpers, questions and plans.
+priv fn say_agent(mut out: Vec<Part>, name: str, v: Val) -> bool {
+    let who = v.said_any("target to agent_id agent_name id")
+    let words = if among(name, "agent task spawn_agent") { with_more("Start helper", v.said_any("description task_name name subagent_type")) }
+        else if among(name, "send_message sendmessage send_input") { with_more(if who == "" { "Message helper" } else { "Message $who" }, readable_message(v)) }
+        else if name == "followup_task" { with_more(if who == "" { "Give helper another task" } else { "Give $who another task" }, readable_message(v)) }
+        else if among(name, "wait_agent wait_agents") { "Wait for helpers" }
+        else if among(name, "list_agents listagents") { "List helpers" }
+        else if name == "list_agent_models" { "List models for helpers" }
+        else if among(name, "close_agent interrupt_agent") { std.text.trim("Stop helper $who") }
+        else if among(name, "taskstop killshell killbash") { std.text.trim("Stop background task ${v.said_any("task_id shell_id bash_id")}") }
+        else if among(name, "taskoutput bashoutput") { std.text.trim("Read output of background task ${v.said_any("task_id bash_id")}") }
+        else if among(name, "askuserquestion request_user_input request_user_input_async question ask_question") { with_more("Ask user", first_question(v)) }
+        else if among(name, "todowrite update_plan") { with_more("Update plan", current_step(v)) }
+        else if name == "todoread" { "Read plan" }
+        else if name == "taskcreate" { with_more("Add task", v.said("subject")) }
+        else if name == "taskupdate" { std.text.trim("Update task ${v.said_any("taskId task_id")}") }
+        else if name == "exitplanmode" { "Suggest plan" }
+        else if name == "enterplanmode" { "Start planning" }
+        else if name == "skill" { with_more("Use skill", v.said_any("skill name")) }
+        else if name == "pushnotification" { with_more("Notify user", v.said("message")) }
+        else { "" }
+    put(mut out, words)
+    words != ""
+}
+
+priv fn with_more(words: str, more: str) -> str { let line = squeezed(first_line(more)); if line == "" { words.clone() } else { "$words · ${cut_line(line, 120)}" } }
+
+/// A message to a helper, unless it's encrypted.
+priv fn readable_message(v: Val) -> str {
+    let t = v.said_any("summary message content")
+    if has_byte(t, 32) || t.len() < 40 { t } else { "" }
+}
+
+/// The first of the questions, which have a text or a title each.
+priv fn first_question(v: Val) -> str {
+    if v.field("questions") is .Some(.List(items)) { if items.len() > 0 { return items[0].said_any("question title header") } }
+    v.said("question")
+}
+
+/// The step of a plan that's being worked on.
+priv fn current_step(v: Val) -> str {
+    for list in ["plan", "todos"] {
+        let .Some(.List(items)) = v.field(list) else { continue }
+        for i in items { if i.said("status") == "in_progress" { return i.said_any("step content") } }
+    }
+    ""
+}
+
+/// A tool that nothing is known of: its server and name in words, and the first thing it's given.
+priv fn say_other(mut out: Vec<Part>, c: Call) {
+    if !c.input.is_fields() {
+        let t = match c.input { .Text(t) => t.clone(), .Unknown => c.says.clone(), _ => c.input.line(LONGEST) }
+        put(mut out, cut_line(squeezed(t), LONGEST))
+        return
+    }
+    let names: Vec<str> = []
+    for n in c.name.replace("__", ".").split(".") { if n != "" && !(names.len() == 0 && n == "mcp") { names.push(in_words(n)) } }
+    let given = ""
+    if c.input is .Fields { values, .. } {
+        for x in values {
+            if x is .Text(t) { let line = squeezed(first_line(t)); if line != "" && (has_byte(line, 32) || line.len() < 100) { given = cut_line(line, 120); break } }
+        }
+    }
+    if given != "" { names.push(given) }
+    put(mut out, std.text.join(names, " · "))
+}
+
+/// "close page" for close_page and "close page" for ClosePage.
+priv fn in_words(name: str) -> str {
+    let b: [u8] = name
+    let out: Vec<u8> = []
+    for i in 0..b.len() {
+        if b[i] == '_' || b[i] == '-' { out.push(32); continue }
+        let big = b[i] >= 'A' && b[i] <= 'Z'
+        if big && i > 0 && b[i - 1] >= 'a' && b[i - 1] <= 'z' { out.push(32); out.push(low_byte(b[i])) } else { out.push(b[i]) }
+    }
+    std.text.trim(std.text.from_utf8_lossy(out))
+}

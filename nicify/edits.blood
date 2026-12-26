@@ -1,0 +1,129 @@
+/// Which files the use of a tool changes, as far as its input tells.
+namespace nicify
+
+/// The files that a tool changes, each once. Paths stay as they're written, but one after `cd` gets that folder in front.
+pub fn edits(name: str, input: str, namespace_: str) -> Vec<FileEdit> {
+    let kept = Map.new<str, str>()
+    edits_of(calls_of_tool(name, input, namespace_, mut kept))
+}
+
+/// The same for what `tool` or `tool_after` found.
+pub fn edits_of(calls: Vec<Call>) -> Vec<FileEdit> {
+    let all = Files {}
+    for c in calls { for f in edits_of_call(c) { all.add(f) } }
+    all.edits
+}
+
+/// The files so far, and where each path is among them.
+struct Files { edits: Vec<FileEdit> = [], at: Map<str, u64> = Map.new<str, u64>() }
+
+/// Adds what happened to a file to what happened to it before.
+fn Files.add(mut all: Files, f: FileEdit) {
+    let .Some(i) = all.at.lookup(f.path) else { all.at.insert(f.path.clone(), all.edits.len()); all.edits.push(f.clone()); return }
+    all.edits[i].plus = summed(all.edits[i].plus, f.plus)
+    all.edits[i].minus = summed(all.edits[i].minus, f.minus)
+    if f.change == .Deleted || all.edits[i].change == .Deleted { all.edits[i].change = f.change }
+}
+
+priv fn summed(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) { .Some(x + (b ?? 0)) } else { b } }
+
+fn edits_of_call(c: Call) -> Vec<FileEdit> {
+    let all = Files {}
+    let name = low_case(c.name)
+    let bare = bare_name(c.name)
+    let v = c.input
+    if name.contains("apply_patch") || bare == "patch" {
+        let patch = match v { .Text(t) => t.clone(), .Unknown => c.says.clone(), _ => v.said_any("patch input content patchText") }
+        patched(mut all, patch)
+        if all.edits.len() > 0 { return all.edits }
+    }
+    if name.contains("file change") || name.contains("file_change") { changed_files(mut all, v); return all.edits }
+    if v.is_fields() && tool_wrote(mut all, bare, v) { return all.edits }
+    let line = command_of(c)
+    if line != "" { edits_by_line(mut all, line) }
+    all.edits
+}
+
+/// The files of a patch as Codex writes it.
+priv fn patched(mut all: Files, patch: str) {
+    let now: Option<FileEdit> = .None
+    for line in patch.lines() {
+        let l: view str = std.text.trim_end_view(line)
+        let head = if l.starts_with("*** Add File: ") { 14u64 } else if l.starts_with("*** Update File: ") || l.starts_with("*** Delete File: ") { 17u64 } else { 0u64 }
+        if head > 0 && l.len() > head {
+            if now is .Some(f) { all.add(f) }
+            now = .Some(FileEdit { path: std.text.trim(l[head..l.len()]), change: if head == 14 { .Added } else if l.starts_with("*** D") { .Deleted } else { .Edited }, plus: .Some(0), minus: .Some(0) })
+            continue
+        }
+        let .Some(f) = now else { continue }
+        let next = f.clone()
+        if l.starts_with("*** Move to: ") {
+            all.add(FileEdit { path: f.path.clone(), change: .Deleted })
+            next.path = std.text.trim(l[13..l.len()])
+        } else if line.starts_with("+") { next.plus = summed(f.plus, .Some(1)) } else if line.starts_with("-") { next.minus = summed(f.minus, .Some(1)) } else { continue }
+        now = .Some(next)
+    }
+    if now is .Some(f) { all.add(f) }
+}
+
+/// How many lines a text has. One that ends with a new line has none after that.
+priv fn line_count(t: str) -> u64 {
+    let b: [u8] = t
+    let n: u64 = 0
+    for c in b { if c == 10 { n += 1 } }
+    if b.len() > 0 && b[b.len() - 1] != 10 { n + 1 } else { n }
+}
+
+priv fn lines_of(v: Val, names: str) -> Option<u64> { for n in names.split(" ") { if v.exactly(n) is .Some(t) { return .Some(line_count(t)) } }; .None }
+
+/// Tools that write or edit one file.
+priv fn tool_wrote(mut all: Files, name: str, v: Val) -> bool {
+    let path = v.said_any("file_path filePath path target_file targetFile notebook_path")
+    if path == "" { return false }
+    if among(name, "write write_file create_file") || name.ends_with("_write") { all.add(FileEdit { path, change: .Added, plus: lines_of(v, "content text file_text") }); return true }
+    if !(among(name, "edit multiedit multi_edit edit_file notebookedit str_replace") || name.ends_with("_edit")) { return false }
+    let f = FileEdit { path }
+    let many: Vec<Val> = match v.field("edits") { .Some(.List(items)) => [i.clone() for i in items], _ => [v.clone()] }
+    for e in many {
+        f.plus = summed(f.plus, lines_of(e, "new_string newString newText new_str new_source"))
+        f.minus = summed(f.minus, lines_of(e, "old_string oldString oldText old_str"))
+    }
+    all.add(f)
+    true
+}
+
+/// The list of changes that Codex tells of: a list, or an object with a path for each.
+priv fn changed_files(mut all: Files, v: Val) {
+    if v.said_any("file_path filePath path") != "" { changed_file(mut all, v, ""); return }
+    for name in ["changes", "files", "edits"] { if v.field(name) is .Some(x) { changed_list(mut all, x); return } }
+    changed_list(mut all, v)
+}
+
+priv fn changed_list(mut all: Files, v: Val) {
+    match v {
+        .List(items) => { for i in items { changed_file(mut all, i, "") } }
+        .Fields { names, values } => { for i in 0..names.len() { changed_file(mut all, values[i], names[i]) } }
+        _ => {}
+    }
+}
+
+priv fn changed_file(mut all: Files, v: Val, name: str) {
+    if !v.is_fields() { return }
+    let path = v.said_any("file_path filePath path target_file targetFile")
+    if path == "" { path = name.clone() }
+    if path == "" { return }
+    let kind = low_case(v.said_any("type action"))
+    let change: Change = if kind.contains("add") || kind.contains("create") || kind == "new" || kind == "write" { .Added } else if kind.contains("delete") || kind.contains("remove") { .Deleted } else { .Edited }
+    let f = FileEdit { path, change }
+    let diff = ""
+    for n in ["unified_diff", "unifiedDiff", "diff", "patch"] { if v.exactly(n) is .Some(t) { diff = t; break } }
+    if diff != "" {
+        let (plus, minus): (u64, u64) = (0, 0)
+        for l in diff.lines() { if l.starts_with("+") && !l.starts_with("+++ ") { plus += 1 } else if l.starts_with("-") && !l.starts_with("--- ") { minus += 1 } }
+        f.plus = .Some(plus); f.minus = .Some(minus)
+    } else if v.exactly("content").is_some() && change != .Edited {
+        let n = line_count(v.exactly("content") ?? "")
+        f.plus = .Some(if change == .Added { n } else { 0 }); f.minus = .Some(if change == .Deleted { n } else { 0 })
+    } else { f.plus = v.count_any("additions added"); f.minus = v.count_any("deletions deleted") }
+    all.add(f)
+}

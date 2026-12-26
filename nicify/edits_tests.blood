@@ -1,0 +1,85 @@
+/// Which files the use of a tool changes.
+namespace nicify
+
+/// "added a.ts +2 -0" for each file.
+fn told(name: str, input: str) -> Vec<str> {
+    [
+        "${match f.change { .Added => "added", .Edited => "edited", .Written => "written", .Deleted => "deleted" }} ${f.path}${if f.plus is .Some(n) { " +$n" } else { "" }}${if f.minus is .Some(n) { " -$n" } else { "" }}"
+        for f in edits(name, input, "")
+    ]
+}
+
+fn by_line(command: str) -> Vec<str> { told("Bash", "{\"command\":${quoted(command)}}") }
+
+test "a patch names its files, with the lines that come and go" {
+    let patch = "*** Begin Patch\n*** Update File: src/cart.ts\n@@\n-  old\n+  new\n+  more\n--- a rule\n*** Add File: src/tea.ts\n+one\n*** Delete File: src/old.ts\n*** End Patch"
+    assert told("apply_patch", patch) == ["edited src/cart.ts +2 -2", "added src/tea.ts +1 -0", "deleted src/old.ts +0 -0"]
+    assert told("apply_patch", "{\"input\":${quoted(patch)}}").len() == 3
+    assert by_line("cd shop && apply_patch <<'EOF'\n$patch\nEOF")[0] == "edited shop/src/cart.ts +2 -2"
+    assert told("exec", "await tools.apply_patch(${quoted(patch)})").len() == 3
+}
+
+test "a patch that moves a file deletes the old one" {
+    assert told("apply_patch", "*** Begin Patch\n*** Update File: a.ts\n*** Move to: b.ts\n@@\n-x\n+y\n*** End Patch") == ["deleted a.ts", "edited b.ts +1 -1"]
+}
+
+test "a list of changes is read in each of its forms" {
+    assert told("file change", r#"{"changes":[{"path":"src/App.svelte","action":"modify"},{"path":"src/new.ts","action":"add"}]}"#) == ["edited src/App.svelte", "added src/new.ts"]
+    assert told("file change", r#"[{"path":"src/App.svelte","action":"modify","unified_diff":"@@\n-old\n+new\n+extra\n"}]"#) == ["edited src/App.svelte +2 -1"]
+    assert told("file change", r#"[{"path":"list.js","action":"write","content":"one\ntwo\n"}]"#) == ["added list.js +2 -0"]
+    assert told("file change", r#"{"changes":{"src/old.ts":{"type":"delete","content":"one\ntwo\n"}}}"#) == ["deleted src/old.ts +0 -2"]
+    assert told("file change", r#"{"src/view.ts":{"type":"update","unified_diff":"@@ -1,2 +1,3 @@\n one\n-two\n+three\n+four\n"}}"#) == ["edited src/view.ts +2 -1"]
+}
+
+test "tools that edit and write count the lines" {
+    assert told("Edit", r#"{"file_path":"/Users/ada/shop/a.ts","old_string":"old\nline\n","new_string":"new\nline\nextra\n"}"#) == ["edited /Users/ada/shop/a.ts +3 -2"]
+    assert told("edit", r#"{"path":"a.ts","edits":[{"oldText":"a","newText":"b\nc"},{"oldText":"d","newText":""}]}"#) == ["edited a.ts +2 -2"]
+    assert told("write", r#"{"filePath":"a.ts","content":"one\ntwo"}"#)[0].starts_with("added a.ts +2")
+    assert told("Read", r#"{"file_path":"a.ts"}"#).len() == 0
+}
+
+test "a line for the shell can change files in many ways" {
+    let line = "cat > src/new.ts <<'EOF'\none\ntwo\nEOF\npython3 - <<'PY'\np='src/other.ts'; open(p,'w').write('changed')\nPY\nsed -i '' 's/old/new/' src/existing.ts\ncp /tmp/result.ts src/copied.ts"
+    assert by_line(line) == ["added src/new.ts +2 -0", "edited src/other.ts", "edited src/existing.ts", "edited src/copied.ts"]
+    assert by_line("cat <<EOF >> notes.md\none\nEOF") == ["edited notes.md +1 -0"]
+    assert by_line("mv a.ts lib/b.ts") == ["deleted a.ts", "edited lib/b.ts"]
+    assert by_line("git mv a.ts b.ts; git rm c.ts; git rm --cached d.ts") == ["deleted a.ts", "edited b.ts", "deleted c.ts"]
+    assert by_line("cp a.ts b.ts lib/") == ["edited lib/a.ts", "edited lib/b.ts"]
+    assert by_line("curl -sL https://example.com/tea.json -o /tmp/tea.json") == ["written /tmp/tea.json"]
+    assert by_line("perl -pi -e 's/a/b/' a.txt b.txt") == ["edited a.txt", "edited b.txt"]
+}
+
+test "what's printed can go into files" {
+    assert by_line("npx vitest run src/cart.test.js > /tmp/unit.log 2>&1\nnpm run build >> '/tmp/shop build.log' 2>&1\nnpx playwright test 2>/dev/null | tee -a /tmp/browser.log") == ["written /tmp/unit.log", "edited /tmp/shop build.log", "edited /tmp/browser.log"]
+    assert by_line("(npm test; npm run lint > lint.log)") == ["written lint.log"]
+}
+
+test "streams, devices and comparisons aren't files" {
+    assert by_line("node -e 'console.log(2 > 1)' 2>&1; rg tea src 2>/dev/null").len() == 0
+    assert by_line("printf x > /dev/zero; printf x > /dev/stdin; printf x > /proc/self/fd/1").len() == 0
+    assert by_line("ls $$(pwd > /dev/null)").len() == 0
+    assert by_line("pwd").len() == 0 && by_line("echo $$x > $$somewhere").len() == 0
+}
+
+test "what happens on another computer changes nothing here" {
+    assert by_line("ssh shop.example.com php <<'PHP'\n<?php\n$$client->post('https://example.com/api', ['headers' => []]);\nPHP\nprintf done > /tmp/done.log") == ["written /tmp/done.log"]
+    assert by_line("ssh shop.example.com 'echo hi > /srv/a.txt' > /tmp/out.log") == ["written /tmp/out.log"]
+}
+
+test "scripts in a line are read for the files they write" {
+    assert by_line("python3 - <<'PY'\nfrom pathlib import Path\np = 'src/App.svelte'\nopen(p, 'w').write('replacement')\nPath('tests/app.test.ts').write_text('test')\nopen('only-read.txt').read()\nPY") == ["edited src/App.svelte", "edited tests/app.test.ts"]
+    assert by_line("node -e \"const p = 'made.json'; writeFileSync(p, body); appendFileSync('trace.log', line)\"") == ["edited made.json", "edited trace.log"]
+    assert by_line("python3 - <<'PY'\nPath('docs/README.md').write_text('''# Tea\n\nopen('no.txt','w')\n''')\nPY") == ["edited docs/README.md"]
+    assert by_line("cat > /tmp/fix.py <<'E'\nopen('src/a.ts','w').write('x')\nE\npython3 /tmp/fix.py") == ["added /tmp/fix.py +1 -0", "edited src/a.ts"]
+}
+
+test "names and folders are followed" {
+    assert by_line("cd /Users/ada/shop && sed -i 's/a/b/' src/a.ts && cd .. && echo x > b.txt") == ["edited /Users/ada/shop/src/a.ts", "written /Users/ada/b.txt"]
+    assert by_line("D=/tmp/tea; echo x > $$D/a.txt; echo y > \"$${D}/b.txt\"") == ["written /tmp/tea/a.txt", "written /tmp/tea/b.txt"]
+    assert by_line("for n in a b; do cp /tmp/$$n.ts src/$$n.ts; done") == ["edited src/a.ts", "edited src/b.ts"]
+    assert by_line("echo x > \"$$HOME/a.txt\"") == ["written ~/a.txt"]
+}
+
+test "all the tools of a script count" {
+    assert told("exec", "await tools.exec_command({cmd:'echo x > a.txt'}); await tools.exec_command({cmd:'echo x > b.txt'});") == ["written a.txt", "written b.txt"]
+}

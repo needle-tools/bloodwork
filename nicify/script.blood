@@ -1,0 +1,294 @@
+/// Which tools a script uses, for Codex's tool that runs JavaScript. Nothing is run: only what stands in the script counts.
+namespace nicify
+
+/// One use of a tool in a script. `input` is `Unknown` when the script works it out, and then `says` is how that's written.
+@derive(Eq)
+pub struct Call { pub name: str, pub input: Val = .Unknown, pub says: str = "" }
+
+/// What `name` is for a call that can't be told, such as a helper that an earlier script kept.
+pub const SCRIPT: str = "codex_tool_script"
+
+/// A call, and which piece of the script it's at.
+struct Found { call: Call, at: u64 }
+
+/// The tools that a script uses, in order. `kept` has what scripts before it stored, and gets what this one stores.
+pub fn calls_in(source: str, mut kept: Map<str, str>) -> Vec<Call> {
+    let s = read_script(source)
+    let k = Known { names: Map.new<str, Val>(), kept: kept.clone(), steps: 16 * s.pieces.len() + 2000 }
+    let found = k.run(s, 0, s.pieces.len(), 0)
+    kept = std.mem.replace(mut k.kept, Map.new<str, str>())
+    let out: Vec<Call> = []
+    let any = false
+    for f in move found { if f.call.name != SCRIPT { any = true }; out.push(f.call.clone()) }
+    if any { out } else { [] }
+}
+
+/// The call that says best what a script is for: the first one that isn't only waiting for another.
+pub fn main_call(calls: Vec<Call>) -> Option<Call> {
+    for c in calls { if c.name != SCRIPT && c.name != "write_stdin" { return .Some(c.clone()) } }
+    for c in calls { if c.name != SCRIPT { return .Some(c.clone()) } }
+    .None
+}
+
+/// The name of a tool of Codex as other places know it.
+pub fn tool_name(name: str, namespace_: str) -> str {
+    if name == "exec" { return "exec_command" }
+    if name == "image_gen.imagegen" || name == "imagegen.imagegen" { return "image_generation_call" }
+    let short = if namespace_ == "cua_repl" || namespace_ == "mcp__cua_repl" { name.clone() } else {
+        let rest = name.replace("mcp__cua_repl", "cua_repl")
+        if rest == "cua_repl.js" || rest == "cua_repl__js" { "js" } else if rest == "cua_repl.js_reset" || rest == "cua_repl__js_reset" { "js_reset" } else { "" }
+    }
+    if short == "js" { "computer_use" } else if short == "js_reset" { "computer_use_reset" } else { name.clone() }
+}
+
+/// The calls between two pieces. Those in a helper of the script count where it's used, with what it's used for.
+fn Known.run(mut k: Known, s: Script, from: u64, to: u64, depth: u64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    // Where the helpers are that were used, so what's in them doesn't count twice.
+    let used: Vec<(u64, u64)> = []
+    let i = from
+    while i < to && i < s.pieces.len() && k.steps > 0 {
+        k.steps -= 1
+        if s.is_word(i) { k.note(s, i, depth) }
+        if s.is(i, ")") && s.pieces[i].mate > from { k.call(s, s.pieces[i].mate, i, depth, mut out, mut used) }
+        i += 1
+    }
+    // Calls that the script ends in the middle of.
+    if depth == 0 && s.open > from { k.call(s, s.open, s.pieces.len(), depth, mut out, mut used) }
+    if used.len() == 0 { return out }
+    used.sort_by { (a, b) -> Ordering => a.0.cmp(b.0) }
+    let kept: Vec<Found> = []
+    let (u, end): (u64, u64) = (0, 0)
+    out.sort_by { (a, b) -> Ordering => a.at.cmp(b.at) }
+    for f in move out {
+        while u < used.len() && used[u].0 <= f.at { end = std.num.max(end, used[u].1); u += 1 }
+        if f.at >= end { kept.push(f) }
+    }
+    kept
+}
+
+/// Keeps what a name is, when it's given something here.
+fn Known.note(mut k: Known, s: Script, i: u64, depth: u64) {
+    if s.is(i, "function") && s.is_word(i + 1) && s.is(i + 2, "(") {
+        k.helpers.insert(s.word(i + 1), i)
+        return
+    }
+    if !s.is(i + 1, "=") || (i > 0 && s.is_dot(i - 1)) { return }
+    let name = s.word(i)
+    if s.is_function(i + 2) { let _ = k.names.remove(name); k.helpers.insert(name, i + 2); return }
+    k.helpers.remove(name)
+    if k.kept_helper(s, i + 2) is .Some(key) { k.names.insert(name, .Fields { names: ["eval"], values: [.Text(key)] }); return }
+    let (v, _) = k.value(s, i + 2, depth + 1)
+    k.names.insert(name, v)
+}
+
+/// The name of what's kept, for eval(load("name")).
+fn Known.kept_helper(mut k: Known, s: Script, i: u64) -> Option<str> {
+    if !s.is(i, "eval") || !s.is(i + 1, "(") || !s.is(i + 2, "load") || !s.is(i + 3, "(") { return .None }
+    match k.value(s, i + 4, 0).0 { .Text(t) => .Some(t.clone()), _ => .Some("") }
+}
+
+/// What's called with these brackets.
+fn Known.call(mut k: Known, s: Script, open: u64, end: u64, depth: u64, mut out: Vec<Found>, mut used: Vec<(u64, u64)>) {
+    if open == 0 || s.is(end + 1, "=>") { return }
+    let at = open - 1
+    if s.is(at, ")") {
+        let start = s.pieces[at].mate
+        // eval(load("name"))(…) and (a => …)(…)
+        if start > 0 && s.is(start - 1, "eval") {
+            let .Some(key) = k.kept_helper(s, start - 1) else { return }
+            k.use_kept(s, key, start - 1, open, end, depth, mut out)
+        } else if s.is_function(start + 1) && k.use_here(s, start + 1, open, end, depth, mut out) { used.push((start, at)) }
+        return
+    }
+    if !s.is_word(at) { return }
+    let name = s.word(at)
+    if at > 0 && s.is_dot(at - 1) {
+        if at < 2 { return }
+        if s.is(at - 2, "tools") && !(at > 2 && s.is_dot(at - 3)) {
+            let (input, _) = if open + 1 < end { k.value(s, open + 1, depth + 1) } else { (Val.Unknown, end) }
+            let says = if input == .Unknown && open + 1 < end { let stop = k.pass(s, open + 1); s.between(open + 1, stop) } else { "" }
+            out.push(Found { call: Call { name: tool_name(name.replace("__", "."), ""), input, says }, at: at })
+        } else if among(name, "map forEach flatMap") && s.is_function(open + 1) { k.each(s, at - 2, open + 1, depth, mut out, mut used) }
+        return
+    }
+    if at > 0 && (s.is(at - 1, "function") || s.is(at - 1, "new")) { return }
+    if name == "for" { k.loops(s, open, end, depth, mut out, mut used); return }
+    if name == "store" {
+        let (key, comma) = k.value(s, open + 1, depth + 1)
+        let .Text(key) = key else { return }
+        if key.len() > 128 { return }
+        let _ = k.kept.remove(key)
+        if !s.is(comma, ",") { return }
+        let (what, _) = k.value(s, comma + 1, depth + 1)
+        let .Text(what) = what else { return }
+        if what.len() > 16_384 { return }
+        if k.kept.len() >= 32 { let first = k.kept.keys_view()[0].clone(); let _ = k.kept.shift_remove(first) }
+        k.kept.insert(key.clone(), what.clone())
+        return
+    }
+    if k.helpers.lookup(name) is .Some(f) {
+        let stop = k.end_of(s, f)
+        // One that uses itself doesn't say more each time.
+        if (at < f || at >= stop) && k.use_here(s, f, open, end, depth, mut out) { used.push((f, stop)) }
+        return
+    }
+    if k.names.get_view(name) is .Some(x) { if x.exactly("eval") is .Some(key) { k.use_kept(s, key, at, open, end, depth, mut out) } }
+}
+
+/// Where a function ends.
+fn Known.end_of(mut k: Known, s: Script, f: u64) -> u64 { let (body, end) = k.body(s, f); std.num.max(body, end) }
+
+/// Where what a function does starts and ends.
+fn Known.body(mut k: Known, s: Script, f: u64) -> (u64, u64) {
+    let i = if s.is(f, "async") { f + 1 } else { f }
+    if s.is(i, "function") { i += 1; if s.is(i, "*") { i += 1 }; if s.is_word(i) { i += 1 } }
+    i = s.past(i)
+    if s.is(i, "=>") { i += 1 }
+    if s.is(i, "{") { (i + 1, s.pieces[i].mate) } else { (i, k.pass(s, i)) }
+}
+
+fn Known.givens(mut k: Known, s: Script, open: u64, end: u64, depth: u64) -> Vec<Val> {
+    let out: Vec<Val> = []
+    let i = open + 1
+    while i < end && k.steps > 0 {
+        if s.is(i, ",") { i += 1; continue }
+        let (v, next) = k.value(s, i, depth + 1)
+        out.push(v)
+        i = std.num.max(next, i + 1)
+    }
+    out
+}
+
+/// Uses a function of this script. It says no when that doesn't tell more than the function alone.
+fn Known.use_here(mut k: Known, s: Script, f: u64, open: u64, end: u64, depth: u64, mut out: Vec<Found>) -> bool {
+    let with = k.givens(s, open, end, depth)
+    let found = k.use_function(s, f, with, depth)
+    if found.len() == 0 { return false }
+    for x in move found { let x = x; out.push(Found { call: x.call.clone(), at: open }) }
+    true
+}
+
+/// Uses what an earlier script kept.
+fn Known.use_kept(mut k: Known, s: Script, key: str, start: u64, open: u64, end: u64, depth: u64, mut out: Vec<Found>) {
+    let with = k.givens(s, open, end, depth)
+    if k.kept.lookup(key) is .Some(text) {
+        let theirs = read_script(text)
+        k.steps -= std.num.min(k.steps, theirs.pieces.len())
+        if theirs.is_function(0) {
+            // Names of this script mean something else in there.
+            let mine = std.mem.replace(mut k.names, Map.new<str, Val>())
+            let helpers = std.mem.replace(mut k.helpers, Map.new<str, u64>())
+            let found = k.use_function(theirs, 0, with, depth)
+            k.names = mine; k.helpers = helpers
+            if found.len() > 0 { for x in move found { out.push(Found { call: x.call.clone(), at: open }) }; return }
+        }
+    }
+    out.push(Found { call: Call { name: SCRIPT, says: s.between(start, end + 1) }, at: open })
+}
+
+/// The calls that a function makes with these values, if they can be told.
+fn Known.use_function(mut k: Known, s: Script, f: u64, with: Vec<Val>, depth: u64) -> Vec<Found> {
+    if depth >= 4 { return [] }
+    let i = if s.is(f, "async") { f + 1 } else { f }
+    if s.is(i, "function") { i += 1; if s.is(i, "*") { i += 1 }; if s.is_word(i) { i += 1 } }
+    let before: Vec<(str, Option<Val>)> = []
+    if s.is_word(i) { k.bind(s, i, with.get_cloned(0) ?? .Unknown, mut before) }
+    else if s.is(i, "(") {
+        let end = s.pieces[i].mate
+        let (at, n): (u64, u64) = (i + 1, 0)
+        while at < end && k.steps > 0 {
+            if s.is(at, ",") { at += 1; continue }
+            let v = with.get_cloned(n) ?? .Unknown
+            let equals = s.past(at)
+            if n >= with.len() && s.is(equals, "=") { v = k.value(s, equals + 1, depth + 1).0 }
+            k.bind(s, at, v, mut before)
+            n += 1; at = std.num.max(k.pass(s, at), at + 1)
+        }
+    } else { return [] }
+    let (from, to) = k.body(s, f)
+    let found = k.run(s, from, to, depth + 1)
+    k.unbind(before)
+    for x in found { if x.call.name == "exec_command" && x.call.input.said("cmd") == "" && x.call.input.said("command") == "" { return [] } }
+    found
+}
+
+/// Gives a name its value for a while. It can also be {a, b: c} or [a, b].
+fn Known.bind(mut k: Known, s: Script, at: u64, v: Val, mut before: Vec<(str, Option<Val>)>) {
+    if s.is_word(at) {
+        let name = s.word(at)
+        if before.len() > 40 { return }
+        before.push((name.clone(), k.names.lookup(name)))
+        let kept = k.take(v)
+        k.names.insert(name, kept)
+        return
+    }
+    if s.is(at, "{") {
+        let i = at + 1
+        while i < s.pieces[at].mate && before.len() <= 40 {
+            if s.is_word(i) {
+                let part = Val.Unknown
+                if v.field(s.word(i)) is .Some(x) { part = x.to_owned() }
+                if s.is(i + 1, ":") { k.bind(s, i + 2, part, mut before) } else {
+                    if part == .Unknown && s.is(i + 1, "=") { part = k.value(s, i + 2, 1).0 }
+                    k.bind(s, i, part, mut before)
+                }
+            }
+            i = std.num.max(k.pass(s, i), i) + 1
+        }
+    } else if s.is(at, "[") {
+        let (i, n): (u64, u64) = (at + 1, 0)
+        while i < s.pieces[at].mate && before.len() <= 40 {
+            if s.is(i, ",") { n += 1; i += 1; continue }
+            let part: Val = match v { .List(items) => items.get_cloned(n) ?? .Unknown, _ => .Unknown }
+            k.bind(s, i, part, mut before)
+            i = std.num.max(k.pass(s, i), i + 1)
+        }
+    }
+}
+
+fn Known.unbind(mut k: Known, before: Vec<(str, Option<Val>)>) {
+    let i = before.len()
+    while i > 0 {
+        i -= 1
+        match before[i].1 { .Some(v) => k.names.insert(before[i].0.clone(), v.clone()), .None => { let _ = k.names.remove(before[i].0) } }
+    }
+}
+
+/// How many times a loop is followed. The rest of a longer one is left out.
+priv const TURNS: u64 = 20
+
+/// for (const a of ["x", "y"]) …
+fn Known.loops(mut k: Known, s: Script, open: u64, end: u64, depth: u64, mut out: Vec<Found>, mut used: Vec<(u64, u64)>) {
+    let i = open + 1
+    if s.is(i, "const") || s.is(i, "let") || s.is(i, "var") { i += 1 }
+    let of = s.past(i)
+    if depth >= 4 || !s.is(of, "of") { return }
+    let .List(items) = k.value(s, of + 1, depth + 1).0 else { return }
+    let (from, to) = if s.is(end + 1, "{") { (end + 2, s.pieces[end + 1].mate) } else { (end + 1, k.pass(s, end + 1)) }
+    k.turns(s, i, items, from, to, depth, mut out, mut used)
+}
+
+/// ["x", "y"].map(a => …)
+fn Known.each(mut k: Known, s: Script, last: u64, f: u64, depth: u64, mut out: Vec<Found>, mut used: Vec<(u64, u64)>) {
+    if depth >= 4 { return }
+    let list: Val = if s.is(last, "]") { let at = s.pieces[last].mate; if at > 0 && s.can_end(at - 1) && !s.pieces[at].line { Val.Unknown } else { k.list(s, at, depth) } }
+        else if s.is_word(last) && !(last > 0 && s.is_dot(last - 1)) { k.names.lookup(s.word(last)) ?? .Unknown } else { .Unknown }
+    let .List(items) = list else { return }
+    let i = if s.is(f, "async") { f + 1 } else { f }
+    if s.is(i, "function") { return }
+    let (from, to) = k.body(s, f)
+    k.turns(s, if s.is(i, "(") { i + 1 } else { i }, items, from, to, depth, mut out, mut used)
+}
+
+fn Known.turns(mut k: Known, s: Script, name: u64, items: Vec<Val>, from: u64, to: u64, depth: u64, mut out: Vec<Found>, mut used: Vec<(u64, u64)>) {
+    let any = false
+    for n in 0..std.num.min(items.len(), TURNS) {
+        let before: Vec<(str, Option<Val>)> = []
+        k.bind(s, name, items[n], mut before)
+        let found = k.run(s, from, to, depth + 1)
+        k.unbind(before)
+        for x in move found { out.push(Found { call: x.call.clone(), at: from - 1 }); any = true }
+    }
+    if any { used.push((from, to)) }
+}

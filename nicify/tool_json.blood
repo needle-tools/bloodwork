@@ -1,0 +1,24 @@
+/// What's known about the use of a tool, for other programs.
+namespace nicify
+
+/// One JSON object with everything about the use of a tool, how it went, and which files it changed.
+pub fn Use.json(u: Use, how: Vec<Badge>, files: Vec<FileEdit>) -> str {
+    let edits = ["{\"path\":${quoted(f.path)},\"change\":\"${match f.change { .Added => "added", .Edited => "edited", .Written => "written", .Deleted => "deleted" }}\"${number_json("plus", f.plus)}${number_json("minus", f.minus)}}" for f in files]
+    let badges = ["{\"label\":${quoted(b.label)},\"tone\":\"${match b.tone { .Neutral => "neutral", .Danger => "danger", .Warning => "warning", .Success => "success" }}\",\"title\":${quoted(b.title)}}" for b in how]
+    let calls = [quoted(c.name) for c in u.calls]
+    "{\"name\":${quoted(u.name)},\"text\":${quoted(u.text)},\"icon\":${quoted(u.icon)},\"command\":${quoted(u.command)},\"calls\":[${std.text.join(calls, ",")}],\"badges\":[${std.text.join(badges, ",")}],\"edits\":[${std.text.join(edits, ",")}],\"parts\":[${std.text.join([part_json(p) for p in u.parts], ",")}]}"
+}
+
+priv fn number_json(name: str, n: Option<u64>) -> str { if n is .Some(n) { ",\"$name\":$n" } else { "" } }
+
+/// The use of a tool as main's file has it: {"toolName": …, "toolInput": …, "namespace": …, "result": …}.
+fn tool_line(line: str) -> str {
+    let .Some(v) = read_json(line) else { return "{}" }
+    let input = v.exactly("toolInput") ?? ""
+    if v.field("toolInput") is .Some(x) { if x.is_fields() { input = compact(x) } }
+    let u = tool(v.said("toolName"), input, v.said("namespace"))
+    u.json(badges(u, v.exactly("result") ?? ""), edits_of(u.calls))
+}
+
+/// A value as JSON that can be read again.
+priv fn compact(v: Val) -> str { let out = std.bytes.Bytes.new(); push_value(mut out, v, 1_000_000_000); std.text.from_utf8_lossy(out) }

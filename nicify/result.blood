@@ -1,0 +1,263 @@
+/// How the use of a tool went: what came back, without what the tool wrapped around it, and that in a few words.
+namespace nicify
+
+/// What came back from a tool.
+pub struct Outcome {
+    pub body: str = ""
+    /// It came in the wrapping of a tool that runs commands.
+    pub wrapped: bool = false
+    pub exit: Option<i64> = .None
+    pub seconds: Option<f64> = .None
+    pub tokens: Option<u64> = .None
+    /// It still ran when this came back, and with which number it can be asked again.
+    pub running: bool = false
+    pub session: Option<u64> = .None
+}
+
+/// Takes off what Codex and Claude Code put around what a command printed.
+pub fn outcome(result: str) -> Outcome {
+    let t = std.text.trim(result)
+    let b: [u8] = t
+    let r = Outcome { wrapped: true }
+    if has_at(b, 0, b"exit code") {
+        // Claude Code only says so when a command failed.
+        let at = past_ws(b, 9)
+        if at < b.len() && b[at] == ':' { at = past_ws(b, at + 1) }
+        let end = whole_number(b, mut r.exit, at)
+        if end > at {
+            let next = past_ws(b, end)
+            if has_at(b, next, b"wall time") { let from = after_head(b, next, mut r); if from > 0 { r.body = std.text.trim(t[from..b.len()]); return r } }
+            if end == b.len() || is_ws(b[end]) { r.body = std.text.trim(t[end..b.len()]); return r }
+        }
+        return Outcome { body: t }
+    }
+    let at: u64 = if has_at(b, 0, b"chunk id:") { past_word(b, past_ws(b, 9)) }
+        else if has_at(b, 0, b"script completed") { 16 }
+        else if has_at(b, 0, b"script running with cell id") { r.running = true; past_word(b, past_ws(b, 27)) }
+        else if has_at(b, 0, b"wall time") { 0 } else { return Outcome { body: t } }
+    let from = after_head(b, past_ws(b, at), mut r)
+    if from == 0 { return Outcome { body: t } }
+    r.body = std.text.trim(t[from..b.len()])
+    unwrap_answer(mut r)
+    r
+}
+
+priv fn past_word(b: [u8], at: u64) -> u64 { let i = at; while i < b.len() && !is_ws(b[i]) { i += 1 }; i }
+
+/// A number like 12 or -1. It gives where that ends.
+priv fn whole_number(b: [u8], mut to: Option<i64>, at: u64) -> u64 {
+    let from = if at < b.len() && b[at] == '-' { at + 1 } else { at }
+    let end = past_digits(b, from)
+    if end == from || end - from > 12 { return at }
+    let n = (std.num.parse_u64(std.text.from_utf8_lossy(b[from..end])) ?? 0).to_i64()
+    to = .Some(if from > at { 0 - n } else { n })
+    end
+}
+
+/// Reads the lines before the output, such as how long it took. It gives where the output starts, or 0 when there's none.
+priv fn after_head(b: [u8], from: u64, mut r: Outcome) -> u64 {
+    let at = from
+    for _ in 0..8 {
+        at = past_ws(b, at)
+        if has_at(b, at, b"output:") { return at + 7 }
+        if has_at(b, at, b"wall time") {
+            at = past_ws(b, at + 9)
+            if at < b.len() && b[at] == ':' { at = past_ws(b, at + 1) }
+            let end = past_decimal(b, at)
+            if end == at { return 0 }
+            r.seconds = .Some(std.num.parse_f64(std.text.from_utf8_lossy(b[at..end])) ?? 0.0)
+            at = past_word(b, past_ws(b, end))
+        } else if has_at(b, at, b"process exited with code") {
+            let start = past_ws(b, at + 24)
+            at = whole_number(b, mut r.exit, start)
+            if at == start { return 0 }
+        } else if has_at(b, at, b"process running with session id") {
+            let id: Option<i64> = .None
+            let start = past_ws(b, at + 31)
+            at = whole_number(b, mut id, start)
+            if at == start { return 0 }
+            r.running = true
+            if id is .Some(n) { if n >= 0 { r.session = .Some(n.to_u64()) } }
+        } else if has_at(b, at, b"original token count:") {
+            let n: Option<i64> = .None
+            let start = past_ws(b, at + 21)
+            at = whole_number(b, mut n, start)
+            if at == start { return 0 }
+            if n is .Some(n) { if n >= 0 { r.tokens = .Some(n.to_u64()) } }
+        } else { return 0 }
+    }
+    0
+}
+
+/// What a script gives back can be a whole answer of the tool it used: {"output": "…", "exit_code": 0}.
+priv fn unwrap_answer(mut r: Outcome) {
+    if r.body.starts_with("{") {
+        let .Some(v) = read_json(r.body) else { return }
+        if v.exactly("output") is .Some(t) { r.body = std.text.trim(t) }
+        if v.field("exit_code") is .Some(.Num(n)) { let b: [u8] = n; let _ = whole_number(b, mut r.exit, 0) }
+        if v.field("wall_time_seconds") is .Some(.Num(n)) { let s: f64 = std.num.parse_f64(n) ?? 0.0; r.seconds = .Some(s) }
+        if v.count_of("original_token_count") is .Some(n) { r.tokens = .Some(n) }
+        if v.count_of("session_id") is .Some(n) { r.session = .Some(n); if r.exit.is_none() { r.running = true } }
+        return
+    }
+    let b: [u8] = r.body
+    let at = std.bytes.find(b, 0, b.len(), b"SESSION_ID=")
+    if at < b.len() && (at == 0 || !is_wordy(b[at - 1])) {
+        let id: Option<i64> = .None
+        if whole_number(b, mut id, at + 11) > at + 11 { if id is .Some(n) { r.session = .Some(n.to_u64()); if r.exit.is_none() { r.running = true } } }
+    }
+}
+
+/// How the use of a tool went, in a few words: how many tests passed, how much was found, or that it failed.
+pub fn badges(u: Use, result: str) -> Vec<Badge> {
+    let r = outcome(result)
+
+    for d in u.did {
+        if d is .Test { runner, .. } { return test_badges(r, runner) }
+    }
+    let console = bare_name(u.name) == "list_console_messages" || u.did.any({ d => match d { .Browser { action, .. } => action == "console", _ => false } })
+    if console { let some = console_badges(r.body); if some.len() > 0 { return some } }
+    // Lines and bytes can only be counted when nothing else printed any.
+    let alone = u.whole && u.did.len() > 0
+    if alone && u.did.all({ d => match d { .Search { .. } => true, .Git { action, .. } => action == "show-file-search", _ => false } }) { return found_badges(r) }
+    if alone && u.did.all({ d => match d { .Fetch { .. } => true, _ => false } }) {
+        let some = fetch_badges(r, u.did.any({ d => match d { .Fetch { output, .. } => output != "", _ => false } }))
+        if some.len() > 0 { return some }
+    }
+    if r.exit is .Some(n) {
+        // A search that comes last ends with 1 when it found nothing. That's no failure.
+        let searched = u.did.len() > 0 && u.did[u.did.len() - 1].kind() == "search"
+        if n != 0 && u.command != "" && !(n == 1 && searched) { return [exit_badge(n, "Command failed")] }
+    }
+    if file_badge(u.did) is .Some(some) { return [some.clone()] }
+    []
+}
+
+priv fn exit_badge(n: i64, title: str) -> Badge { Badge { label: "exit $n", tone: .Danger, title: title.clone() } }
+
+/// How many things a search found, by the lines it printed.
+priv fn found_badges(r: Outcome) -> Vec<Badge> {
+    let failed = if r.exit is .Some(n) { n != 0 && !(n == 1 && r.body == "") } else { false }
+    if failed { return [exit_badge(r.exit ?? 1, "Search command failed")] }
+    let n = full_lines(r.body)
+    if n == 0 { return [Badge { label: "no results", title: "Search returned no visible result lines" }] }
+    [Badge { label: "$n ${plural(n, "result")}", title: "$n visible search ${plural(n, "result")}" }]
+}
+
+priv fn full_lines(t: str) -> u64 {
+    let b: [u8] = t
+    let (n, any): (u64, bool) = (0, false)
+    for c in b { if c == 10 { if any { n += 1 }; any = false } else if !is_ws(c) { any = true } }
+    if any { n + 1 } else { n }
+}
+
+/// How much was fetched, or that nothing came.
+priv fn fetch_badges(r: Outcome, into_file: bool) -> Vec<Badge> {
+    if r.exit is .Some(n) { if n != 0 { return [exit_badge(n, if r.body == "" { "Fetch command failed" } else { cut_line(r.body, 2000) })] } }
+    let n = said_length(r.body) ?? (if into_file { 0 } else { r.body.len() })
+    if n > 0 { return [Badge { label: byte_words(n), title: "${with_commas(n)} bytes fetched" }] }
+    if r.running || into_file || !r.wrapped { return [] }
+    [Badge { label: "no result", tone: .Danger, title: "Fetch command completed without visible response data" }]
+}
+
+/// The number in a line like Content-Length: 1200.
+priv fn said_length(t: str) -> Option<u64> {
+    let b: [u8] = t
+    let at: u64 = 0
+    while at < b.len() {
+        if has_at(b, at, b"content-length:") {
+            let from = past_ws(b, at + 15)
+            let end = past_digits(b, from)
+            if end > from && end - from < 16 && (end == b.len() || b[end] == 13 || b[end] == 10 || b[end] == 32) { return .Some(number_in(t[from..end])) }
+        }
+        at = std.bytes.find_byte(b, at, b.len(), 10) + 1
+    }
+    .None
+}
+
+/// 1.5 KB for 1536.
+pub fn byte_words(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let (size, unit): (f64, u64) = (n.to_f64() / 1024.0, 0)
+    while size >= 1024.0 && unit < 3 { size = size / 1024.0; unit += 1 }
+    let name = match unit { 0 => "KB", 1 => "MB", 2 => "GB", _ => "TB" }
+    if size >= 10.0 { return "${(size + 0.5).to_u64()} $name" }
+    let tenths = (size * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10} $name"
+}
+
+priv fn with_commas(n: u64) -> str {
+    let t = "$n"
+    let out = ""
+    for i in 0..t.len() { if i > 0 && (t.len() - i) % 3 == 0 { out.push(",") }; out.push(t[i..(i + 1)]) }
+    out
+}
+
+/// Errors and warnings of a page's console, as a list of messages or as lines with [error] in them.
+priv fn console_badges(body: str) -> Vec<Badge> {
+    let (bad, odd): (u64, u64) = (0, 0)
+    let whole = read_json(body)
+    if whole is .Some(v) { count_messages(v, mut bad, mut odd, 0) } else {
+        // The list can come after other words, or with one message on each line.
+        for line in body.lines() { let l = std.text.trim(line); if l.starts_with("{") || l.starts_with("[{") { if read_json(l) is .Some(v) { count_messages(v, mut bad, mut odd, 0) } } }
+        if bad + odd == 0 { if body.contains("{") { let at = body.find("{") ?? 0; if read_json(body[at..body.len()]) is .Some(v) { count_messages(v, mut bad, mut odd, 0) } } }
+    }
+    if bad + odd == 0 { count_marks(body, mut bad, mut odd) }
+    let out: Vec<Badge> = []
+    if bad > 0 { out.push(Badge { label: "✕$bad", tone: .Danger, title: "$bad console ${plural(bad, "error")}" }) }
+    if odd > 0 { out.push(Badge { label: "⚠$odd", tone: .Warning, title: "$odd console ${plural(odd, "warning")}" }) }
+    out
+}
+
+priv fn count_messages(v: Val, mut bad: u64, mut odd: u64, depth: u64) {
+    match v {
+        .List(items) => { for i in items { count_messages(i, mut bad, mut odd, depth + 1) } }
+        .Fields { names, values } => {
+            let kind = low_case(v.said("type"))
+            if kind == "error" { bad += 1 } else if kind == "warn" || kind == "warning" { odd += 1 }
+            for i in 0..names.len() {
+                if names[i] == "text" { if values[i] is .Text(t) { count_marks(t, mut bad, mut odd) } }
+                else if among(names[i], "messages data result results") { count_messages(values[i], mut bad, mut odd, depth + 1) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Lines with [error] or [warn] in them.
+priv fn count_marks(t: str, mut bad: u64, mut odd: u64) {
+    for line in t.lines() {
+        let b: [u8] = line
+        let at = std.bytes.find_byte(b, 0, b.len(), '[')
+        while at < b.len() {
+            if at == 0 || is_ws(b[at - 1]) {
+                if has_at(b, at, b"[error]") { bad += 1; break }
+                if has_at(b, at, b"[warn]") || has_at(b, at, b"[warning]") { odd += 1; break }
+            }
+            at = std.bytes.find_byte(b, at + 1, b.len(), '[')
+        }
+    }
+}
+
+/// How many files the commands of a line name, when it's more than one.
+priv fn file_badge(did: Vec<Did>) -> Option<Badge> {
+    let (count, some): (u64, u64) = (0, 0)
+    let (noun, action) = ("", "")
+    for d in did {
+        let (n, what, how) = match d {
+            .Git { action, targets, .. } => if action == "add" { (distinct(targets), "file", "staged") } else { (0u64, "", "") }
+            .Files { work, target, targets } => (distinct(targets), match target { .File => "file", .Folder => "folder", .Path => "path" }, match work { .Create => "created", .Delete => "deleted", .Copy => "copied", .Move => "moved" })
+            .Image { .. } => (2u64, "image", "converted")
+            .Fetch { output, .. } => if is_file(output) { (1u64, "file", "written") } else { (0u64, "", "") }
+            _ => (0u64, "", "")
+        }
+        if n == 0 { continue }
+        noun = if some == 0 || noun == what { what } else { "path" }
+        action = if some == 0 || action == how { how } else { "touched" }
+        count += n; some += 1
+    }
+    if count < 2 { return .None }
+    .Some(Badge { label: "$count ${plural(count, noun)}", title: "$count ${plural(count, noun)} $action" })
+}
+
+priv fn distinct(names: Vec<str>) -> u64 { let seen = Set.new<str>(); for n in names { if n != "" { let _ = seen.insert(n.clone()) } }; seen.len() }

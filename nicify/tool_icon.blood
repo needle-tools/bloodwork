@@ -1,0 +1,80 @@
+/// Which picture goes with the use of a tool.
+namespace nicify
+
+/// How a line starts, and the picture for it. The first that fits counts.
+priv const ICONS: [(str, str); 75] = [
+    ("Search web", "fetch"), ("Open web page", "fetch"), ("Open web pages", "fetch"), ("Open web link", "fetch"), ("Find web text", "fetch"), ("Search images", "fetch"), ("Check weather", "fetch"), ("Check market", "fetch"), ("Check sports", "fetch"), ("Check time", "fetch"),
+    ("Search", "search"), ("Read", "read"), ("Count", "read"), ("Query JSON", "read"), ("Process text", "read"),
+    ("Check disk space", "read"), ("Check file metadata", "read"), ("Check default file permissions", "read"), ("Identify file", "read"), ("Resolve link", "read"), ("Checksum", "read"),
+    ("Find command", "process_check"), ("Check listeners", "port_check"),
+    ("Query PostgreSQL", "database"), ("Query MySQL", "database"), ("Query MariaDB", "database"), ("Query SQLite", "database"),
+    ("Run", "run"),
+    ("Reload page", "reload_page"), ("Wait for", "wait_for"), ("Check console", "list_console_messages"), ("Check network requests", "list_network_requests"), ("List browser pages", "list_pages"),
+    ("Capture browser snapshot", "take_snapshot"), ("Capture browser screenshot", "take_screenshot"),
+    ("Click browser", "click"), ("Double-click browser", "click"), ("Move browser", "click"), ("Drag browser", "click"), ("Use browser", "click"),
+    ("Upload", "upload_file"), ("Download", "download_file"), ("Read browser", "read_browser"), ("Scroll browser", "scroll_browser"),
+    ("List screen sessions", "list"), ("List tmux sessions", "list"), ("Emulate", "emulate"), ("Open tunnel", "port_check"), ("Navigate to", "navigate_page"), ("Open", "navigate_page"),
+    ("Check process", "process_check"), ("Check processes", "process_check"), ("Check container", "process_check"), ("Check containers", "process_check"),
+    ("Inspect GitHub", "git"), ("List GitHub", "git"), ("Check Tailscale", "process_check"), ("Check Google Cloud", "process_check"), ("List Google Cloud", "process_check"),
+    ("Check host name", "process_check"), ("Check system info", "process_check"), ("Check GPU info", "process_check"),
+    ("Stop process", "process_end"), ("Stop processes", "process_end"), ("Check port", "port_check"), ("Check ports", "port_check"),
+    ("Delete file", "filesystem_delete"), ("Delete folder", "filesystem_delete"), ("Delete path", "filesystem_delete"),
+    ("Create file", "filesystem_create"), ("Create folder", "filesystem_create"), ("Create path", "filesystem_create"),
+    ("Fetch", "fetch"), ("Configure CMake", "cmake"), ("Build CMake", "cmake"),
+]
+/// The lines that git says something with.
+priv const OF_GIT: [str; 14] = ["Check git", "Check diff whitespace", "Check staged diff whitespace", "Review diff", "Review staged diff", "Show recent commits", "Show current branch", "Show current commit", "Show HEAD", "Count commits", "List tracked files", "Stage", "Commit changes", "git"]
+
+/// The name of the picture for a tool and what it says, or the name of the tool when none fits.
+pub fn icon_of(name: str, text: str) -> str {
+    let n = low_case(name)
+    let bare = bare_name(name)
+    if n == "computer_use" || n == "computer_use_reset" { return "computer_use" }
+    if n == SCRIPT { return n }
+    if n == "clock.curr_time" || n == "curr_time" || n == "sleep" { return "wait_for" }
+    if n == "send_message_to_user_async" { return "agent_response" }
+    if makes_images(n) { return "image_generation" }
+    if among(bare, "click take_screenshot take_snapshot") { return bare }
+    for start in OF_GIT { if begins(text, start) { return "git" } }
+    if begins(text, "Search") && searches_commit(text) { return "git" }
+    let shell = among(n, "exec_command bash shell write_stdin")
+    for (start, icon) in ICONS {
+        if !begins(text, start) { continue }
+        if icon == "run" {
+            let line = first_line(text)
+            if ends_word(line, "tests") || ends_word(line, "check") { return "test" }
+            if ends_word(line, " script") { return "evaluate_script" }
+            continue
+        }
+        if start == "Read" && !shell { if begins(text, "Read browser") { return "read_browser" }; continue }
+        return icon.clone()
+    }
+    name.clone()
+}
+
+/// Whether a text starts with these words, and not with a longer word.
+priv fn begins(text: str, words: str) -> bool { text.starts_with(words) && (text.len() == words.len() || !is_wordy(text.byte(words.len()))) }
+
+/// Whether these words are somewhere after the first, and end there.
+priv fn ends_word(line: str, words: str) -> bool {
+    let b: [u8] = line
+    let w: [u8] = words
+    let at = std.bytes.find(b, 4, b.len(), w)
+    while at < b.len() {
+        if at + w.len() == b.len() || !is_wordy(b[at + w.len()]) { return true }
+        at = std.bytes.find(b, at + 1, b.len(), w)
+    }
+    false
+}
+
+/// Search a.txt from 1a2b3c for "tea".
+priv fn searches_commit(text: str) -> bool {
+    let b: [u8] = first_line(text)
+    let at = std.bytes.find(b, 0, b.len(), b" from ")
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at + 6, b.len(), 32)
+        if end > at + 6 && has_at(b, end, b" for") && (end + 4 == b.len() || !is_wordy(b[end + 4])) { return true }
+        at = std.bytes.find(b, at + 1, b.len(), b" from ")
+    }
+    false
+}

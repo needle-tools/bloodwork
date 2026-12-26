@@ -1,0 +1,103 @@
+/// What the use of a tool says.
+namespace nicify
+
+fn says(name: str, input: str) -> str { tool(name, input, "").text }
+
+fn shows(name: str, input: str) -> str { tool(name, input, "").icon }
+
+test "tools that read and search say what they read and search" {
+    assert says("Read", r#"{"file_path":"/Users/ada/shop/src/cart.ts"}"#) == "Read cart.ts"
+    assert says("Read", r#"{"file_path":"/Users/ada/shop/src/cart.ts","offset":10,"limit":20}"#) == "Read cart.ts:10-29"
+    assert says("Grep", r#"{"pattern":"total","path":"/Users/ada/shop/src"}"#) == "Search src for \"total\""
+    assert shows("Read", r#"{"file_path":"/Users/ada/shop/src/cart.ts"}"#) == "Read" && shows("Bash", r#"{"command":"cat a.txt"}"#) == "read"
+}
+
+test "a tool that runs a command says what the command does" {
+    assert says("Bash", r#"{"command":"git status --short"}"#) == "Check git status"
+    assert says("exec_command", r#"{"cmd":"git status --short"}"#) == "Check git status"
+    assert says("bash", r#"{"command":"git status --short"}"#) == "Check git status"
+    assert says("shell", r#"{"command":["bash","-lc","git status --short"]}"#) == "Check git status"
+    let u = tool("Bash", r#"{"command":"sed -n '1,220p' src/icons.ts"}"#, "")
+    assert u.icon == "read" && u.command == "sed -n '1,220p' src/icons.ts"
+    assert u.parts.any({ p => match p { .Path { path, .. } => path == "src/icons.ts", _ => false } })
+}
+
+test "tools that change files name them" {
+    assert says("Write", r#"{"file_path":"/Users/ada/shop/notes.md","content":"hi"}"#) == "Write notes.md"
+    assert says("Edit", r#"{"file_path":"/Users/ada/shop/src/cart.ts","old_string":"a","new_string":"b"}"#) == "Edit cart.ts"
+    assert says("apply_patch", "*** Begin Patch\n*** Update File: src/cart.ts\n-a\n+b\n*** End Patch") == "Edit cart.ts"
+}
+
+test "tools for a browser say what they do there" {
+    assert says("click", r#"{"uid":"1_4"}"#) == "Click element 1_4"
+    assert says("mcp__chrome-devtools__click", r#"{"uid":"1_4"}"#) == "Click element 1_4"
+    assert says("take_snapshot", r#"{"verbose":true,"filePath":"/tmp/page.txt"}"#) == "Capture snapshot page.txt"
+    assert says("view_image", r#"{"path":"/tmp/shop-front.png"}"#) == "View image shop-front.png"
+    assert says("navigate_page", r#"{"type":"url","url":"http://127.0.0.1:5173/?view=cart"}"#) == "Navigate to http://127.0.0.1:5173/?view=cart"
+    assert says("navigate_page", r#"{"type":"reload"}"#) == "Reload page"
+    assert says("list_console_messages", r#"{"pageSize":200,"types":["warn","error"]}"#) == "Check console for warnings and errors"
+    assert says("list_console_messages", r#"{"pageSize":100}"#) == "Check console messages"
+    assert says("list_network_requests", r#"{"resourceTypes":["document","fetch","xhr"]}"#) == "Check network requests for documents, fetch, and XHR"
+    assert shows("list_network_requests", r#"{"resourceTypes":["fetch"]}"#) == "list_network_requests"
+    assert says("wait_for", r#"{"text":["Cart","Pay"]}"#) == "Wait for Cart, Pay"
+    assert says("list_pages", "{}") == "List browser pages"
+    assert says("emulate", r#"{"networkConditions":"Slow 3G"}"#) == "Emulate Slow 3G"
+    assert says("read_thread_terminal", "{}") == "Read terminal output" && shows("read_thread_terminal", "{}") == "read_thread_terminal"
+}
+
+test "searching the web says for what, also from a script" {
+    let u = tool("exec", r#"const res = await tools.web__run({search_query:[{"q":"tea recipes"},{"q":"best teapots"}],"response_length":"medium"}); text(JSON.stringify(res));"#, "")
+    assert u.text == "Search web for tea recipes, best teapots" && u.icon == "fetch"
+    assert says("exec", r#"const r = await tools.web__run({find:[{ref_id:"turn3search0",pattern:"Oolong"},{ref_id:"turn3search0",pattern:"Assam"}],response_length:"long"});text(r);"#) == "Find web text Oolong, Assam"
+    assert says("web.run", r#"{"open":[{"ref_id":"turn0search0"},{"ref_id":"https://example.com/tea"}],"response_length":"long"}"#) == "Open web pages turn0search0, https://example.com/tea"
+    assert says("web.run", r#"{"click":[{"ref_id":"turn1view0","id":15}],"response_length":"short"}"#) == "Open web link 15" && shows("web.run", r#"{"click":[{"ref_id":"turn1view0","id":15}]}"#) == "fetch"
+}
+
+test "using the computer says each step" {
+    let args = r#"{"title":"Saving the draft","code":"await tab.playwright.getByRole(\"button\", { name: \"Save\" }).click();\nawait tab.cua.click({ x: 120, y: 80 });\nawait app.pressKey('super+s');"}"#
+    let u = tool("js", args, "mcp__cua_repl")
+    assert u.icon == "computer_use" && u.text == "Saving the draft · Click “Save” · Click (120, 80) · Press super+s"
+    assert tool("js", args, "").icon != "computer_use"
+    let more = r#"{"title":"Checking the review page","code":"await cua.getTab({url: \"https://example.com/review?token=private\"});\nawait tab.playwright.getByRole(\"button\", {name: \"Review\"}).first().click();\nawait tab.playwright.getByText(\"Done\").filter({visible: true}).waitFor({state:\"visible\"});\nawait tab.dev.logs({filter: \"review\", limit: 20});\nawait tab.cua.scroll({scrollY: -120, scrollX: 0});"}"#
+    assert says("computer_use", more) == "Checking the review page · Select tab example.com/review · Click “Review” · Wait for “Done” to be visible · +2 more"
+}
+
+test "a script says what the tool in it does" {
+    let u = tool("exec", "const r = await tools.exec_command({cmd: 'git status --short', workdir: '/Users/ada/shop'}); text(r.output);", "")
+    assert u.name == "exec_command" && u.text == "Check git status" && u.icon == "git"
+    let two = tool("exec", "await Promise.all([tools.exec_command({cmd:'git status'}), tools.exec_command({cmd:'git diff --stat'})])", "")
+    assert two.calls.len() == 2
+}
+
+test "helpers that one script keeps are known to the next" {
+    let kept = Map.new<str, str>()
+    let _ = tool_after("exec", "store(\"shell\", `async (cmd) => text(await tools.exec_command({cmd}))`)", "", mut kept)
+    assert tool_after("exec", "await eval(load(\"shell\"))(`git status --short`)", "", mut kept).text == "Check git status"
+}
+
+test "waiting says for how long, or for what" {
+    assert says("sleep", r#"{"duration_ms":1500}"#) == "Wait 1.5s"
+    assert says("wait_agent", "{}") == "Wait for helpers"
+    assert says("wait", r#"{"cell_id":"3"}"#) == "Wait for background tool"
+}
+
+test "tools for helpers and questions say what they're about" {
+    assert says("Agent", r#"{"description":"Read the tea page","prompt":"Go"}"#) == "Start helper · Read the tea page"
+    assert says("list_agents", "{}") == "List helpers"
+    assert says("AskUserQuestion", r#"{"questions":[{"question":"Which color?","options":[]}]}"#) == "Ask user · Which color?"
+    assert says("send_message_to_user_async", r#"{"message":"**Done** with the cart.\nMore below."}"#) == "Update user · Done with the cart."
+}
+
+test "a tool that nobody knows is named in words" {
+    assert says("mcp__shop__list_orders", r#"{"query":"open"}"#) == "shop · list orders · open"
+    assert says("mcp__shop__whoami", "{}") == "shop · whoami"
+}
+
+test "nothing that comes in breaks it" {
+    for name in ["", "Bash", "exec", "js", "apply_patch", "web.run", "computer_use", "Edit", "mcp__", "mcp____", "file change", "ünï__cödé"] {
+        for input in ["", "{", "[", "null", "3", "\"", "{}", "[]", "{\"command\":3}", "{\"cmd\":\"\"}", "{\"cmd\":\"ü > ü.txt <<\"}", "{\"file_path\":\"é\",\"offset\":0,\"limit\":0}", "tools.exec_command({cmd:`ü$${", "*** Add File: ", "*** Move to: a", "{\"code\":\"tab.click(\"}", "{\"open\":[3,{}]}", "\\u00", "{\"cmd\":\"cat > é <<'ü'\\né\"}", "{\"cmd\":\"sed -i '\"}"] {
+            let u = tool(name, input, "")
+            let _ = u.json(badges(u, input), edits_of(u.calls))
+        }
+    }
+}

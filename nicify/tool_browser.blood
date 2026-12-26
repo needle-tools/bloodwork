@@ -1,0 +1,255 @@
+/// Tools for the web: pages in a browser, searches, and scripts that use the computer.
+namespace nicify
+
+/// The tools of a browser. What's typed into a page is never shown.
+fn say_browser_tool(mut out: Vec<Part>, name: str, v: Val) -> bool {
+    let file = v.said_any("filePath file_path")
+    let uid = v.said("uid")
+    let on = if uid == "" { "" } else { " $uid" }
+    let words = match name {
+        "list_pages" => "List browser pages"
+        "close_page" => "Close browser page"
+        "select_page" => "Choose browser page"
+        "emulate" => {
+            let mode = v.said_any("networkConditions viewport colorScheme")
+            if mode != "" { "Emulate $mode" } else if v.field("userAgent").is_some() { "Emulate user agent" } else if v.field("geolocation").is_some() { "Emulate geolocation" } else { "Emulate browser" }
+        }
+        "navigate_page" | "new_page" => {
+            let (url, way) = (v.said("url"), v.said("type"))
+            if url != "" { "${if name == "new_page" { "Open" } else { "Navigate to" }} ${cut_url(url)}" }
+            else { match low_case(way) { "" => "", "reload" => "Reload page", "back" => "Go back", "forward" => "Go forward", _ => "Navigate $way" } }
+        }
+        "list_console_messages" => console_words(v)
+        "list_network_requests" => requests_words(v)
+        "wait_for" => {
+            let texts = [std.text.trim(t) for t in v.texts("text")]
+            texts.retain({ t => t != "" })
+            if texts.len() > 0 { "Wait for ${std.text.join(texts, ", ")}" } else { "Wait for page text" }
+        }
+        "click" => "${if v.is_on("dblClick") || v.is_on("doubleClick") { "Double-click" } else { "Click" }} element$on"
+        "hover" => "Hover over element$on"
+        "fill" | "type_text" => "Enter text in element$on"
+        "fill_form" => "Fill in form"
+        "press_key" => std.text.trim("Press ${v.said("key")}")
+        "take_screenshot" => { put_after(mut out, "Capture screenshot ", if file == "" { [] } else { [file.clone()] }); if file == "" { "Capture screenshot" } else { "" } }
+        "take_snapshot" => { put_after(mut out, "Capture snapshot ", if file == "" { [] } else { [file.clone()] }); if file == "" { "Capture snapshot" } else { "" } }
+        "upload_file" => {
+            let files = v.texts("filePaths")
+            if files.len() == 0 && file != "" { files.push(file.clone()) }
+            put_after(mut out, "Upload ", files)
+            if files.len() == 0 { "Upload file" } else { "" }
+        }
+        "view_image" => { let path = v.said_any("path filePath"); put_one(mut out, "View image ", path); if path == "" { "View image" } else { "" } }
+        _ => ""
+    }
+    put(mut out, words)
+    out.len() > 0
+}
+
+priv fn console_words(v: Val) -> str {
+    let types = [low_case(t) for t in v.texts("types")]
+    if types.len() == 0 { return "Check console messages" }
+    let (bad, odd) = (types.contains("error"), types.contains("warn") || types.contains("warning"))
+    if bad && odd { "Check console for warnings and errors" } else if bad { "Check console for errors" } else if odd { "Check console for warnings" } else { "Check console ${std.text.join(v.texts("types"), ", ")}" }
+}
+
+priv fn requests_words(v: Val) -> str {
+    let kinds: Vec<str> = []
+    for t in v.texts("resourceTypes") {
+        let kind = std.text.trim(t)
+        let word = match low_case(kind) { "" => "", "xhr" => "XHR", "websocket" => "WebSockets", "document" => "documents", "stylesheet" => "stylesheets", "script" => "scripts", "image" => "images", "font" => "fonts", "fetch" => "fetch", _ => kind }
+        if word != "" { kinds.push(word) }
+    }
+    let last = kinds.pop() ?? ""
+    if last == "" { "Check network requests" } else if kinds.len() == 0 { "Check network requests for $last" } else if kinds.len() == 1 { "Check network requests for ${kinds[0]} and $last" } else { "Check network requests for ${std.text.join(kinds, ", ")}, and $last" }
+}
+
+/// What a web run of Codex does. It can be several things at once.
+fn web_words(v: Val) -> str {
+    let out: Vec<str> = []
+    for (part, names, one, many, unit) in [
+        ("search_query", "q", "Search web for ", "Search web", "query"), ("image_query", "q", "Search images for ", "Search images", "query"),
+        ("open", "ref_id url", "Open web page ", "Open web page", ""), ("find", "pattern ref_id", "Find web text ", "Find web text", "pattern"),
+        ("screenshot", "ref_id", "Capture web screenshot ", "Capture web screenshot", ""), ("finance", "ticker", "Check market ", "Check market", ""),
+        ("weather", "location", "Check weather ", "Check weather", ""), ("sports", "team league", "Check sports ", "Check sports", ""), ("time", "utc_offset", "Check time ", "Check time", ""),
+    ] {
+        let .Some(.List(items)) = v.field(part) else { continue }
+        if items.len() == 0 { continue }
+        let said: Vec<str> = []
+        for i in items { let t = i.said_any(names); if t != "" { said.push(t) } }
+        let more = if said.len() > 3 { ", +${said.len() - 3}" } else { "" }
+        said.truncate(3)
+        let line = if said.len() > 0 { "$one${std.text.join(said, ", ")}$more" } else if unit != "" { "$many ${items.len()} ${plural(items.len(), unit)}" } else { many.clone() }
+        out.push(if part == "open" && items.len() > 1 { line.replace("Open web page", "Open web pages") } else { line })
+    }
+    if v.field("click") is .Some(.List(items)) {
+        // Links on a page that was opened before only have numbers.
+        for i in items { if i.count_of("id") is .Some(n) { out.push("Open web link $n") } }
+    }
+    std.text.join(out, " · ")
+}
+
+fn plural(n: u64, one: str) -> str { if n == 1 { one.clone() } else if one == "query" { "queries" } else { "${one}s" } }
+
+/// What a script says that uses no tool as far as it can be told: which helpers it uses, or what it keeps.
+fn script_words(source: str) -> str {
+    let s = read_script(source)
+    let helpers: Vec<str> = []
+    let kept: Vec<str> = []
+    for i in 0..s.pieces.len() {
+        if s.is(i, "eval") && s.is(i + 1, "(") && s.is(i + 2, "load") && s.bit(i + 4) == .Quoted && s.is(s.pieces[i + 1].mate + 1, "(") { add_name(mut helpers, s, i + 4) }
+        if s.is(i, "store") && s.is(i + 1, "(") && s.bit(i + 2) == .Quoted && !(i > 0 && s.is_dot(i - 1)) { add_name(mut kept, s, i + 2) }
+    }
+    let names = if helpers.len() > 0 { helpers.clone() } else { kept }
+    if names.len() == 0 { return "Run JavaScript tool script" }
+    let shown = ["“$n”" for n in names]
+    shown.truncate(2)
+    "${if helpers.len() > 0 { "Run saved helper" } else { "Store tool value" }}${if names.len() == 1 { "" } else { "s" }} ${std.text.join(shown, ", ")}${if names.len() > 2 { " · +${names.len() - 2} more" } else { "" }}"
+}
+
+priv fn add_name(mut names: Vec<str>, s: Script, i: u64) { if names.len() > 100 { return }; let n = cut_line(unquoted(s, s.pieces[i]), 64); if !names.contains(n) { names.push(n) } }
+
+fn computer_words(name: str, v: Val) -> str {
+    if name == "computer_use_reset" { return "Reset Computer Use" }
+    let all = computer_actions(v.said("code"))
+    let out: Vec<str> = []
+    if v.said("title") != "" { out.push(squeezed(v.said("title"))) }
+    for i in 0..std.num.min(all.len(), 3) { out.push(all[i].clone()) }
+    if all.len() > 3 { out.push("+${all.len() - 3} more") }
+    if out.len() == 0 { "Run Computer Use script" } else { std.text.join(out, " · ") }
+}
+
+/// What a script does with the apps and pages on a computer. Only what stands in it as it is gets said, and never what's typed.
+pub fn computer_actions(code: str) -> Vec<str> {
+    let s = read_script(code)
+    let k = Known { names: Map.new<str, Val>(), kept: Map.new<str, str>(), steps: 16 * s.pieces.len() + 1000 }
+    let out: Vec<str> = []
+    for end in 0..s.pieces.len() {
+        if s.pieces[end].mark != ')' { continue }
+        let open = s.pieces[end].mate
+        if open < 2 || open >= end || !s.is_word(open - 1) || !s.is_dot(open - 2) { continue }
+        let t = action_of(s, open, k.starts(s, open, end))
+        if t != "" { out.push(t) }
+    }
+    out
+}
+
+/// Where each thing between brackets starts, and at the end where the last one ends.
+fn Known.starts(mut k: Known, s: Script, open: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = open + 1
+    while i < end && out.len() < 3 { out.push(i); i = k.pass(s, i); if s.is(i, ",") { i += 1 } else { break } }
+    out
+}
+
+/// The text or number that's here as it is, and nothing else.
+priv fn plain_value(s: Script, at: u64) -> Val {
+    let less = s.is(at, "-")
+    let i = if less { at + 1 } else { at }
+    if !(i + 1 >= s.pieces.len() || s.parts(i + 1) || s.closes(i + 1)) { return .Unknown }
+    match s.bit(i) {
+        .Number => match script_number(s.word(i)) { .Num(n) => .Num(if less { "-$n" } else { n.clone() }), _ => .Unknown }
+        .Quoted => { let t = squeezed(unquoted(s, s.pieces[i])); if less || t == "" { .Unknown } else { .Text(cut_line(t, 64)) } }
+        _ => .Unknown
+    }
+}
+
+/// A member of the object that's here.
+priv fn member_at(s: Script, at: u64, name: str) -> Val {
+    if !s.is(at, "{") { return .Unknown }
+    let i = at + 1
+    while i < s.pieces[at].mate {
+        let first = s.is(i - 1, ",") || i == at + 1
+        if first && s.is(i + 1, ":") && (s.is(i, name) || (s.bit(i) == .Quoted && unquoted(s, s.pieces[i]) == name)) { return plain_value(s, i + 2) }
+        i = s.past(i)
+    }
+    .Unknown
+}
+
+/// (3, 4) for [3, 4] and {x: 3, y: 4}.
+priv fn point_at(s: Script, at: u64) -> str {
+    let (x, y) = if s.is(at, "[") && s.is(s.past(at + if s.is(at + 1, "-") { 2u64 } else { 1u64 }), ",") { (plain_value(s, at + 1), plain_value(s, s.past(at + if s.is(at + 1, "-") { 2u64 } else { 1u64 }) + 1)) } else { (member_at(s, at, "x"), member_at(s, at, "y")) }
+    match x { .Num(a) => match y { .Num(b) => "($a, $b)", _ => "" }, _ => "" }
+}
+
+/// What a call stands for that finds something on a page. `end` is where it closes.
+priv fn found_by(s: Script, end: u64) -> str {
+    let at = end
+    // The first or last of several is the same thing.
+    let turns: u64 = 0
+    while turns < 20 {
+        turns += 1
+        if !s.is(at, ")") { return "" }
+        let open = s.pieces[at].mate
+        if open < 2 || open >= at || !s.is_word(open - 1) || !s.is_dot(open - 2) { return "" }
+        let does = s.word(open - 1)
+        if among(does, "first last nth filter") { at = if open >= 3 { open - 3 } else { return "" }; continue }
+        let value = plain_value(s, open + 1)
+        if does == "getByRole" {
+            if s.is(open + 2, ",") { match member_at(s, open + 3, "name") { .Text(n) | .Num(n) => return "“$n”", _ => {} } }
+            return match value { .Text(role) => "the $role", _ => "" }
+        }
+        if among(does, "locator getByText getByLabel getByTestId getByPlaceholder") { return match value { .Text(t) => "“$t”", _ => "" } }
+        return ""
+    }
+    ""
+}
+
+/// The page of an address, without what comes after a question mark.
+priv fn page_of(v: Val) -> str {
+    let url = match v { .Text(t) => t.clone(), _ => return "" }
+    if !url.starts_with("http://") && !url.starts_with("https://") { return "" }
+    let short = short_url(url)
+    let b: [u8] = short
+    let page = std.text.from_utf8_lossy(b[0..std.bytes.find_byte(b, 0, b.len(), '?')])
+    cut_url(if page.ends_with("/") && std.bytes.find_byte(page, 0, page.len(), '/') + 1 == page.len() { page[0..(page.len() - 1)].clone() } else { page })
+}
+
+priv fn action_of(s: Script, open: u64, at: Vec<u64>) -> str {
+    let none = s.pieces.len()
+    let first = if at.len() > 0 { at[0] } else { none }
+    let second = if at.len() > 1 { at[1] } else { none }
+    let value = if first == none { Val.Unknown } else { plain_value(s, first) }
+    let next = if second == none { Val.Unknown } else { plain_value(s, second) }
+    let found = if open >= 3 { found_by(s, open - 3) } else { "" }
+    let does = s.word(open - 1)
+    match does {
+        "click" | "dblclick" | "doubleClick" | "hover" => {
+            let verb = if does == "click" { "Click" } else if does == "hover" { "Hover over" } else { "Double-click" }
+            let node = member_at(s, first, "node_id")
+            if node == .Unknown { node = value }
+            let id = match node { .Num(n) => n.clone(), .Text(t) => if all_digits(t) { t.clone() } else { "" }, _ => "" }
+            let point = point_at(s, first)
+            let what = if found != "" { found } else if point != "" { point } else if id != "" { "element #$id" } else { "" }
+            if what != "" { "$verb $what" } else if does == "hover" { "Hover" } else { verb.clone() }
+        }
+        "pressKey" | "keypress" | "press" => { let key = if value == .Unknown { member_at(s, first, "key") } else { value }; match key { .Text(t) => "Press $t", _ => "Press key" } }
+        "drag" => { let (a, b) = (point_at(s, first), point_at(s, second)); if a != "" && b != "" { "Drag $a to $b" } else { "Drag" } }
+        "scroll" => {
+            for (name, more, less) in [("scrollY", "down", "up"), ("deltaY", "down", "up"), ("scrollX", "right", "left"), ("deltaX", "right", "left")] {
+                if member_at(s, first, name) is .Num(n) { if n != "0" && n != "-0" { return if n.starts_with("-") { "Scroll $less ${n[1..n.len()]} px" } else { "Scroll $more $n px" } } }
+            }
+            "Scroll"
+        }
+        "fill" | "type" | "typeText" => if found != "" { "Enter text in $found" } else { "Enter text" }
+        "setValue" => match value { .Num(n) => "Set value on element #$n", _ => "Set value" }
+        "paste" => "Paste text"
+        "getAXState" => "Inspect app"
+        "getAXStateAndScreenshot" => "Inspect app and capture screenshot"
+        "getScreenshot" | "screenshot" => "Capture screenshot"
+        "domSnapshot" | "get_visible_dom" => "Inspect page"
+        "getApp" => match value { .Text(t) => "Select app $t", _ => "Select app" }
+        "getTab" => { let page = page_of(member_at(s, first, "url")); if page != "" { "Select tab $page" } else { "Select browser tab" } }
+        "createBrowserTab" => { let page = page_of(next); if page != "" { "Open tab $page" } else { "Open browser tab" } }
+        "goto" => { let page = page_of(value); if page != "" { "Navigate to $page" } else { "Navigate browser tab" } }
+        "waitFor" => { let state = match member_at(s, first, "state") { .Text(t) => " to be $t", _ => "" }; if found != "" { "Wait for $found$state" } else { "Wait for page element" } }
+        "reload" => "Reload page"
+        "markDeliverable" => "Mark tab as deliverable"
+        "rewriteDocumentation" => "Read Computer Use controls"
+        "logs" => if open >= 3 && s.is(open - 3, "dev") { "Read browser console" } else { "" }
+        "performSecondaryAction" => match next { .Text(t) => match value { .Num(n) => "$t on element #$n", _ => "Use app element action" }, _ => "Use app element action" }
+        "getState" => "Inspect computer"
+        "listApps" => "List apps"
+        _ => ""
+    }
+}

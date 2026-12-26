@@ -5,12 +5,13 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() != 2 { std.sys.Stdio.eprintln("nicify commands|tools|session FILE"); return 2u8 }
+        if args[0] == "session" { return session(args[1]) }
         let text = try { std.sys.Fs.read_text(args[1])? } catch { _ => { std.sys.Stdio.eprintln("Can't read ${args[1]}"); return 1u8 } }
         for line in text.lines() {
             if args[0] == "commands" {
                 let .Some(c) = member(line, "command") else { continue }
-                say(std.json.encode(nicify(c).text))
-            }
+                say(nicify(c).json())
+            } else if args[0] == "tools" { say(tool_line(line)) }
         }
         0u8
     }
@@ -22,4 +23,15 @@ priv fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s
 priv fn member(line: str, name: str) -> Option<str> {
     let v = try { std.json.decode<std.json.Value>(line)? } catch { _ => return .None }
     match v { .Object { keys, values } => { for i in 0..keys.len() { if keys[i] == name { return match values[i] { .Str { value } => .Some(value.clone()), _ => .None } } }; .None }, _ => .None }
+}
+
+/// Says what the session with this transcript took.
+priv fn session(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => { std.sys.Stdio.eprintln("Can't read $path"); return 1u8 } }
+    let t = Totals {}
+    let done = t.hear_lines(raw)
+    // The last line has no end when it was cut off, or when nobody wrote one.
+    t.hear(raw[done..raw.len()])
+    say(t.json())
+    0u8
 }

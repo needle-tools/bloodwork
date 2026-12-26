@@ -1,0 +1,31 @@
+namespace nicify
+
+test "values keep their texts, numbers and order" {
+    let .Some(v) = read_json(r#" {"b": [1, 2.50, -3e2, true, null], "a": "x\n\u00e9\ud83d\ude00 \/ \"q\""} "#) else { assert false; return }
+    assert (v.exactly("a") ?? "") == "x\né😀 / \"q\""
+    assert v.line(500) == r#"{ "b": [ 1, 2.5, -3e2, true, null ], "a": "x\né😀 / \"q\"" }"#
+}
+
+test "what isn't JSON is nothing" {
+    for t in ["", "{", "[1,", "{\"a\" 1}", "{\"a\":1} x", "\"open", "nope", "{a: 1}", "\"\\", "[1 2]"] { assert read_json(t).is_none() }
+    let deep = std.text.repeat("[", 100_000)
+    assert read_json(deep).is_none()
+}
+
+test "half of a character is shown as unknown" {
+    let .Some(v) = read_json(r#"{"a": "\ud83d!", "b": "\u12"}"#) else { assert false; return }
+    assert v.said("a") == "\u{fffd}!"
+}
+
+test "a long value on one line is cut" {
+    let v = Val.Fields { names: ["a"], values: [.Text(std.text.repeat("é ", 1000))] }
+    let line = v.line(50)
+    assert line.ends_with("…") && line.len() < 60
+}
+
+test "the last member with a name counts, and only texts are texts" {
+    let .Some(v) = read_json(r#"{"a": "1", "a": " two ", "n": "12", "m": 7, "on": "TRUE", "l": ["x", 1, "y"]}"#) else { assert false; return }
+    assert v.said("a") == "two" && v.said("m") == "" && v.said_any("none m a") == "two"
+    assert (v.count_of("n") ?? 0) == 12 && (v.count_of("m") ?? 0) == 7 && v.count_of("a").is_none()
+    assert v.is_on("on") && !v.is_on("a") && v.texts("l").len() == 2 && v.texts("a").len() == 1
+}

@@ -1,0 +1,192 @@
+/// How a run of tests went, by what it printed.
+namespace nicify
+
+/// What's counted: tests that passed, failed, were skipped or are still to do, and warnings.
+struct Tally { passed: u64 = 0, failed: u64 = 0, warned: u64 = 0, skipped: u64 = 0, todo: u64 = 0, names: Vec<(u8, str)> = [], seen: Set<str> = Set.new<str>() }
+
+/// The badges for a run of tests. One that failed always gets one, also when nothing else can be told.
+priv fn test_badges(r: Outcome, runner: str) -> Vec<Badge> {
+    let body = without_colors(r.body)
+    let out: Vec<Badge> = []
+    let failed = if r.exit is .Some(n) { n != 0 } else { false }
+    if runner == "Svelte" {
+        let some = svelte_badges(body)
+        if some.len() > 0 { return if failed && some[0].tone != .Danger { let all = [exit_badge(r.exit ?? 1, "Test command failed")]; all.append_move(some); all } else { some } }
+    }
+    let t = tally(body)
+    if t.failed > 0 { out.push(Badge { label: "✕${t.failed}", tone: .Danger, title: t.title(t.failed, 'f', "test", " failed") }) }
+    else if failed { out.push(exit_badge(r.exit ?? 1, "Test command failed")) }
+    if t.warned > 0 { out.push(Badge { label: "⚠${t.warned}", tone: .Warning, title: t.title(t.warned, 'w', "warning", "") }) }
+    if t.passed > 0 { out.push(Badge { label: "✓${t.passed}", tone: .Success, title: t.title(t.passed, 'p', "test", " passed") }) }
+    if t.skipped > 0 { out.push(Badge { label: "skip ${t.skipped}", title: t.title(t.skipped, 's', "test", " skipped") }) }
+    if t.todo > 0 { out.push(Badge { label: "todo ${t.todo}", title: t.title(t.todo, 't', "todo test", "") }) }
+    out
+}
+
+/// "2 tests passed", and which ones.
+fn Tally.title(t: Tally, n: u64, how: u8, noun: str, verb: str) -> str {
+    let out = "$n ${plural(n, noun)}$verb"
+    let count: u64 = 0
+    for (h, name) in t.names { if h == how { count += 1; if count <= 12 { out.push("\n- $name") } } }
+    if count > 12 { out.push("\n+ ${count - 12} more") }
+    out
+}
+
+fn Tally.name(mut t: Tally, how: u8, name: str) {
+    let line = cut_line(squeezed(name), 400)
+    if line == "" || t.names.len() >= 5000 { return }
+    if t.seen.insert("${how.to_u64()} $line") { t.names.push((how, line)) }
+}
+
+/// Text without the marks that make it colorful.
+priv fn without_colors(t: str) -> str {
+    let b: [u8] = t
+    if std.bytes.find_byte(b, 0, b.len(), 27) == b.len() { return t.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 27 && i + 1 < b.len() && b[i + 1] == '[' {
+            let k = i + 2
+            while k < b.len() && b[k] >= 32 && b[k] < 64 { k += 1 }
+            if k < b.len() && b[k] >= 64 && b[k] < 127 { i = k + 1; continue }
+        }
+        out.push_byte(b[i]); i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn tally(body: str) -> Tally {
+    let t = Tally {}
+    // Lines that say how a single test went, for tools that don't say how many there were.
+    let one = Tally {}
+    let words: u64 = 0
+    for raw in body.lines() {
+        let line = std.text.trim(raw)
+        if line == "" { continue }
+        named_test(mut t, mut one, line)
+        t.failed = std.num.max(t.failed, counted(line, "fail failed fails", "failed"))
+        t.passed = std.num.max(t.passed, counted(line, "pass passed passes", "passed"))
+        t.warned = std.num.max(t.warned, counted(line, "warning warnings", "warning warnings"))
+        t.skipped = std.num.max(t.skipped, counted(line, "skip skipped skips", "skipped"))
+        t.todo = std.num.max(t.todo, counted(line, "todo todos", "todo todos"))
+        let b: [u8] = line
+        let at = lone_word(b, 0, "warning")
+        while at < b.len() { words += 1; at = lone_word(b, at + 7, "warning") }
+    }
+    t.failed = std.num.max(t.failed, one.failed); t.passed = std.num.max(t.passed, one.passed)
+    t.skipped = std.num.max(t.skipped, one.skipped); t.todo = std.num.max(t.todo, one.todo)
+    if t.warned == 0 { t.warned = words }
+    t
+}
+
+/// The number before one of these words, or after one of the others: "3 failed", "failed 3".
+priv fn counted(line: str, after: str, before: str) -> u64 {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() {
+        if !is_num(b[i]) || (i > 0 && is_wordy(b[i - 1])) { i += 1; continue }
+        let end = past_digits(b, i)
+        let from = past_ws(b, end)
+        if from > end && end - i < 10 && one_of_at(b, from, after) { return number_in(line[i..end]) }
+        i = end
+    }
+    i = 0
+    while i < b.len() {
+        if !is_letter(b[i]) || (i > 0 && is_wordy(b[i - 1])) { i += 1; continue }
+        let end = i
+        while end < b.len() && is_wordy(b[end]) { end += 1 }
+        let from = past_ws(b, end)
+        if from > end && from < b.len() && is_num(b[from]) && one_of_at(b, i, before) {
+            let stop = past_digits(b, from)
+            if stop - from < 10 && (stop == b.len() || !is_wordy(b[stop])) { return number_in(line[from..stop]) }
+        }
+        i = end
+    }
+    0
+}
+
+/// Whether one of these words is here, whatever its case.
+priv fn one_of_at(b: [u8], at: u64, words: str) -> bool {
+    let end = at
+    while end < b.len() && is_wordy(b[end]) { end += 1 }
+    end > at && end - at < 10 && among(low_case(std.text.from_utf8_lossy(b[at..end])), words)
+}
+
+/// A line about a single test, as the tools for tests write it.
+priv fn named_test(mut t: Tally, mut one: Tally, line: str) {
+    let b: [u8] = line
+    // (pass) name
+    if b[0] == '(' {
+        let how: u8 = if has_at(b, 0, b"(pass)") { 'p' } else if has_at(b, 0, b"(fail)") { 'f' } else if has_at(b, 0, b"(skip)") { 's' } else if has_at(b, 0, b"(todo)") { 't' } else { return }
+        one.count(how); t.name(how, line[6..b.len()])
+        return
+    }
+    // ✓ 12 name (3ms), or ✓ name 12ms
+    let good = line.starts_with("✓") || line.starts_with("✔")
+    if good || line.starts_with("✘") || line.starts_with("×") || line.starts_with("✗") {
+        let how: u8 = if good { 'p' } else { 'f' }
+        let mark: u64 = if line.starts_with("×") { 2 } else { 3 }
+        let at = past_ws(b, mark)
+        // Vite has the same mark for what it built.
+        if at == mark || has_at(b, at, b"built in ") || line.ends_with("modules transformed.") { return }
+        let end = past_digits(b, at)
+        let numbered = end > at && end < b.len() && is_ws(b[end])
+        if numbered { one.count(how) }
+        t.name(how, without_time(line[(if numbered { end } else { at })..b.len()]))
+        return
+    }
+    // ok 1 - name
+    let bad = has_at(b, 0, b"not ok ")
+    if bad || has_at(b, 0, b"ok ") {
+        let at = past_ws(b, if bad { 7 } else { 3 })
+        let end = past_ws(b, past_digits(b, at))
+        if end > at && end + 1 < b.len() && b[end] == '-' { let how: u8 = if bad { 'f' } else { 'p' }; one.count(how); t.name(how, line[(end + 1)..b.len()]) }
+        return
+    }
+    // tests/a.py::name PASSED
+    if line.contains("::") {
+        for mark in [" PASSED", " FAILED", " SKIPPED", " XFAIL", " XPASS"] {
+            let at = std.bytes.find(b, 0, b.len(), mark)
+            let end = at + mark.len()
+            if at >= b.len() || (end < b.len() && is_wordy(b[end])) { continue }
+            let file = std.bytes.find(b, 0, at, b"::")
+            if file < at && std.bytes.find_byte(b, 0, file, 32) == file { t.name(if mark == " PASSED" { 'p' } else if mark == " FAILED" { 'f' } else { 's' }, line[0..at]); return }
+        }
+    }
+    if has_at(b, 0, b"warn:") { t.name('w', line[5..b.len()]) } else if has_at(b, 0, b"warning:") { t.name('w', line[8..b.len()]) }
+}
+
+fn Tally.count(mut t: Tally, how: u8) { if how == 'p' { t.passed += 1 } else if how == 'f' { t.failed += 1 } else if how == 's' { t.skipped += 1 } else { t.todo += 1 } }
+
+/// Without how long it took: (1.2s) or 12ms at the end.
+priv fn without_time(line: str) -> str {
+    let t = std.text.trim(line)
+    let b: [u8] = t
+    if t.ends_with(")") { let at = std.bytes.rfind_byte(b, '(') ?? 0; if at > 0 && b[at - 1] == 32 { return std.text.trim(t[0..at]) } }
+    if t.ends_with("ms") {
+        let at = b.len() - 2
+        while at > 0 && is_num(b[at - 1]) { at -= 1 }
+        if at < b.len() - 2 && at > 0 && is_ws(b[at - 1]) { return std.text.trim(t[0..at]) }
+    }
+    t
+}
+
+/// What svelte-check says at its end, or how many lines it has with an error.
+priv fn svelte_badges(body: str) -> Vec<Badge> {
+    let (bad, odd, all): (u64, u64, bool) = (0, 0, false)
+    for line in body.lines() {
+        let b: [u8] = line
+        let at = std.bytes.find(b, 0, b.len(), b"svelte-check found ")
+        if at < b.len() {
+            let rest = line[at..b.len()].clone()
+            bad = counted(rest, "error errors", ""); odd = counted(rest, "warning warnings", ""); all = true
+            break
+        }
+        if line.starts_with("Error:") { bad += 1 } else if line.starts_with("Warn:") { odd += 1 }
+    }
+    let out: Vec<Badge> = []
+    if bad > 0 { out.push(Badge { label: "✕$bad", tone: .Danger, title: "$bad Svelte ${plural(bad, "error")}" }) }
+    if odd > 0 { out.push(Badge { label: "⚠$odd", tone: .Warning, title: "$odd Svelte ${plural(odd, "warning")}" }) }
+    if all && bad + odd == 0 { out.push(Badge { label: "✓", tone: .Success, title: "No Svelte diagnostics" }) }
+    out
+}

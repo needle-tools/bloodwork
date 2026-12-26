@@ -1,0 +1,398 @@
+/// Which files a line for the shell changes: with > and tee, by moving and deleting, and in scripts that stand in it.
+namespace nicify
+
+/// What's known while going through a line: the folder it's in, what names stand for, and files written on the way.
+struct Going { folder: str = "", names: Map<str, Vec<str>> = Map.new<str, Vec<str>>(), texts: Map<str, str> = Map.new<str, str>(), left: u64 = 3000 }
+
+fn edits_by_line(mut all: Files, line: str) {
+    let r = inside(line)
+    // What happens on another computer or in a container doesn't change files here, but a > after it does.
+    let g = Going {}
+    g.names.insert("HOME", ["~"])
+    for s in r.env { let values = g.filled(s.value); if values.len() > 0 { g.names.insert(s.name.clone(), values) } }
+    g.go(mut all, if r.host == "" { r.command } else { line }, 0)
+}
+
+fn Going.go(mut g: Going, mut all: Files, line: str, depth: u64) {
+    for part in commands_of(line) {
+        if g.left == 0 { return }
+        g.left -= 1
+        let (head, text) = typed_apart(part)
+        let commands = pipes_of(head)
+        for i in 0..commands.len() {
+            let c = without_start(commands[i])
+            if c.starts_with("(") && c.len() > 2 && depth < 5 {
+                let b: [u8] = c
+                let end = std.bytes.rfind_byte(b, ')') ?? b.len()
+                let folder = g.folder.clone()
+                g.go(mut all, c[1..end], depth + 1)
+                g.folder = folder
+                for (path, more) in arrows_in(c[end..b.len()]) { g.wrote(mut all, path, more, .None) }
+                continue
+            }
+            g.one(mut all, c, if i == 0 || i + 1 == commands.len() { text } else { "" })
+        }
+    }
+}
+
+/// A command, and what's typed into it after <<EOF.
+priv fn typed_apart(part: str) -> (str, str) {
+    let b: [u8] = part
+    let texts = typed_in(b)
+    if texts.len() == 0 { return (part.clone(), "") }
+    let (start, end) = texts[0]
+    let last = start + 1
+    for i in (start + 1)..end { if b[i] == 10 { last = i + 1 } }
+    (part[0..start].clone(), part[(start + 1)..std.num.max(last, start + 1)].clone())
+}
+
+/// Without words that only say when a command runs.
+priv fn without_start(command: str) -> str {
+    let c = std.text.trim(command)
+    let turns: u64 = 0
+    while turns < 10 {
+        turns += 1
+        let b: [u8] = c
+        let end: u64 = 0
+        while end < b.len() && !is_ws(b[end]) { end += 1 }
+        if end == b.len() || !among(c[0..end].clone(), "do then else { ! time sudo command nohup if while until") { return c }
+        c = std.text.trim(c[end..b.len()])
+    }
+    c
+}
+
+/// The files that a command writes to with > and >>, and whether that adds to them.
+priv fn arrows_in(command: str) -> Vec<(str, bool)> {
+    let b: [u8] = command
+    let out: Vec<(str, bool)> = []
+    let (quote, i): (u8, u64) = (0, 0)
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && quote != 39 { i += 2; continue }
+        if quote != 0 { if c == quote { quote = 0 }; i += 1; continue }
+        if c == 39 || c == 34 { quote = c; i += 1; continue }
+        // <( ) and => aren't for writing.
+        if c != '>' || (i > 0 && (b[i - 1] == '=' || b[i - 1] == '-' || b[i - 1] == '<')) { i += 1; continue }
+        let more = i + 1 < b.len() && b[i + 1] == '>'
+        i += if more { 2u64 } else { 1u64 }
+        if i < b.len() && b[i] == '|' { i += 1 }
+        i = past_blank(b, i)
+        if i >= b.len() || b[i] == '&' || b[i] == '(' { continue }
+        let word = std.bytes.Bytes.new()
+        let q: u8 = 0
+        while i < b.len() {
+            let w = b[i]
+            if w == '\\' && q != 39 && i + 1 < b.len() { word.push_byte(b[i + 1]); i += 2; continue }
+            if q != 0 { if w == q { q = 0 } else { word.push_byte(w) }; i += 1; continue }
+            if w == 39 || w == 34 { q = w; i += 1; continue }
+            if is_ws(w) || w == ';' || w == '&' || w == '|' || w == '<' || w == '>' || w == ')' { break }
+            word.push_byte(w); i += 1
+        }
+        if !word.is_empty() { out.push((std.text.from_utf8_lossy(word), more)) }
+    }
+    out
+}
+
+/// Whether a word is a file and not a stream, a number, or a name that nobody knows the value of.
+priv fn is_file(path: str) -> bool {
+    if path == "" || path == "-" || path == "{}" || path == "." || path == "/" || all_digits(path) || path.starts_with("(") { return false }
+    if place_of(path) != .File || path.starts_with("/dev/fd/") || has_byte(path, '`') || has_byte(path, '$') { return false }
+    path.len() < 1024 && !has_byte(path, 10)
+}
+
+/// Whether it's a file for sure: with a folder or an ending. A word after > could also be part of a comparison.
+priv fn is_surely_file(path: str) -> bool {
+    if !is_file(path) { return false }
+    if has_byte(path, '/') || has_byte(path, '\\') { return true }
+    let b: [u8] = path
+    let .Some(dot) = std.bytes.rfind_byte(b, '.') else { return false }
+    if dot + 1 >= b.len() || b.len() - dot > 14 { return false }
+    for i in (dot + 1)..b.len() { if !is_wordy(b[i]) && b[i] != '-' { return false } }
+    true
+}
+
+/// A path, seen from where the line started.
+fn Going.placed(g: Going, path: str) -> str {
+    let b: [u8] = path
+    if g.folder == "" || b[0] == '/' || b[0] == '~' || (b.len() > 2 && b[1] == ':') { return path.clone() }
+    let p = if path == ".." || path.ends_with("/..") { "$path/" } else { path.clone() }
+    while p.starts_with("./") { p = p[2..p.len()].clone() }
+    let folder = g.folder.clone()
+    while p.starts_with("../") {
+        let .Some(at) = std.bytes.rfind_byte(folder, '/') else { break }
+        if at == 0 || folder.ends_with("..") { break }
+        folder = folder[0..at].clone(); p = p[3..p.len()].clone()
+    }
+    if p == "" { return folder }
+    if folder == "/" { "/$p" } else { "$folder/$p" }
+}
+
+fn Going.wrote(mut g: Going, mut all: Files, word: str, more: bool, lines: Option<u64>) {
+    for path in g.filled(word) {
+        if !is_surely_file(path) { continue }
+        all.add(FileEdit { path: g.placed(path), change: if more { .Edited } else if lines.is_some() { .Added } else { .Written }, plus: lines, minus: if lines.is_some() { .Some(0) } else { .None } })
+    }
+}
+
+fn Going.touched(g: Going, mut all: Files, words: Vec<str>, from: u64, change: Change) {
+    for i in from..words.len() { for path in g.filled(words[i]) { if is_file(path) { all.add(FileEdit { path: g.placed(path), change }) } } }
+}
+
+/// A word with the names in it replaced by what they stand for. After `for` that can be several.
+fn Going.filled(g: Going, word: str) -> Vec<str> {
+    if !has_byte(word, '$') { return [word.clone()] }
+    let b: [u8] = word
+    let out: Vec<str> = [""]
+    let i: u64 = 0
+    while i < b.len() {
+        let from = i
+        while i < b.len() && b[i] != '$' { i += 1 }
+        let plain = word[from..i].clone()
+        out = ["$o$plain" for o in out]
+        if i >= b.len() { break }
+        let braces = i + 1 < b.len() && b[i + 1] == '{'
+        let start = if braces { i + 2 } else { i + 1 }
+        let end = past_name(b, start)
+        if end == start || (braces && (end >= b.len() || b[end] != '}')) { return [] }
+        let .Some(values) = g.names.get_view(word[start..end].clone()) else { return [] }
+        if values.len() * out.len() > 50 { return [] }
+        let next: Vec<str> = []
+        for o in out { for n in 0..values.len() { if o.len() + values[n].len() < 2000 { next.push("$o${values[n]}") } } }
+        out = next
+        i = if braces { end + 1 } else { end }
+    }
+    out
+}
+
+/// The words of a command without > and what's behind it.
+priv fn words_apart(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let skip = false
+    for w in words_of(command) {
+        if skip { skip = false; continue }
+        let b: [u8] = w
+        let i = past_digits(b, 0)
+        if i < b.len() && b[i] == '&' { i += 1 }
+        if i < b.len() && (b[i] == '>' || b[i] == '<') {
+            while i < b.len() && (b[i] == '>' || b[i] == '<' || b[i] == '|') { i += 1 }
+            skip = i == b.len()
+            continue
+        }
+        out.push(w.clone())
+    }
+    out
+}
+
+/// One command, with what's typed into it.
+fn Going.one(mut g: Going, mut all: Files, command: str, text: str) {
+    let words = words_apart(command)
+    let to = arrows_in(command)
+    // NAME=value on its own, or in front.
+    let k: u64 = if words.len() > 0 && among(words[0], "export local readonly") { 1 } else { 0 }
+    while k < words.len() {
+        let .Some(s) = setting(words[k]) else { break }
+        let values = g.filled(s.value)
+        if values.len() > 0 { g.names.insert(s.name.clone(), values) } else { let _ = g.names.remove(s.name) }
+        k += 1
+    }
+    let program = if k < words.len() { program(words[k]) } else { "" }
+    if (program == "cat" || program == "tee") && text != "" {
+        // The text goes into a file. It's kept, for when it's a script that runs next.
+        let files = to.clone()
+        if program == "tee" { for (p, more) in tee_files(words, k) { files.push((p.clone(), more)) } }
+        for (path, more) in files {
+            g.wrote(mut all, path, more, .Some(line_count(text)))
+            for p in g.filled(path) { if g.texts.len() < 50 && text.len() < 200_000 { let at = g.placed(p); g.texts.insert(at, text.clone()) } }
+        }
+        return
+    }
+    if words.len() > k { g.act(mut all, program, words, k + 1, text) }
+    for (path, more) in to { g.wrote(mut all, path, more, .None) }
+}
+
+priv fn tee_files(words: Vec<str>, k: u64) -> Vec<(str, bool)> {
+    let more = words.any({ w => w == "-a" || w == "--append" })
+    let out: Vec<(str, bool)> = []
+    for i in (k + 1)..words.len() { if !words[i].starts_with("-") { out.push((words[i].clone(), more)) } }
+    out
+}
+
+/// What a program does to files that its words name.
+fn Going.act(mut g: Going, mut all: Files, name: str, words: Vec<str>, from: u64, text: str) {
+    let rest: Vec<str> = []
+    let options: Vec<str> = []
+    for i in from..words.len() { if words[i].starts_with("-") && words[i].len() > 1 { options.push(words[i].clone()) } else { rest.push(words[i].clone()) } }
+    if name == "cd" || name == "pushd" {
+        let to = if rest.len() > 0 { g.filled(rest[0]) } else { [] }
+        g.folder = if to.len() == 1 && is_file(to[0]) { let t = g.placed(to[0]); while t.len() > 1 && t.ends_with("/") { t = t[0..(t.len() - 1)].clone() }; t } else if to.len() == 1 && to[0] == "." { g.folder.clone() } else { "" }
+    } else if name == "for" {
+        if rest.len() > 2 && rest[1] == "in" { let values: Vec<str> = []; for i in 2..rest.len() { values.append_move(g.filled(rest[i])) }; g.names.insert(rest[0].clone(), values) }
+    } else if name == "tee" { for (p, more) in tee_files(words, from - 1) { g.wrote(mut all, p, more, .None) } }
+    else if name == "sed" || name == "gsed" || name == "perl" { g.touched(mut all, edited_in_place(words, from, name == "perl"), 0, .Edited) }
+    else if name == "rm" || name == "unlink" || name == "trash" { g.touched(mut all, rest, 0, .Deleted) }
+    else if name == "git" {
+        if rest.len() > 1 && rest[0] == "rm" && !options.any({ o => o == "--cached" }) { g.touched(mut all, rest, 1, .Deleted) }
+        if rest.len() > 2 && rest[0] == "mv" { g.moved(mut all, rest.slice(1, rest.len()), true) }
+    } else if name == "cp" || name == "mv" { g.moved(mut all, rest, name == "mv") }
+    else if name == "curl" || name == "wget" {
+        for i in from..words.len() { if among(words[i], if name == "curl" { "-o --output" } else { "-O --output-document" }) && i + 1 < words.len() { g.wrote(mut all, words[i + 1], false, .None) } }
+    } else if name == "apply_patch" || name == "applypatch" {
+        let patch = if text != "" { text.clone() } else if rest.len() > 0 { rest[0].clone() } else { "" }
+        let theirs = Files {}
+        patched(mut theirs, patch)
+        for f in theirs.edits { let f = f.clone(); f.path = g.placed(f.path); all.add(f) }
+    } else if is_runtime(name) {
+        let code = text.clone()
+        for i in from..words.len() { if among(words[i], "-c -e -p --eval --print") && i + 1 < words.len() { code = words[i + 1].clone(); break } }
+        // A script that was written just before.
+        if code == "" { for w in rest { for p in g.filled(w) { let at = g.placed(p); code = g.texts.lookup(at) ?? code } } }
+        if code != "" { for f in edits_by_script(code) { let f = f.clone(); f.path = g.placed(f.path); all.add(f) } }
+    }
+}
+
+/// Files that are copied or moved to somewhere. In a folder they keep their names.
+fn Going.moved(g: Going, mut all: Files, words: Vec<str>, away: bool) {
+    if words.len() < 2 { return }
+    let goals = g.filled(words[words.len() - 1])
+    for i in 0..(words.len() - 1) {
+        let from = g.filled(words[i])
+        // In a loop, the first name goes with the first goal, and so on.
+        for k in 0..std.num.max(from.len(), goals.len()) {
+            let to = if goals.len() == 0 { "" } else { goals[k % goals.len()].clone() }
+            g.moved_one(mut all, if from.len() == 0 { "" } else { from[k % from.len()].clone() }, to, away, words.len() > 2)
+        }
+    }
+}
+
+/// One file that's moved or copied. The name it had, or the one it gets, can be unknown.
+fn Going.moved_one(g: Going, mut all: Files, n: str, to: str, away: bool, several: bool) {
+    let into = several || to.ends_with("/") || to == "."
+    if away && is_file(n) { all.add(FileEdit { path: g.placed(n), change: .Deleted }) }
+    if !is_file(to) && to != "." { return }
+    let bare = last_names(n, 1)
+    if into && (!is_file(bare) || bare == "..") { return }
+    let there = if !into { to.clone() } else if to == "." { bare } else if to.ends_with("/") { "$to$bare" } else { "$to/$bare" }
+    all.add(FileEdit { path: g.placed(there) })
+}
+
+/// The files that sed -i or perl -i changes.
+priv fn edited_in_place(words: Vec<str>, from: u64, perl: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let (here, scripts) = (false, false)
+    let i = from
+    while i < words.len() {
+        let w = words[i]
+        if w == "--in-place" || w.starts_with("--in-place=") { here = true }
+        else if w == "-e" || w == "-f" || w == "--expression" || w == "--file" { scripts = true; i += 1 }
+        else if w.starts_with("--") {}
+        else if w.starts_with("-") && w.len() > 1 {
+            let letters: view str = w
+            if has_byte(letters, 'i') && !(perl && (w.starts_with("-I") || w.starts_with("-M"))) { here = true }
+            // As in -pie and -ne.
+            if letters.ends_with("e") && !w.starts_with("-i") { scripts = true; i += 1 }
+        } else { out.push(w.clone()) }
+        i += 1
+    }
+    if !here { return [] }
+    // On a Mac there's an empty word after -i, which was left out with the quotes around it.
+    if !scripts && out.len() > 0 { return out.slice(1, out.len()) }
+    out
+}
+
+/// The files that a script in Python or JavaScript writes, when their names stand in it.
+fn edits_by_script(code: str) -> Vec<FileEdit> {
+    let b: [u8] = code
+    let all = Files {}
+    let names = Map.new<str, str>()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '#' && (i == 0 || is_ws(b[i - 1])) { i = std.bytes.find_byte(b, i, b.len(), 10); continue }
+        if b[i] == 39 || b[i] == 34 {
+            // Path("a.txt").write_text is looked at from its name, so a text can be left out.
+            i = past_text(b, i)
+            continue
+        }
+        if !is_js_name(b[i]) { i += 1; continue }
+        let end = i
+        while end < b.len() && is_js_name(b[end]) { end += 1 }
+        let word = std.text.from_utf8_lossy(b[i..end])
+        let next = past_ws(b, end)
+        let behind_dot = i > 0 && b[i - 1] == '.'
+        if next < b.len() && b[next] == '=' && next + 1 < b.len() && b[next + 1] != '=' && b[next + 1] != '>' && !behind_dot {
+            let (path, _) = path_at(b, next + 1, names)
+            if path != "" { names.insert(word, path) } else { let _ = names.remove(word) }
+            i = next + 1
+            continue
+        }
+        if next < b.len() && b[next] == '(' {
+            let change: Option<Change> = if among(word, "writeFileSync writeFile appendFileSync appendFile createWriteStream") || (word == "write" && i > 3 && has_at(b, i - 4, b"bun.")) { .Some(.Edited) }
+                else if among(word, "unlinkSync rmSync") || (behind_dot && among(word, "remove unlink rm") && i > 2 && (has_at(b, i - 3, b"os.") || has_at(b, i - 3, b"fs."))) { .Some(.Deleted) } else { .None }
+            let (path, after) = path_at(b, next + 1, names)
+            if change is .Some(c) { if path != "" { all.add(FileEdit { path, change: c }) } }
+            else if word == "open" && path != "" && for_writing(b, after) { all.add(FileEdit { path }) }
+        }
+        // Path("a.txt").write_text(…), and p.write_text(…).
+        let (path, after) = path_at(b, i, names)
+        if path != "" && after < b.len() && b[after] == '.' && !behind_dot {
+            if has_at(b, after + 1, b"write_text") || has_at(b, after + 1, b"write_bytes") || (has_at(b, after + 1, b"open(") && for_writing(b, after + 6)) { all.add(FileEdit { path }) }
+            else if has_at(b, after + 1, b"unlink(") { all.add(FileEdit { path, change: .Deleted }) }
+        }
+        i = end
+    }
+    all.edits.retain({ f => is_file(f.path) })
+    all.edits
+}
+
+/// Past a text in quotes. One in Python can have three around it.
+priv fn past_text(b: [u8], at: u64) -> u64 {
+    let q = b[at]
+    if at + 2 < b.len() && b[at + 1] == q && b[at + 2] == q {
+        let i = at + 3
+        while i + 2 < b.len() { if b[i] == '\\' { i += 2 } else if b[i] == q && b[i + 1] == q && b[i + 2] == q { return i + 3 } else { i += 1 } }
+        return b.len()
+    }
+    let i = at + 1
+    while i < b.len() && b[i] != 10 { if b[i] == '\\' { i += 2 } else if b[i] == q { return i + 1 } else { i += 1 } }
+    std.num.min(i, b.len())
+}
+
+/// The path that's here: a text, a name that has one, or either in Path( ). And where it ends.
+priv fn path_at(b: [u8], from: u64, names: Map<str, str>) -> (str, u64) {
+    let i = past_ws(b, from)
+    let depth: u64 = 0
+    for start in ["pathlib.Path", "Path", "Bun.file"] {
+        let w: [u8] = start
+        if i + w.len() < b.len() && std.bytes.starts_with(b[i..b.len()], w) { let k = past_ws(b, i + w.len()); if k < b.len() && b[k] == '(' { i = past_ws(b, k + 1); depth = 1; break } }
+    }
+    if i >= b.len() { return ("", from) }
+    let path = ""
+    if b[i] == 39 || b[i] == 34 || b[i] == '`' {
+        let end = i + 1
+        while end < b.len() && b[end] != b[i] && b[end] != 10 && b[end] != '\\' { end += 1 }
+        if end >= b.len() || b[end] != b[i] || end == i + 1 { return ("", from) }
+        path = std.text.from_utf8_lossy(b[(i + 1)..end]); i = end + 1
+    } else {
+        let end = i
+        while end < b.len() && is_js_name(b[end]) { end += 1 }
+        if end == i { return ("", from) }
+        path = names.lookup(std.text.from_utf8_lossy(b[i..end])) ?? ""
+        i = end
+    }
+    if depth > 0 { i = past_ws(b, i); if i >= b.len() || b[i] != ')' { return ("", from) }; i += 1 }
+    let next = past_blank(b, i)
+    // "a" + b is something else, and so is Path("a") / "b".
+    if next < b.len() && (b[next] == '+' || b[next] == '/' || b[next] == '%' || b[next] == '[') { return ("", from) }
+    (path, i)
+}
+
+/// Whether what's behind the path given to open( ) says that it's for writing: "w", "a", "x" or with a +.
+priv fn for_writing(b: [u8], from: u64) -> bool {
+    let i = past_ws(b, from)
+    if i < b.len() && b[i] == ',' { i = past_ws(b, i + 1) }
+    if has_at(b, i, b"mode") { i = past_ws(b, i + 4); if i < b.len() && b[i] == '=' { i = past_ws(b, i + 1) } }
+    if i + 2 >= b.len() || (b[i] != 39 && b[i] != 34) { return false }
+    let k = i + 1
+    let writes = false
+    while k < b.len() && k < i + 5 && b[k] != b[i] { if b[k] == 'w' || b[k] == 'a' || b[k] == 'x' || b[k] == '+' { writes = true }; if !is_letter(b[k]) && b[k] != '+' { return false }; k += 1 }
+    writes && k < b.len() && b[k] == b[i]
+}

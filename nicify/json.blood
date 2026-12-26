@@ -1,0 +1,243 @@
+/// Values as JSON and scripts write them. Reading never fails halfway: it's a value, or nothing.
+namespace nicify
+
+/// A value. Numbers keep their text. What a script works out while it runs is `Unknown`.
+@derive(Eq)
+pub enum Val {
+    Unknown
+    Null
+    Yes
+    No
+    Num(str)
+    Text(str)
+    List(Vec<Val>)
+    Fields { names: Vec<str>, values: Vec<Val> }
+}
+
+/// How deep values may be in each other.
+priv const DEEPEST: u64 = 200
+
+/// The value that a JSON text is, or nothing when it isn't JSON.
+pub fn read_json(text: str) -> Option<Val> {
+    let b: [u8] = text
+    let at = past_ws(b, 0)
+    let v = json_value(b, mut at, 0)
+    if past_ws(b, at) < b.len() { return .None }
+    v
+}
+
+priv fn json_value(b: [u8], mut at: u64, depth: u64) -> Option<Val> {
+    at = past_ws(b, at)
+    if at >= b.len() || depth > DEEPEST { return .None }
+    let c = b[at]
+    if c == '"' { let .Some(t) = json_text(b, mut at) else { return .None }; return .Some(.Text(t)) }
+    if c == '[' {
+        let items: Vec<Val> = []
+        at = past_ws(b, at + 1)
+        if at < b.len() && b[at] == ']' { at += 1; return .Some(.List(items)) }
+        loop {
+            let .Some(v) = json_value(b, mut at, depth + 1) else { return .None }
+            items.push(v)
+            at = past_ws(b, at)
+            if at >= b.len() { return .None }
+            at += 1
+            if b[at - 1] == ']' { return .Some(.List(items)) }
+            if b[at - 1] != ',' { return .None }
+        }
+    }
+    if c == '{' {
+        let names: Vec<str> = []
+        let values: Vec<Val> = []
+        at = past_ws(b, at + 1)
+        if at < b.len() && b[at] == '}' { at += 1; return .Some(.Fields { names, values }) }
+        loop {
+            at = past_ws(b, at)
+            if at >= b.len() || b[at] != '"' { return .None }
+            let .Some(name) = json_text(b, mut at) else { return .None }
+            at = past_ws(b, at)
+            if at >= b.len() || b[at] != ':' { return .None }
+            at += 1
+            let .Some(v) = json_value(b, mut at, depth + 1) else { return .None }
+            names.push(name); values.push(v)
+            at = past_ws(b, at)
+            if at >= b.len() { return .None }
+            at += 1
+            if b[at - 1] == '}' { return .Some(.Fields { names, values }) }
+            if b[at - 1] != ',' { return .None }
+        }
+    }
+    if c == '-' || is_num(c) {
+        let from = at
+        while at < b.len() && (is_num(b[at]) || b[at] == '.' || b[at] == '-' || b[at] == '+' || b[at] == 'e' || b[at] == 'E') { at += 1 }
+        return .Some(.Num(plain_number(std.text.from_utf8_lossy(b[from..at]))))
+    }
+    for (word, v) in [("true", Val.Yes), ("false", Val.No), ("null", Val.Null)] {
+        if has_at(b, at, word) { at += word.len(); return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// A text in quotes. `at` goes past the closing one.
+priv fn json_text(b: [u8], mut at: u64) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    at += 1
+    while at < b.len() {
+        let from = at
+        while at < b.len() && b[at] != '"' && b[at] != '\\' { at += 1 }
+        out.push_bytes(b[from..at])
+        if at >= b.len() { return .None }
+        if b[at] == '"' { at += 1; return .Some(std.text.from_utf8_lossy(out)) }
+        push_escape(mut out, b, mut at)
+    }
+    .None
+}
+
+/// What stands after a backslash, as in JSON and JavaScript. `at` goes past it.
+priv fn push_escape(mut out: std.bytes.Bytes, b: [u8], mut at: u64) {
+    if at + 1 >= b.len() { at = b.len(); return }
+    let c = b[at + 1]
+    at += 2
+    if c == 'n' { out.push_byte(10) } else if c == 't' { out.push_byte(9) } else if c == 'r' { out.push_byte(13) }
+    else if c == 'b' { out.push_byte(8) } else if c == 'f' { out.push_byte(12) } else if c == 'v' { out.push_byte(11) }
+    else if c == '0' && (at >= b.len() || !is_num(b[at])) { out.push_byte(0) }
+    else if c == 10 { }
+    else if c == 'u' || c == 'x' {
+        let n = escaped_char(b, mut at, c)
+        // Two halves that make one character.
+        if n >= 0xd800 && n < 0xdc00 && at + 1 < b.len() && b[at] == '\\' && b[at + 1] == 'u' {
+            let after = at + 2
+            let low = escaped_char(b, mut after, 'u')
+            if low >= 0xdc00 && low < 0xe000 { n = 0x10000 + (n - 0xd800) * 1024 + (low - 0xdc00); at = after }
+        }
+        let _ = out.push_scalar(if n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { 0xfffdu32 } else { n })
+    } else { out.push_byte(c) }
+}
+
+/// The number in \u0041, \u{41} or \x41, after the letter.
+priv fn escaped_char(b: [u8], mut at: u64, kind: u8) -> u32 {
+    let braces = at < b.len() && b[at] == '{'
+    if braces { at += 1 }
+    let most: u64 = if braces { 6 } else if kind == 'x' { 2 } else { 4 }
+    let (n, count): (u32, u64) = (0, 0)
+    while at < b.len() && count < most {
+        let d = hex_digit(b[at])
+        if d > 15 { break }
+        n = n * 16 + d; at += 1; count += 1
+    }
+    if braces && at < b.len() && b[at] == '}' { at += 1 }
+    if count == 0 { 0xfffd } else { n }
+}
+
+priv fn hex_digit(c: u8) -> u32 {
+    if is_num(c) { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u32() } else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u32() } else { 99 }
+}
+
+/// 1.0 as 1, and 1.50 as 1.5.
+priv fn plain_number(text: str) -> str {
+    let b: [u8] = text
+    let dot = std.bytes.find_byte(b, 0, b.len(), '.')
+    if dot == b.len() || b.any({ c => c == 'e' || c == 'E' }) { return text.clone() }
+    let end = b.len()
+    while end > dot + 1 && b[end - 1] == '0' { end -= 1 }
+    if end == dot + 1 { end = dot }
+    std.text.from_utf8_lossy(b[0..end])
+}
+
+/// A member of an object. The last one counts when there are several with the name.
+pub fn Val.field(v: Val, name: str) -> Option<view Val> {
+    match v {
+        .Fields { names, values } => { let i = names.len(); while i > 0 { i -= 1; if names[i] == name { return .Some(values[i]) } }; .None }
+        _ => .None
+    }
+}
+
+pub fn Val.is_fields(v: Val) -> bool { match v { .Fields { .. } => true, _ => false } }
+
+/// The text of a member, without space around it, or "" when it has none.
+pub fn Val.said(v: Val, name: str) -> str { std.text.trim(v.exactly(name) ?? "") }
+
+/// The text of a member just as it is.
+pub fn Val.exactly(v: Val, name: str) -> Option<str> {
+    let .Some(x) = v.field(name) else { return .None }
+    match x { .Text(t) => .Some(t.clone()), _ => .None }
+}
+
+/// The first of these members that has a text.
+fn Val.said_any(v: Val, names: str) -> str {
+    for name in names.split(" ") { let t = v.said(name); if t != "" { return t } }
+    ""
+}
+
+/// A member that's a whole number, also when it's written as a text.
+fn Val.count_of(v: Val, name: str) -> Option<u64> {
+    let .Some(x) = v.field(name) else { return .None }
+    match x { .Num(t) | .Text(t) => { let t = std.text.trim(t); if all_digits(t) && t.len() < 16 { .Some(number_in(t)) } else { .None } }, _ => .None }
+}
+
+/// The first of these members that's a whole number.
+fn Val.count_any(v: Val, names: str) -> Option<u64> { for n in names.split(" ") { if v.count_of(n) is .Some(c) { return .Some(c) } }; .None }
+
+fn Val.is_on(v: Val, name: str) -> bool {
+    let .Some(x) = v.field(name) else { return false }
+    match x { .Yes => true, .Text(t) => t == "true" || t == "True" || t == "TRUE", _ => false }
+}
+
+/// The texts in a member that's a list, or the one text it is.
+fn Val.texts(v: Val, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.field(name) else { return out }
+    match x {
+        .List(items) => { for i in items { match i { .Text(t) => out.push(t.clone()), _ => {} } } }
+        .Text(t) => out.push(t.clone())
+        _ => {}
+    }
+    out
+}
+
+/// A value on one line, as JSON. It ends after about `most` bytes.
+pub fn Val.line(v: Val, most: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, v, most)
+    let raw = squeezed(std.text.from_utf8_lossy(out))
+    if raw.len() > most { "${raw[0..raw.floor_char_boundary(most)]}…" } else { raw }
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, v: Val, most: u64) {
+    if out.len() > most { return }
+    match v {
+        .Unknown | .Null => out.push_str("null")
+        .Yes => out.push_str("true")
+        .No => out.push_str("false")
+        .Num(t) => out.push_str(t)
+        .Text(t) => push_quoted(mut out, t, most)
+        .List(items) => {
+            if items.len() == 0 { out.push_str("[]"); return }
+            for i in 0..items.len() { if out.len() > most { return }; out.push_str(if i == 0 { "[ " } else { ", " }); push_value(mut out, items[i], most) }
+            out.push_str(" ]")
+        }
+        .Fields { names, values } => {
+            let any = false
+            for i in 0..names.len() {
+                if values[i] == .Unknown { continue }
+                if out.len() > most { return }
+                out.push_str(if any { ", " } else { "{ " }); any = true
+                push_quoted(mut out, names[i], most); out.push_str(": "); push_value(mut out, values[i], most)
+            }
+            out.push_str(if any { " }" } else { "{}" })
+        }
+    }
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, t: str, most: u64) {
+    let b: [u8] = t
+    out.push_byte('"')
+    for c in b {
+        if out.len() > most { return }
+        if c == '"' || c == '\\' { out.push_byte('\\'); out.push_byte(c) }
+        else if c == 10 { out.push_str("\\n") } else if c == 13 { out.push_str("\\r") } else if c == 9 { out.push_str("\\t") }
+        else if c == 8 { out.push_str("\\b") } else if c == 12 { out.push_str("\\f") }
+        else if c < 32 { out.push_str("\\u00"); out.push_hex(c.to_u64(), 2, .Lower) }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}

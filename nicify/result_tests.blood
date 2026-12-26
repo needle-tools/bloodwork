@@ -1,0 +1,75 @@
+/// How the use of a tool went.
+namespace nicify
+
+fn went(command: str, result: str) -> Vec<str> {
+    ["${match b.tone { .Neutral => "", .Danger => "! ", .Warning => "? ", .Success => "+ " }}${b.label} | ${b.title}" for b in badges(tool("Bash", "{\"command\":${quoted(command)}}", ""), result)]
+}
+
+fn wrapped(code: i64, output: str) -> str { "Chunk ID: a1\nWall time: 0.1000 seconds\nProcess exited with code $code\nOriginal token count: 10\nOutput:\n$output" }
+
+test "what Codex puts around the output comes off" {
+    let r = outcome(wrapped(2, "hello\n"))
+    assert r.wrapped && r.body == "hello" && (r.exit ?? 0) == 2 && (r.tokens ?? 0) == 10 && (r.seconds ?? 0.0) > 0.09
+    let s = outcome("Script completed\nWall time 0.4 seconds\nOutput:\n\n{\"chunk_id\":\"a\",\"exit_code\":1,\"output\":\"hi\\n\"}")
+    assert s.body == "hi" && (s.exit ?? 0) == 1
+    let running = outcome("Chunk ID: a1 Wall time: 10.0 seconds Process running with session ID 12 Original token count: 0 Output:")
+    assert running.running && (running.session ?? 0) == 12 && running.body == ""
+    assert (outcome("Exit code 3\nno such file").exit ?? 0) == 3
+    assert !outcome("Wall time is a nice name").wrapped && !outcome("Exit code").wrapped
+}
+
+test "tests say how many passed and failed, and which" {
+    assert went("bun test cart.test.ts", wrapped(0, "(pass) one\n(pass) two\n(skip) later\n1 todo\n\n 2 pass\n 0 fail\n 1 skip\n 1 todo")) == ["+ ✓2 | 2 tests passed\n- one\n- two", "skip 1 | 1 test skipped\n- later", "todo 1 | 1 todo test"]
+    assert went("npx vitest run src/cart.test.js", wrapped(1, "Test Files  1 failed | 2 passed (3)\nTests  3 failed | 20 passed (23)\nWarnings  2")) == ["! ✕3 | 3 tests failed", "? ⚠2 | 2 warnings", "+ ✓20 | 20 tests passed"]
+    assert went("pytest tests/test_cart.py", wrapped(0, "================ 7 passed, 2 warnings in 1.20s ================")) == ["? ⚠2 | 2 warnings", "+ ✓7 | 7 tests passed"]
+    assert went("npx playwright test tests/cart.spec.js", "Exit code: 1\nWall time: 34.0000 seconds\nOutput:\nRunning 2 tests using 1 worker\n  ✘  1 tests/cart.spec.js:12:1 › pays (30.0s)\n  ✓  2 tests/cart.spec.js:34:1 › opens (1.0s)\n") == ["! ✕1 | 1 test failed\n- tests/cart.spec.js:12:1 › pays", "+ ✓1 | 1 test passed\n- tests/cart.spec.js:34:1 › opens"]
+}
+
+test "a run of tests that failed says so, also when it printed no numbers" {
+    assert went("bun test", "Exit code 1\nerror: Cannot find module 'tea'") == ["! exit 1 | Test command failed"]
+    assert went("bun test", wrapped(1, "")) == ["! exit 1 | Test command failed"]
+    assert went("bun test", " 3 pass\n 1 fail") == ["! ✕1 | 1 test failed", "+ ✓3 | 3 tests passed"]
+}
+
+test "colors don't hide the numbers" {
+    assert went("npx vitest run", "\u{1b}[31m2 failed\u{1b}[39m | \u{1b}[32m5 passed\u{1b}[39m") == ["! ✕2 | 2 tests failed", "+ ✓5 | 5 tests passed"]
+}
+
+test "a check of Svelte says its errors and warnings" {
+    assert went("npx svelte-check", wrapped(0, "Loading\nsvelte-check found 0 errors and 13 warnings in 8 files")) == ["? ⚠13 | 13 Svelte warnings"]
+    assert went("npx svelte-check", wrapped(0, "svelte-check found 0 errors and 0 warnings")) == ["+ ✓ | No Svelte diagnostics"]
+}
+
+test "a search says how much it found" {
+    assert went("rg -n 'tea' src", wrapped(0, "src/a.ts:12:tea\nsrc/b.ts:44:tea\n")) == ["2 results | 2 visible search results"]
+    assert went("rg -n 'tea' src", wrapped(0, "")) == ["no results | Search returned no visible result lines"]
+    assert went("rg -n 'tea' src", wrapped(1, "")) == ["no results | Search returned no visible result lines"]
+    assert went("rg -n 'tea' src", wrapped(2, "bad pattern")) == ["! exit 2 | Search command failed"]
+    // Lines of other commands aren't results.
+    assert went("cat a.txt; rg -n 'tea' src", wrapped(0, "one\ntwo\nthree")).len() == 0
+}
+
+test "fetching says how much came" {
+    assert went("curl -s https://example.com/tea", "x".repeat(1536)) == ["1.5 KB | 1,536 bytes fetched"]
+    assert went("curl -sI https://example.com/tea", wrapped(0, "HTTP/2 200\nContent-Length: 1200000\n")) == ["1.1 MB | 1,200,000 bytes fetched"]
+    assert went("curl -s https://example.com/tea", wrapped(6, "")) == ["! exit 6 | Fetch command failed"]
+    assert went("curl -s https://example.com/tea", wrapped(0, "")) == ["! no result | Fetch command completed without visible response data"]
+}
+
+test "a page's console says its errors and warnings" {
+    let list = tool("list_console_messages", "{}", "")
+    let b = badges(list, "Wall time: 0.0027 seconds\nOutput:\n[{\"type\":\"text\",\"text\":\"## Console messages\\nmsgid=1 [error] Broken\\nmsgid=2 [warn] Old\\nmsgid=3 [debug] ok\"}]")
+    assert b.len() == 2 && b[0].label == "✕1" && b[1].title == "1 console warning"
+    let c = badges(list, "{\"success\":true,\"data\":{\"messages\":[{\"type\":\"error\",\"text\":\"boom\"},{\"type\":\"warning\",\"text\":\"careful\"},{\"type\":\"log\",\"text\":\"ok\"}]}}")
+    assert c.len() == 2 && c[0].label == "✕1" && c[1].label == "⚠1"
+}
+
+test "a command that failed says with what" {
+    assert went("ls nowhere", "Exit code 2\nls: nowhere: No such file or directory") == ["! exit 2 | Command failed"]
+    assert went("ls", "a.txt").len() == 0
+}
+
+test "several files are counted" {
+    assert went("git add a.ts b.ts", "") == ["2 files | 2 files staged"]
+    assert went("git add a.ts", "").len() == 0
+}
