@@ -1,0 +1,202 @@
+/// Hiding folders the way someone does it: clicks and typing in the settings, and then on the map.
+namespace bloodwork
+
+/// The settings while they're open, and the window after that.
+priv fn draw_front(s: App, mut v: ui.View<Msg>) { if s.prefs.open { draw_settings(s, mut v) } else { draw_app(s, mut v) } }
+
+/// All that a press on what's in front says.
+priv fn presses(mut s: App, x: f32, y: f32, typed: str) -> Vec<Msg> needs { DesktopSys } {
+    s.quotes = []
+    let sh = ui.Window.headless(.Dark)
+    let w = if s.prefs.open { ui.Scene.open<Msg>(8192u64, SET_W, SET_H) } else { ui.Scene.open<Msg>(8192u64, 1200.0, 800.0) }
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_front)
+    w.input_with(mut s, .Down { x, y }, draw_front, note_click)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_front)
+    w.input_with(mut s, .Up { x, y }, draw_front, note_click)
+    if typed != "" { w.input_with(mut s, .Commit { text: typed.clone() }, draw_front, note_click) }
+    let out = s.quotes.map({ q => q.go.clone() })
+    s.quotes = []
+    out
+}
+
+/// A window at work: the app, and the index that would be another thread's.
+priv struct Desk_ { app: App, live: Mutex<Live>, study: Mutex<Study>, model: Model }
+
+priv fn put_away(move d: Desk_) {
+    let Desk_ { app: _app, live, study, model: _model } = move d
+    let _ = Mutex.into_inner(move live)
+    let _ = Mutex.into_inner(move study)
+}
+
+/// Does what presses say, then what the index has to do for that, and draws again.
+priv fn Desk_.obey(mut d: Desk_, all: Vec<Msg>) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for m in all { d.app.on(m.clone(), d.live, d.study, d.model) }
+    d.live.with { mut l =>
+        let o = std.mem.replace(mut l.orders, Orders {})
+        if o.sift is .Some(q) { l.sift(q.clone()) }
+        l.index.drain()
+        l.version += 1
+    }
+    d.app.refresh(d.live, d.study)
+}
+
+/// Clicks on what says `msg` in the settings. False when there's no such place.
+priv fn Desk_.click(mut d: Desk_, msg: Msg) -> bool needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    d.app.quotes = []
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(8192u64, SET_W, SET_H)
+    w.prefer(.Instant)
+    let _ = w.step_with(d.app, mut sh, ui.OutlineText {}, draw_front)
+    for row in 0..24u64 { for col in 0..60u64 {
+        let (x, y) = ((col * 12 + 6).to_f32(), (row * 12 + 6).to_f32())
+        d.app.quotes.clear()
+        w.input_with(mut d.app, .Down { x, y }, draw_front, note_click)
+        w.input_with(mut d.app, .Up { x, y }, draw_front, note_click)
+        let said = d.app.quotes.map({ q => q.go.clone() })
+        if said.contains(msg) { d.app.quotes = []; d.obey(said); return true }
+    } }
+    false
+}
+
+/// Clicks into the field for a new rule and types.
+priv fn Desk_.type_rule(mut d: Desk_, text: str) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for row in 0..24u64 {
+        let said = presses(mut d.app, 330.0, (row * 12 + 6).to_f32(), text)
+        if said.contains(.Set(.Typed(text.clone()))) { d.obey(said); return }
+    }
+}
+
+/// Whether the folder of this name has a cell right now, and a place in it with nothing else.
+priv fn Desk_.cell(d: Desk_, name: str) -> Option<(f32, f32)> {
+    d.live.with { mut l => for c in d.app.disk.cells {
+        if c.id.to_u64() < l.index.tree.dirs.len() && c.id != 0u32 { if std.bytes.eq(l.index.tree.name(c.id), std.bytes.of_str(name)) { return .Some((c.x.to_f32(), (c.y - c.r * 0.93).to_f32())) } }
+    }; .None }
+}
+
+priv fn Desk_.size(d: Desk_, path: str) -> i64 { d.live.with { mut l => size_at(l.index, path) } }
+
+test "hiding, showing and taking a rule away, by clicking" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, LexSys, DesktopSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-hiding", |dir: str| {
+        make_files(dir)
+        let ix = read_all(dir, Sieve {})
+        ix.tree.rebase()
+        let s = App { home: "/Users/ada", mode: .Disk, headless: true, shown: true }
+        s.prefs.cover.spots.push(Site { path: dir.clone() })
+        s.prefs.open = true
+        s.prefs.pane = .Rules
+        let d = Desk_ { app: move s, live: Mutex.new(Live { index: move ix, place: Place {}, phase: .Live }), study: Mutex.new(Study {}), model: Model {} }
+        d.app.disk.w = 1200.0; d.app.disk.h = 800.0
+        d.obey([])
+        d.app.disk.cam = d.app.disk.home()
+        d.obey([])
+        let (whole, films) = (d.size(dir), d.size("$dir/films"))
+        assert d.cell("films") is .Some(_) && d.cell("shop") is .Some(_)
+        assert d.app.detail == size_text(whole)
+        // Type a name and press Hide.
+        d.type_rule("films")
+        assert d.app.prefs.typed == "films"
+        assert d.click(.Set(.AddRule("", false)))
+        assert d.app.prefs.cover.rules.len() == 1 && d.app.prefs.typed == ""
+        assert d.cell("films") is .None && d.cell("shop") is .Some(_)
+        assert d.size(dir) == whole && d.app.detail == "${size_text(whole)}, ${size_text(films)} hidden"
+        assert d.app.prefs.left == [films]
+        // Its box, off and on again.
+        assert d.click(.Set(.RuleOn(0)))
+        assert d.cell("films") is .Some(_) && d.app.detail == size_text(whole)
+        assert d.click(.Set(.RuleOn(0)))
+        assert d.cell("films") is .None
+        // From hidden to shown and back.
+        assert d.click(.Set(.RuleKeep(0)))
+        assert d.cell("films") is .Some(_) && d.app.prefs.left == [0]
+        assert d.click(.Set(.RuleKeep(0)))
+        assert d.cell("films") is .None && d.app.prefs.left == [films]
+        // Taken away, and put back.
+        assert d.click(.Set(.RuleGone(0)))
+        assert d.cell("films") is .Some(_)
+        assert d.click(.Set(.RuleGone(0)))
+        assert d.cell("films") is .None && d.app.detail.contains("hidden")
+        put_away(move d)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "a project with hidden packages keeps its size and says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, LexSys, DesktopSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-hiding", |dir: str| {
+        make_files(dir)
+        let ix = read_all(dir, Sieve {})
+        ix.tree.rebase()
+        let s = App { home: "/Users/ada", mode: .Disk, headless: true, shown: true }
+        s.prefs.cover.spots.push(Site { path: dir.clone() })
+        s.prefs.open = true
+        s.prefs.pane = .Rules
+        let d = Desk_ { app: move s, live: Mutex.new(Live { index: move ix, place: Place {}, phase: .Live }), study: Mutex.new(Study {}), model: Model {} }
+        d.app.disk.w = 1200.0; d.app.disk.h = 800.0
+        d.obey([])
+        d.app.disk.cam = d.app.disk.home()
+        d.type_rule("node_modules")
+        assert d.click(.Set(.AddRule("", false)))
+        let (shop, packages) = (d.size("$dir/shop"), d.size("$dir/shop/node_modules"))
+        // A click on its cell, beside what's in it.
+        d.app.prefs.open = false
+        let at = d.cell("shop") ?? (0.0f32, 0.0f32)
+        d.obey(presses(mut d.app, at.0, at.1, ""))
+        let picked = d.app.selected
+        let id = d.live.with { mut l => l.index.tree.locate(std.bytes.of_str("$dir/shop")).0 }
+        assert picked == id
+        d.obey([])
+        assert d.app.panel.size == size_text(shop)
+        assert d.app.panel.rows.any({ r => r.name == "Hidden" && r.value == size_text(packages) })
+        assert !d.app.panel.rows.any({ r => r.name == "node_modules" })
+        // Going to the hidden folder ends at the project.
+        let away = d.live.with { mut l => l.index.tree.locate(std.bytes.of_str("$dir/shop/node_modules/pad")).0 }
+        d.obey([.GoTo(away)])
+        assert d.app.selected == id
+        // It grows, and that's told.
+        let before = d.size(dir)
+        try { std.sys.Fs.write("$dir/shop/node_modules/pad/more", Vec.filled(400000, 1u8))? } catch { std.sys.IoError { .. } => assert false }
+        d.live.with { mut l => l.index.queue(away, false) }
+        d.obey([])
+        let more = d.size(dir) - before
+        assert more >= 400000
+        assert d.app.panel.rows.any({ r => r.name == "Hidden" && r.value == size_text(packages + more) })
+        assert d.app.panel.growth.contains(growth_text(more)) && d.app.detail.contains(growth_text(more))
+        put_away(move d)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+/// Waits until the running engine says so, for a few seconds.
+priv fn wait_for(live: Mutex<Live>, so: |Live| -> bool) -> bool needs { std.sys.Clock } {
+    for _i in 0..400 { if live.with({ mut l => so(l) }) { return true }; std.time.sleep(std.time.millis(20)) }
+    false
+}
+
+test "the engine hears about hidden folders while it runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, DesktopSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-hiding", |dir_: str| {
+        // Events come with the folder's real path.
+        let dir = if dir_.starts_with("/var/") { "/private$dir_/disk" } else { "$dir_/disk" }
+        try { std.sys.Fs.create_dir(dir)? } catch { std.sys.IoError { .. } => assert false }
+        try { std.sys.Fs.create_dir("$dir_/kept")? } catch { std.sys.IoError { .. } => assert false }
+        make_files(dir)
+        let ok: Vec<bool> = []
+        if Live.open(std.bytes.of_str(dir), [], 1_800_000_000) is .Some(l) {
+            l.sift(rules_of([("node_modules", false)]))
+            let live = Mutex.new(l)
+            scope {
+                let engine = fork { run_engine(live, "$dir_/kept/index.bin", "", Model {}, 0) }
+                ok.push(wait_for(live, { l => l.phase == .Live && l.index.tree.hidden > 0 }))
+                let (total, hidden) = live.with { mut l => (l.index.tree.dirs[0].total, l.index.tree.hidden) }
+                try { std.sys.Fs.write("$dir/shop/node_modules/pad/more", Vec.filled(400000, 1u8))? } catch { std.sys.IoError { .. } => {} }
+                ok.push(wait_for(live, { l => l.index.tree.hidden >= hidden + 400000 && l.index.tree.dirs[0].total - total == l.index.tree.hidden - hidden }))
+                // Another rule while it runs.
+                live.with { mut l => l.orders.sift = .Some(rules_of([("films", false)])) }
+                EventSys.poke()
+                ok.push(wait_for(live, { l => l.index.tree.hidden == size_at(l.index, "$dir/films") }))
+                live.with { mut l => l.orders.stop = true }
+                EventSys.poke()
+                std.tasks.Task.join_ok(move engine)
+            }
+            let _ = Mutex.into_inner(move live)
+        }
+        assert ok == [true, true, true]
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
