@@ -159,8 +159,8 @@ priv fn say_git(mut out: Vec<Part>, d: Did) {
     let .Git { action, targets, revisions, rev, pattern, staged } = d else { return }
     let first = word_at(targets, 0)
     match action {
-        "fetch" | "push" | "pull" => {
-            put(mut out, with_word(if action == "fetch" { "Fetch git refs" } else if action == "push" { "Push changes" } else { "Pull changes" }, first))
+        "fetch" | "push" | "push-force" | "pull" => {
+            put(mut out, with_word(if action == "fetch" { "Fetch git refs" } else if action == "push" { "Push changes" } else if action == "push-force" { "Force-push changes" } else { "Pull changes" }, first))
             for i in 1..targets.len() {
                 let t = targets[i]
                 let clean = if t.starts_with("+") || t.starts_with("^") { t[1..t.len()].clone() } else { t.clone() }
@@ -171,9 +171,19 @@ priv fn say_git(mut out: Vec<Part>, d: Did) {
                     "${if x == "" { "(delete)" } else { x }} → ${if y == "" { "(matching)" } else { y }}"
                 } else { short_ref(clean) }
                 put(mut out, " ")
-                out.push(.Ref { text: if t.starts_with("^") { "exclude $text" } else { text }, ref: t.clone(), operation: action.clone(), remote: first.clone() })
+                out.push(.Ref { text: if t.starts_with("^") { "exclude $text" } else { text }, ref: t.clone(), operation: if action == "push-force" { "push" } else { action.clone() }, remote: first.clone() })
             }
         }
+        "push-delete" => { put(mut out, "Delete remote branch"); put_refs(mut out, targets, 1, "push", first); if first != "" { put(mut out, " on $first") } }
+        "branch-list" => put(mut out, "List branches")
+        "branch-create" => { put(mut out, "Create branch"); put_refs(mut out, targets, 0, "branch", "") }
+        "branch-delete" => { put(mut out, "Delete branch"); put_refs(mut out, targets, 0, "branch", "") }
+        "branch-rename" => put(mut out, with_word("Rename branch", std.text.join(targets, " → ")))
+        "tag-delete" => { put(mut out, "Delete tag"); put_refs(mut out, targets, 0, "tag", "") }
+        "reset-hard" => { put(mut out, "Discard changes, reset to"); put_refs(mut out, if targets.len() > 0 { targets.clone() } else { ["HEAD"] }, 0, "reset", "") }
+        "reset-keep" => { put(mut out, "Reset to"); put_refs(mut out, if targets.len() > 0 { targets.clone() } else { ["HEAD"] }, 0, "reset", ""); put(mut out, ", keep changes") }
+        "unstage" => { put(mut out, "Unstage"); if targets.len() == 0 { put(mut out, " all") } else { put_after(mut out, " ", targets) } }
+        "clean" | "clean-look" => { put(mut out, if action == "clean" { "Delete untracked files" } else { "List untracked files" }); put_after(mut out, " in ", targets) }
         "status" => put(mut out, "Check git status")
         "remote" => put(mut out, "Check git remotes")
         "log" => put(mut out, "Show recent commits")

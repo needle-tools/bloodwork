@@ -42,10 +42,51 @@ priv fn is_revision(w: str) -> bool {
     b.len() >= 7 && b.len() <= 40 && !b.any({ c => !(is_num(c) || (c >= 'a' && c <= 'f')) })
 }
 
+/// Whether one of these letters or words is among the options, also as in -fd.
+priv fn has_option(words: [str], from: u64, letters: str, long: str) -> bool {
+    for w in words[from..words.len()] {
+        if w == "--" { return false }
+        if w.starts_with("--") { let b: [u8] = w; if among(w[0..std.bytes.find_byte(b, 0, b.len(), '=')].clone(), long) { return true } }
+        else if w.starts_with("-") { let b: [u8] = w; for c in std.bytes.of_str(letters) { if std.bytes.find_byte(b, 1, b.len(), c) < b.len() { return true } } }
+    }
+    false
+}
+
+/// What git moves, throws away or makes, which its options say and not its name. A look at something isn't among them.
+priv fn git_change(words: [str], from: u64, verb: str) -> Option<Did> {
+    let names = [w.clone() for w in words[from..words.len()] if !w.starts_with("-")]
+    let after = has_word(words, "--")
+    match verb {
+        "branch" => {
+            if has_option(words, from, "dD", "--delete") { return .Some(git("branch-delete", names)) }
+            if has_option(words, from, "mM", "--move") { return .Some(git("branch-rename", names)) }
+            if has_option(words, from, "u", "--show-current --set-upstream-to --unset-upstream --edit-description") { return .None }
+            if has_option(words, from, "arlv", "--all --remotes --list --contains --no-contains --merged --no-merged --points-at --sort --format --verbose") { return .Some(git("branch-list", [])) }
+            if names.len() > 0 { .Some(git("branch-create", [names[0].clone()])) } else { .None }
+        }
+        "checkout" => if has_option(words, from, "bB", "--orphan") && names.len() > 0 { .Some(git("branch-create", [names[0].clone()])) } else { .None }
+        "switch" => if has_option(words, from, "cC", "--create --force-create --orphan") && names.len() > 0 { .Some(git("branch-create", [names[0].clone()])) } else { .None }
+        "reset" => {
+            if has_option(words, from, "", "--hard") { return .Some(git("reset-hard", names)) }
+            if has_option(words, from, "", "--soft --mixed --keep --merge") || (!after && names.len() > 0 && is_revision(names[0])) { return .Some(git("reset-keep", names)) }
+            .Some(git("unstage", names))
+        }
+        "clean" => .Some(git(if has_option(words, from, "n", "--dry-run") { "clean-look" } else { "clean" }, names))
+        "push" => {
+            if has_option(words, from, "d", "--delete") { return .Some(git("push-delete", names)) }
+            if has_option(words, from, "f", "--force --force-with-lease") { return .Some(git("push-force", git_names(words, from, words.len(), false))) }
+            .None
+        }
+        "tag" => if has_option(words, from, "d", "--delete") { .Some(git("tag-delete", names)) } else { .None }
+        _ => .None
+    }
+}
+
 priv fn git_did(words: [str]) -> Option<Did> {
     let at = git_verb(words)
     let verb = low_case(word_at(words, at))
     let n = words.len()
+    if git_change(words, std.num.min(at + 1, words.len()), verb) is .Some(d) { return .Some(d.clone()) }
     if among(verb, "status remote log branch rev-parse commit") { return .Some(git(verb, [])) }
     if verb == "diff" {
         let split = n
@@ -162,7 +203,7 @@ priv fn tested(words: [str], from: u64) -> Vec<str> {
         let w = words[i]
         i += 1
         if w == "--" { continue }
-        if w.starts_with("-") { if among(w, "--basetemp --confcutdir --environment --grep-invert --grep --import-mode --max-concurrency --max-workers --maxWorkers --maxfail --min-workers --minWorkers --pool --test-name-pattern --project --reporter --repeat-each --retries --rootdir --shard --tb --config --timeout --testTimeout --workers -t -c -j -k -m") { i += 1 }; continue }
+        if w.starts_with("-") { if among(w, "--basetemp --confcutdir --environment --grep-invert --grep --import-mode --max-concurrency --max-workers --maxWorkers --maxfail --min-workers --minWorkers --pool --test-name-pattern --project --reporter --repeat-each --retries --root --rootdir --shard --tb --config --timeout --testTimeout --workers -t -c -j -k -m") { i += 1 }; continue }
         if has_byte(w, '|') || has_byte(w, '>') { break }
         out.push(w.clone())
     }

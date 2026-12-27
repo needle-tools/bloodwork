@@ -172,7 +172,26 @@ fn Memory.codex_item(mut m: Memory, line: [u8], start: u64, v: u64) {
 }
 
 priv fn has_text(line: [u8], at: u64, name: [u8]) -> bool { if line_field(line, at, name) is .Some(v) { line[v] == '"' } else { false } }
-priv fn units_at(line: [u8], v: u64) -> u64 { text_units(line[v..line_value_end(line, v)]) }
+priv fn units_at(line: [u8], v: u64) -> u64 { let end = line_value_end(line, v); text_units(line[v..end]) - picture_excess(line[v..end]) }
+
+/// About what a picture takes, in characters. It doesn't depend on how long its data is.
+priv const PICTURE: u64 = 6000
+
+/// How much of a text is the data of pictures beyond what they take.
+fn picture_excess(b: [u8]) -> u64 { if b.len() <= PICTURE { 0 } else { excess_after(b, b"base64,") + excess_after(b, b"\"data\":\"") } }
+
+priv fn excess_after(b: [u8], mark: [u8]) -> u64 {
+    let over: u64 = 0
+    let i = std.bytes.find(b, 0, b.len(), mark)
+    while i < b.len() {
+        let from = i + mark.len()
+        let to = from
+        while to < b.len() && (is_letter(b[to]) || is_num(b[to]) || b[to] == '+' || b[to] == '/' || b[to] == '=') { to += 1 }
+        if to - from > PICTURE { over += to - from - PICTURE }
+        i = std.bytes.find(b, to, b.len(), mark)
+    }
+    over
+}
 
 fn Memory.hear_claude(mut m: Memory, line: [u8], h: Head, start: u64) {
     let (theirs, mine, along) = (line_says(line, h.kind, b"assistant"), line_says(line, h.kind, b"user"), line_says(line, h.kind, b"attachment"))

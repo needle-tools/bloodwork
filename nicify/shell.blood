@@ -37,19 +37,64 @@ priv fn words_from(command: str, mut at: Vec<u64>, stop: bool) -> Vec<str> {
         if quote != 0 { if c == quote { quote = 0 } else { now.push_byte(c) }; i += 1; continue }
         if inner > 0 { now.push_byte(c); i += 1; continue }
         if c == 39 || c == 34 { quote = c; i += 1; continue }
+        if c == '{' {
+            if braces_end(b, i) is .Some(end) {
+                now.push_byte(1)
+                for k in (i + 1)..end { now.push_byte(if b[k] == ',' { 2 } else { b[k] }) }
+                now.push_byte(3)
+                i = end + 1
+                continue
+            }
+        }
         if stop && (c == 10 || c == ';' || c == '&' || c == '|' || c == '<' || c == '>') {
             // The number in front of an arrow belongs to the arrow.
             if (c == '<' || c == '>') && from < i && all_digits(command[from..i]) { now.clear() }
             break
         }
         if is_ws(c) {
-            if !now.is_empty() { out.push(std.text.from_utf8_lossy(now)); at.push(from); now.clear() }
+            if !now.is_empty() { add_word(mut out, mut at, now, from); now.clear() }
             from = b.len()
         } else { now.push_byte(c) }
         i += 1
     }
-    if !now.is_empty() { out.push(std.text.from_utf8_lossy(now)); at.push(from) }
+    if !now.is_empty() { add_word(mut out, mut at, now, from) }
     out
+}
+
+/// Where the braces at `i` end when they stand for several words, as in {a,b}. Ones inside of others are left alone.
+priv fn braces_end(b: [u8], i: u64) -> Option<u64> {
+    if i > 0 && b[i - 1] == '$' { return .None }
+    let comma = false
+    for k in (i + 1)..b.len() {
+        let c = b[k]
+        if c == ',' { comma = true }
+        else if c == '}' { return if comma { .Some(k) } else { .None } }
+        else if !(is_plain(c) || c == '*' || c == '?' || c == '@' || c == '~' || c == '#') { return .None }
+    }
+    .None
+}
+
+/// The most words that braces may stand for.
+priv const BRACES_MOST: u64 = 64
+
+/// Adds a word, or those that its braces stand for. Bytes 1 to 3 are written in place of { , and }.
+priv fn add_word(mut out: Vec<str>, mut at: Vec<u64>, word: [u8], from: u64) {
+    let all: Vec<str> = [""]
+    let i: u64 = 0
+    while i < word.len() {
+        let open = std.bytes.find_byte(word, i, word.len(), 1)
+        let plain_text = std.text.from_utf8_lossy(word[i..open])
+        all = ["$a$plain_text" for a in all]
+        if open == word.len() { break }
+        let close = std.bytes.find_byte(word, open, word.len(), 3)
+        let choices = std.text.from_utf8_lossy(word[(open + 1)..close]).split("\u{2}")
+        if all.len() * choices.len() > BRACES_MOST { choices = ["{${std.text.join(choices, ",")}}"] }
+        let more: Vec<str> = []
+        for a in all { for c in choices { more.push("$a$c") } }
+        all = move more
+        i = close + 1
+    }
+    for a in all { if a != "" { out.push(a.clone()); at.push(from) } }
 }
 
 /// Whether it means only itself, wherever it is.

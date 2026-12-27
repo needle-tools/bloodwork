@@ -15,9 +15,29 @@ priv fn number_json(name: str, n: Option<u64>) -> str { if n is .Some(n) { ",\"$
 fn tool_line(line: str) -> str {
     let .Some(v) = read_json(line) else { return "{}" }
     let input = v.exactly("toolInput") ?? ""
-    if v.field("toolInput") is .Some(x) { if x.is_fields() { input = compact(x) } }
+    if v.field("toolInput") is .Some(x) { if !(x is .Text(_)) { input = compact(x) } }
     let u = tool(v.said("toolName"), input, v.said("namespace"))
     u.json(badges(u, v.exactly("result") ?? ""), edits_of(u.calls))
+}
+
+/// What's known about the same besides that: the script in it, where it runs, what was read, and what can be shown.
+fn around_line(line: str) -> str {
+    let .Some(v) = read_json(line) else { return "{}" }
+    let input = v.exactly("toolInput") ?? ""
+    if v.field("toolInput") is .Some(x) { if !(x is .Text(_)) { input = compact(x) } }
+    let u = tool(v.said("toolName"), input, v.said("namespace"))
+    let result = v.exactly("result") ?? ""
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"language\":${quoted(script_language_of(u))}")
+    if inline_script(u) is .Some(s) { out.push_str(",\"inline\":{\"language\":${quoted(s.language)},\"title\":${quoted(s.title)},\"code\":${quoted(s.code)}}") }
+    let a = around(u)
+    out.push_str(",\"host\":${quoted(a.host)},\"launcher\":${quoted(a.launcher)},\"layers\":[${std.text.join([quoted(l.label) for l in a.layers], ",")}]")
+    out.push_str(",\"env\":[${std.text.join([quoted("${s.name}=${s.value}") for s in a.env], ",")}],\"flags\":[${std.text.join([quoted("${s.name}=${s.value}") for s in a.flags], ",")}]")
+    if approval_badge(u, Asked {}) is .Some(b) { out.push_str(",\"approval\":${quoted(b.label)}") }
+    if printed_so_far(u, result) is .Some(p) { out.push_str(",\"printed\":${quoted(p.text)}") }
+    if what_was_read(u, result) is .Some(r) { out.push_str(",\"read\":${quoted(r.body)}") }
+    out.push_str(",\"shown\":[${std.text.join([quoted(if s.path != "" { s.path } else { s.url }) for s in shown_by(u, result, "")], ",")}]}")
+    std.text.from_utf8_lossy(out)
 }
 
 /// A value as JSON that can be read again.
