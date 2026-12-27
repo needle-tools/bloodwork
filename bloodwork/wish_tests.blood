@@ -1,0 +1,60 @@
+namespace bloodwork
+
+priv const NOW: i64 = 1_790_000_000
+priv fn wish(text: str) -> Wish { Wish.read(text, NOW, "/Users/ada") }
+priv fn bit(k: str) -> u64 { 1u64 << (kind_named(k) ?? 0).to_u32() }
+
+test "kinds go by many names, with or without a space after the colon" {
+    for text in ["kind:3d", "kind: 3d", "kind: 3d model", "KIND:3D models", "type:models", "is:mesh"] { let w = wish(text); assert w.kinds == bit("3d"); assert w.words.len() == 0; assert w.filters == 1 }
+    let w = wish("kind:image,video castle")
+    assert w.kinds == (bit("image") | bit("video"))
+    assert w.words == ["castle"]
+    assert wish("kind: 3d castle").words == ["castle"]
+    assert wish("kind: ai models").kinds == bit("ai")
+    assert wish("kind:folder dist").folders
+    // An ending is a kind of its own.
+    assert wish("kind:glb").ends == ["glb"]
+}
+
+test "endings, but not names that begin with a dot" {
+    assert wish(".glb").ends == ["glb"]
+    assert wish("*.xyz").ends == ["xyz"]
+    assert wish("ext:glb,.fbx").ends == ["glb", "fbx"]
+    assert wish(".gitignore").words == [".gitignore"]
+    assert wish(".git/config").words == [".git/config"]
+}
+
+test "sizes" {
+    assert wish(">100MB").least == 100_000_000
+    assert wish("> 1.5 gb castle").least == 1_500_000_000
+    assert wish("> 1.5 gb castle").words == ["castle"]
+    assert wish("size:<2k").most == 2000
+    assert wish("size: > 20 MB").least == 20_000_000
+    let w = wish("10MB..1GB")
+    assert w.least == 10_000_000 && w.most == 1_000_000_000
+    assert wish("size:lots").odd.len() == 1
+}
+
+test "times" {
+    assert wish("changed:7d").since == NOW - 604_800
+    assert wish("changed:2026").since == 1_767_225_600
+    assert wish("changed:2026").until == 1_798_761_599
+    assert wish("changed:2024-02").until - wish("changed:2024-02").since == 29 * 86_400 - 1
+    assert wish("changed:<1y").until == NOW - 31_536_000 - 1
+    assert span_in("2026-13", NOW) is .None
+}
+
+test "places, what to leave out, quotes and order" {
+    assert wish("in:~/Shop castle").inside == "/Users/ada/Shop"
+    assert wish("in:Shop").inside == "shop"
+    let w = wish("castle -backup not:old \"two words\"")
+    assert w.words == ["castle", "two words"]
+    assert w.without == ["backup", "old"]
+    assert wish("castle").rank == .Best
+    assert wish("kind:3d").rank == .Biggest
+    assert wish("changed:today").rank == .Newest
+    assert wish("castle by:size").rank == .Biggest
+    assert !wish("  ").any()
+    // A colon in a name isn't a filter.
+    assert wish("std:map").words == ["std:map"]
+}

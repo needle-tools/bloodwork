@@ -65,6 +65,11 @@ pub struct Live {
     main: u64 = 0
     /// A new place has been read, and there may be projects in it.
     seek: bool = false
+    /// Some files aren't known by name yet, and whether they've been asked for.
+    pub naming: bool = false
+    asked_names: bool = false
+    /// The state of the index as it was saved last.
+    saved_as: u64 = 0
 }
 
 /// How long macOS may hold events back to deliver them together.
@@ -204,7 +209,7 @@ pub fn Live.renew(mut l: Live, now_s: i64) -> bool {
 
 /// Runs until told to stop. `path` is where the snapshot goes, and `keep` the projects. Somebody who
 /// needs to hear about more than what the snapshot misses says from where on.
-pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u64) needs { DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u64) needs { FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let (root, since, dev) = live.with { mut l => (std.slice.to_vec(std.bytes.of_str(l.main_path())), if from != 0 && from < l.place.event && l.phase == .CatchingUp { from } else { l.place.event }, l.index.dev) }
     let many = live.with { mut l => if l.seats.len() > 0 { l.listen_all(from) }; l.seats.len() > 0 }
     if !many { let _ = EventSys.start(root, since, LATENCY_MS) }
@@ -258,8 +263,9 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         }
 
         let (jobs, lanes, sieve) = live.with { mut l =>
+            l.name_all()
             l.index.start_again(std.perf.now_ns() / 1_000_000)
-            let lanes: u64 = if l.index.rereading() && l.phase == .Live { 1 } else { list_lanes() }
+            let lanes: u64 = if l.index.rereading() && l.phase == .Live && !l.naming { 1 } else { list_lanes() }
             let out: Vec<Job> = if l.index.busy() { l.index.deal() } else { [] }
             if l.phase == .Scanning || l.changed.len() + (if many { 0 } else { out.len() }) > 5000 { l.changed.clear(); l.all_changed = true }
             else { for j in out { if !l.new_to(j.id) { l.changed.push(j.id) } } }
@@ -288,10 +294,11 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(heard_to, std.time.wall_ns() / 1_000_000_000) }
             // A half-read index is never saved: it would pass for a complete one.
             let due = l.dirty && l.phase != .Scanning && !l.index.busy() && (orders.stop || orders.rebase || l.save_now || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else { SAVE_EVERY_MS }))
-            if due { l.dirty = false; l.save_now = false; .Some(if many { true } else { l.index.tree.save_to(l.place, path) }) } else { .None }
+            if due { l.dirty = false; l.save_now = false; .Some(if many { true } else { l.saved_as = l.index.tree.stamp(l.place); l.index.tree.save_to(l.place, path) }) } else { .None }
         }
         if save is .Some(kept_) {
             let fine = if many { save_seats(live) } else { kept_ }
+            if fine { save_files(live, path) }
             // Losing a snapshot costs a rescan at the next start, nothing more, so carry on.
             if !fine { std.sys.Stdio.eprintln("Couldn't save the index to $path") }
             // It's tried again after a while, and the window says so until then.

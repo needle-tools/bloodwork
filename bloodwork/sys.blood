@@ -34,10 +34,10 @@ pub shareable extern service DiskSys {
 
 // O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
 priv const OPEN_FLAGS: i32 = 0x0110_0100
-// RETURNED_ATTRS | ERROR | NAME | DEVID | OBJTYPE
-priv const COMMON: u32 = 0xA000_000Bu32
+// RETURNED_ATTRS | ERROR | NAME | DEVID | OBJTYPE | MODTIME
+priv const COMMON: u32 = 0xA000_040Bu32
 priv const ERROR_BIT: u32 = 0x2000_0000u32
-priv const REQUIRED: u32 = 0x8000_000Bu32
+priv const REQUIRED: u32 = 0x8000_040Bu32
 priv const DIR_MOUNT: u32 = 0x4u32
 // LINKCOUNT | ALLOCSIZE
 priv const FILE_ATTRS: u32 = 0x5u32
@@ -64,6 +64,9 @@ pub struct Found {
     pub odd: bool = false
     /// What the rules say about it: SHOWN, HIDDEN or ON_THE_WAY.
     pub out: u8 = 0u8
+    /// Its files among `Piece.found`, from the first to one past the last.
+    pub from: u32 = 0u32
+    pub to: u32 = 0u32
 }
 
 /// A folder to list. `deep` also lists everything below it, even where the index has it already.
@@ -90,6 +93,8 @@ pub struct Piece {
     pub listed: u64 = 0
     /// The files themselves, when someone wants to see them.
     pub leaves: Option<Vec<Leaf>> = .None
+    /// Every file: where its name starts, how long that is, size, time and a hash of the name.
+    pub found: Vec<u32> = []
 }
 
 /// The share of a file one name is charged for. Hard links split the file, and clones split only
@@ -167,10 +172,10 @@ priv fn list_folder(mut p: Piece, at: u64, path: [u8], close: bool, mut buf: std
     if folder == 0 { return false }
     defer { DiskSys.close_folder(folder) }
     let (own, files, odd) = (0i64, 0u32, false)
-    let from = p.rows.len()
+    let (from, first) = (p.rows.len(), p.found.len())
     loop {
         let n = DiskSys.next_files(folder, mut buf.slice_mut(0, BULK_BYTES))
-        if n < 0 { p.rows.truncate(from); return false }
+        if n < 0 { p.rows.truncate(from); p.found.truncate(first); return false }
         if n == 0 { break }
         let raw = buf.view_of()
         let rec: u64 = 0
@@ -178,7 +183,7 @@ priv fn list_folder(mut p: Piece, at: u64, path: [u8], close: bool, mut buf: std
             let start = rec
             rec += std.bytes.load_u32_le(raw, start).to_u64()
             let links = std.bytes.load_u32_le(raw, start + 8)
-            let name = raw[(start + 24)..(start + 24 + std.bytes.load_u32_le(raw, start + 12).to_u64())]
+            let name = raw[(start + 32)..(start + 32 + std.bytes.load_u32_le(raw, start + 12).to_u64())]
             if std.bytes.load_u32_le(raw, start + 4) == 2u32 {
                 let at_name = p.names.len().to_u32()
                 for b in name { p.names.push(b) }
@@ -188,12 +193,13 @@ priv fn list_folder(mut p: Piece, at: u64, path: [u8], close: bool, mut buf: std
             let bytes = std.bytes.load_u64_le(raw, start + 16).to_i64()
             let size = charge(bytes, bytes, links, 1u32)
             if links > 1u32 { odd = true }
-            if p.leaves is .Some(_) { p.leaves = add_leaf(std.mem.take(mut p.leaves), name, size) }
+            if p.leaves is .Some(_) { p.leaves = add_leaf(std.mem.take(mut p.leaves), name, size) } else { p.find(name, size, std.bytes.load_u32_le(raw, start + 24)) }
             own += size
             files += 1
         }
     }
     let r = p.rows[at]
+    r.from = first.to_u32() / FOUND_WIDE.to_u32(); r.to = (p.found.len() / FOUND_WIDE).to_u32()
     r.own = own; r.files = files; r.odd = odd || (at < p.deep.len() && close && !p.deep[at])
     r.kids_from = from.to_u32(); r.kids_to = p.rows.len().to_u32()
     p.rows[at] = r
@@ -208,6 +214,7 @@ priv fn list_row(mut p: Piece, at: u64, path: [u8], dev: u32, close: bool, mut b
     let own: i64 = 0
     let files: u32 = 0
     let from = p.rows.len()
+    let first = p.found.len()
     let attrs = AttrList { common: COMMON, dir: DIR_MOUNT, file: FILE_ATTRS, extended: CLONE_COUNT }
     loop {
         // 0x20: read the extended attributes.
@@ -215,6 +222,7 @@ priv fn list_row(mut p: Piece, at: u64, path: [u8], dev: u32, close: bool, mut b
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 p.rows.truncate(from)
+                p.found.truncate(first)
                 return false
             }
         }
@@ -238,7 +246,9 @@ priv fn list_row(mut p: Piece, at: u64, path: [u8], dev: u32, close: bool, mut b
             let name_len = std.bytes.load_u32_le(raw, q + 4).to_u64() - 1
             if std.bytes.load_u32_le(raw, q + 8) != dev { continue }
             let kind = std.bytes.load_u32_le(raw, q + 12)
-            q += 16
+            // When it last changed, in seconds and nanoseconds.
+            let time = small_time(std.bytes.load_u64_le(raw, q + 16).to_i64())
+            q += 32
             if kind == 2u32 {
                 // Skip mount points and automount triggers.
                 if (has_dir & DIR_MOUNT) != 0u32 && (std.bytes.load_u32_le(raw, q) & 3u32) != 0u32 { continue }
@@ -255,6 +265,7 @@ priv fn list_row(mut p: Piece, at: u64, path: [u8], dev: u32, close: bool, mut b
                 if clones > 1u32 { private_bytes = private_size(fd, raw[name_at..(name_at + name_len + 1)], allocated) }
                 let size = charge(allocated, private_bytes, links, clones)
                 if p.leaves is .Some(_) { p.leaves = add_leaf(std.mem.take(mut p.leaves), raw[name_at..(name_at + name_len)], size) }
+                p.find(raw[name_at..(name_at + name_len)], size, time)
                 own += size
                 files += 1
             }
@@ -264,7 +275,15 @@ priv fn list_row(mut p: Piece, at: u64, path: [u8], dev: u32, close: bool, mut b
     p.rows[at].files = files
     p.rows[at].kids_from = from.to_u32()
     p.rows[at].kids_to = p.rows.len().to_u32()
+    p.rows[at].from = (first / FOUND_WIDE).to_u32()
+    p.rows[at].to = (p.found.len() / FOUND_WIDE).to_u32()
     true
+}
+
+/// Notes a file.
+pub fn Piece.find(mut p: Piece, name: [u8], bytes: i64, time: u32) {
+    p.found.push(p.names.len().to_u32()); p.found.push(name.len().to_u32()); p.found.push(small_size(bytes)); p.found.push(time); p.found.push(0u32)
+    for b in name { p.names.push(b) }
 }
 
 priv fn add_leaf(move to: Option<Vec<Leaf>>, name: [u8], bytes: i64) -> Option<Vec<Leaf>> {

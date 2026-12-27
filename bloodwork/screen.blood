@@ -107,6 +107,7 @@ priv fn draw_foot(s: App, mut v: ui.View<Msg>) {
                     v.rect("done", ui.Box { w: .Fixed(120.0 * s.progress), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(TEXT)) }) })
                 }
             }
+            if s.glow_by != "" { v.row("lit", ui.Box { w: .Hug, style: quiet(mut v, true) }) { mut v => v.on_click(.LightOut); caption(mut v, "t", "${s.glow_by}, show everything again") } }
             v.spacer("push", .Fill, .Fixed(1.0))
             caption(mut v, "power", power(s))
         }
@@ -296,14 +297,15 @@ priv fn draw_jump(s: App, mut v: ui.View<Msg>) {
             let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pane(PANEL, 0.62)), radius: 10.0, pad: ui.Insets.all(8.0), shadow_blur: 40.0, shadow_dy: 14.0, enter_dy: 6.0, fade_enter: true, fade_exit: true })
             v.col("box", ui.Box { w: .Fixed(std.f32.min(640.0, s.w - 40.0)), style: back, gap: 2.0 }) { mut v =>
                 let field = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(ink(TEXT)), bg: .Some(pane(0xffffffu32, 0.0)), border: .Some(pane(0xffffffu32, 0.0)), pad: ui.Insets.xy(10.0, 8.0) })
-                v.field("query", "Find projects, files, packages, or a session by what you remember of it", s.query, .{ h: .Fixed(40.0), style: field }, { move q => .Query(q) })
+                v.field("query", "Find projects, any file on the disk, packages, or a session by what you remember of it", s.query, .{ h: .Fixed(40.0), style: field }, { move q => .Query(q) })
                 v.on_key(.Down, ui.Mods {}, .Step(1i32))
                 v.on_key(.Up, ui.Mods {}, .Step(-1i32))
                 v.on_key(.Enter, ui.Mods {}, .PickChosen)
                 v.on_key(.Escape, ui.Mods {}, .CloseJump)
+                chips_in(mut v, "filters", filter_chips(s.query), std.f32.min(640.0, s.w - 40.0) - 16.0)
                 let heads: f32 = 0.0
                 for f in s.found { if f.head != "" { heads += 22.0 } }
-                v.scroll("found", ui.Box { h: .Fixed(std.f32.min(s.found.len().to_f32() * 31.0 + heads, s.h * 0.8 - 80.0)) }) { mut v => v.col("all", ui.Box {}) { mut v => for i in 0..s.found.len() {
+                v.scroll("found", ui.Box { h: .Fixed(std.f32.min(s.found.len().to_f32() * 31.0 + heads, s.h * 0.8 - 140.0)) }) { mut v => v.col("all", ui.Box {}) { mut v => for i in 0..s.found.len() {
                     let f = s.found[i]
                     if f.head != "" { v.row_at("head", i, ui.Box { h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", f.head, words(mut v, 10.0, ui.FACE_MONO, MUTED)) } }
                     let look = v.style(ui.Style { bg: if i == s.chosen { .Some(ink(RAISED)) } else { .None }, hover_bg: .Some(ink(RAISED)), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
@@ -553,16 +555,23 @@ pub fn beside_app(name: str) -> str needs { DesktopSys } {
 }
 
 /// The index as it was saved. The file's contents aren't needed after that.
-priv fn open_live(path: str, root: str) -> Option<Live> needs { DiskSys, EventSys, std.sys.Clock, std.sys.Fs } {
+priv fn with_files(move l: Option<Live>, path: str) -> Option<Live> needs { FileSys, std.sys.Fs } {
+    let .Some(x) = move l else { return .None }
+    x.take_files(path)
+    .Some(move x)
+}
+
+priv fn open_live(path: str, root: str) -> Option<Live> needs { FileSys, DiskSys, EventSys, std.sys.Clock, std.sys.Fs } {
     let saved = map_file(path)
     let live = Live.open(std.bytes.of_str(root), saved.view_of(), std.time.wall_ns() / 1_000_000_000)
     unmap(move saved)
+    if live is .Some(_) { live = with_files(move live, path) }
     live
 }
 
 /// Runs the menu-bar app. `--root PATH` picks the folder to measure.
 pub fn run_app(args: Vec<str>) -> u8
-    needs { UnpackSys, DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    needs { FileSys, UnpackSys, DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let dir = home_folder()
     let home_dir = home_path()
     let prefs = read_prefs(dir, home_dir)
@@ -581,6 +590,7 @@ pub fn run_app(args: Vec<str>) -> u8
     let chosen = false
     // For images: a project to isolate, a package to compare, a file to read, a search, a filter.
     let (alone, package, read, query, keep) = ("", "", "", "", "")
+    let light = false
     let (play, save_shot) = ("", "")
     let play_at: f64 = 0.5
     let hold: i64 = 0
@@ -614,6 +624,7 @@ pub fn run_app(args: Vec<str>) -> u8
         if args[i] == "--package" && i + 1 < args.len() { package = args[i + 1].clone() }
         if args[i] == "--read" && i + 1 < args.len() { read = args[i + 1].clone() }
         if args[i] == "--query" && i + 1 < args.len() { query = args[i + 1].clone() }
+        if args[i] == "--light" { light = true }
         if args[i] == "--keep" && i + 1 < args.len() { keep = args[i + 1].clone() }
         if args[i] == "--shot" && i + 1 < args.len() { s.shot = args[i + 1].clone() }
         if args[i] == "--save-shot" && i + 1 < args.len() { save_shot = args[i + 1].clone() }
@@ -717,6 +728,7 @@ pub fn run_app(args: Vec<str>) -> u8
             let historian = fork { if !frozen { run_sessions(study, model, homes, "$dir/sessions.bin") } }
             let scholar = fork { if !frozen { run_meanings(study, minds, helper) } }
             let typist = fork { run_pages(study) }
+            let seeker = fork { run_seeker(live, study, home_dir) }
             let companion = fork { if !frozen { run_watch(study, homes) } }
             let quiet_run = s.headless
             let scout = fork { if !frozen && !quiet_run { run_places(live, study, home_dir, temp, "$dir/places.bin") } }
@@ -822,6 +834,11 @@ pub fn run_app(args: Vec<str>) -> u8
                 if s.headless { std.sys.Stdio.eprintln(s.measure_watch(live, study, std.num.max(1i64, hold).to_u64() * 1000)); s.frame_ms = 0.0; hold = 0 }
                 if s.start_round > 0 && s.start_round <= s.watch.line.chapters.len() { s.rewind(s.watch.line.chapters[s.start_round - 1].beat + 2, live, study); s.past_open = true }
             }
+            if query != "" && s.headless {
+                s.on(.OpenJump, live, study, model); s.on(.Query(query.clone()), live, study, model)
+                for _i in 0..500 { if s.sought.query != "" { break }; std.time.sleep(std.time.millis(10)); s.refresh(live, study) }
+                if light { s.on(.LightUp, live, study, model); for _i in 0..500 { if s.glow_by != "" { break }; std.time.sleep(std.time.millis(10)); s.refresh(live, study) } }
+            }
             // For measuring from outside.
             if hold > 0 { std.time.sleep(std.time.millis(hold * 1000)) }
             if save_shot != "" { std.sys.Stdio.eprintln("snapshot saved: ${export_shot(save_shot, live, s, study)}") }
@@ -836,11 +853,12 @@ pub fn run_app(args: Vec<str>) -> u8
                 let on = r.next(mut s, { st, mut sh => shell(st, mut sh) }, { id, st, mut v => if id == .Settings { draw_settings(st, mut v) } else { draw_app(st, mut v) } }, { mut st, move msg, mut c =>
                     let asks = msg == .OpenJump
                     let moves = msg is .Walk(_) || msg == .Focus
+                    let words_ = msg is .Query(_)
                     let (before, pressed) = (st.ear(), is_press(msg))
                     st.on(msg, live, study, model)
                     st.answer(before, pressed)
                     // The keys go to the map again, not to the button that was clicked last.
-                    if asks { c.focus(query_id()) } else if moves { c.focus(ui.Id.none()) }
+                    if asks || words_ { c.focus(query_id()) } else if moves { c.focus(ui.Id.none()) }
                 })
                 if !on { s.quit = true }
                 if s.save {
@@ -867,10 +885,12 @@ pub fn run_app(args: Vec<str>) -> u8
             EventSys.nudge()
             EventSys.rouse()
             EventSys.stir()
+            EventSys.beckon()
             std.tasks.Task.join_ok(move engine)
             std.tasks.Task.join_ok(move student)
             std.tasks.Task.join_ok(move scholar)
             std.tasks.Task.join_ok(move typist)
+            std.tasks.Task.join_ok(move seeker)
             std.tasks.Task.join_ok(move librarian)
             std.tasks.Task.join_ok(move historian)
             std.tasks.Task.join_ok(move companion)

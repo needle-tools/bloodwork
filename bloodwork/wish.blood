@@ -1,0 +1,246 @@
+/// What someone asks for when looking for files: words, and filters such as `kind:3d`, `.glb`, `>100MB`,
+/// `changed:7d` and `in:shop`. All of them have to hold.
+namespace bloodwork
+
+/// Kinds of files by their endings. The place in this list is the kind's number, so new ones go at the end.
+pub const KIND_ENDS: [(str, str, str); 16] = [
+    ("Other", "other", "")
+    ("3D models", "3d model models mesh meshes 3dmodel 3dmodels", "glb gltf fbx obj usd usda usdc usdz blend stl ply dae 3ds abc vrm max ma mb c4d skp step stp iges igs 3mf x3d wrl splat spz ksplat lwo mtl vox off b3dm pcd las laz e57 sldprt sldasm f3d 3dm hip hiplc")
+    ("Images", "image images picture pictures photo photos img", "png jpg jpeg gif webp avif heic heif tif tiff bmp ico icns svg exr hdr ktx ktx2 basis dds tga psd psb raw cr2 cr3 nef arw dng orf rw2 jxl qoi jp2 pnm ppm pgm xcf cur")
+    ("Videos", "video videos film films movie movies", "mp4 mov m4v mkv avi webm wmv flv mpg mpeg mxf m2ts 3gp ogv prproj")
+    ("Audio", "audio sound sounds music", "mp3 wav flac aac m4a ogg opus aif aiff wma mid midi caf amr als logicx")
+    ("Code", "code source", "ts tsx js jsx mjs cjs mts cts svelte vue astro rs py pyi go c h cc cpp cxx hpp hh m mm swift kt kts java cs fs vb rb php pl lua r jl dart scala clj ex exs erl hs ml zig nim blood sh bash zsh fish ps1 bat cmd sql wgsl glsl hlsl metal vert frag shader cginc compute shadergraph html htm css scss sass less ipynb gradle cmake proto graphql wat asm s")
+    ("Documents", "document documents doc docs text texts", "md mdx markdown txt rtf pdf doc docx odt pages tex epub mobi rst adoc org ppt pptx key odp xls xlsx ods numbers")
+    ("Archives", "archive archives zip zips", "zip gz tgz tar 7z rar bz2 xz zst lz4 br jar war whl deb rpm apk aab ipa cab unitypackage vsix nupkg crate xip")
+    ("Data", "data", "json jsonl json5 ndjson yaml yml toml xml csv tsv parquet arrow sqlite sqlite3 db db3 plist ini cfg conf env geojson avro npy npz mat h5 hdf5 pkl pickle feather lmdb mdb ldb sst wal")
+    ("AI models", "ai weights checkpoint checkpoints llm", "safetensors gguf ggml onnx pt pth ckpt tflite mlmodel mlmodelc mlpackage pb caffemodel engine llamafile litertlm")
+    ("Fonts", "font fonts", "ttf otf woff woff2 ttc eot dfont fnt")
+    ("Apps and libraries", "app apps program programs binary binaries library libraries lib exe", "exe dll so dylib a lib o node msi appimage wasm app framework bundle xcframework pdb dsym rlib rmeta class pyc pyo pyd ko efi sys")
+    ("Disk images", "disk diskimage diskimages vm iso dmg", "dmg iso img vmdk vhd vhdx qcow2 qcow vdi sparseimage sparsebundle vma toast")
+    ("Logs", "log logs", "log out err trace crash ips etl evtx")
+    ("Design files", "design", "fig sketch xd ai eps indd afdesign afphoto afpub sbs sbsar spp drawio excalidraw aep aepx kra")
+    ("Backups and leftovers", "backup backups temp temporary leftover leftovers", "bak old orig tmp temp part crdownload download swp swo dmp core cache")
+]
+
+/// What chosen endings count as, next to the kinds above.
+pub const CHOSEN: u64 = 23
+
+@derive(Copy, Eq)
+pub enum Rank { Best, Biggest, Newest, Smallest, Oldest }
+
+pub struct Wish {
+    /// In lower case. What's in quotes is one of them.
+    pub words: Vec<str> = []
+    pub without: Vec<str> = []
+    /// Numbers of kinds, one bit each.
+    pub kinds: u64 = 0
+    /// Endings without their dot.
+    pub ends: Vec<str> = []
+    pub least: i64 = 0
+    pub most: i64 = -1
+    pub since: i64 = 0
+    pub until: i64 = -1
+    /// Only below folders of this name, or below this one when it's a path.
+    pub inside: str = ""
+    pub rank: Rank = .Best
+    ranked: bool = false
+    /// Only folders.
+    pub folders: bool = false
+    /// Every word of it was understood, and at least one was a filter.
+    pub filters: u64 = 0
+    /// What looks like a filter and isn't one.
+    pub odd: Vec<str> = []
+}
+
+/// Something is asked at all.
+pub fn Wish.any(w: Wish) -> bool { w.words.len() > 0 || w.filters > 0 }
+
+pub fn kind_named(word: str) -> Option<u64> {
+    let want = word.replace(" ", "")
+    if want == "" { return .None }
+    for i in 0..KIND_ENDS.len() { if lower(KIND_ENDS[i].0).replace(" ", "") == want || KIND_ENDS[i].1.split(" ").any({ n => n == want }) { return .Some(i) } }
+    .None
+}
+pub fn kind_title(k: u64) -> str { if k < KIND_ENDS.len() { KIND_ENDS[k].0.clone() } else { "" } }
+
+/// Bytes in `100MB`, `1.5 gb` or `20k`. Without a unit it's megabytes, since nobody looks for bytes.
+pub fn bytes_in(text: str) -> Option<i64> {
+    let raw = std.bytes.of_str(text)
+    let i: u64 = 0
+    let (whole, part, scale) = (0.0f64, 0.0f64, 1.0f64)
+    let (dot, any) = (false, false)
+    while i < raw.len() {
+        let c = raw[i]
+        if (c == '.' || c == ',') && !dot { dot = true } else if c >= '0' && c <= '9' { any = true; let d = (c - '0').to_f64(); if dot { scale /= 10.0; part += d * scale } else { whole = whole * 10.0 + d } } else { break }
+        i += 1
+    }
+    if !any { return .None }
+    let unit: f64 = match std.text.trim(std.text.from_utf8_lossy(raw[i..raw.len()])) { "b" | "byte" | "bytes" => 1.0, "k" | "kb" => 1000.0, "" | "m" | "mb" => 1_000_000.0, "g" | "gb" => 1_000_000_000.0, "t" | "tb" => 1_000_000_000_000.0, _ => return .None }
+    let n = (whole + part) * unit
+    if n > 1e17 { .None } else { .Some(n.to_i64()) }
+}
+
+/// The start of a day in seconds since 1970, from its date. Days begin at midnight in UTC.
+priv fn day_at(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    (era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468) * 86_400
+}
+
+priv fn all_digits(s: str) -> bool { s.len() > 0 && !std.bytes.of_str(s).any({ c => c < '0' || c > '9' }) }
+
+/// From when until when, for `7d`, `today`, `2026` or `2026-03`.
+pub fn span_in(text: str, now: i64) -> Option<(i64, i64)> {
+    let day = now - now % 86_400
+    match text { "today" => { return .Some((day, -1)) }, "yesterday" => { return .Some((day - 86_400, day - 1)) }, "week" => { return .Some((now - 604_800, -1)) }, "month" => { return .Some((now - 2_592_000, -1)) }, "year" => { return .Some((now - 31_536_000, -1)) }, _ => {} }
+    let parts = text.split("-")
+    if parts[0].len() == 4 && parts.len() <= 3 && parts.all({ p => all_digits(p) }) {
+        let y = (parts[0].parse_u64() ?? 0).to_i64()
+        if y < 1970 || y > 2200 { return .None }
+        if parts.len() == 1 { return .Some((day_at(y, 1, 1), day_at(y + 1, 1, 1) - 1)) }
+        let m = (parts[1].parse_u64() ?? 0).to_i64()
+        if m < 1 || m > 12 { return .None }
+        if parts.len() == 2 { return .Some((day_at(y, m, 1), (if m == 12 { day_at(y + 1, 1, 1) } else { day_at(y, m + 1, 1) }) - 1)) }
+        let d = (parts[2].parse_u64() ?? 0).to_i64()
+        if d < 1 || d > 31 { return .None }
+        return .Some((day_at(y, m, d), day_at(y, m, d) + 86_399))
+    }
+    let raw = std.bytes.of_str(text)
+    if raw.len() < 2 { return .None }
+    let number = std.text.from_utf8_lossy(raw[0..(raw.len() - 1)])
+    if !all_digits(number) { return .None }
+    let n = number.parse_u64() ?? 1_000_000
+    let unit: i64 = match raw[raw.len() - 1] { 'h' => 3600, 'd' => 86_400, 'w' => 604_800, 'm' => 2_592_000, 'y' => 31_536_000, _ => return .None }
+    if n > 100_000 { .None } else { .Some((now - n.to_i64() * unit, -1)) }
+}
+
+/// Splits what was typed at spaces, keeping what's in quotes together. The bool says whether it was quoted.
+priv fn pieces(text: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let now: Vec<u8> = []
+    let (open, quoted) = (false, false)
+    for c in std.bytes.of_str(text) {
+        if c == '"' { open = !open; quoted = true; continue }
+        if !open && (c == ' ' || c == '\t' || c == '\n') { if now.len() > 0 { out.push((std.text.from_utf8_lossy(now), quoted)) }; now.clear(); quoted = false; continue }
+        now.push(c)
+    }
+    if now.len() > 0 { out.push((std.text.from_utf8_lossy(now), quoted)) }
+    out
+}
+
+priv fn Wish.end(mut w: Wish, text: str) {
+    let e = std.text.trim(text.replace("*", "").replace(".", " ")).split(" ")
+    let last = e[e.len() - 1].clone()
+    if last != "" && last.len() <= 16 && !w.ends.contains(last) { w.ends.push(last) }
+}
+
+/// `>100MB`, `<=2gb` or `10MB..1GB`.
+priv fn Wish.size(mut w: Wish, text: str) -> bool {
+    if text.contains("..") {
+        let ab = text.split("..")
+        if ab.len() != 2 { return false }
+        let (a, b) = (if ab[0] == "" { Option<i64>.Some(0) } else { bytes_in(ab[0]) }, if ab[1] == "" { Option<i64>.Some(-1) } else { bytes_in(ab[1]) })
+        let .Some(x) = a else { return false }
+        let .Some(y) = b else { return false }
+        w.least = x; w.most = y
+        return true
+    }
+    let over = text.starts_with(">")
+    let bare = text.replace(">", "").replace("<", "").replace("=", "").replace("+", "")
+    let .Some(n) = bytes_in(bare) else { return false }
+    if text.starts_with("<") { w.most = n } else { let _ = over; w.least = n }
+    true
+}
+
+/// Understands what was typed. `now` is in seconds since 1970, and `home` what `~` stands for.
+pub fn Wish.read(text: str, now: i64, home: str) -> Wish {
+    let w = Wish {}
+    let all = pieces(text)
+    let i: u64 = 0
+    while i < all.len() {
+        let (whole, quoted) = all[i].clone()
+        i += 1
+        let word = lower(whole)
+        let raw = std.bytes.of_str(word)
+        let cut = std.bytes.find_byte(raw, 0, raw.len(), ':')
+        if !quoted || cut < raw.len() {
+            if cut > 0 && cut < raw.len() {
+                let head = std.text.from_utf8_lossy(raw[0..cut])
+                let (rest, exact) = (std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()]), std.text.from_utf8_lossy(std.bytes.of_str(whole)[(cut + 1)..raw.len()]))
+                let known = ["kind", "type", "is", "ext", "size", "changed", "modified", "date", "in", "under", "by", "sort", "not", "without"].any({ k => k == head })
+                // `kind: 3d model` is as good as `kind:3d`.
+                let took: u64 = 0
+                if known && rest == "" && i < all.len() { rest = lower(all[i].0); exact = all[i].0.clone(); took = 1 }
+                let fine = known && rest != ""
+                if fine { match head {
+                    "kind" | "type" | "is" => {
+                        for k in rest.split(",") {
+                            if k == "folder" || k == "folders" || k == "dir" { w.folders = true; continue }
+                            let (one, more) = (k.clone(), 0u64)
+                            // As many of the next words as still make a kind.
+                            let best = kind_named(one)
+                            for n in 1u64..3 { let at = i + took + n - 1; if at < all.len() { one = "$one ${lower(all[at].0)}"; if kind_named(one) is .Some(b) { best = .Some(b); more = n } } }
+                            if best is .Some(b) { w.kinds = w.kinds | (1u64 << b.to_u32()); took += more } else if k != "" { if ending_kind(k) != 0 { w.end(k) } else { fine = false } }
+                        }
+                    }
+                    "ext" => { for k in rest.split(",") { w.end(k) } }
+                    "size" => {
+                        // `size: > 100 MB` in as many words as it takes.
+                        let text_ = rest.clone()
+                        fine = w.size(text_)
+                        for n in 0u64..2 { let at = i + took; if at < all.len() { let longer = "$text_${lower(all[at].0)}"; let was = (w.least, w.most); if w.size(longer) { text_ = longer; took += 1; fine = true } else { w.least = was.0; w.most = was.1; let _ = n; break } } }
+                    }
+                    "changed" | "modified" | "date" => { let before = rest.starts_with("<") || rest.starts_with("before"); let t = rest.replace("<", "").replace(">", "").replace("before", ""); if span_in(t, now) is .Some((a, b)) { if before { w.until = a - 1 } else { w.since = a; w.until = b } } else { fine = false } }
+                    "in" | "under" => { w.inside = if exact == "~" || exact.starts_with("~/") { "$home${std.text.from_utf8_lossy(std.bytes.of_str(exact)[1..std.bytes.of_str(exact).len()])}" } else if from_top(exact) { exact.clone() } else { rest.clone() } }
+                    "by" | "sort" => { w.ranked = true; match rest { "size" | "biggest" | "largest" => { w.rank = .Biggest }, "date" | "newest" | "changed" | "recent" => { w.rank = .Newest }, "smallest" => { w.rank = .Smallest }, "oldest" => { w.rank = .Oldest }, "name" | "best" => { w.rank = .Best }, _ => { fine = false } } }
+                    _ => { w.without.push(rest.clone()) }
+                } }
+                if fine { w.filters += 1; i += took; continue }
+                if known { w.odd.push(whole); if rest == "" { continue } }
+            }
+        }
+        if quoted { w.words.push(word); continue }
+        if raw[0] == '-' && raw.len() > 1 { w.without.push(std.text.from_utf8_lossy(raw[1..raw.len()])); w.filters += 1; continue }
+        // `.glb` and `*.glb`, but not `.git/config` or `.env`, which are names.
+        let bare = word.replace("*", "")
+        if (raw[0] == '.' || word.starts_with("*.")) && !word.contains("/") && bare.split(".").len() == 2 && (word.starts_with("*") || ending_kind(bare.replace(".", "")) != 0) { w.end(bare); w.filters += 1; continue }
+        if raw[0] == '>' || raw[0] == '<' {
+            let (text_, took) = (word.clone(), 0u64)
+            while took < 2 && i + took < all.len() && (bytes_in(text_.replace(">", "").replace("<", "").replace("=", "")) is .None || ["b", "kb", "mb", "gb", "tb"].any({ u => u == lower(all[i + took].0) })) { text_ = "$text_${lower(all[i + took].0)}"; took += 1 }
+            if w.size(text_) { w.filters += 1; i += took; continue }
+        }
+        if word.contains("..") && raw[0] >= '0' && raw[0] <= '9' { if w.size(word) { w.filters += 1; continue } }
+        w.words.push(word)
+    }
+    // Without words there's nothing that fits better or worse, so the biggest come first.
+    if !w.ranked && w.words.len() == 0 { w.rank = if w.since > 0 { .Newest } else { .Biggest } }
+    w
+}
+
+/// The kind of an ending, 0 when it isn't known.
+pub fn ending_kind(end: str) -> u64 {
+    for k in 1..KIND_ENDS.len() { if KIND_ENDS[k].2.split(" ").any({ e => e == end }) { return k } }
+    0
+}
+pub fn kind_of_name(name: str) -> u64 {
+    let parts = lower(name).split(".")
+    if parts.len() < 2 || (parts.len() == 2 && parts[0] == "") { 0 } else { ending_kind(parts[parts.len() - 1]) }
+}
+
+/// A table that finds the kind of an ending from a number made of its letters. Chosen endings count as `CHOSEN`.
+pub fn ending_table(chosen: Vec<str>) -> Vec<u64> {
+    let slots: u64 = 2048
+    let out: Vec<u64> = Vec.filled(slots * 2, 0u64)
+    let all: Vec<(str, u64)> = chosen.map({ c => (c.clone(), CHOSEN) })
+    for k in 1..KIND_ENDS.len() { for e in KIND_ENDS[k].2.split(" ") { all.push((e.clone(), k)) } }
+    for (e, k) in all {
+        let h = END_SEED
+        for c in std.bytes.of_str(e) { h = (h ^ c.to_u64()).wrapping_mul(END_STEP) }
+        let at = (h >> 20) & (slots - 1)
+        while out[at * 2] != 0 && out[at * 2] != h { at = (at + 1) & (slots - 1) }
+        if out[at * 2] == 0 { out[at * 2] = h; out[at * 2 + 1] = k }
+    }
+    out
+}

@@ -4,6 +4,8 @@
 
 ### Added
 
+- Search every file on the disk as you type, by name, kind, size, date and place: press ⌘K and write `kind:3d >100MB`, `.mp4 changed:7d` or `castle in:shop -backup`. The buttons below the field do the same. "Show these on the map" lights up the folders they're in.
+- `bloodwork files` does the same in the terminal.
 - Follow agent sessions while they work, all of them or the ones you pick: with L, the button at the top, the Sessions list or Jump to. You see where each one is, what it's doing, and when it's waiting for you. Moving the map stops the view from going along, and F or Follow takes it back.
 - See which tools they use: the last ones are listed with how long they took and how many lines they changed, lines that were added or removed fly out of the file, and a ring turns while a command runs.
 - See what a session took: how long it worked and waited for you, its tokens, what they cost at list prices, and how full its context is. Subagents are included. It's next to the replay, and in `bloodwork session`.
@@ -40,6 +42,7 @@
 
 ### Fixed
 
+- Projects with more than 60,000 files show all of them.
 - Changes are noticed when someone commits in a submodule.
 - Bloodwork no longer keeps asking git about repositories with Git LFS in which nothing changed. With two of them, that took a sixth of a processor core for as long as the window was visible.
 

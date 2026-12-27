@@ -1,0 +1,174 @@
+namespace bloodwork
+
+priv fn put_file(path: str, bytes: u64) needs { std.sys.Fs } {
+    let raw: Vec<u8> = Vec.filled(bytes, 65u8)
+    try { std.sys.Fs.write_atomic(path, raw)? } catch { std.sys.IoError { .. } => assert false }
+}
+/// Makes a folder and all above it.
+priv fn new_dir(path: str) needs { std.sys.Fs } {
+    let at = ""
+    for part in path.split("/") {
+        if part == "" { continue }
+        at = "$at/$part"
+        let there = try { std.sys.Fs.exists(at)? } catch { std.sys.IoError { .. } => true }
+        if !there { try { std.sys.Fs.create_dir(at)? } catch { std.sys.IoError { .. } => assert false } }
+    }
+}
+
+priv fn a_disk(dir: str) needs { std.sys.Fs } {
+    for d in ["shop/assets/Castle", "shop/src/map", "shop/node_modules/castle-kit", "old/castle", "empty"] { new_dir("$dir/$d") }
+    for (f, n) in [
+        ("shop/assets/Castle/tower.glb", 90_000u64), ("shop/assets/Castle/Gate.FBX", 40_000), ("shop/assets/castle-wall.glb", 10), ("shop/assets/readme.md", 20),
+        ("shop/src/map/route.ts", 300), ("shop/src/router.ts", 30), ("shop/src/index.ts", 30), ("shop/node_modules/castle-kit/index.js", 50), ("shop/node_modules/castle-kit/castle.glb", 70_000),
+        ("old/castle/index.ts", 5), ("old/castle/.env", 5), ("old/roadmap.pdf", 9000), ("old/big.bin", 200_000), ("top.tar.gz", 1000)
+    ] { put_file("$dir/$f", n) }
+}
+
+priv fn index_of(dir: str) -> Index needs { FileSys, DiskSys, std.tasks.Tasks } {
+    let ix = Index.open(std.bytes.of_str(dir)) ?? { assert false; return Index { tree: Tree.new("/"), dev: 0u32 } }
+    ix.tree.keep_files()
+    ix.drain()
+    ix
+}
+
+/// Paths below `dir` of all that's found, in the order it's found.
+priv fn found_in(t: Tree, dir: str, ask: str) -> Vec<str> needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+    let h = t.look_for(Wish.read(ask, 1_790_000_000, "/nowhere"), 100, true, t.calmness())
+    assert h.count == h.hits.len()
+    let (sum, all) = (0i64, 0i64)
+    for x in h.sums { all += x }
+    for c in h.hits { sum += t.shelf.entry(c.run, c.file.to_u64()).size }
+    assert sum == h.bytes && all == h.bytes
+    h.hits.map({ c => t.catch_path(c).replace("$dir/", "") })
+}
+priv fn in_abc(all: Vec<str>) -> Vec<str> { let out = all.map({ x => x.clone() }); out.sort_by({ a, b => a.cmp(b) }); out }
+
+/// Everything the index has, folder by folder.
+priv fn files_known(t: Tree) -> Vec<str> needs { FileSys } {
+    let out: Vec<str> = []
+    for i in 0..t.dirs.len() { if !t.is_free(i.to_u32()) { for f in t.shelf.files_in(i.to_u32()) { out.push("${path_str(t, i.to_u32())}/${f.name} ${f.bytes}") } } }
+    in_abc(out)
+}
+
+test "words, kinds, endings, sizes and places narrow down together" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |dir: str| {
+        a_disk(dir)
+        let t = index_of(dir).tree
+        assert t.files == 14 && t.nameless() == 0 && files_known(t).len() == 14
+        assert in_abc(found_in(t, dir, "kind: 3d model")) == ["shop/assets/Castle/Gate.FBX", "shop/assets/Castle/tower.glb", "shop/assets/castle-wall.glb", "shop/node_modules/castle-kit/castle.glb"]
+        assert found_in(t, dir, "kind:3d")[0] == "shop/assets/Castle/tower.glb"
+        assert in_abc(found_in(t, dir, ".glb -node_modules")) == ["shop/assets/Castle/tower.glb", "shop/assets/castle-wall.glb"]
+        assert found_in(t, dir, "kind:3d >60KB in:castle-kit") == ["shop/node_modules/castle-kit/castle.glb"]
+        // A place that's called exactly that comes before ones that only have it in their name.
+        assert in_abc(found_in(t, dir, "in:castle")) == ["old/castle/.env", "old/castle/index.ts", "shop/assets/Castle/Gate.FBX", "shop/assets/Castle/tower.glb"]
+        assert found_in(t, dir, "in:assets/castle").len() == 0
+        assert found_in(t, dir, "in:$dir/old/castle index") == ["old/castle/index.ts"]
+        assert found_in(t, dir, "nothere") == []
+        assert found_in(t, dir, "<10KB kind:archive") == ["top.tar.gz"]
+        assert found_in(t, dir, "changed:1999") == []
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "a word can be in the name or in any folder above it, and names come first" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |dir: str| {
+        a_disk(dir)
+        let t = index_of(dir).tree
+        let all = found_in(t, dir, "castle")
+        assert all.len() == 7
+        assert all[0] == "shop/assets/castle-wall.glb"
+        // What's among other people's packages comes last, even with the better name.
+        assert all[6] == "shop/node_modules/castle-kit/index.js"
+        assert found_in(t, dir, "map rout") == ["shop/src/map/route.ts"]
+        assert found_in(t, dir, "src/ro") == ["shop/src/router.ts"]
+        assert in_abc(found_in(t, dir, "src/map/")) == ["shop/src/map/route.ts"]
+        assert found_in(t, dir, "src/map/ro") == ["shop/src/map/route.ts"]
+        assert found_in(t, dir, "SRC/Index") == ["shop/src/index.ts"]
+        let h = t.look_for(Wish.read("castle", 0, ""), 5, false, t.calmness())
+        assert h.dirs.len() == 3 && h.dir_count == 3
+        assert h.hits.len() == 5 && h.count == 7
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "files follow the disk, and are the same after saving, tidying and loading" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |dir: str| {
+        new_dir("$dir/data")
+        new_dir("$dir/disk")
+        let disk = "$dir/disk"
+        a_disk(disk)
+        let index = "$dir/data/index-1.bin"
+        let ix = index_of(disk)
+        let place = Place { event: 1 }
+        let seed: u64 = 7
+        for turn in 0..12 {
+            // Something changes, and only the folders it changed in are read again.
+            seed = seed * 6364136 % 1_000_003 + 11
+            for d in ["shop/src", "old", "shop/assets/Castle", "empty"] {
+                let at = "$disk/$d"
+                put_file("$at/new-${seed % 7}.usdz", seed % 5000)
+                if seed % 3 == 0 { try { std.sys.Fs.remove("$at/new-${(seed + 3) % 7}.usdz")? } catch { std.sys.IoError { .. } => {} } }
+                if ix.tree.locate(std.bytes.of_str(at)).1 { ix.queue(ix.tree.locate(std.bytes.of_str(at)).0, false) }
+            }
+            if turn == 4 { try { std.sys.Fs.rename("$disk/old/castle", "$dir/data/castle")? } catch { std.sys.IoError { .. } => assert false } }
+            if turn == 6 { new_dir("$disk/old/later/deep"); put_file("$disk/old/later/deep/tower.obj", 77) }
+            ix.drain()
+            let truth = files_known(index_of(disk).tree)
+            assert files_known(ix.tree) == truth
+            // Every other time everything goes into one file, and every third time it's loaded again.
+            if turn % 2 == 1 {
+                let c = ix.tree.chore(0u32)
+                let handle = c.write(index, turn + 100)
+                assert handle != 0
+                let _ = ix.tree.tidied(0u32, c, handle)
+                assert ix.tree.shelf.late_files() == 0 && ix.tree.shelf.bases.len() == 1
+                assert files_known(ix.tree) == truth
+            }
+            if turn % 3 == 2 {
+                let stamp = ix.tree.stamp(place)
+                assert ix.tree.save_to(place, index) && ix.tree.save_note(0u32, index, stamp)
+                let m = map_file(index)
+                let back = Tree.load(m.view_of())
+                unmap(move m)
+                let .Some((t, p)) = back else { assert false; return }
+                assert !t.take_note(0u32, index, stamp + 1) && t.nameless() > 0
+                assert t.take_note(0u32, index, t.stamp(p)) && t.nameless() == 0
+                ix.tree = move t
+                assert files_known(ix.tree) == truth
+            }
+            assert in_abc(found_in(ix.tree, disk, ".usdz")) == in_abc(truth.filter({ x => x.contains(".usdz ") }).map({ x => x.split(" ")[0].replace("$disk/", "") }))
+        }
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "damaged files are left alone" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |dir: str| {
+        new_dir("$dir/disk")
+        a_disk("$dir/disk")
+        let index = "$dir/index-1.bin"
+        let ix = index_of("$dir/disk")
+        let c = ix.tree.chore(0u32)
+        let handle = c.write(index, 5)
+        let _ = ix.tree.tidied(0u32, c, handle)
+        assert ix.tree.save_note(0u32, index, 9)
+        for name in [shelf_path(index, 5), note_path(index)] {
+            let good = try { std.sys.Fs.read(name)? } catch { std.sys.IoError { .. } => Vec.new() }
+            for cut in 0..40 {
+                let bad: Vec<u8> = std.slice.to_vec(good)
+                if cut < 10 { bad.truncate(good.len() * cut / 10) } else { bad[(cut * 7919) % std.num.min(bad.len(), 400u64)] = 0xEEu8 }
+                try { std.sys.Fs.write_atomic(name, bad)? } catch { std.sys.IoError { .. } => assert false }
+                let t = Tree.new("$dir/disk")
+                let fresh = index_of("$dir/disk")
+                fresh.tree.shelf = Shelf {}
+                // Whatever it says, nothing breaks.
+                if fresh.tree.take_note(0u32, index, 9) { let _ = fresh.tree.look_for(Wish.read("castle kind:3d", 0, ""), 10, true, fresh.tree.calmness()) }
+                let _ = t.live
+            }
+            try { std.sys.Fs.write_atomic(name, good)? } catch { std.sys.IoError { .. } => assert false }
+        }
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "sizes fit into 32 bits and keep their order" {
+    assert full_size(small_size(1_999_999_999)) == 1_999_999_999
+    assert full_size(small_size(4_096_000_000_000)) == 4_096_000_000_000
+    assert small_size(3_000_000_000) > small_size(2_100_000_000)
+}

@@ -41,6 +41,8 @@ pub struct Tree {
     /// How much of it all isn't on the map.
     pub hidden: i64 = 0
     pub free: Vec<u32> = []
+    /// The files in all of them.
+    pub shelf: Shelf = Shelf {}
 }
 
 pub fn Tree.new(root: [u8]) -> Tree {
@@ -141,6 +143,7 @@ priv fn drop_tree(mut t: Tree, id: u32) {
         if (d.flags & OUT) != 0u8 { t.hidden -= t.own(at) }
         if (d.flags & BLOCKED) != 0u8 { t.blocked -= 1 }
         t.live -= 1
+        t.shelf.forget(at)
         t.dirs[at.to_u64()] = Dir { flags: FREE }
         t.free.push(at)
     }
@@ -158,9 +161,11 @@ priv fn add_dir(mut t: Tree, up: u32, name: [u8]) -> u32 {
         let id = t.free[t.free.len() - 1]
         t.free.truncate(t.free.len() - 1)
         t.dirs[id.to_u64()] = d
+        t.shelf.called(id, t.names.len())
         return id
     }
     t.dirs.push(d)
+    t.shelf.called((t.dirs.len() - 1).to_u32(), t.names.len())
     (t.dirs.len() - 1).to_u32()
 }
 
@@ -190,6 +195,8 @@ pub fn Tree.merge(mut t: Tree, p: Piece, mut more: Vec<u32>) -> i64 {
         let shallow = r < p.deep.len() && !p.deep[r]
         t.files = t.files + row.files.to_u64() - t.dirs[at].files.to_u64()
         t.dirs[at].files = row.files
+        // Files are put away by whoever asked for this. A listing without them says so by having fewer.
+        if t.shelf.on && row.to - row.from == row.files { t.shelf.heard.push((id, row.from, row.to)) }
         let delta = row.own - t.own(id)
         if (t.dirs[at].flags & OUT) != 0u8 { t.hidden += delta }
         // Relink the children in listing order. An unchanged folder lists in the same order as last

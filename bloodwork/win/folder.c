@@ -60,18 +60,18 @@ static void look_closely(HANDLE near_it, LARGE_INTEGER id, uint64_t *bytes, uint
 }
 
 // The next entries: for each its length in this list, 1 for a file or 2 for a folder, how many names it has,
-// how long its name is, its bytes, and its name. Returns how many bytes that is, 0 at the end, and -1 when it fails.
+// how long its name is, its bytes, when it changed, and its name. Returns how many bytes that is, 0 at the end, and -1 when it fails.
 int64_t bloodwork_folder_next(uint64_t handle, uint8_t *out, size_t cap) {
     Listing *l = (Listing *)(uintptr_t)handle;
     size_t at = 0;
     if (l->top) {
         // What NTFS keeps for itself, as table.blood has it. A listing leaves it out.
-        static const uint32_t own[4] = { 32, 2, 1, 7 };
-        if (cap < 32) return -1;
-        memset(out, 0, 32);
+        static const uint32_t own[4] = { 40, 2, 1, 7 };
+        if (cap < 40) return -1;
+        memset(out, 0, 40);
         memcpy(out, own, 16);
-        memcpy(out + 24, "$Extend", 7);
-        at = 32;
+        memcpy(out + 32, "$Extend", 7);
+        at = 40;
         l->top = false;
     }
     while (!l->done) {
@@ -88,7 +88,7 @@ int64_t bloodwork_folder_next(uint64_t handle, uint8_t *out, size_t cap) {
         }
         const FILE_ID_BOTH_DIR_INFO *e = (const void *)l->next;
         const size_t letters = e->FileNameLength / 2;
-        if (at + 24 + letters * 3 + 12 > cap) return (int64_t)at;
+        if (at + 32 + letters * 3 + 12 > cap) return (int64_t)at;
         l->next = e->NextEntryOffset ? l->next + e->NextEntryOffset : NULL;
         if (e->FileName[0] == L'.' && (letters == 1 || (letters == 2 && e->FileName[1] == L'.'))) continue;
         const bool dir = e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY;
@@ -97,12 +97,15 @@ int64_t bloodwork_folder_next(uint64_t handle, uint8_t *out, size_t cap) {
         uint32_t links = 1, kind = dir ? 2 : 1;
         uint64_t bytes = dir ? 0 : (uint64_t)e->AllocationSize.QuadPart;
         if (l->odd && !dir) look_closely(l->dir, e->FileId, &bytes, &links);
-        const uint32_t n = (uint32_t)win_utf8(e->FileName, letters, out + at + 24, cap - at - 24), all = (24 + n + 7) & ~7u;
+        const uint32_t n = (uint32_t)win_utf8(e->FileName, letters, out + at + 32, cap - at - 32), all = (32 + n + 7) & ~7u;
+        const int64_t changed = win_unix(e->LastWriteTime);
+        const uint64_t time = changed < 0 ? 0 : changed > UINT32_MAX ? UINT32_MAX : (uint64_t)changed;
         memcpy(out + at, &all, 4);
         memcpy(out + at + 4, &kind, 4);
         memcpy(out + at + 8, &links, 4);
         memcpy(out + at + 12, &n, 4);
         memcpy(out + at + 16, &bytes, 8);
+        memcpy(out + at + 24, &time, 8);
         at += all;
     }
     return (int64_t)at;

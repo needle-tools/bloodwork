@@ -73,7 +73,21 @@ Play a project's commits by branch, year or month. Marks above the timeline are 
 
 ### Search
 
-⌘K searches projects, packages, files and agent transcripts. Projects and files also by meaning: "planets and galaxies" finds `moon-phases` and `star-atlas`.
+⌘K searches projects, packages, agent transcripts and every file on the disk, including those git ignores. Narrow files down with the buttons, or write it:
+
+| | |
+| --- | --- |
+| `kind:3d` | Also `image`, `video`, `audio`, `code`, `document`, `archive`, `data`, `ai`, `font`, `app`, `disk`, `log`, `design`, `backup` and `folder` |
+| `.glb`, `ext:glb,fbx` | Endings |
+| `>100MB`, `10MB..1GB` | Sizes |
+| `changed:7d`, `changed:2026-03`, `changed:<1y` | Dates. The last one is for files that nobody changed in a year |
+| `in:shop`, `in:/a/path` | Places |
+| `-word`, `"two words"` | Without a word, or exactly these |
+| `by:size`, `by:date` | Order |
+
+"Show these on the map" lights up the folders they're in. In the terminal it's `bloodwork files "kind:3d >100MB"`.
+
+Projects and files in them are also found by meaning: "planets and galaxies" finds `moon-phases` and `star-atlas`.
 
 For sessions, describe what you remember: "the session where we moved the shop to another host". Download EmbeddingGemma in the settings (334 MB) to find them by meaning too. It runs on your Mac.
 

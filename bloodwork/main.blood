@@ -1,7 +1,7 @@
 namespace bloodwork
 
 /// `bloodwork scan PATH` measures a folder once and prints totals and time.
-priv fn scan_command(root: str) -> u8 needs { DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+priv fn scan_command(root: str) -> u8 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let .Some(ix) = Index.open(std.bytes.of_str(root)) else {
         std.sys.Stdio.eprintln("Can't read $root")
@@ -14,7 +14,7 @@ priv fn scan_command(root: str) -> u8 needs { DiskSys, std.tasks.Tasks, std.sys.
 
 /// `bloodwork scan PATH again` lists every folder once more, one by one, and says where that differs. On
 /// Windows, the first reading is of the drive's table, so this checks one way of reading with the other.
-priv fn compare_command(root: str) -> u8 needs { DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+priv fn compare_command(root: str) -> u8 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let .Some(ix) = Index.open(std.bytes.of_str(root)) else { std.sys.Stdio.eprintln("Can't read $root"); return 1u8 }
     ix.drain()
     let (kept, had) = (ix.tree.owns(), ix.tree.dirs.map({ d => (d.files, d.flags) }))
@@ -43,13 +43,14 @@ priv fn compare_command(root: str) -> u8 needs { DiskSys, std.tasks.Tasks, std.s
 
 /// `bloodwork watch PATH SNAPSHOT SECONDS` runs the engine without a window and prints every change.
 priv fn watch_command(root: str, path: str, seconds: u64) -> u8
-    needs { DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    needs { FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let timer = std.time.Timer.start()
     let saved: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
     let .Some(opened) = Live.open(std.bytes.of_str(root), saved, std.time.wall_ns() / 1_000_000_000) else {
         std.sys.Stdio.eprintln("Can't read $root")
         return 1u8
     }
+    opened.take_files(path)
     std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: open, folders=${opened.index.tree.live} bytes=${opened.index.tree.dirs[0].total}")
     let live = Mutex.new(move opened)
     scope {
@@ -75,7 +76,7 @@ priv fn watch_command(root: str, path: str, seconds: u64) -> u8
 
 /// `bloodwork projects PATH [MODEL]` scans a folder and prints the projects in it, which use which, and
 /// the packages they have in different versions.
-priv fn projects_command(root: str, model: str) -> u8 needs { DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+priv fn projects_command(root: str, model: str) -> u8 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     // A saved index saves reading the disk.
     let saved: Vec<u8> = if root.ends_with(".bin") { try { std.sys.Fs.read(root)? } catch { std.sys.IoError { .. } => [] } } else { [] }
     if Tree.load(saved) is .Some((tree, _place)) { list_projects(tree, model); return 0u8 }
@@ -216,7 +217,7 @@ priv fn menu_command(out: str, used: i64, daily: i64, days: i64, saved: str, loo
 
 /// `bloodwork places INDEX [all]` looks at the places outside of a saved index that tend to grow, and says how
 /// long that takes and how big they are.
-priv fn places_command(saved: str, slow: bool) -> u8 needs { DiskSys, EventSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+priv fn places_command(saved: str, slow: bool) -> u8 needs { FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let raw: Vec<u8> = try { std.sys.Fs.read(saved)? } catch { std.sys.IoError { .. } => [] }
     let .Some((tree, place)) = Tree.load(raw) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
     let live = Mutex.new(Live { index: Index { tree, dev: 0u32 }, place, phase: .Live })
@@ -306,7 +307,7 @@ priv fn lex_command(folder: str, out: str) -> u8 needs { LexSys, std.sys.Clock, 
 
 /// Prints what a file of the project at `root` has to do with the others.
 priv fn ties_command(root: str, file: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
-    let .Some(raw) = git_in(find_git(), root, LIST_ARGS) else { return 1u8 }
+    let .Some(raw) = git_files(find_git(), root) else { return 1u8 }
     let a = std.perf.now_ns()
     let l = Library {}
     l.add(0, root, FileList.read(raw))
@@ -321,7 +322,7 @@ priv fn ties_command(root: str, file: str) -> u8 needs { std.sys.Fs, std.sys.Pro
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, UnpackSys, DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost } {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, UnpackSys, DiskSys, EventSys, DesktopSys, LexSys, ui.WindowHost } {
         // On Windows people type C:\Users, and here it's C:/Users.
         let args = std.os.args().map({ a => tidy_path(a) })
         if command_in(args) is .Some(a) { return run_command(a) }

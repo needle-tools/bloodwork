@@ -1,0 +1,72 @@
+namespace bloodwork
+
+/// What a mark says when names are gone through letter by letter, without any of the shortcuts.
+priv fn marked_plainly(name: str, word: str, mode: u8) -> bool {
+    let (n, w) = (lower(name), word.clone())
+    if mode == 0u8 { n.contains(w) } else if mode == 1u8 { n.starts_with(w) } else if mode == 2u8 { n.ends_with(w) } else { n == w }
+}
+
+test "marks are the same as going through every name one by one" {
+    let parts: Vec<str> = ["a", "Ab", "ba", "castle", ".glb", ".GLB", "-", "_", "é", "Index", "x", "9", ".", "bab"]
+    let dice: u64 = 11
+    let (text, starts, names): (Vec<u8>, Vec<u32>, Vec<str>) = ([], [0u32], [])
+    for _i in 0..700 {
+        let name = ""
+        dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        for k in 0..((dice >> 40) % 6) { name = "$name${parts[(dice >> (k.to_u32() * 5)) % parts.len()]}" }
+        for b in std.bytes.of_str(name) { text.push(b) }
+        starts.push(text.len().to_u32())
+        names.push(name)
+    }
+    let table = ending_table(["bab"])
+    for word in ["a", "ab", "aba", "castle", ".glb", "index", "é", "x-", "9.g"] {
+        for mode in [0u8, 1u8, 2u8, 3u8] {
+            let raw = std.bytes.of_str(word)
+            let ask: Vec<u8> = [3u8, mode, raw.len().to_u8(), 0u8]
+            for b in raw { ask.push(b) }
+            // Pieces that start anywhere say the same as all at once.
+            let from: u64 = 0
+            while from < names.len() {
+                let to = std.num.min(names.len(), from + 1 + dice % 97)
+                let out: Vec<u32> = Vec.filled(to - from, 7u32)
+                mark_names(starts, text, from, to, ask, table, 1u64 << 1u32, mut out)
+                for i in from..to {
+                    assert ((out[i - from] & 8u32) != 0u32) == marked_plainly(names[i], word, mode)
+                    let model = lower(names[i]).ends_with(".glb") && names[i].len() > 4
+                    assert ((out[i - from] & NAME_KIND) != 0u32) == model
+                }
+                from = to
+            }
+        }
+    }
+}
+
+test "the best are kept, whatever order they come in" {
+    let n: u64 = 500
+    let (name, size, time): (Vec<u32>, Vec<u32>, Vec<u32>) = (Vec.filled(n, 0u32), [], [])
+    let dice: u64 = 5
+    for _i in 0..n { dice = dice * 7919 % 1_000_003; size.push(dice.to_u32()); time.push((dice * 31 % 5000).to_u32()) }
+    for (order, by) in [(1u32, size.clone()), (2u32, time.clone())] {
+        let want: Vec<u32> = [1u32, 0u32, 0u32, 0xFFFF_FFFFu32, 0u32, 0xFFFF_FFFFu32, order, 9u32]
+        let out: Vec<u64> = Vec.filled(HITS_AT + 27, 0u64)
+        let sums: Vec<u64> = [0]
+        fit_late(name, size, time, [0u32, n.to_u32(), n.to_u32(), 0u32], 0, 1, [LATE], [0u32], [], [1u32], want, mut out, mut sums)
+        let all = by.map({ x => x.to_u64() })
+        all.sort_by_key({ x => -x.to_i64() })
+        let got: Vec<u64> = []
+        for i in 0u64..9 { got.push((out[HITS_AT + i * 3] - 1) >> 32u32) }
+        got.sort_by_key({ x => -x.to_i64() })
+        assert got == std.slice.to_vec(all[0..9])
+        assert out[0] == n && out[1] == sums[0]
+    }
+}
+
+test "a project's list has all of its files" {
+    let raw = std.bytes.Bytes.with_capacity(3_000_000)
+    for i in 0..130_000 { raw.push_bytes(std.bytes.of_str("src/part-${i / 100}/file-$i.ts")); raw.push_byte(0u8) }
+    let f = FileList.read(raw.view_of())
+    assert f.len() == 130_000 && f.path(129_999) == "src/part-1299/file-129999.ts"
+    let r = Reader { files: move f }
+    r.narrow_to("")
+    assert r.list.len() == 130_000
+}

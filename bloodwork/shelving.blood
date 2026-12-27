@@ -1,0 +1,54 @@
+/// When files are taken up, read, tidied and saved: always together with the index they belong to.
+namespace bloodwork
+
+/// The places of the index, and where the snapshot of each is.
+priv fn Live.shelves(l: Live, path: str) -> Vec<(u32, str)> { if l.seats.len() == 0 { [(0u32, path.clone())] } else { l.seats.map({ s => (s.id, s.file.clone()) }) } }
+
+/// Remembers files from now on, starting with the ones that were saved with the index.
+pub fn Live.take_files(mut l: Live, path: str) needs { FileSys, std.sys.Fs } {
+    l.index.tree.keep_files()
+    if l.seats.len() == 0 { if l.phase != .Scanning { let stamp = l.index.tree.stamp(l.place); let _ = l.index.tree.take_note(0u32, path, stamp) } }
+    else { for s in l.seats { if s.stamp != 0 { let _ = l.index.tree.take_note(s.id, s.file, s.stamp) } } }
+    l.naming = l.index.tree.nameless() > 0
+}
+
+/// Has everything read again once if files are missing, which nobody has to wait for.
+pub fn Live.name_all(mut l: Live) {
+    if !l.naming || l.phase != .Live || l.index.busy() || l.index.again.len() > 0 { return }
+    if l.asked_names {
+        // That took a while, so it's saved right away.
+        l.naming = false
+        l.save_now = true
+        l.dirty = true
+        for s in mut l.seats { s.dirty = true }
+        l.version += 1
+        return
+    }
+    l.asked_names = true
+    if l.seats.len() == 0 { l.index.ask_again(0u32) } else { for s in l.seats { if !s.away { l.index.ask_again(s.id) } } }
+    l.index.again_from = 0
+}
+
+/// Writes the mapped files of a place again when much has changed. Returns the number of the ones that aren't needed
+/// once the note is written, or 0.
+priv fn tidy_up(live: Mutex<Live>, top: u32, file: str) -> u64 needs { FileSys, std.sys.Clock } {
+    let chore: Option<Chore> = live.with { mut l => if l.index.tree.shelf.untidy() { .Some(l.index.tree.chore(top)) } else { .None } }
+    let .Some(c) = chore else { return 0 }
+    let handle = c.write(file, std.time.wall_ns().to_u64())
+    // Without room on the disk, everything stays in memory.
+    if handle == 0 { return 0 }
+    live.with { mut l => l.index.tree.tidied(top, c, handle) }
+}
+
+/// Writes what's new about files beside the index, which has just been saved. Not having it costs a reading at the next start.
+pub fn save_files(live: Mutex<Live>, path: str) needs { FileSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let all = live.with { mut l => l.shelves(path) }
+    for (top, file) in all {
+        let stamp = live.with { mut l => if l.seats.len() == 0 { l.saved_as } else if l.seats.find_index({ s => s.id == top }) is .Some(k) { l.seats[k].stamp } else { 0 } }
+        if stamp == 0 { continue }
+        let old = tidy_up(live, top, file)
+        let fine = live.with { mut l => l.index.tree.save_note(top, file, stamp) }
+        if !fine { std.sys.Stdio.eprintln("Couldn't save the names of files beside $file"); continue }
+        if old != 0 { try { std.sys.Fs.remove(shelf_path(file, old))? } catch { std.sys.IoError { .. } => {} } }
+    }
+}

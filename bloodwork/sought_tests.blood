@@ -1,0 +1,39 @@
+namespace bloodwork
+
+test "a filter's button adds it, takes the place of one like it, and takes it away again" {
+    let once = with_filter("castle", "kind:3d")
+    assert std.text.trim(once) == "castle kind:3d"
+    assert std.text.trim(with_filter(once, "kind:image")) == "castle kind:image"
+    assert std.text.trim(with_filter(once, "kind:3d")) == "castle"
+    assert std.text.trim(with_filter(with_filter(once, ">100MB"), "by:size")) == "castle kind:3d >100MB by:size"
+    let chips = filter_chips(once)
+    assert chips.filter({ c => c.1 }).len() == 1
+    // They stay where they are.
+    let before = filter_chips("")
+    for i in 0..chips.len() { assert chips[i].0 == before[i].0 }
+}
+
+test "what's lit up counts in every folder above it, whichever number a folder has" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-sought", |dir: str| {
+        for d in ["a", "a/b", "a/b/c", "z"] { std.sys.Fs.create_dir("$dir/$d")? }
+        std.sys.Fs.write_atomic("$dir/a/b/c/one.glb", Vec.filled(5000u64, 1u8))?
+        std.sys.Fs.write_atomic("$dir/a/two.glb", Vec.filled(500u64, 1u8))?
+        std.sys.Fs.write_atomic("$dir/z/three.txt", Vec.filled(700u64, 1u8))?
+        let t = index_of(dir).tree
+        // Sizes are what files take on the disk, in blocks of 4096.
+        let got = t.seek_files(".glb", t.calmness(), 0, dir, true)
+        assert got.count == 2 && got.bytes == 12288 && got.files.len() == 0
+        for (path, much) in [("", 12288i64), ("/a", 12288), ("/a/b", 8192), ("/a/b/c", 8192), ("/z", 0)] {
+            let at = t.locate(std.bytes.of_str("$dir$path"))
+            assert at.1 && got.sums[at.0.to_u64()] == much
+        }
+        // A folder that's further up than its number says.
+        let sums: Vec<i64> = Vec.filled(t.dirs.len(), 0i64)
+        let (a, c) = (t.locate(std.bytes.of_str("$dir/a")).0, t.locate(std.bytes.of_str("$dir/a/b/c")).0)
+        sums[a.to_u64()] = 5; sums[c.to_u64()] = 7
+        t.sums_up(mut sums)
+        assert sums[0] == 12 && sums[a.to_u64()] == 12
+        let listed = t.seek_files("kind:3d by:size", t.calmness(), 0, dir, false)
+        assert listed.files.map({ f => f.name.clone() }) == ["one.glb", "two.glb"] && listed.files[0].about.starts_with("~/a/b/c, ")
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

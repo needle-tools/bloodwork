@@ -320,3 +320,4 @@ uint64_t bloodwork_beside_take(uint8_t *out, size_t cap, uint64_t all) { (void)o
 BELL(nap, nudge)
 BELL(doze, rouse)
 BELL(linger, stir)
+BELL(await, beckon)

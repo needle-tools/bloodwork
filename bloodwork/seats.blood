@@ -19,6 +19,8 @@ pub struct Seat {
     /// How far it's been heard.
     pub heard: u64 = 0
     pub dirty: bool = false
+    /// The state of its index as it was loaded or saved last.
+    pub stamp: u64 = 0
 }
 
 /// Whether there are several places below the root.
@@ -126,7 +128,7 @@ pub fn Live.open_many(sites: Vec<Site>, home: str, file: |str| -> str, now_s: i6
         unmap(move raw)
         let seat = Seat { id: 0u32, path: s.path.clone(), volume: s.volume.clone(), file: kept, away: true }
         if old is .Some((tree, place)) {
-            if std.bytes.eq(tree.root, std.bytes.of_str(s.path)) { seat.id = l.index.tree.graft(s.path, .Some(tree)); seat.place = place; seat.phase = .CatchingUp }
+            if std.bytes.eq(tree.root, std.bytes.of_str(s.path)) { seat.stamp = tree.stamp(place); seat.id = l.index.tree.graft(s.path, .Some(tree)); seat.place = place; seat.phase = .CatchingUp }
         }
         if seat.id == 0u32 { seat.id = l.index.tree.graft(s.path, .None); seat.place.based = now_s }
         l.index.devs.push((seat.id, 0u32))
@@ -286,7 +288,9 @@ pub fn save_seats(live: Mutex<Live>) -> bool needs { std.sys.Fs } {
         let part: Option<(Tree, Place, str)> = live.with { mut l =>
             if !l.seats[k].dirty || l.seats[k].phase == .Scanning { .None } else {
                 l.seats[k].dirty = false
-                .Some((l.index.tree.part(l.seats[k].id), l.seats[k].place, l.seats[k].file.clone()))
+                let part = l.index.tree.part(l.seats[k].id)
+                l.seats[k].stamp = part.stamp(l.seats[k].place)
+                .Some((part, l.seats[k].place, l.seats[k].file.clone()))
             }
         }
         if part is .Some((tree, place, file)) { if !tree.save_to(place, file) { fine = false; live.with { mut l => l.seats[k].dirty = true } } }
@@ -340,18 +344,25 @@ pub fn needs_seats(sites: Vec<Site>, there: Vec<Volume>) -> bool {
     sites.len() > 1 || (!on_windows() && there.len() > 0 && mount_of(sites[0].path, there.map({ v => v.path.clone() })) != whole_disk())
 }
 
-/// All chosen places as they were saved last, without looking at the disk.
-pub fn kept_tree(dir: str, home: str) -> Option<Tree> needs { DiskSys, std.sys.Fs } {
+/// All chosen places as they were saved last, without looking at the disk. `files` also takes up the files in them.
+pub fn kept_tree(dir: str, home: str, files: bool) -> Option<Tree> needs { FileSys, DiskSys, std.sys.Fs } {
     let sites = chosen_sites(dir, home)
     let many = needs_seats(sites, volumes())
     let all = Tree.new("")
     let found = false
+    let notes: Vec<(u32, str, u64)> = []
     for s in sites {
         let m = map_file(snapshot_path(dir, s.path))
         let got = Tree.load(m.view_of())
         unmap(move m)
-        if got is .Some((tree, _place)) { if !many { return .Some(move tree) }; found = true; let _ = all.graft(s.path, .Some(tree)) }
+        if got is .Some((tree, place)) {
+            let stamp = tree.stamp(place)
+            if !many { if files { let _ = tree.take_note(0u32, snapshot_path(dir, s.path), stamp) }; return .Some(move tree) }
+            found = true
+            notes.push((all.graft(s.path, .Some(tree)), snapshot_path(dir, s.path), stamp))
+        }
     }
+    if files { for (top, file, stamp) in notes { let _ = all.take_note(top, file, stamp) } }
     if found { .Some(move all) } else { .None }
 }
 

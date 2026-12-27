@@ -274,6 +274,22 @@ void bloodwork_stir(void) {
     pthread_mutex_unlock(&g_linger);
 }
 
+static pthread_mutex_t g_seek = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_sought = PTHREAD_COND_INITIALIZER;
+static bool g_seeking;
+void bloodwork_await(void) {
+    pthread_mutex_lock(&g_seek);
+    while (!g_seeking) pthread_cond_wait(&g_sought, &g_seek);
+    g_seeking = false;
+    pthread_mutex_unlock(&g_seek);
+}
+void bloodwork_beckon(void) {
+    pthread_mutex_lock(&g_seek);
+    g_seeking = true;
+    pthread_cond_signal(&g_sought);
+    pthread_mutex_unlock(&g_seek);
+}
+
 void bloodwork_nap(void) {
     pthread_mutex_lock(&g_nap);
     while (!g_awake) pthread_cond_wait(&g_nudged, &g_nap);

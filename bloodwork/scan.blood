@@ -117,7 +117,7 @@ pub fn Index.deal(mut ix: Index) -> Vec<Job> {
 
 /// Reads one round from disk. Doesn't touch the index, so it can run without holding its lock.
 /// Lanes take the next job when they finish one, so a big folder holds up only its own lane.
-pub fn read_round(jobs: Vec<Job>, sieve: Sieve, dev: u32, lanes: u64) -> Vec<Vec<Piece>> needs { DiskSys, std.tasks.Tasks } {
+pub fn read_round(jobs: Vec<Job>, sieve: Sieve, dev: u32, lanes: u64) -> Vec<Vec<Piece>> needs { FileSys, DiskSys, std.tasks.Tasks } {
     let budget = if jobs.len() < list_lanes() * 4 { FIRST_BUDGET } else { JOB_BUDGET }
     let next = std.sync.Atomic.new(0u64)
     std.tasks.run_workers<Vec<Piece>>(if jobs.len() < lanes { jobs.len() } else { lanes }, { _lane =>
@@ -126,14 +126,16 @@ pub fn read_round(jobs: Vec<Job>, sieve: Sieve, dev: u32, lanes: u64) -> Vec<Vec
         loop {
             let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
             if i >= jobs.len() { break }
-            out.push(read_lane(jobs[i..(i + 1)], sieve, if jobs[i].dev != 0u32 { jobs[i].dev } else { dev }, budget, mut buf))
+            let p = read_lane(jobs[i..(i + 1)], sieve, if jobs[i].dev != 0u32 { jobs[i].dev } else { dev }, budget, mut buf)
+            hash_names(mut p.found, p.names)
+            out.push(move p)
         }
         out
     })
 }
 
 /// Merges a round and returns how much the total changed.
-pub fn Index.settle(mut ix: Index, pieces: Vec<Vec<Piece>>) -> i64 {
+pub fn Index.settle(mut ix: Index, pieces: Vec<Vec<Piece>>) -> i64 needs { FileSys } {
     let delta: i64 = 0
     for lane in pieces {
         for p in lane {
@@ -141,6 +143,7 @@ pub fn Index.settle(mut ix: Index, pieces: Vec<Vec<Piece>>) -> i64 {
             if p.ids.len() > 0 && !ix.can_read(p.ids[0]) { continue }
             ix.listed += p.listed
             delta += ix.tree.merge(p, mut ix.deep)
+            if ix.tree.shelf.on { ix.tree.shelf.settle(p) }
         }
     }
     delta
@@ -153,7 +156,7 @@ pub fn Index.drive(ix: Index) -> Option<u8> {
 }
 
 /// Takes in what a drive's table said, or goes on without it.
-pub fn Index.take_drive(mut ix: Index, move read: Option<Piece>) {
+pub fn Index.take_drive(mut ix: Index, move read: Option<Piece>) needs { FileSys } {
     let .Some(p) = move read else { ix.hasty = true; return }
     ix.deep.clear()
     let _ = ix.settle([[move p]])
@@ -162,7 +165,7 @@ pub fn Index.take_drive(mut ix: Index, move read: Option<Piece>) {
 }
 
 /// Reads until nothing is queued.
-pub fn Index.drain(mut ix: Index) needs { DiskSys, std.tasks.Tasks } {
+pub fn Index.drain(mut ix: Index) needs { FileSys, DiskSys, std.tasks.Tasks } {
     if ix.drive() is .Some(letter) { ix.take_drive(read_drive(letter, 0u32, TABLE_LANES)) }
     while ix.busy() {
         let jobs = ix.deal()

@@ -1,0 +1,231 @@
+/// The two loops of a search: over the letters of all names, and over all files. They work on what's in
+/// memory as well as on what's in a mapped file, which `native/files.c` keeps open and passes on.
+///
+/// What a search knows of a name is one number: its mark in the low 16 bits, then how well it fits, then its kind.
+namespace bloodwork
+
+pub const NAME_KIND: u32 = 0x1000u32
+priv const NAME_TAIL: u16 = 0x4000u16
+priv const NAME_DEAD: u16 = 0x8000u16
+pub const KINDS_WIDE: u64 = 24
+/// What a lane counts: files, bytes, each kind, and then what it found best, in threes.
+pub const HITS_AT: u64 = 27
+
+@inline(always) pub fn low_of(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32u8 } else { c } }
+@inline(always) priv fn in_word(c: u8) -> bool { let l = low_of(c); (l >= 'a' && l <= 'z') || (c >= '0' && c <= '9') || c >= 0x80u8 }
+
+/// Letters of names, the common ones first. The rarest one of a word is what's looked for.
+priv const OFTEN: str = "e/stnaorilcdpmu.hg-_bfy0123456789vxkw"
+priv fn rare_at(word: [u8]) -> u64 {
+    let (best, found) = (0u64, 0u64)
+    for i in 0..word.len {
+        let much = std.slice.find_index(std.bytes.of_str(OFTEN), { c => c == word[i] }) ?? 99u64
+        if much > found { best = i; found = much }
+    }
+    best
+}
+
+/// The next place from `from` on where `c` or `d` is.
+@inline(always) priv fn next_of(t: [u8], from: u64, end: u64, c: u8, d: u8) -> u64 {
+    let at = from
+    let vc: simd<u8, 16> = std.simd.u8x16.splat(c)
+    let vd: simd<u8, 16> = std.simd.u8x16.splat(d)
+    while at + 16 <= end {
+        let v: simd<u8, 16> = std.simd.u8x16.load(t, at)
+        let bits = ((v == vc) | (v == vd)).bitmask()
+        if bits != 0 { return at + bits.to_u64().trailing_zeros() }
+        at += 16
+    }
+    while at < end && t[at] != c && t[at] != d { at += 1 }
+    at
+}
+
+/// The name that the letter `at` belongs to. They come in order, so it's close to the last one.
+priv fn name_of_letter(starts: [u32], from: u64, to: u64, at: u32) -> u64 {
+    let (step, a) = (1u64, from)
+    while a + step < to && starts[a + step] <= at { a += step; step *= 2 }
+    let b = std.num.min(a + step, to)
+    while b - a > 1 { let m = (a + b) / 2; if starts[m] <= at { a = m } else { b = m } }
+    a
+}
+
+/// Goes through names `from..to` for one word. `mode`: 0 anywhere, 1 only at the start, 2 only at the end, 3 the whole name.
+priv fn find_word(starts: [u32], t: [u8], from: u64, to: u64, word: [u8], mode: u8, bit: u32, words: u32, mut out: [u32]) {
+    let key = rare_at(word)
+    let c = word[key]
+    let up = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+    let (end, n) = (starts[to].to_u64(), word.len)
+    let name = from
+    let at = starts[from].to_u64() + key
+    while at < end {
+        at = next_of(t, at, end, c, up)
+        let first = at - key
+        if at >= end || first + n > end { break }
+        at += 1
+        let k: u64 = 0
+        while k < n && low_of(t[first + k]) == word[k] { k += 1 }
+        if k < n { continue }
+        name = name_of_letter(starts, name, to, first.to_u32())
+        let (a, b) = (starts[name].to_u64(), starts[name + 1].to_u64())
+        if first + n > b || ((mode & 1u8) != 0u8 && first != a) || ((mode & 2u8) != 0u8 && first + n != b) { continue }
+        if (out[name - from] & bit) != 0u32 { continue }
+        // The whole name counts most, then its start, then the start of a word in it.
+        let begins = first == a || !in_word(t[first - 1]) || (t[first] >= 'A' && t[first] <= 'Z' && t[first - 1] >= 'a')
+        let ends = first + n == b || t[first + n] == '.'
+        let fit = if first == a { if ends { 100u32 } else { 80u32 } } else if begins { if ends { 66u32 } else { 58u32 } } else { 36u32 }
+        out[name - from] = (out[name - from] | bit) + ((fit / words) << 16u32)
+    }
+}
+
+/// The kind of a name: what the end of it says. `table` has two numbers for each ending, one made from its letters and the kind.
+@inline(always) priv fn kind_of_end(t: [u8], a: u64, b: u64, table: [u64]) -> u32 {
+    let dot = b
+    let last = if b - a > 17 { b - 17 } else { a + 1 }
+    while dot > last { dot -= 1; if t[dot] == '.' { break } }
+    if dot >= b || dot <= a || t[dot] != '.' || dot + 1 == b { return 0u32 }
+    let end = END_SEED
+    for i in (dot + 1)..b { end = (end ^ low_of(t[i]).to_u64()).wrapping_mul(END_STEP) }
+    let slots = table.len / 2
+    let at = (end >> 20u32) & (slots - 1)
+    while table[at * 2] != 0 {
+        if table[at * 2] == end { return table[at * 2 + 1].to_u32() }
+        at = (at + 1) & (slots - 1)
+    }
+    0u32
+}
+pub const END_SEED: u64 = 0xCBF2_9CE4_8422_2325
+pub const END_STEP: u64 = 0x100_0000_01B3
+
+/// Says what's asked of each of the names `from..to`, one number each in `out`. Words come one after the other in `ask`:
+/// which bit, how it has to match, how long it is, and its letters.
+pub fn mark_names(starts: [u32], text: [u8], from: u64, to: u64, ask: [u8], table: [u64], want: u64, mut out: [u32]) {
+    if from >= to || to >= starts.len || out.len < to - from || starts[to].to_u64() > text.len { return }
+    for i in 0..(to - from) { out[i] = 0u32 }
+    let words: u32 = 0u32
+    let at: u64 = 0
+    while at + 4 <= ask.len { if ask[at] < 12u8 { words += 1u32 }; at += 4 + ask[at + 2].to_u64() + ask[at + 3].to_u64() * 256 }
+    at = 0
+    while at + 4 <= ask.len {
+        let n = ask[at + 2].to_u64() + ask[at + 3].to_u64() * 256
+        if at + 4 + n > ask.len { break }
+        if n > 0 { find_word(starts, text, from, to, ask[(at + 4)..(at + 4 + n)], ask[at + 1], 1u32 << ask[at].to_u32(), std.num.max(words, 1u32), mut out) }
+        at += 4 + n
+    }
+    if table.len == 0 { return }
+    for i in from..to {
+        let k = kind_of_end(text, starts[i].to_u64(), starts[i + 1].to_u64(), table)
+        out[i - from] = out[i - from] | (k << 24u32) | (if (want >> k) & 1 == 1 { NAME_KIND } else { 0u32 })
+    }
+}
+
+/// Keeps the best as a heap, the worst of them on top. `at` has how many there are, and three numbers for each follow.
+priv fn keep_hit(mut out: [u64], most: u64, key: u64, file: u64, run: u64) {
+    let n = out[HITS_AT - 1]
+    let i: u64 = 0
+    if n < most {
+        i = n
+        out[HITS_AT - 1] = n + 1
+        while i > 0 && out[HITS_AT + (i - 1) / 2 * 3] > key { move_hit(mut out, (i - 1) / 2, i); i = (i - 1) / 2 }
+    } else {
+        if most == 0 || key <= out[HITS_AT] { return }
+        loop {
+            let k = i * 2 + 1
+            if k >= most { break }
+            if k + 1 < most && out[HITS_AT + (k + 1) * 3] < out[HITS_AT + k * 3] { k += 1 }
+            if out[HITS_AT + k * 3] >= key { break }
+            move_hit(mut out, k, i)
+            i = k
+        }
+    }
+    out[HITS_AT + i * 3] = key
+    out[HITS_AT + i * 3 + 1] = file
+    out[HITS_AT + i * 3 + 2] = run
+}
+@inline(always) priv fn move_hit(mut out: [u64], from: u64, to: u64) { for j in 0u64..3 { out[HITS_AT + to * 3 + j] = out[HITS_AT + from * 3 + j] } }
+
+/// One run of files, all in the same folder, `folder` being what's known of it: its mark, what it's worth, and in `ready`
+/// the words that go on in a name. Gives how many bytes fit.
+@inline(always) priv fn fit_run(name: [u32], size: [u32], time: [u32], marks: [u32], a: u64, b: u64, run: u64, folder: u32, ready: u16, want: [u32], mut out: [u64]) -> u64 {
+    let dir = (folder & 0xFFFFu32).to_u16()
+    let full = want[0].to_u16()
+    let asked = full | NAME_DEAD
+    // What only a folder can make up for has to be in its mark.
+    let need = want[1].to_u16()
+    if (dir & NAME_DEAD) != 0u16 || (dir & need) != need { return 0 }
+    let near = (folder >> 16u32) & 0xFFu32
+    let (least, most, since, until, order, keep) = (want[2], want[3], want[4], want[5], want[6], want[7].to_u64())
+    let (count, sum) = (0u64, 0u64)
+    for i in a..b {
+        let n = name[i].to_u64()
+        if n >= marks.len { continue }
+        let mark = marks[n]
+        let m = (mark & 0xFFFFu32).to_u16()
+        // A word with a slash can end one folder and start a name in it.
+        let all = m | dir | (if (m & NAME_TAIL) != 0u16 { ready } else { 0u16 })
+        if (all & asked) != full { continue }
+        let (s, t) = (size[i], time[i])
+        if s < least || s > most || t < since || t > until { continue }
+        count += 1
+        sum += if (s & LATE) != 0u32 { (s & ~LATE).to_u64() * 4096 } else { s.to_u64() }
+        out[2 + std.num.min((mark >> 24u32).to_u64(), KINDS_WIDE - 1)] += 1
+        let key = match order {
+            0u32 => ((((mark >> 16u32) & 0xFFu32) + near).to_u64() << 32u32) | t.to_u64()
+            1u32 => (s.to_u64() << 32u32) | t.to_u64()
+            2u32 => (t.to_u64() << 32u32) | s.to_u64()
+            3u32 => ((~s).to_u64() << 32u32) | t.to_u64()
+            _ => ((~t).to_u64() << 32u32) | s.to_u64()
+        }
+        keep_hit(mut out, keep, key + 1, i, run)
+    }
+    out[0] += count
+    out[1] += sum
+    sum
+}
+
+/// Goes through runs `from..to` of a file, `shift` being where its runs start among all. A run that isn't its folder's any
+/// more is left out. `sums` gets the bytes of each run, or is empty.
+@c_fn("bloodwork_fit_files")
+pub fn fit_files(name: [u32], size: [u32], time: [u32], runs: [u32], from: u64, to: u64, shift: u64, dir_of: [u32], at: [u32], folders: [u32], ready: [u16], marks: [u32], want: [u32], mut out: [u64], mut sums: [u64]) {
+    if want.len < 8 || to >= runs.len || shift + to > dir_of.len || size.len < name.len || time.len < name.len || out.len < HITS_AT + want[7].to_u64() * 3 { return }
+    for r in from..to {
+        let d = dir_of[shift + r].to_u64()
+        if d >= at.len || d >= folders.len || at[d].to_u64() != shift + r { continue }
+        let (a, b) = (runs[r].to_u64(), runs[r + 1].to_u64())
+        if a >= b || b > name.len { continue }
+        let sum = fit_run(name, size, time, marks, a, b, shift + r, folders[d], if d < ready.len { ready[d] } else { 0u16 }, want, mut out)
+        if r - from < sums.len { sums[r - from] = sum }
+    }
+}
+
+/// The same for files in memory, where a run is a start, a count, its room and the folder.
+pub fn fit_late(name: [u32], size: [u32], time: [u32], lines: [u32], from: u64, to: u64, at: [u32], folders: [u32], ready: [u16], marks: [u32], want: [u32], mut out: [u64], mut sums: [u64]) {
+    for r in from..to {
+        let (a, n, d) = (lines[r * LINE_WIDE].to_u64(), lines[r * LINE_WIDE + 1].to_u64(), lines[r * LINE_WIDE + 3].to_u64())
+        if d >= at.len || d >= folders.len || at[d] != (LATE | r.to_u32()) { continue }
+        let sum = fit_run(name, size, time, marks, a, a + n, (LATE | r.to_u32()).to_u64(), folders[d], if d < ready.len { ready[d] } else { 0u16 }, want, mut out)
+        if r - from < sums.len { sums[r - from] = sum }
+    }
+}
+
+/// What C calls with what's mapped.
+@c_fn("bloodwork_name_marks")
+pub fn mark_names_there(starts: [u32], text: [u8], from: u64, to: u64, ask: [u8], table: [u64], want: u64, mut out: [u32]) { mark_names(starts, text, from, to, ask, table, want, mut out) }
+
+/// Fills in the hash of each name a listing found, which is how a name that's there already is noticed.
+pub fn hash_names(mut rows: [u32], text: [u8]) {
+    let i: u64 = 0
+    while i + FOUND_WIDE <= rows.len {
+        rows[i + 4] = hash_of(text, rows[i].to_u64(), rows[i].to_u64() + rows[i + 1].to_u64())
+        i += FOUND_WIDE
+    }
+}
+priv fn hash_of(t: [u8], from: u64, to: u64) -> u32 {
+    let h = 0x9E37_79B9_7F4A_7C15u64 ^ (to - from)
+    let at = from
+    while at + 8 <= to { h = (h ^ std.bytes.load_u64_le(t, at)).wrapping_mul(0xFF51_AFD7_ED55_8CCDu64); h = h ^ (h >> 32u32); at += 8 }
+    let rest: u64 = 0
+    let k: u32 = 0u32
+    while at < to { rest = rest | (t[at].to_u64() << k); k += 8u32; at += 1 }
+    h = (h ^ rest).wrapping_mul(0xC4CE_B9FE_1A85_EC53u64)
+    ((h ^ (h >> 32u32)) & 0xFFFF_FFFFu64).to_u32()
+}

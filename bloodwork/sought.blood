@@ -1,0 +1,142 @@
+/// Looking for files while someone types: a task of its own goes through the index, and the window shows
+/// what it found, and lights it up on the map if asked to.
+namespace bloodwork
+
+/// How many files are listed at most when nothing else is shown with them.
+priv const LISTED: u64 = 200
+
+/// What was found for some words.
+pub struct Sought {
+    pub query: str = ""
+    pub count: u64 = 0
+    pub bytes: i64 = 0
+    pub files: Vec<Goal> = []
+    pub dirs: Vec<Goal> = []
+    pub dir_count: u64 = 0
+    /// How much of what's in each folder and below fits. Only when it's for the map.
+    pub sums: Vec<i64> = []
+    /// Microseconds it took.
+    pub took: u64 = 0
+    /// Names of files aren't all known yet.
+    pub early: bool = false
+}
+
+/// Kinds that have a button.
+priv const KINDS_SHOWN: [(str, str); 8] = [("3D", "3d"), ("Images", "image"), ("Videos", "video"), ("Audio", "audio"), ("Code", "code"), ("Documents", "document"), ("Archives", "archive"), ("AI models", "ai")]
+priv const MORE_SHOWN: [(str, str); 4] = [("Folders", "kind:folder"), ("Over 100 MB", ">100MB"), ("This week", "changed:7d"), ("Biggest first", "by:size")]
+
+/// The same words with one filter more, or with one less if it's there. A filter of the same sort gives way.
+pub fn with_filter(query: str, part: str) -> str {
+    let there = query.split(" ").filter({ w => w != "" }).map({ w => w.clone() })
+    if there.any({ w => w == part }) { return std.text.join(there.filter({ w => w != part }).map({ w => w.clone() }), " ").replace("  ", " ") }
+    let sort = if part.contains(":") { "${part.split(":")[0]}:" } else { ">" }
+    let rest = there.filter({ w => !w.starts_with(sort) }).map({ w => w.clone() })
+    "${std.text.join(rest, " ")}${if rest.len() > 0 { " " } else { "" }}$part "
+}
+
+/// Buttons for what a search can be narrowed down to. They never move, so the same place undoes a click.
+pub fn filter_chips(query: str) -> Vec<(str, bool, Msg)> {
+    let there = query.split(" ").map({ w => w.clone() })
+    let out: Vec<(str, bool, Msg)> = []
+    for k in KINDS_SHOWN { let part = "kind:${k.1}"; out.push((k.0.clone(), there.any({ w => w == part }), .Query(with_filter(query, part)))) }
+    for k in MORE_SHOWN { out.push((k.0.clone(), there.any({ w => w == k.1 }), .Query(with_filter(query, k.1)))) }
+    out
+}
+
+/// Adds what's in the folders below to each.
+pub fn Tree.sums_up(t: Tree, mut sums: Vec<i64>) {
+    if sums.len() != t.dirs.len() { return }
+    // From the last to the first. A folder almost always comes after the one it's in, and when it doesn't, what it
+    // has goes further up right away, to the first one that's still to come.
+    let i = sums.len()
+    while i > 0 {
+        i -= 1
+        let much = sums[i]
+        let at = t.dirs[i].up
+        while much != 0 && at != NONE { sums[at.to_u64()] += much; if at.to_u64() < i { break }; at = t.dirs[at.to_u64()].up }
+    }
+}
+
+/// Looks for the words in everything there is.
+pub fn Tree.seek_files(t: Tree, query: str, calm: Vec<u8>, now: i64, home: str, light: bool) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+    let began = std.perf.now_ns()
+    let out = Sought { query: query.clone(), early: !t.shelf.on || t.nameless() * 20 > t.live }
+    let w = Wish.read(query, now, home)
+    if !w.any() { return out }
+    let h = t.look_for(w, if light { 0 } else if w.filters > 0 { LISTED } else { 6 }, light, calm)
+    out.count = h.count; out.bytes = h.bytes; out.dir_count = h.dir_count
+    for c in h.hits {
+        let path = t.catch_path(c)
+        let e = t.shelf.entry(c.run, c.file.to_u64())
+        let when = if w.rank == .Newest || w.rank == .Oldest || w.since > 0 || w.until >= 0 { ", ${ago_text(e.time, now)}" } else { "" }
+        out.files.push(Goal { name: name_part(path), about: "${short_place(std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(path.len() - name_part(path).len() - 1)]), home)}, ${size_text(e.size)}$when", icon: "file", go: .ShowFull(path) })
+    }
+    for i in 0..std.num.min(h.dirs.len(), if w.folders { LISTED } else { 4u64 }) {
+        let (id, path) = (h.dirs[i], path_str(t, h.dirs[i]))
+        out.dirs.push(Goal { name: name_part(path), about: "${short_place(std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(path.len() - name_part(path).len() - 1)]), home)}, ${size_text(t.dirs[id.to_u64()].total)}", icon: "folder", go: .GoThere(id) })
+    }
+    if light { out.sums = h.sums.map({ x => x }); t.sums_up(mut out.sums) }
+    out.took = (std.perf.now_ns() - began) / 1000
+    out
+}
+
+priv fn short_place(dir: str, home: str) -> str { if home != "" && dir.starts_with(home) { "~${std.text.from_utf8_lossy(std.bytes.of_str(dir)[home.len()..dir.len()])}" } else { dir.clone() } }
+
+/// Waits for words and looks for them, until told to stop.
+pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { FileSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Clock } {
+    let calm: Vec<u8> = []
+    let calm_at: u64 = 0
+    loop {
+        EventSys.await_words()
+        let (stop, words, light) = study.with { mut s => (s.stop, std.mem.take(mut s.wanted), std.mem.replace(mut s.light, false)) }
+        if stop { return }
+        if words == "" { continue }
+        let found = live.with { mut l =>
+            let now = std.perf.now_ns()
+            // Which folders are full of other people's files hardly changes.
+            if calm.len() != l.index.tree.dirs.len() || now - calm_at > 60_000_000_000 { calm = l.index.tree.calmness(); calm_at = now }
+            l.index.tree.seek_files(words, calm, std.time.wall_ns() / 1_000_000_000, home, light)
+        }
+        study.with { mut s => s.sought = .Some(found.clone()) }
+        DesktopSys.send('l')
+    }
+}
+
+/// Puts what was found among the rest. With a filter there's nothing else, since only files have sizes and kinds.
+pub fn App.show_sought(mut s: App) {
+    let q = std.text.trim(s.query).clone()
+    let first = s.found.len() == 0
+    let filtered = Wish.read(q, s.now_s, s.home).filters > 0
+    if s.sought.query != q && !filtered { return }
+    let one = if s.sought.count == 1 { "file" } else { "files" }
+    let head = if s.sought.count == 0 { "Files" } else { "${count_text(s.sought.count)} $one, ${size_text(s.sought.bytes)}" }
+    let more = if s.sought.dir_count == 1 { "1 folder" } else { "${count_text(s.sought.dir_count)} folders" }
+    if filtered {
+        s.found.clear()
+        if s.sought.query == q && s.sought.count > 0 { s.append("", [Goal { name: "Show these on the map", about: "", icon: "disk", go: .LightUp }]) }
+        s.append(more, s.sought.dirs)
+        s.append(head, s.sought.files)
+    } else {
+        s.append(more, s.sought.dirs)
+        s.append(head, s.sought.files)
+    }
+    if first { s.chosen = 0 }
+}
+
+/// Takes what the seeker found.
+pub fn App.take_sought(mut s: App, study: Mutex<Study>) {
+    let .Some(got) = study.with({ mut u => std.mem.replace(mut u.sought, .None) }) else { return }
+    if got.sums.len() > 0 { s.glow = got.sums.clone(); s.glow_by = got.query.clone(); s.listed += 1; return }
+    s.sought = got.clone()
+    s.listed += 1
+    if s.jump && std.text.trim(s.query) == s.sought.query { s.show_sought() }
+}
+
+/// How much of a cell is among what's lit up, 1 when nothing is.
+pub fn App.lit_of(s: App, t: Tree, d: Drawn) -> f64 {
+    if s.glow.len() == 0 { return 1.0 }
+    let at = if d.id == FILES || d.id == REST || d.id == LEAF { d.up } else { d.id }
+    if at.to_u64() >= s.glow.len() || at.to_u64() >= t.dirs.len() || s.glow[at.to_u64()] <= 0 { return 0.0 }
+    // A folder with little of it in there is faint, but there.
+    0.35 + 0.65 * std.f64.sqrt(std.f64.min(1.0, s.glow[at.to_u64()].to_f64() / std.f64.max(1.0, t.dirs[at.to_u64()].total.to_f64())))
+}

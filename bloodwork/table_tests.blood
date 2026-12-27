@@ -42,6 +42,8 @@ priv fn Maker.data(move m: Maker, bytes: u64, from: u64, thin: Option<u64>, stre
 /// A file so small that it's in its record.
 priv fn Maker.small(move m: Maker, bytes: u64) -> Maker { m.put(m.at, 0x80, 4); m.put(m.at + 4, 24 + (bytes + 7) / 8 * 8, 4); m.put(m.at + 16, bytes, 4); m.put(m.at + 20, 24, 2); m.at += 24 + (bytes + 7) / 8 * 8; m }
 priv fn Maker.link(move m: Maker, tag: u64) -> Maker { m.put(m.at, 0xC0, 4); m.put(m.at + 4, 32, 4); m.put(m.at + 16, 8, 4); m.put(m.at + 20, 24, 2); m.put(m.at + 24, tag, 4); m.at += 32; m }
+/// When a file was changed, in seconds since 1970.
+priv fn Maker.changed(move m: Maker, at: u64) -> Maker { m.put(m.at, 0x10, 4); m.put(m.at + 4, 72, 4); m.put(m.at + 16, 48, 4); m.put(m.at + 20, 24, 2); m.put(m.at + 32, (at + 11_644_473_600) * 10_000_000, 8); m.at += 72; m }
 priv fn Maker.list(move m: Maker) -> Maker { m.put(m.at, 0x20, 4); m.put(m.at + 4, 24, 4); m.at += 24; m }
 priv fn Maker.done(move m: Maker) -> Vec<u8> {
     m.put(m.at, 0xFFFF_FFFF, 4)
@@ -178,4 +180,39 @@ test "what NTFS keeps for itself is in one folder" {
     ]
     let t = tree_of(table(rows, 24), 17)
     assert at(t, "C:/$$Extend").total == 1 << 20 && t.dirs[0].files == 1u32
+}
+
+test "files of a drive's table keep their names, sizes and dates" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks } {
+        let rows: Vec<(u64, Vec<u8>)> = [
+            (5, record(3, 0).name(5, ".", 3).done())
+            (20, record(3, 0).name(22, "Ofen", 1).done())
+            (22, record(3, 0).name(5, "Laden", 1).done())
+            (23, record(1, 0).changed(1_700_000_000).name(20, "brot.glb", 3).data(8192, 0, .None, false).done())
+            // One file with two names, and one that takes several records.
+            (24, record(1, 0).changed(1_600_000_000).name(22, "Teig", 3).name(20, "Kopie", 3).data(4096, 0, .None, false).done())
+            (25, record(1, 0).changed(1_500_000_000).list().name(22, "lang.mp4", 3).done())
+            (26, record(1, 25).data(40960, 0, .None, false).done())
+            (27, record(1, 0).name(99, "nirgends", 3).data(4096, 0, .None, false).done())
+        ]
+        for cut in [0u64, 21, 24, 26, 30] {
+            let (a, b) = (TablePart {}, TablePart {})
+            let all = table(rows, 30)
+            a.read(mut all.slice_mut(0, cut * 1024), 1024, 0u32)
+            b.read(mut all.slice_mut(cut * 1024, 30 * 1024), 1024, cut.to_u32())
+            let t = Tree.new(std.bytes.of_str("C:"))
+            t.keep_files()
+            let p = join_table([move a, move b], 30, 0u32)
+            hash_names(mut p.found, p.names)
+            let more: Vec<u32> = []
+            let _ = t.merge(p, mut more)
+            t.shelf.settle(p)
+            let there: Vec<str> = []
+            for d in ["C:", "C:/Laden", "C:/Laden/Ofen"] { for f in t.shelf.files_in(t.locate(std.bytes.of_str(d)).0) { there.push("$d/${f.name} ${f.bytes}") } }
+            there.sort_by({ x, y => x.cmp(y) })
+            assert there == ["C:/Laden/Ofen/Kopie 2048", "C:/Laden/Ofen/brot.glb 8192", "C:/Laden/Teig 2048", "C:/Laden/lang.mp4 40960"]
+            let h = t.look_for(Wish.read("changed:2017 .mp4", 1_700_000_000, ""), 5, false, t.calmness())
+            assert h.count == 1
+        }
+    }
 }
