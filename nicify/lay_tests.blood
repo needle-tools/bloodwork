@@ -1,0 +1,37 @@
+namespace nicify
+
+test "each command gets its own line, and what belongs together stays together" {
+    assert laid_out("ls -la; cat a.txt | head -5; make && make test", 60) == "ls -la\ncat a.txt | head -5\nmake && make test"
+    assert laid_out("sleep 5 & echo hi", 60) == "sleep 5 &\necho hi"
+    assert laid_out("echo 'a; b | c' \"d && e\"", 60) == "echo 'a; b | c' \"d && e\""
+    assert laid_out("a 2>&1 | b; c &> d", 60) == "a 2>&1 | b\nc &> d"
+}
+
+test "long pipes and chains are broken where they can be" {
+    assert laid_out("grep -rn 'castle' src | sort -u | head -20", 24) == "grep -rn 'castle' src\n  | sort -u\n  | head -20"
+    assert laid_out("npm install && npm run build || echo no", 24) == "npm install &&\n  npm run build ||\n  echo no"
+}
+
+test "loops, conditions and functions are indented" {
+    assert laid_out("for i in 1 2; do echo $$i; if a; then b; else c; fi; done; ls", 60) == "for i in 1 2; do\n  echo $$i\n  if a; then\n    b\n  else\n    c\n  fi\ndone\nls"
+    assert laid_out("say() { echo $$1; }; say hi", 60) == "say() {\n  echo $$1\n}\nsay hi"
+    assert laid_out("while read l; do echo $$l; done < a.txt | sort", 60) == "while read l; do\n  echo $$l\ndone < a.txt | sort"
+}
+
+test "text that's typed in stays as it is" {
+    let text = "python3 - <<'E'\nimport os; print(1)\n  # it's\nE\nls; pwd"
+    assert laid_out(text, 60) == "python3 - <<'E'\nimport os; print(1)\n  # it's\nE\nls\npwd"
+    let more = "cat <<E > a.txt; echo b\nx; y\nE"
+    assert laid_out(more, 60) == more
+    assert laid_out("(cd a; ls) && x=$$(b; c)", 60) == "(cd a; ls) && x=$$(b; c)"
+    assert laid_out("case $$a in b) c;; esac", 10) == "case $$a in b) c;; esac"
+    assert laid_out("", 10) == ""
+}
+
+test "blank lines in a text stay" {
+    assert laid_out("cat <<E\na\n\nb\nE", 60) == "cat <<E\na\n\nb\nE"
+}
+
+test "a text that's cut off stays as it is, too" {
+    assert laid_out("ls; cat <<E\na; b\n\nc…", 60) == "ls\ncat <<E\na; b\n\nc…"
+}

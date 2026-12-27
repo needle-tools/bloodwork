@@ -1,0 +1,138 @@
+/// A command as people would write it down: each part on its own line, loops indented, and long pipes broken.
+/// Nothing is changed but spaces, line breaks and semicolons between parts, so it still does the same.
+namespace nicify
+
+/// How a part ends.
+@derive(Copy, Eq)
+priv enum After { Nothing, And, Or, Behind }
+
+/// A part between separators: its pipes, and how it ends.
+priv struct Stretch { pipes: Vec<str>, after: After }
+
+priv const LAY_STEP: u64 = 2
+
+/// `command` in lines, which are at most `wide` letters long where there's a good place to break them.
+pub fn laid_out(command: str, wide: u64) -> str {
+    let all = stretches_of(std.text.trim(command))
+    // The parts of a `case` look like nothing else.
+    if all.any({ s => first_of(s.pipes[0]) == "case" }) { return std.text.trim(command) }
+    let page = Page_ { wide }
+    let i: u64 = 0
+    while i < all.len() {
+        // What's joined by && and || is one thought.
+        let end = i
+        while end + 1 < all.len() && (all[end].after == .And || all[end].after == .Or) { end += 1 }
+        page.chain(all, i, end + 1)
+        i = end + 1
+    }
+    std.text.join(page.lines, "\n")
+}
+
+priv struct Page_ { wide: u64, lines: Vec<str> = [], deep: u64 = 0 }
+
+priv fn Page_.put(mut p: Page_, text: str, more: u64) { p.lines.push("${std.text.repeat(" ", (p.deep * LAY_STEP + more))}$text") }
+
+priv fn Page_.chain(mut p: Page_, all: [Stretch], from: u64, to: u64) {
+    let i = from
+    // What's in front of the first command: words that open or close a block.
+    let head: Vec<str> = all[i].pipes.clone()
+    loop {
+        let text = head[0].clone()
+        let word = first_of(text)
+        let rest = std.text.trim(text[word.len()..text.len()])
+        if word == "done" || word == "fi" || word == "}" { if p.deep > 0 { p.deep -= 1 }; break }
+        if word == "do" || word == "then" {
+            // It belongs to the line that asks.
+            let n = p.lines.len()
+            if n > 0 && !p.lines[n - 1].ends_with("\\") { p.lines[n - 1] = "${p.lines[n - 1]}; $word" } else { p.put(word, 0) }
+            p.deep += 1
+        }
+        else if word == "else" { if p.deep > 0 { p.deep -= 1 }; p.put(word, 0); p.deep += 1 }
+        else if word == "elif" { if p.deep > 0 { p.deep -= 1 }; break }
+        else if word == "{" || word.ends_with("(){") { p.put(word, 0); p.deep += 1 }
+        else if word.ends_with("()") && first_of(rest) == "{" {
+            p.put("$word {", 0); p.deep += 1
+            rest = std.text.trim(rest[1..rest.len()])
+        }
+        else { break }
+        if rest == "" {
+            // Nothing else is in this part, unless it goes on with a pipe.
+            if head.len() == 1 { if i + 1 >= to { return }; i += 1; head = all[i].pipes.clone(); continue }
+            break
+        }
+        head[0] = rest
+    }
+    let whole = ""
+    for k in i..to { whole = "$whole${std.text.join(if k == i { head } else { all[k].pipes }, " | ")}${ending_of(all[k].after)}${if k + 1 < to { " " } else { "" }}" }
+    if p.deep * LAY_STEP + whole.char_count() <= p.wide && !whole.contains("\n") { p.put(whole, 0); return }
+    for k in i..to {
+        let pipes = if k == i { head.clone() } else { all[k].pipes.clone() }
+        let more = if k == i { 0 } else { LAY_STEP }
+        let one = "${std.text.join(pipes, " | ")}${ending_of(all[k].after)}"
+        // Text that's typed in stays as it is.
+        if one.contains("\n") || p.deep * LAY_STEP + more + one.char_count() <= p.wide { p.put(one, more); continue }
+        for q in 0..pipes.len() {
+            p.put("${if q == 0 { "" } else { "| " }}${pipes[q]}${if q + 1 == pipes.len() { ending_of(all[k].after) } else { "" }}", more + (if q == 0 { 0 } else { LAY_STEP }))
+        }
+    }
+}
+
+priv fn ending_of(a: After) -> str { match a { .Nothing => "", .And => " &&", .Or => " ||", .Behind => " &" } }
+
+/// The first word, as it's written.
+priv fn first_of(text: str) -> str {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() && !is_ws(b[i]) { i += 1 }
+    std.text.from_utf8_lossy(b[0..i])
+}
+
+/// The parts of a line, each with its pipes. A part that types a text in has everything up to the text's end.
+priv fn stretches_of(line: str) -> Vec<Stretch> {
+    let b: [u8] = line
+    let out: Vec<Stretch> = []
+    let pipes: Vec<str> = []
+    let texts = typed_in(b)
+    // Of a command that's cut off, the last text may have no end.
+    if line.ends_with("…") {
+        let open = next_typed(b, if texts.len() > 0 { texts[texts.len() - 1].1 } else { 0 })
+        if open is .Some(x) { let start = std.bytes.find_byte(b, x.after, b.len(), 10); if start < b.len() { texts.push((start, b.len())) } }
+    }
+    let closes = true
+    let (quote, inner, from, i, t): (u8, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    while i < b.len() {
+        while t < texts.len() && i > texts[t].0 { t += 1 }
+        if t < texts.len() && i == texts[t].0 { i = texts[t].1; t += 1; continue }
+        let c = b[i]
+        if quote != 39 && c == '$' && closes && i + 1 < b.len() && b[i + 1] == '(' {
+            if past_inner(b, i + 1) is .Some(end) { i = end; continue }
+            closes = false
+        }
+        if c == '\\' && quote != 39 { i += 2; continue }
+        if quote != 0 { if c == quote { quote = 0 }; i += 1; continue }
+        if c == 39 || c == 34 { quote = c; i += 1; continue }
+        if c == '#' && (i == 0 || is_ws(b[i - 1])) { i = std.bytes.find_byte(b, i, b.len(), 10); continue }
+        if c == '(' { inner += 1 } else if c == ')' && inner > 0 { inner -= 1 }
+        if inner > 0 { i += 1; continue }
+        let twice = (c == '&' || c == '|') && i + 1 < b.len() && b[i + 1] == c
+        let behind = c == '&' && !twice && !(i > 0 && (b[i - 1] == '>' || b[i - 1] == '<')) && !(i + 1 < b.len() && b[i + 1] == '>')
+        let piped = c == '|' && !twice && (i == 0 || b[i - 1] != '>')
+        let ends = c == ';' || c == 10 || twice || behind
+        // What follows on the line that opens a text comes before the text, so nothing can be moved there.
+        let opens = c != 10 && t < texts.len() && line[from..i].contains("<<") && std.bytes.find_byte(b, i, b.len(), 10) == texts[t].0
+        // |& passes errors on, too, and ;; ends the part of a case.
+        if (!ends && !piped) || opens || (piped && i + 1 < b.len() && b[i + 1] == '&') { i += 1 + (if piped { 1 } else { 0 }); continue }
+        let part = std.text.trim(line[from..i])
+        i += if twice { 2 } else { 1 }
+        from = i
+        // A line that ends with a sign goes on in the next one.
+        if part == "" && (c == 10 || c == ';') { continue }
+        pipes.push(part)
+        if piped { continue }
+        out.push(Stretch { pipes: std.mem.replace(mut pipes, []), after: if twice { if c == '&' { .And } else { .Or } } else if behind { .Behind } else { .Nothing } })
+    }
+    let part = std.text.trim(line[std.num.min(from, b.len())..b.len()])
+    if part != "" { pipes.push(part) }
+    if pipes.len() > 0 { out.push(Stretch { pipes: move pipes, after: .Nothing }) }
+    out
+}

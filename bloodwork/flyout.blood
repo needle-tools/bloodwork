@@ -1,0 +1,481 @@
+/// The card beside the steps of a session: all that's known of the step, the question or the turn that's pointed at.
+/// It grows out of the row it's about, and a curved neck keeps the two together.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum FlyOf { Step(u64), Turn(u64) }
+
+/// What the card is to be about: that, whether it's pointed at in the overview, and where that is, from its top to
+/// its end.
+@derive(Copy)
+pub struct FlyAsk { pub of: FlyOf, pub from_map: bool, pub top: f64, pub end: f64 }
+
+/// A line of code as it's shown: which line it is part of, from where to where, and how far in it starts.
+@derive(Copy)
+pub struct CodeRow { pub line: u64, pub from: u64, pub to: u64, pub deep: u64 }
+
+pub struct FlyPage {
+    pub icon: str = ""
+    pub tint: u32 = TEXT
+    pub title: Vec<str> = []
+    pub facts: Vec<(str, u32)> = []
+    pub path: Vec<str> = []
+    pub shares: Vec<(Act, u64)> = []
+    pub code: Reader = Reader {}
+    pub rows: Vec<CodeRow> = []
+    pub wide: f32 = 0.0
+}
+
+pub struct Flyout {
+    pub of: Option<FlyOf> = .None
+    pub from_map: bool = false
+    next: Option<FlyOf> = .None
+    wait: f64 = 0.0
+    closing: bool = false
+    /// The pointer is on the card, which keeps it there.
+    pub over: bool = false
+    pub much: f64 = 0.0
+    /// The row it comes from, and where the card is and how high.
+    pub top: f64 = 0.0
+    pub end: f64 = 0.0
+    pub y: f64 = 0.0
+    pub h: f64 = 0.0
+    /// How far the list is from where it was reckoned to be.
+    pub off_y: f32 = 0.0
+    /// How far its code is scrolled.
+    pub down: f64 = 0.0
+    pub page: FlyPage = FlyPage {}
+}
+
+/// Between a row and its card.
+pub const FLY_GAP: f32 = 34.0
+priv const FLY_PAD: f32 = 14.0
+priv const FLY_TITLE: f64 = 17.0
+priv const FLY_FACTS: f64 = 22.0
+priv const FLY_PATH: f64 = 15.0
+priv const FLY_SHARE: f64 = 19.0
+priv const FLY_CODE: f64 = 15.5
+priv const FLY_INSET: f32 = 10.0
+priv const FLY_TINT: u32 = 0x17252c
+/// How long the pointer rests on a row before a card comes, and goes when there's none to follow it.
+priv const FLY_REST: f64 = 110.0
+priv const FLY_NEXT: f64 = 24.0
+
+/// How high the card is without its code, and with all of it.
+pub fn FlyPage.head_h(p: FlyPage) -> f64 { FLY_PAD.to_f64() * 2.0 + p.title.len().to_f64() * FLY_TITLE + FLY_FACTS + p.path.len().to_f64() * FLY_PATH + ((p.shares.len() + 1) / 2).to_f64() * FLY_SHARE + (if p.shares.len() > 0 { 4.0 } else { 0.0 }) }
+priv fn FlyPage.code_h(p: FlyPage) -> f64 { if p.rows.len() == 0 { 0.0 } else { p.rows.len().to_f64() * FLY_CODE + FLY_INSET.to_f64() * 2.0 + 8.0 } }
+pub fn FlyPage.tall(p: FlyPage) -> f64 { p.head_h() + p.code_h() }
+
+/// How far the code can be scrolled.
+pub fn Flyout.most(f: Flyout, high: f64) -> f64 { std.f64.max(0.0, f.page.tall() - high) }
+
+/// Goes on by `ms` with what's pointed at. True when the card is to be about something else now, which `show` tells.
+pub fn Flyout.picks(mut f: Flyout, ms: f64, ask: Option<FlyAsk>, scrolls: bool) -> bool {
+    let want: Option<FlyOf> = if f.over && f.of is .Some(_) { f.of } else if ask is .Some(a) { .Some(a.of) } else { .None }
+    if want == f.of && want is .Some(_) { f.next = .None; f.wait = 0.0; f.closing = false; return false }
+    if want != f.next { f.next = want; f.wait = 0.0 } else { f.wait += ms }
+    if want is .None { if f.wait >= FLY_REST || scrolls { f.closing = true }; return false }
+    // From one row to the next it follows right away.
+    f.wait >= (if f.much > 0.0 && !f.closing { FLY_NEXT } else { FLY_REST })
+}
+
+pub fn Flyout.show(mut f: Flyout, a: FlyAsk, move page: FlyPage, high: f64) {
+    let fresh = f.of is .None || f.much <= 0.0 || f.from_map != a.from_map
+    f.of = .Some(a.of); f.from_map = a.from_map; f.page = move page
+    f.next = .None; f.wait = 0.0; f.closing = false; f.down = 0.0
+    if fresh { f.much = 0.0; f.top = a.top; f.end = a.end; let (y, h) = f.place(high); f.y = y; f.h = h }
+}
+
+/// Where the card belongs: around its row, and all of it in sight.
+priv fn Flyout.place(f: Flyout, high: f64) -> (f64, f64) {
+    let h = std.f64.min(high, f.page.tall())
+    (std.f64.max(0.0, std.f64.min(high - h, (f.top + f.end) / 2.0 - h * 0.4)), h)
+}
+
+/// Grows, goes along with its row, or goes away. True while it moves.
+pub fn Flyout.step(mut f: Flyout, ms: f64, row: Option<(f64, f64)>, high: f64) -> bool {
+    if f.of is .None { return f.next is .Some(_) }
+    if row is .Some(r) { f.top = glide(f.top, r.0, ms, 38.0); f.end = glide(f.end, r.1, ms, 38.0) } else { f.closing = true }
+    let (y, h) = f.place(high)
+    f.y = glide(f.y, y, ms, 48.0); f.h = glide(f.h, h, ms, 48.0)
+    f.down = std.f64.min(f.down, f.most(high))
+    f.much = if f.closing { std.f64.max(0.0, f.much - ms / 110.0) } else { std.f64.min(1.0, f.much + ms / 170.0) }
+    if f.much <= 0.0 { f.of = .None; f.over = false; f.page = FlyPage {}; return f.next is .Some(_) }
+    let still = if row is .Some(r) { f.top == r.0 && f.end == r.1 } else { false }
+    f.closing || f.much < 1.0 || f.next is .Some(_) || f.y != y || f.h != h || !still || (f.wait < FLY_REST && !f.over && f.next is .Some(_))
+}
+
+/// Where the card is while it grows: it starts as its row.
+pub fn Flyout.now(f: Flyout) -> (f64, f64) {
+    let e = smooth(f.much)
+    (f.top + (f.y - f.top) * e, (f.end - f.top) + (f.h - f.end + f.top) * e)
+}
+
+/// The lines of `code` cut to `per` letters, where a word ends if there's one. What goes on is further in.
+pub fn wrap_code(lines: Vec<str>, per: u64) -> Vec<CodeRow> {
+    let out: Vec<CodeRow> = []
+    for i in 0..lines.len() {
+        let raw = std.bytes.of_str(lines[i])
+        let lead: u64 = 0
+        while lead < raw.len() && raw[lead] == 32 { lead += 1 }
+        let deep = std.num.min(lead + 4, per / 2)
+        let at: u64 = 0
+        loop {
+            let room = if at == 0 { per } else { per - deep }
+            let end = at
+            let n: u64 = 0
+            // Letters outside ASCII take several bytes.
+            while end < raw.len() && n < room { end += 1; while end < raw.len() && raw[end] & 0xC0u8 == 0x80u8 { end += 1 }; n += 1 }
+            if end < raw.len() {
+                let q = end
+                while q > at + room / 2 && raw[q] != 32 { q -= 1 }
+                if raw[q] == 32 { end = q }
+            }
+            out.push(CodeRow { line: i, from: at, to: end, deep: if at == 0 { 0 } else { deep } })
+            at = end
+            while at < raw.len() && raw[at] == 32 { at += 1 }
+            if at >= raw.len() { break }
+        }
+    }
+    out
+}
+
+/// A command laid out and in colours, `per` letters wide.
+priv fn FlyPage.take_code(mut p: FlyPage, how: str, per: u64) needs { LexSys } {
+    p.code.take("command.sh", std.bytes.of_str(nicify.laid_out(how, per)))
+    if p.code.note != "" { return }
+    if !p.code.colour_parts() { p.code.colour() }
+    p.rows = wrap_code(p.code.lines, per)
+}
+
+/// Where texts are that are typed into a command: the line that opens each, and the one with only its name.
+pub fn typed_texts(lines: Vec<str>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = std.bytes.of_str(lines[i])
+        let k = std.bytes.find(raw, 0, raw.len(), b"<<")
+        if k < raw.len() {
+            k += 2
+            while k < raw.len() && (raw[k] == '-' || raw[k] == 32 || raw[k] == '"' || raw[k] == 39 || raw[k] == 92) { k += 1 }
+            let end = k
+            while end < raw.len() && (raw[end] == '_' || (raw[end] >= 'a' && raw[end] <= 'z') || (raw[end] >= 'A' && raw[end] <= 'Z') || (raw[end] >= '0' && raw[end] <= '9')) { end += 1 }
+            if end > k {
+                let name = std.text.from_utf8_lossy(raw[k..end])
+                // One that's cut off has no end.
+                if lines[lines.len() - 1].ends_with("…") && !lines[(i + 1)..lines.len()].any({ l => std.text.trim(l) == name }) { out.push((i, lines.len())); break }
+                for q in (i + 1)..lines.len() { if std.text.trim(lines[q]) == name { out.push((i, q)); i = q; break } }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// What's a text in a command is certain, unlike what the model says: it's in quotes. The names of the programs are
+/// certain, too. `quote` is the one that's open at the start, and the answer is the one that's open at the end.
+pub fn sure_of_quotes(raw: [u8], mut kinds: Vec<u8>, quote: u8) -> u8 {
+    let open = quote
+    // Whether a program's name may come next, or is being read.
+    let (first, naming, sets) = (open == 0, false, false)
+    let name_ink = FUNCTION_NAME
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if open != 0 {
+            if kinds[i] != STRING && !(open == '"' && c != '"' && (kinds[i] == CONSTANT || kinds[i] == TYPE_NAME)) { kinds[i] = STRING }
+            if c == 92 && open == '"' && i + 1 < raw.len() { kinds[i + 1] = STRING; i += 2; continue }
+            if c == open { open = 0 }
+            i += 1
+            continue
+        }
+        if c == '"' || c == 39 { open = c; kinds[i] = STRING; if !sets { first = false }; naming = false; i += 1; continue }
+        if kinds[i] == STRING { kinds[i] = PLAIN }
+        if c == 10 || c == '|' || c == ';' || c == '&' || c == '(' { first = true; naming = false; sets = false }
+        else if c == 32 { naming = false; sets = false }
+        else if first && !sets && !naming {
+            // A setting in front of a program isn't its name.
+            let end = i
+            while end < raw.len() && raw[end] != 32 && raw[end] != 10 && raw[end] != '=' { end += 1 }
+            sets = end < raw.len() && raw[end] == '='
+            let word = std.text.from_utf8_lossy(raw[i..end])
+            let own = " if then else elif fi for while until do done case esac in select function time ! { } ".contains(" $word ")
+            name_ink = if own { KEYWORD } else { FUNCTION_NAME }
+            // A command follows most of the shell's own words.
+            naming = !sets
+            first = sets || (own && word != "for" && word != "case" && word != "in" && word != "select" && word != "function")
+        }
+        if naming { kinds[i] = name_ink }
+        if c == 92 && i + 1 < raw.len() { i += 1; if kinds[i] == STRING { kinds[i] = PLAIN } }
+        i += 1
+    }
+    open
+}
+
+/// Colours a command with the model. For the shell a text that's typed in is only a text, but most are scripts, so
+/// each is looked at by itself.
+priv fn Reader.colour_parts(mut r: Reader) -> bool needs { LexSys } {
+    let kinds: Vec<u8> = []
+    let from: u64 = 0
+    let cuts: Vec<u64> = []
+    for t in typed_texts(r.lines) { cuts.push(t.0 + 1); cuts.push(t.1) }
+    cuts.push(r.lines.len())
+    let quote: u8 = 0
+    for c in 0..cuts.len() {
+        let to = cuts[c]
+        if to <= from { continue }
+        let part: Vec<u8> = []
+        for i in from..to { for b in std.bytes.of_str(r.lines[i]) { part.push(b) }; part.push(10u8) }
+        let said = kinds_of(part)
+        if said.len() == 0 { return false }
+        // Every other part is for the shell.
+        if c % 2 == 0 { quote = sure_of_quotes(part, mut said, quote) }
+        for k in said { kinds.push(k) }
+        from = to
+    }
+    r.colour_as(kinds)
+    true
+}
+
+/// What the overview or the list has under the pointer.
+priv fn App.fly_ask(s: App, high: f64) -> Option<FlyAsk> {
+    let c = s.watch.scroll
+    if c.over >= 0.0 {
+        if c.held || c.told is .Some(_) { return .None }
+        let b = c.band_at(c.over, high)?
+        return .Some(FlyAsk { of: .Turn(b.0), from_map: true, top: 0.0, end: 0.0 })
+    }
+    if c.calm < CALM_MS { return .None }
+    let row = c.row_under(high)?
+    .Some(FlyAsk { of: match row { .Did(i) => .Step(s.watch.log.all[c.rows[i]].d.id), .Asked(k) => .Turn(k) }, from_map: false, top: 0.0, end: 0.0 })
+}
+
+/// Where what the card is about is now, from its top to its end.
+priv fn App.fly_row(s: App, of: FlyOf, from_map: bool, high: f64) -> Option<(f64, f64)> {
+    let c = s.watch.scroll
+    if from_map {
+        let .Turn(k) = of else { return .None }
+        for b in c.overview(high) { if b.turn == k { return .Some((std.f64.max(0.0, b.y), std.f64.min(high, b.y + b.h))) } }
+        return .None
+    }
+    let at = c.start(high)
+    match of {
+        .Turn(k) => {
+            if k >= c.turns.len() { return .None }
+            let y = c.turns[k].top + at
+            if c.pinned(high) is .Some(p) { if p.0 == k { y = p.1 } }
+            .Some((y, y + c.turns[k].head()))
+        }
+        .Step(id) => { for i in 0..c.rows.len() { if s.watch.log.all[c.rows[i]].d.id == id { let y = c.rest_of(.Did(i)).0 + at; return if y < -LOG_ROW || y > high { .None } else { .Some((y, y + LOG_ROW)) } } }; .None }
+    }
+}
+
+/// How wide the card is and where, from the left end of the overview.
+pub fn App.fly_x(s: App) -> (f32, f32) {
+    let all = s.ruler_at().1
+    let edge = if s.fly.from_map { MAP_W } else { s.map_w() + s.log_w() }
+    let w = std.f32.min(s.fly.page.wide, std.f32.max(300.0, all - edge - FLY_GAP))
+    (std.f32.max(0.0, std.f32.min(edge + FLY_GAP, all - w)), w)
+}
+
+pub fn App.fly_on(mut s: App, ms: f64, high: f64) needs { LexSys, DesktopSys } {
+    let ask = s.fly_ask(high)
+    if s.fly.picks(ms, ask, s.watch.scroll.calm < CALM_MS) { if ask is .Some(a) {
+        let place = s.fly_row(a.of, a.from_map, high) ?? (0.0, LOG_ROW)
+        let page = s.fly_page(a)
+        s.fly.show(FlyAsk { of: a.of, from_map: a.from_map, top: place.0, end: place.1 }, move page, high)
+    } }
+    let row: Option<(f64, f64)> = if s.fly.of is .Some(of) { s.fly_row(of, s.fly.from_map, high) } else { .None }
+    if s.fly.step(ms, row, high) { s.fading = true }
+}
+
+priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { LexSys, DesktopSys } {
+    let p = FlyPage { wide: 380.0 }
+    let c = s.watch.scroll
+    let edge = if a.from_map { MAP_W } else { s.map_w() + s.log_w() }
+    let room = std.f32.max(300.0, s.ruler_at().1 - edge - FLY_GAP)
+    let letter = DesktopSys.text_width(b"0000000000", 11.0, true) / 10.0
+    match a.of {
+        .Turn(k) => {
+            let t = c.turns[k]
+            p.icon = "rounds"; p.tint = ON_AIR
+            p.wide = std.f32.min(room, 400.0)
+            p.title = title_lines(if t.asked < s.watch.line.chapters.len() { s.watch.line.chapters[t.asked].text } else { "Before the first question" }, p.wide, 14)
+            p.facts.push((when_text(t.began, s.zone_s), MUTED))
+            for f in t.facts() { p.facts.push((f.clone(), FACT)) }
+            if t.plus > 0 { p.facts.push(("+${count_text(t.plus)}", GREW_LINES)) }
+            if t.minus > 0 { p.facts.push(("−${count_text(t.minus)}", GONE)) }
+            if t.bad > 0 { p.facts.push(("${t.bad} failed", GONE)) }
+            p.shares = t.shares().filter({ x => x.1 > 0 })
+        }
+        .Step(id) => {
+            let i = c.rows.find_index({ r => s.watch.log.all[r].d.id == id }) ?? 0
+            let e = s.watch.log.all[c.rows[i]]
+            let d = e.d
+            p.icon = if d.bad { "failed" } else { d.act.icon() }; p.tint = if d.bad { GONE } else { d.act.tint() }
+            if d.how != "" && d.how != d.what {
+                p.take_code(d.how, ((std.f32.min(room, 620.0) - (FLY_PAD + FLY_INSET) * 2.0) / letter).to_u64())
+                let longest: u64 = 0
+                for r in p.rows { longest = std.num.max(longest, r.deep + r.to - r.from) }
+                p.wide = std.f32.min(620.0, std.f32.max(p.wide, longest.to_f32() * letter + (FLY_PAD + FLY_INSET) * 2.0 + 4.0))
+            }
+            p.wide = std.f32.min(room, p.wide)
+            p.title = title_lines(d.what, p.wide, 6)
+            p.facts.push((when_text(d.began, s.zone_s), MUTED))
+            if took_text(d.ended - d.began) != "" { p.facts.push((took_text(d.ended - d.began), FACT)) }
+            if !e.top { p.facts.push(("subagent", FACT)) }
+            for x in extras_of(d) { p.facts.push((x.0.clone(), if x.1 == MUTED { FACT } else { x.1 })) }
+            if d.path != "" { p.path = wrap_words(near_home(d.path, s.home), ((p.wide - FLY_PAD * 2.0) / letter).to_u64(), 3) }
+        }
+    }
+    p
+}
+
+priv const FACT: u32 = 0xb7c4c8
+priv fn title_lines(text: str, wide: f32, most: u64) -> Vec<str> { wrap_words(text, ((wide - FLY_PAD * 2.0 - 22.0) / 6.9).to_u64(), most) }
+
+/// The card and the neck to its row, in a stack as wide as what's below the map.
+priv fn draw_fly(s: App, mut v: ui.View<Msg>, high: f32) {
+    let f = s.fly
+    if f.of is .None || f.much <= 0.0 { return }
+    let (x, w) = s.fly_x()
+    let edge = if f.from_map { MAP_W } else { s.map_w() + s.log_w() }
+    let from = std.f32.min(edge, x)
+    let gap = x - from
+    set_at(mut v, 0x40, from, 0.0, gap + w, high.to_f64()) { mut v => draw_fly_all(s, mut v, gap, w, high) }
+}
+
+priv fn draw_fly_all(s: App, mut v: ui.View<Msg>, gap: f32, w: f32, high: f32) {
+    let f = s.fly
+    let e = smooth(f.much).to_f32()
+    let (y, h) = f.now()
+    v.stack("fly", ui.Box { w: .Fixed(gap + w), h: .Fixed(high), style: v.style(ui.Style { opacity: std.f32.min(1.0, e * 2.0), snap_children: true }) }) { mut v =>
+        set_at(mut v, 1, gap, y, w, h) { mut v => draw_fly_card(s, mut v, w, h.to_f32(), e) }
+        v.canvas("neck", ui.Size { w: gap + w, h: high }) { mut g, _t => draw_neck(mut g, gap, w, f.top.to_f32(), f.end.to_f32(), y.to_f32(), (y + h).to_f32(), f.alpha()) }
+    }
+}
+
+/// Where the pointer keeps the card: on it, and on the way there.
+priv fn draw_fly_hold(s: App, mut v: ui.View<Msg>) {
+    let f = s.fly
+    if f.of is .None || f.closing || f.much < 0.3 { return }
+    let (x, w) = s.fly_x()
+    let edge = std.f32.min(x, if f.from_map { MAP_W } else { s.map_w() + s.log_w() })
+    set_at(mut v, 0x41, edge, f.y, x - edge + w, f.h) { mut v =>
+        v.rect("hold", ui.Box { w: .Fixed(x - edge + w), h: .Fixed(f.h.to_f32()) })
+        v.on_input { move e => match e.kind {
+            .Move => .Send(.FlyOver(true))
+            .Down { .. } => .Send(.FlyOver(true))
+            .Leave => .Send(.FlyOver(false))
+            .Wheel { dx: _, dy, precise: _ } => .Send(.FlyWheel(dy))
+            _ => .Pass
+        } }
+    }
+}
+
+/// The neck, and one line around it and the card.
+priv fn draw_neck(mut g: ui.canvas.Ctx, gap: f32, w: f32, top: f32, end: f32, y: f32, low: f32, alpha: f32) {
+    let fill = pane(FLY_TINT, alpha)
+    let line = ui.canvas.StrokeStyle { width: 1.0, ink: pane(0xdcecf2u32, 0.2) }
+    let r: f32 = FLY_ROUND
+    if gap > 1.0 {
+        for i in 0..24 {
+            let (a, b) = (i.to_f32() / 24.0, (i + 1).to_f32() / 24.0)
+            // The same curve as the line's, by its x.
+            let (ea, eb) = (neck_at(a), neck_at(b))
+            let (xa, xb) = (gap * a, gap * b)
+            let (ta, tb) = (top + (y - top) * ea, top + (y - top) * eb)
+            let (la, lb) = (end + (low - end) * ea, end + (low - end) * eb)
+            g.tri_solid(pt_(xa, ta), pt_(xb, tb), pt_(xa, la), fill, 0u32)
+            g.tri_solid(pt_(xb, tb), pt_(xb, lb), pt_(xa, la), fill, 0u32)
+            g.line(pt_(xa, ta), pt_(xb, tb), line)
+            g.line(pt_(xa, la), pt_(xb, lb), line)
+        }
+    } else { g.line(pt_(gap, y), pt_(gap, low), line) }
+    let right = gap + w - 0.5
+    g.line(pt_(gap, y), pt_(right - r, y), line)
+    g.quad_bezier(pt_(right - r, y), pt_(right, y), pt_(right, y + r), line)
+    g.line(pt_(right, y + r), pt_(right, low - r), line)
+    g.quad_bezier(pt_(right, low - r), pt_(right, low), pt_(right - r, low), line)
+    g.line(pt_(right - r, low), pt_(gap, low), line)
+}
+
+priv fn pt_(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// How far a curve is that starts and ends flat, `x` of the way.
+pub fn neck_at(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
+
+priv const FLY_ALPHA: f32 = 0.93
+/// Over the list there's no glass, so nothing may shine through.
+priv fn Flyout.alpha(f: Flyout) -> f32 { if f.from_map { 1.0 } else { FLY_ALPHA } }
+priv const FLY_ROUND: f32 = 9.0
+
+priv fn draw_fly_card(s: App, mut v: ui.View<Msg>, w: f32, h: f32, e: f32) {
+    let look = v.style(ui.Style { bg: .Some(pane(FLY_TINT, s.fly.alpha())), radii: .Some(ui.CornerRadii { tl: 0.0, tr: FLY_ROUND, br: FLY_ROUND, bl: 0.0 }), snap_children: true, clip_children: true })
+    v.stack("card", ui.Box { w: .Fixed(w), h: .Fixed(h), style: look }) { mut v =>
+        // Its words come when there's room for them.
+        v.stack("words", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { opacity: std.f32.max(0.0, e * 2.0 - 1.0), snap_children: true }) }) { mut v => draw_fly_words(s, mut v, w, h) }
+    }
+}
+
+priv fn draw_fly_words(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let p = s.fly.page
+    let room = w - FLY_PAD * 2.0
+    let y = FLY_PAD.to_f64()
+    set_at(mut v, 1, FLY_PAD, y + 1.5, 13.0, 13.0) { mut v => icon(mut v, "icon", p.icon, 13.0, p.tint) }
+    for i in 0..p.title.len() { set_at(mut v, 100 + i, FLY_PAD + 21.0, y, room - 21.0, FLY_TITLE) { mut v => v.text_box("t", p.title[i], .Fixed(room - 21.0), .Fixed(16.0), words(mut v, 12.5, ui.FACE_MEDIUM, 0xffffffu32)) }; y += FLY_TITLE }
+    set_at(mut v, 2, FLY_PAD, y, room, FLY_FACTS) { mut v => draw_fly_facts(mut v, p.facts, room) }
+    y += FLY_FACTS
+    for i in 0..p.path.len() { set_at(mut v, 200 + i, FLY_PAD, y, room, FLY_PATH) { mut v => v.text_box("t", p.path[i], .Fixed(room), .Fixed(14.0), words(mut v, 11.0, ui.FACE_MONO, 0xa9b8bdu32)) }; y += FLY_PATH }
+    if p.shares.len() > 0 { y += 4.0 }
+    for q in 0..p.shares.len() { set_at(mut v, 300 + q, FLY_PAD + (q % 2).to_f32() * room / 2.0, y + (q / 2).to_f64() * FLY_SHARE, room / 2.0, FLY_SHARE) { mut v => draw_share(mut v, p.shares[q], room / 2.0) } }
+    if p.rows.len() > 0 { draw_fly_code(s, mut v, y + 8.0, w, h) }
+}
+
+priv fn draw_fly_facts(mut v: ui.View<Msg>, facts: Vec<(str, u32)>, room: f32) {
+    v.row("facts", ui.Box { w: .Fixed(room), h: .Fixed(FLY_FACTS.to_f32()), align: .Center, gap: 10.0 }) { mut v =>
+        for i in 0..facts.len() { v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", facts[i].0, words(mut v, 10.0, ui.FACE_MONO, facts[i].1)) } }
+    }
+}
+
+priv fn draw_fly_code(s: App, mut v: ui.View<Msg>, y: f64, w: f32, h: f32) {
+    let f = s.fly
+    let p = f.page
+    let (wide, tall) = (w - FLY_PAD * 2.0, h - y.to_f32() - FLY_PAD)
+    if tall < 20.0 { return }
+    set_at(mut v, 3, FLY_PAD, y, wide, tall.to_f64()) { mut v => draw_code_box(mut v, p, f.down, wide, tall) }
+}
+
+priv fn draw_code_box(mut v: ui.View<Msg>, p: FlyPage, down: f64, wide: f32, tall: f32) {
+    let step = v.measure_text("0000000000", ui.Font.sized(11.0, ui.FACE_MONO)) / 10.0
+    v.stack("code", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pane(0x0a1115u32, 0.72)), radius: 6.0, snap_children: true, clip_children: true }) }) { mut v =>
+        let first = std.num.max(0i64, ((down - FLY_INSET.to_f64()) / FLY_CODE).to_i64()).to_u64()
+        for i in first..p.rows.len() {
+            let at = FLY_INSET.to_f64() + i.to_f64() * FLY_CODE - down
+            if at > tall.to_f64() { break }
+            set_at(mut v, 1000 + i, FLY_INSET + p.rows[i].deep.to_f32() * step, at, wide - FLY_INSET * 2.0, FLY_CODE) { mut v => draw_code_row(mut v, p, i, step) }
+        }
+        // How much there is, when that's more than fits.
+        let all = p.rows.len().to_f64() * FLY_CODE + FLY_INSET.to_f64() * 2.0
+        if all > tall.to_f64() + 1.0 {
+            let long_ = tall.to_f64() / all * (tall.to_f64() - 6.0)
+            set_at(mut v, 1, wide - 5.0, 3.0 + down / all * (tall.to_f64() - 6.0), 3.0, long_) { mut v => v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(long_.to_f32()), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.2)), radius: 1.5 }) }) }
+        }
+    }
+}
+
+priv fn draw_code_row(mut v: ui.View<Msg>, p: FlyPage, i: u64, step: f32) {
+    let r = p.rows[i]
+    let raw = std.bytes.of_str(p.code.lines[r.line])
+    v.row("line", ui.Box { h: .Fixed(FLY_CODE.to_f32()), align: .Center }) { mut v =>
+        let k: u64 = 0
+        for n in p.code.inks_of(r.line) {
+            let (from, to) = (std.num.max(r.from, n.from.to_u64()), std.num.min(r.to, n.to.to_u64()))
+            if from >= to { continue }
+            let part = std.text.from_utf8_lossy(raw[from..to])
+            let w = if raw[from..to].any({ b => b >= 0x80u8 }) { v.measure_text(part, ui.Font.sized(11.0, ui.FACE_MONO)) } else { (to - from).to_f32() * step }
+            v.row_ix(k, ui.Box { w: .Fixed(w) }) { mut v => v.text_box("t", part, .Fixed(w + 0.5), .Fixed(15.0), words(mut v, 11.0, ui.FACE_MONO, n.tint)) }
+            k += 1
+        }
+    }
+}

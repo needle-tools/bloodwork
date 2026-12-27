@@ -89,7 +89,7 @@ Replay sessions, the commits of several repositories and disk growth together, i
 | `-word`, `"two words"` | Without a word, or exactly these |
 | `by:size`, `by:date` | Order |
 
-"Show these on the map" lights up the folders they're in. In the terminal it's `bloodwork files "kind:3d >100MB"`.
+"Show on the map" lights up the folders they're in. In the terminal it's `bloodwork files "kind:3d >100MB"`.
 
 Projects and files in them are also found by meaning: "planets and galaxies" finds `moon-phases` and `star-atlas`.
 

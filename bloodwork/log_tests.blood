@@ -76,7 +76,7 @@ test "the list goes exactly as far as the fingers do, and ends at both ends" {
     // A wheel that clicks gets there in a moment.
     c.wheel(-10.0, false, 400.0)
     assert c.is == 0.0 && c.aim == 30.0
-    for _i in 0..90 { let _ = c.step(8.0, 400.0, .None) }
+    for _i in 0..90 { let _ = c.step(8.0, 400.0) }
     assert c.is == 30.0
 }
 
@@ -100,44 +100,6 @@ test "whoever reads further up isn't moved by what comes before or after it" {
     let _ = l.hear([step_at(90_009, 99_000_000, 10)], true)
     fill_list(l, asked, mut e, 400.0)
     assert e.is == LOG_ROW && e.aim == 0.0
-}
-
-test "a row opens around the pointer and stays under it" {
-    let (l, asked) = long_list(3, 8)
-    let c = Scroll {}
-    fill_list(l, asked, mut c, 400.0)
-    c.y = 250.0
-    let on = c.row_under(400.0)
-    let .Some(row) = on else { assert false; return }
-    c.open.push(Opened { row, by: 40.0 })
-    for _i in 0..40 { let _ = c.step(8.0, 400.0, on) }
-    assert c.open[0].much == 1.0 && c.row_under(400.0) == on
-    let (top, high) = c.rest_of(row)
-    let at = c.start(400.0)
-    assert top + at + c.shift(top) <= 250.0 && top + at + c.shift(top) + high + 40.0 >= 250.0
-    // Those around it make room, so nothing is covered.
-    assert c.shift(top - LOG_ROW) == -20.0 && c.shift(top + high) == 20.0
-    // It closes when the pointer leaves, and is forgotten.
-    for _i in 0..40 { let _ = c.step(8.0, 400.0, .None) }
-    assert c.open.len() == 0 && c.shift(top + high) == 0.0
-}
-
-test "a row opens to where there's room" {
-    let (l, asked) = long_list(3, 40)
-    let c = Scroll {}
-    fill_list(l, asked, mut c, 400.0)
-    c.wheel(-300.0, true, 400.0)
-    let at = c.start(400.0)
-    // Right below the question at the top it grows down, at the end up, and in between to both sides.
-    let cases: Vec<(f64, f64, f64)> = [(50.0, 0.0, 0.2), (390.0, 0.8, 1.0), (200.0, 0.5, 0.5)]
-    for x in cases {
-        c.y = x.0
-        let .Some(row) = c.row_under(400.0) else { assert false; return }
-        let up = c.up_part(row, 60.0, 400.0)
-        assert up >= x.1 && up <= x.2
-        let (top, high) = c.rest_of(row)
-        assert at + top - up * 60.0 >= TURN_HEAD - LOG_ROW && at + top + high + (1.0 - up) * 60.0 <= 400.0 + LOG_ROW
-    }
 }
 
 test "the question stays at the top while its steps go by, and the next one pushes it away" {
@@ -282,7 +244,7 @@ test "the overview stays still under the pointer, and its card makes way after a
     let .Some(was) = c.band_at(200.0, 400.0) else { assert false; return }
     c.told = .Some(200.0)
     c.go_turn(was.0, 0.0, 400.0)
-    for _i in 0..90 { let _ = c.step(8.0, 400.0, .None); let _ = c.aim_lens(8.0, 400.0) }
+    for _i in 0..90 { let _ = c.step(8.0, 400.0); let _ = c.aim_lens(8.0, 400.0) }
     assert c.band_at(200.0, 400.0) == .Some(was) && c.told is .Some(_)
     c.over_at(206.0, 400.0)
     assert c.told is .None
@@ -314,4 +276,78 @@ test "what the tools of a transcript were used for is the same from several lane
         assert text.len() > 2_097_152 && one.len() == 40 && more.len() == 40
         for u in one { assert more.any({ x => x.0 == u.0 && x.1.command == u.1.command }) }
     }
+}
+
+priv fn a_page(rows: u64) -> FlyPage { FlyPage { title: ["x"], rows: [ CodeRow { line: i, from: 0, to: 1, deep: 0 } for i in 0..rows ], wide: 300.0 } }
+
+test "a card comes after a moment, follows the pointer, and goes when it leaves" {
+    let f = Flyout {}
+    let ask = FlyAsk { of: .Step(7), from_map: false, top: 200.0, end: 222.0 }
+    assert !f.picks(8.0, .Some(ask), false) && !f.picks(50.0, .Some(ask), false) && f.picks(80.0, .Some(ask), false)
+    f.show(ask, a_page(4), 400.0)
+    assert f.of == .Some(.Step(7)) && !f.picks(8.0, .Some(ask), false)
+    assert f.now() == (200.0, 22.0)
+    for _i in 0..90 { let _ = f.step(8.0, .Some((200.0, 222.0)), 400.0) }
+    let (y, h) = f.now()
+    assert f.much == 1.0 && y < 200.0 && y + h > 222.0 && h == f.page.tall() && !f.step(8.0, .Some((200.0, 222.0)), 400.0)
+    // The next one comes sooner, and the pointer on the card keeps it.
+    let other = FlyAsk { of: .Step(8), from_map: false, top: 222.0, end: 244.0 }
+    assert !f.picks(8.0, .Some(other), false) && f.picks(30.0, .Some(other), false)
+    f.over = true
+    assert !f.picks(500.0, .Some(other), false) && !f.picks(500.0, .None, false) && f.of == .Some(.Step(7))
+    f.over = false
+    for _i in 0..60 { let _ = f.picks(8.0, .None, false); let _ = f.step(8.0, .Some((200.0, 222.0)), 400.0) }
+    assert f.of is .None && f.much == 0.0
+}
+
+test "a card is all in sight, and scrolls when it's longer" {
+    let f = Flyout {}
+    f.show(FlyAsk { of: .Step(1), from_map: false, top: 380.0, end: 402.0 }, a_page(100), 400.0)
+    for _i in 0..90 { let _ = f.step(8.0, .Some((380.0, 402.0)), 400.0) }
+    assert f.now() == (0.0, 400.0) && f.most(400.0) == f.page.tall() - 400.0
+    // Its row is gone, and so is the card.
+    for _i in 0..90 { let _ = f.step(8.0, .None, 400.0) }
+    assert f.of is .None
+}
+
+test "code is cut where words end, and goes on further in" {
+    let rows = wrap_code(["  grep one two three", "ls", "", "abcdefghijklmnop"], 12)
+    let told = rows.map({ r => "${r.line}:${r.from}-${r.to}+${r.deep}" })
+    assert told == ["0:0-10+0", "0:11-14+6", "0:15-20+6", "1:0-2+0", "2:0-0+0", "3:0-12+0", "3:12-16+4"]
+}
+
+test "the neck starts and ends flat" {
+    assert neck_at(0.0) == 0.0 && neck_at(1.0) == 1.0 && neck_at(0.5) == 0.5 && neck_at(0.05) < 0.01
+}
+
+test "a text that's typed into a command is found, up to its name" {
+    assert typed_texts(["ls", "python3 - <<'E'", "print(1)", "E", "cat <<EOF > a", "E", "EOF", "cat <<X"]) == [(1, 3), (4, 6)]
+    assert typed_texts(["cat <<E", "a", "b…"]) == [(0, 3)]
+}
+
+test "the lines of a command stay as they were written" {
+    let d = deed_of(std.bytes.of_str("{\"command\":\"cat > a.py <<E\\na = 1\\n\\nb = 2\\nE\"}"), "Bash", 0, "/w")
+    assert d.how == "cat > a.py <<E\na = 1\n\nb = 2\nE"
+    let r = Reader {}
+    r.take("command.sh", std.bytes.of_str(d.how))
+    assert wrap_code(r.lines, 40).len() == 5
+}
+
+test "in a command only what's in quotes is a text, and programs are named" {
+    let line = "A=1 cat 'a b' \"c\" d | sort"
+    let kinds: Vec<u8> = Vec.filled(line.len(), STRING)
+    assert sure_of_quotes(std.bytes.of_str(line), mut kinds, 0) == 0
+    let told = ""
+    for k in kinds { told = "$told${if k == STRING { "s" } else if k == FUNCTION_NAME { "f" } else { "." }}" }
+    assert told == "....fff.sssss.sss.....ffff"
+    let cond = "if ls; then cut; fi"
+    let inks: Vec<u8> = Vec.filled(cond.len(), KEYWORD)
+    let _ = sure_of_quotes(std.bytes.of_str(cond), mut inks, 0)
+    assert [inks[0], inks[3], inks[7], inks[12], inks[17]] == [KEYWORD, FUNCTION_NAME, KEYWORD, FUNCTION_NAME, KEYWORD]
+    let open: Vec<u8> = Vec.filled(4, PLAIN)
+    assert sure_of_quotes(b"ls 'a"[0..4], mut open, 0) == 39
+}
+
+test "a question is told with all its lines" {
+    assert in_one_line("Make it blue\n\n  and round\n") == "Make it blue and round"
 }

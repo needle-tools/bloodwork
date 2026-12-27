@@ -92,10 +92,10 @@ pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> Vec<Done_> need
 }
 
 /// Keeps the steps of the session one looks at.
-pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys } {
+pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, LexSys, DesktopSys } {
     let key = s.viewed()
     if key == 0 { return }
-    if s.watch.log.of != key { s.watch.log = Log { of: key }; s.watch.scroll = Scroll {} }
+    if s.watch.log.of != key { s.watch.log = Log { of: key }; s.watch.scroll = Scroll {}; s.fly = Flyout {} }
     for k in s.watch.tracks { if k.r.root == key { let _ = s.watch.log.hear(k.deeds, k.top()) } }
     let files = s.watch.line.files()
     if !s.watch.log.asked && files.len() > 0 && s.watch.line_of == key {
@@ -117,11 +117,9 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys } {
         for i in rows { ids.push(s.watch.log.all[i].d.id) }
         s.watch.scroll.take(move turns, move rows, move ids, high)
     }
-    let c = s.watch.scroll
-    let on: Option<LogRow> = if c.calm < CALM_MS || c.over >= 0.0 { .None } else { c.row_under(high) }
-    if on is .Some(row) { if !c.open.any({ o => o.row == row }) { let o = s.opened(row); o.up = c.up_part(row, o.by, high); s.watch.scroll.open.push(move o) } }
-    if s.watch.scroll.step(ms, high, on) { s.fading = true }
+    if s.watch.scroll.step(ms, high) { s.fading = true }
     if s.watch.scroll.aim_lens(ms, high) { s.fading = true }
+    s.fly_on(ms, high)
 }
 
 /// How much room the steps have.
@@ -136,52 +134,14 @@ priv const MAP_GAP: f32 = 12.0
 /// It has its room from the start, or the list would jump when it comes.
 pub fn App.map_w(s: App) -> f32 { if s.ruler_at().1 > 560.0 { MAP_W + MAP_GAP } else { 0.0 } }
 
-/// Where the words of a row begin, and how high its lines are when it's open.
+/// Where the words of a row begin.
 priv const SIGN_X: f32 = 28.0
 priv const WORDS_X: f32 = 49.0
 /// The button at the right of a question, and how much further in the steps of a subagent are.
 priv const REPLAY_W: f32 = 34.0
 priv const INSET: f32 = 14.0
-priv const SAID_H: f64 = 16.0
-priv const MORE_H: f64 = 14.5
 /// How wide letters are, a bit more than they need.
-priv const LETTER_W: f32 = 6.5
 priv const MONO_LETTER: f32 = 6.35
-
-/// What a row says when it's open.
-priv fn App.opened(s: App, row: LogRow) -> Opened {
-    let out = Opened { row }
-    let room = s.log_w() - WORDS_X - 12.0
-    let c = s.watch.scroll
-    match row {
-        .Asked(k) => {
-            room -= REPLAY_W - WORDS_X + SIGN_X
-            out.title = wrap_words(s.watch.line.chapters[c.turns[k].asked].text, (room / 7.1).to_u64(), 7)
-            let said = std.text.join([ "${x.0.word()} ${x.1}%" for x in c.turns[k].shares() if x.1 > 0 ], "  ")
-            if said != "" { for l in wrap_words(said, (room / MONO_LETTER).to_u64(), 2) { out.more.push(More { text: l.clone(), mono: true }) } }
-        }
-        .Did(i) => {
-            let e = s.watch.log.all[c.rows[i]]
-            let d = e.d
-            if !e.top { room -= INSET }
-            let (per, small_) = ((room / LETTER_W).to_u64(), (room / MONO_LETTER).to_u64())
-            out.title = wrap_words(d.what, per, 4)
-            out.cut = d.what.char_count().to_f32() * LETTER_W > room - s.side_w(d)
-            if d.how != "" && d.how != d.what { for l in wrap_words(d.how, small_, 9) { out.more.push(More { text: l.clone(), mono: true, tint: 0xa9b8bdu32 }) } }
-            if d.path != "" { for l in wrap_words(near_home(d.path, s.home), small_, 2) { out.more.push(More { text: l.clone(), mono: true, tint: 0xa9b8bdu32 }) } }
-            let facts: Vec<str> = [when_text(d.began, s.zone_s)]
-            if took_text(d.ended - d.began) != "" { facts.push(took_text(d.ended - d.began)) }
-            if !e.top { facts.push("subagent") }
-            if d.plus > 0 { facts.push("+${count_text(d.plus)}") }
-            if d.minus > 0 { facts.push("−${count_text(d.minus)}") }
-            if d.bad { facts.push("failed") }
-            if d.note != "" { facts.push(d.note.clone()) }
-            for l in wrap_words(std.text.join(facts, "  "), small_, 2) { out.more.push(More { text: l.clone(), mono: true, tint: if d.bad { GONE } else { MUTED } }) }
-        }
-    }
-    out.by = (std.num.max(1u64, out.title.len()) - 1).to_f64() * SAID_H + out.more.len().to_f64() * MORE_H + 5.0
-    out
-}
 
 /// What a step came to, for the right side of its row.
 priv fn extras_of(d: Deed) -> Vec<(str, u32)> {
@@ -205,16 +165,25 @@ priv fn draw_log(s: App, mut v: ui.View<Msg>) {
     let high = s.log_h()
     let side = s.map_w()
     let wide = s.log_w()
-    v.row("log", ui.Box { w: .Fixed(side + wide), h: .Fixed(high), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
-        if side > 0.0 { draw_overview(s, mut v, high); v.spacer("gap", .Fixed(MAP_GAP), .Fixed(1.0)) }
-        v.stack("list", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v => draw_turns(s, mut v, wide, high); if s.watch.scroll.over >= 0.0 { draw_turn_card(s, mut v, wide, high) } }
-        v.on_input { move e => match e.kind {
-            .Move => .Send(.LogAt(e.y))
-            .Leave => .Send(.LogAt(-1.0))
-            .Wheel { dx: _, dy, precise } => .Send(.LogWheel(dy, precise))
-            _ => .Pass
-        } }
+    let all = std.f32.max(side + wide, s.ruler_at().1)
+    v.stack("steps", ui.Box { w: .Fixed(all), h: .Fixed(high), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+        v.row("log", ui.Box { w: .Fixed(side + wide), h: .Fixed(high), style: v.style(ui.Style { snap_children: true }) }) { mut v => draw_log_row(s, mut v, side, wide, high) }
+        draw_fly(s, mut v, high)
+        draw_fly_hold(s, mut v)
     }
+}
+
+priv fn draw_log_row(s: App, mut v: ui.View<Msg>, side: f32, wide: f32, high: f32) {
+    if side > 0.0 { draw_overview(s, mut v, high); v.spacer("gap", .Fixed(MAP_GAP), .Fixed(1.0)) }
+    v.stack("list", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v => draw_turns(s, mut v, wide, high) }
+    v.on_input { move e => match e.kind {
+        // Rows don't take clicks themselves, or they'd keep the pointer's movement to themselves, too.
+        .Move => .Send(.LogAt(e.y, e.rect.y))
+        .Leave => .Send(.LogAt(-1.0, e.rect.y))
+        .Down { button: .Left, .. } => .Send(.LogHit(e.y))
+        .Wheel { dx: _, dy, precise } => .Send(.LogWheel(dy, precise))
+        _ => .Pass
+    } }
 }
 
 priv fn draw_turns(s: App, mut v: ui.View<Msg>, wide: f32, high: f32) {
@@ -222,21 +191,21 @@ priv fn draw_turns(s: App, mut v: ui.View<Msg>, wide: f32, high: f32) {
     let tall = high.to_f64()
     let at = c.start(tall)
     let pin = c.pinned(tall)
-    let first = if c.turns.len() == 0 { 0 } else { c.turn_at(-at - 200.0) }
+    let first = if c.turns.len() == 0 { 0 } else { c.turn_at(-at) }
     for k in first..c.turns.len() {
         let t = c.turns[k]
-        let top = t.top + at + c.shift(t.top)
-        let end = t.top + t.tall() + at + c.shift(t.top + t.tall())
+        let top = t.top + at
+        let end = t.top + t.tall() + at
         if top > tall { break }
         if end < 0.0 { continue }
         let (a, b) = (std.f64.max(-12.0, top), std.f64.min(tall + 12.0, end))
         // One block, so it's plain where a turn starts and ends.
-        set_at(mut v, 0x20_0000_0000 + k, 0.0, a, wide, b - a) { mut v => v.rect("back", ui.Box { w: .Fixed(wide), h: .Fixed((b - a).to_f32()), style: v.style(ui.Style { bg: .Some(pane(0x0b1318u32, 0.94)), border: .Some(pane(0xffffffu32, 0.055)), border_w: 1.0, radius: 9.0 }) }) }
+        set_at(mut v, 0x20_0000_0000 + k, 0.0, a, wide, b - a) { mut v => v.rect("back", ui.Box { w: .Fixed(wide), h: .Fixed((b - a).to_f32()), style: log_pane(mut v) }) }
         let is_pinned = if pin is .Some(p) { p.0 == k } else { false }
-        let from = t.from + (std.f64.max(0.0, -(at + t.top + t.head()) - 160.0) / LOG_ROW).to_u64()
+        let from = t.from + (std.f64.max(0.0, -(at + t.top + t.head())) / LOG_ROW).to_u64()
         for i in from..t.to {
             let u = c.row_top(t, i)
-            let y = u + at + c.shift(u)
+            let y = u + at
             if y > tall { break }
             draw_step(s, mut v, i, y, wide)
         }
@@ -257,55 +226,59 @@ priv fn set_at(mut v: ui.View<Msg>, ix: u64, x: f32, y: f64, w: f32, h: f64, bod
     v.col_ix(ix, ui.Box { w: .Fixed(x + w), h: .Fixed((y + h).to_f32()), pad: ui.Insets { left: x, top: y.to_f32() } }, body)
 }
 
-priv fn how_open(c: Scroll, row: LogRow) -> Option<u64> { c.open.find_index({ o => o.row == row }) }
+/// The step, question or turn that the card is about is lit, as far as the card is there.
+priv fn Flyout.lights(f: Flyout, of: FlyOf) -> f32 { if !f.from_map && f.of == .Some(of) { smooth(f.much).to_f32() } else { 0.0 } }
 
-/// Words that grow from one line to several: the line that's cut off fades into the ones that aren't.
-priv fn draw_said(mut v: ui.View<Msg>, text: str, o: Option<Opened>, x: f32, room: f32, whole: f32, line: f32, font: ui.Font, tint: u32) {
-    let much: f32 = if o is .Some(p) { if p.cut || p.title.len() > 1 { smooth(p.much).to_f32() } else { 0.0 } } else { 0.0 }
-    if much < 1.0 { set_at(mut v, 1, x, ((LOG_ROW.to_f32() - line) / 2.0).to_f64(), room, line.to_f64()) { mut v => v.text_box("t", text, .Fixed(room), .Fixed(line), v.style(ui.Style { font, color: .Some(pane(tint, 1.0 - much)) })) } }
-    if much > 0.0 { if o is .Some(p) { for q in 0..p.title.len() {
-        set_at(mut v, 10 + q, x, ((LOG_ROW.to_f32() - line) / 2.0).to_f64() + q.to_f64() * SAID_H, whole, line.to_f64()) { mut v => v.text_box("t", p.title[q], .Fixed(whole), .Fixed(line), v.style(ui.Style { font, color: .Some(pane(tint, if q == 0 { much } else { std.f32.max(0.0, much * 1.6 - 0.6) })) })) }
-    } } }
-}
-
-priv fn draw_more(mut v: ui.View<Msg>, o: Opened, x: f32, from: f64, whole: f32) {
-    let much = std.f64.max(0.0, smooth(o.much) * 1.6 - 0.6).to_f32()
-    if much <= 0.0 { return }
-    for q in 0..o.more.len() {
-        let m = o.more[q]
-        set_at(mut v, 40 + q, x, from + q.to_f64() * MORE_H, whole, MORE_H) { mut v => v.text_box("t", m.text, .Fixed(whole), .Fixed(13.0), v.style(ui.Style { font: ui.Font.sized(10.5, if m.mono { ui.FACE_MONO } else { ui.FACE_REGULAR }), color: .Some(pane(m.tint, much)) })) }
-    }
-}
+/// The panes that the steps and the overview are on.
+priv fn log_pane(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(pane(0x0b1318u32, 0.94)), border: .Some(pane(0xffffffu32, 0.055)), border_w: 1.0, radius: 9.0 }) }
 
 /// A question, with what was done for it below. It stays at the top while its steps go by.
 priv fn draw_question(s: App, mut v: ui.View<Msg>, k: u64, y: f64, wide: f32, pinned: bool) {
-    let c = s.watch.scroll
-    let t = c.turns[k]
+    let t = s.watch.scroll.turns[k]
     if t.asked >= s.watch.line.chapters.len() { return }
     let q = s.watch.line.chapters[t.asked]
-    let o: Option<Opened> = if how_open(c, .Asked(k)) is .Some(i) { .Some(c.open[i].clone()) } else { .None }
-    let (much, by): (f64, f64) = if o is .Some(p) { (smooth(p.much), p.by) } else { (0.0, 0.0) }
-    let high = t.head() + by * much
-    let whole = wide - WORDS_X - 12.0
-    set_at(mut v, 0x21_0000_0000 + k, 0.0, y, wide, high) { mut v =>
-        draw_head_box(s, mut v, k, q, o, pinned, wide, high)
+    let c = s.watch.scroll
+    let lit = std.f32.max(s.fly.lights(.Turn(k)), if c.calm >= CALM_MS && c.row_under(s.log_h().to_f64()) == .Some(.Asked(k)) { 0.6 } else { 0.0 })
+    let high = t.head().to_f32()
+    set_at(mut v, 0x21_0000_0000 + k, 0.0, y, wide, t.head()) { mut v =>
+        draw_head(s, mut v, k, q, pinned, lit, wide, high)
     }
 }
 
+priv fn draw_head(s: App, mut v: ui.View<Msg>, k: u64, q: Chapter, pinned: bool, lit: f32, wide: f32, high: f32) {
+    let tint = blend_tint(if pinned { 0x16232au32 } else { 0x121e24u32 }, FLY_TINT, lit)
+    v.stack("head", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(pane(tint, 1.0)), radii: .Some(ui.CornerRadii { tl: 9.0, tr: 9.0 * (1.0 - lit), br: 0.0, bl: 0.0 }), snap_children: true, clip_children: true }) }) { mut v =>
+        set_at(mut v, 0, SIGN_X - 17.0, 7.0, 13.0, 13.0) { mut v => icon(mut v, "icon", "rounds", 12.0, ON_AIR) }
+        let room = wide - SIGN_X - REPLAY_W
+        set_at(mut v, 1, SIGN_X, 5.0, room, 17.0) { mut v => v.text_box("t", q.text, .Fixed(room), .Fixed(17.0), words(mut v, 13.0, ui.FACE_MEDIUM, 0xffffffu32)) }
+        set_at(mut v, 3, SIGN_X, 24.0, room, 14.0) { mut v => draw_facts(s, mut v, s.watch.scroll.turns[k], room) }
+        set_at(mut v, 4, wide - REPLAY_W, 5.0, REPLAY_W - 6.0, 24.0) { mut v => tool(mut v, "replay-turn", "play", "", true, MUTED, .GoBeat(q.beat)) }
+    }
+}
+
+priv fn blend_tint(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for k in [0u32, 8, 16] { let (x, y) = (((a >> k) & 255).to_f32(), ((b >> k) & 255).to_f32()); out |= (x + (y - x) * t + 0.5).to_u32() << k }
+    out
+}
+
 priv fn draw_step(s: App, mut v: ui.View<Msg>, i: u64, y: f64, wide: f32) {
-    let c = s.watch.scroll
-    let e = s.watch.log.all[c.rows[i]]
+    let e = s.watch.log.all[s.watch.scroll.rows[i]]
     let d = e.d
-    let o: Option<Opened> = if how_open(c, .Did(i)) is .Some(q) { .Some(c.open[q].clone()) } else { .None }
-    let (much, by): (f64, f64) = if o is .Some(p) { (smooth(p.much), p.by) } else { (0.0, 0.0) }
-    let high = LOG_ROW + by * much
+    set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, LOG_ROW) { mut v => draw_step_row(s, mut v, i, e, wide) }
+}
+
+priv fn draw_step_row(s: App, mut v: ui.View<Msg>, i: u64, e: Done_, wide: f32) {
+    let d = e.d
+    let c = s.watch.scroll
+    let lit = std.f32.max(s.fly.lights(.Step(d.id)), if c.calm >= CALM_MS && c.row_under(s.log_h().to_f64()) == .Some(.Did(i)) { 0.6 } else { 0.0 })
     let left: f32 = if e.top { 0.0 } else { INSET }
-    let whole = wide - WORDS_X - left - 12.0
-    // How long it took is always at the same place, and what it came to before that.
-    let extra = extras_of(d)
-    let rest = s.side_w(d)
-    set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, high) { mut v =>
-        draw_step_body(s, mut v, d, o, left, wide, high, whole, rest, extra)
+    let room = std.f32.max(40.0, wide - WORDS_X - left - 12.0 - s.side_w(d))
+    v.stack("step", ui.Box { w: .Fixed(wide), h: .Fixed(LOG_ROW.to_f32()), style: v.style(ui.Style { bg: .Some(pane(FLY_TINT, FLY_ALPHA * lit)), snap_children: true, clip_children: true }) }) { mut v =>
+        set_at(mut v, 0, SIGN_X + left, 4.5, 13.0, 13.0) { mut v => icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) }
+        set_at(mut v, 1, WORDS_X + left, 3.0, room, 16.0) { mut v => v.text_box("t", d.what, .Fixed(room), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT)) }
+        // How long it took is always at the same place, and what it came to before that.
+        set_at(mut v, 2, WORDS_X, 0.0, wide - WORDS_X - 10.0, LOG_ROW) { mut v => draw_side(mut v, extras_of(d), brief_took(d.ended - d.began), wide - WORDS_X - 10.0, 1.0) }
     }
 }
 
@@ -328,7 +301,10 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
     for t in c.turns { steps = std.num.max(steps, t.steps()); lines = std.num.max(lines, std.num.max(t.plus, t.minus)) }
     let at = c.start(high.to_f64())
     let hot = if c.over >= 0.0 { if c.band_at(c.over, high.to_f64()) is .Some(b) { b.0 } else { NOWHERE } } else { NOWHERE }
-    v.stack("overview", ui.Box { w: .Fixed(MAP_W), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(pane(0x0b1318u32, 0.66)), radius: 9.0, snap_children: true, clip_children: true }) }) { mut v =>
+    v.stack("overview", ui.Box { w: .Fixed(MAP_W), h: .Fixed(high), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v =>
+        v.rect("back", ui.Box { w: .Fixed(MAP_W), h: .Fixed(high), style: log_pane(mut v) })
+        // What its card is about is part of the card.
+        if s.fly.from_map && s.fly.much > 0.0 { set_at(mut v, 0x2000, 0.0, s.fly.top, MAP_W, s.fly.end - s.fly.top) { mut v => v.rect("lit", ui.Box { w: .Fixed(MAP_W), h: .Fill, style: v.style(ui.Style { bg: .Some(pane(FLY_TINT, FLY_ALPHA * smooth(s.fly.much).to_f32())) }) }) } }
         let from: u64 = 0
         while from < bands.len() {
             // A canvas takes 256 strokes, and a band needs up to one for each kind of tool and four more.
@@ -369,30 +345,14 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
         } }
     }
     v.on_input { move e => match e.kind {
-        .Down { .. } => .Send(.TurnHold(e.y))
-        .Move => .Send(.TurnOver(e.y))
+        .Down { .. } => .Send(.TurnHold(e.y, e.rect.y))
+        .Move => .Send(.TurnOver(e.y, e.rect.y))
         .Up { .. } => .Send(.TurnLet)
         .Cancel => .Send(.TurnLet)
-        .Leave => .Send(.TurnOver(-1.0))
+        .Leave => .Send(.TurnOver(-1.0, e.rect.y))
         .Wheel { dx: _, dy, precise } => .Send(.LogWheel(dy, precise))
         _ => .Pass
     } }
-}
-
-/// The turn that's pointed at in the overview: what was asked, and what it took, with each kind of tool.
-priv fn draw_turn_card(s: App, mut v: ui.View<Msg>, wide: f32, high: f32) {
-    let c = s.watch.scroll
-    let .Some(b) = c.band_at(c.over, high.to_f64()) else { return }
-    if c.held || c.told is .Some(_) { return }
-    let t = c.turns[b.0]
-    let w = std.f32.min(wide, 360.0)
-    let asked = if t.asked < s.watch.line.chapters.len() { s.watch.line.chapters[t.asked].text.clone() } else { "Before the first question" }
-    let lines = wrap_words(asked, ((w - 24.0) / 7.0).to_u64(), 4)
-    let kinds = t.shares()
-    if kinds.len() > 6 { kinds.truncate(6) }
-    let tall = 24.0 + lines.len().to_f32() * 17.0 + 20.0 + ((kinds.len() + 1) / 2).to_f32() * 18.0
-    let y = std.f64.max(0.0, std.f64.min((high - tall).to_f64(), c.over - tall.to_f64() / 2.0))
-    set_at(mut v, 0x31_0000_0000, 0.0, y, w, tall.to_f64()) { mut v => draw_card_body(s, mut v, t, lines, kinds, w, tall) }
 }
 
 priv fn draw_facts(s: App, mut v: ui.View<Msg>, t: Turn_, room: f32) {
@@ -419,53 +379,10 @@ priv fn draw_side(mut v: ui.View<Msg>, extra: Vec<(str, u32)>, took: str, wide: 
     }
 }
 
-priv fn draw_card_body(s: App, mut v: ui.View<Msg>, t: Turn_, lines: Vec<str>, kinds: Vec<(Act, u64)>, w: f32, tall: f32) {
-    v.col("card", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pane(0x111b21u32, 1.0)), border: .Some(pane(0xffffffu32, 0.1)), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(12.0), shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.5 }) }) { mut v =>
-        for i in 0..lines.len() { v.row_ix(i, ui.Box { h: .Fixed(17.0) }) { mut v => v.text_box("t", lines[i], .Fixed(w - 24.0), .Fixed(16.0), words(mut v, 12.5, ui.FACE_MEDIUM, 0xffffffu32)) } }
-        v.row("facts", ui.Box { h: .Fixed(20.0), align: .Center, gap: 10.0 }) { mut v => caption(mut v, "at", when_text(t.began, s.zone_s)); draw_counts(mut v, t) }
-        for r in 0..((kinds.len() + 1) / 2) { v.row_ix(100 + r, ui.Box { h: .Fixed(18.0), align: .Center }) { mut v => for q in (r * 2)..std.num.min(kinds.len(), r * 2 + 2) { draw_share(mut v, kinds[q], (w - 24.0) / 2.0) } } }
-    }
-}
-
 priv fn draw_share(mut v: ui.View<Msg>, x: (Act, u64), w: f32) {
     v.row(x.0.word(), ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center, gap: 7.0 }) { mut v =>
         icon(mut v, "icon", x.0.icon(), 12.0, x.0.tint())
         v.text_box("n", x.0.word(), .Fixed(72.0), .Fixed(14.0), words(mut v, 11.0, ui.FACE_REGULAR, TEXT))
         v.text("p", "${x.1}%", words(mut v, 10.0, ui.FACE_MONO, MUTED))
-    }
-}
-
-priv fn draw_head_words(s: App, mut v: ui.View<Msg>, t: Turn_, text: str, o: Option<Opened>, wide: f32, high: f64) {
-    let room = wide - 12.0
-    let much = if o is .Some(p) { smooth(p.much) } else { 0.0 }
-    v.stack("said", ui.Box { w: .Fixed(wide), h: .Fixed(high.to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
-        draw_said(mut v, text, o, 0.0, room, room, 17.0, ui.Font.sized(13.0, ui.FACE_MEDIUM), 0xffffffu32)
-        let more_y = 21.0 + (if o is .Some(p) { (std.num.max(1u64, p.title.len()) - 1).to_f64() * SAID_H } else { 0.0 }) * much
-        set_at(mut v, 3, 0.0, more_y, room, 14.0) { mut v => draw_facts(s, mut v, t, room) }
-        if o is .Some(p) { draw_more(mut v, p, 0.0, more_y + 17.0, room) }
-    }
-}
-
-priv fn draw_step_body(s: App, mut v: ui.View<Msg>, d: Deed, o: Option<Opened>, left: f32, wide: f32, high: f64, whole: f32, rest: f32, extra: Vec<(str, u32)>) {
-    let much = if o is .Some(p) { smooth(p.much) } else { 0.0 }
-    let took = brief_took(d.ended - d.began)
-    v.stack("step", ui.Box { w: .Fixed(wide), h: .Fixed(high.to_f32()), style: v.style(ui.Style { bg: if much > 0.0 { .Some(pane(0x1c2b33u32, (0.95 * much).to_f32())) } else { .None }, radius: 7.0, snap_children: true, clip_children: true }) }) { mut v =>
-        if d.path != "" && d.act != .Gone { v.on_click(.ShowFull(d.path.clone())) }
-        set_at(mut v, 0, SIGN_X + left, 4.5, 13.0, 13.0) { mut v => icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) }
-        draw_said(mut v, d.what, o, WORDS_X + left, std.f32.max(40.0, whole - rest), if o is .Some(p) { if p.cut || p.title.len() > 1 { whole } else { std.f32.max(40.0, whole - rest) } } else { whole }, 16.0, ui.Font.sized(12.0, ui.FACE_REGULAR), if much > 0.5 { 0xffffffu32 } else { TEXT })
-        // Long words get this room when it opens.
-        let side = if o is .Some(p) { if p.cut || p.title.len() > 1 { 1.0 - much } else { 1.0 } } else { 1.0 }
-        if side > 0.0 { set_at(mut v, 2, WORDS_X, 0.0, wide - WORDS_X - 10.0, LOG_ROW) { mut v => draw_side(mut v, extra, took, wide - WORDS_X - 10.0, side.to_f32()) } }
-        if o is .Some(p) { draw_more(mut v, p, WORDS_X + left, LOG_ROW - 2.0 + (std.num.max(1u64, p.title.len()) - 1).to_f64() * SAID_H * much, whole) }
-    }
-}
-
-priv fn draw_head_box(s: App, mut v: ui.View<Msg>, k: u64, q: Chapter, o: Option<Opened>, pinned: bool, wide: f32, high: f64) {
-    let much = if o is .Some(p) { smooth(p.much) } else { 0.0 }
-    v.stack("head", ui.Box { w: .Fixed(wide), h: .Fixed(high.to_f32()), style: v.style(ui.Style { bg: .Some(pane(if pinned { 0x16232au32 } else { 0x1a2930u32 }, if pinned { 1.0 } else { (0.55 + 0.4 * much).to_f32() })), radius: 9.0, snap_children: true, clip_children: true }) }) { mut v =>
-        v.on_click(.ToTurn(k))
-        set_at(mut v, 0, SIGN_X - 17.0, 7.0, 13.0, 13.0) { mut v => icon(mut v, "icon", "rounds", 12.0, ON_AIR) }
-        set_at(mut v, 2, SIGN_X, 3.0, wide - SIGN_X, high - 3.0) { mut v => draw_head_words(s, mut v, s.watch.scroll.turns[k], q.text, o, wide - SIGN_X - REPLAY_W, high - 3.0) }
-        set_at(mut v, 4, wide - REPLAY_W, 5.0, REPLAY_W - 6.0, 24.0) { mut v => tool(mut v, "replay-turn", "play", "", true, MUTED, .GoBeat(q.beat)) }
     }
 }

@@ -163,13 +163,6 @@ pub fn wrap_words(text: str, per: u64, most: u64) -> Vec<str> {
 @derive(Copy, Eq)
 pub enum LogRow { Did(u64), Asked(u64) }
 
-/// A line of what a row says when it's open.
-pub struct More { pub text: str, pub mono: bool = false, pub tint: u32 = MUTED }
-
-/// A row that opens or closes, how far it is, how much higher it gets and which part of that upwards, and what it says then. `cut` when its words
-/// didn't fit before.
-pub struct Opened { pub row: LogRow, pub much: f64 = 0.0, pub by: f64 = 0.0, pub up: f64 = 0.5, pub cut: bool = false, pub title: Vec<str> = [], pub more: Vec<More> = [] }
-
 /// How the list stands.
 pub struct Scroll {
     /// How far it's scrolled up from its end, in points, and where that's going.
@@ -178,7 +171,6 @@ pub struct Scroll {
     /// Where the pointer is in it, from its top, or below 0, and for how long it hasn't been scrolled.
     pub y: f64 = -1.0
     pub calm: f64 = 1000.0
-    pub open: Vec<Opened> = []
     /// Places in the log, and the ids of what's there.
     pub rows: Vec<u64> = []
     ids: Vec<u64> = []
@@ -194,9 +186,9 @@ pub struct Scroll {
     of: [u64; 3] = [0u64; 3]
 }
 
-/// Below the last block, so there's room for its last step to open.
+/// Below the last block.
 priv const LIST_END: f64 = 14.0
-/// For how long after scrolling nothing opens.
+/// For how long after scrolling no card comes.
 pub const CALM_MS: f64 = 140.0
 
 pub fn Scroll.all(c: Scroll) -> f64 { let n = c.turns.len(); if n == 0 { 0.0 } else { c.turns[n - 1].top + c.turns[n - 1].tall() } }
@@ -225,7 +217,6 @@ pub fn Scroll.take(mut c: Scroll, move turns: Vec<Turn_>, move rows: Vec<u64>, m
         kept = .Some((c.ids[i], c.row_top(t, i)))
         break
     } }
-    c.open = c.open.filter({ o => match o.row { .Did(i) => i < ids.len() && i < c.ids.len() && ids[i] == c.ids[i], .Asked(k) => k < turns.len() && k < c.turns.len() && turns[k].began == c.turns[k].began } })
     c.turns = move turns; c.rows = move rows; c.ids = move ids
     let all = c.all()
     if kept is .Some(k) {
@@ -241,32 +232,12 @@ pub fn Scroll.take(mut c: Scroll, move turns: Vec<Turn_>, move rows: Vec<u64>, m
 
 pub fn Scroll.row_top(c: Scroll, t: Turn_, i: u64) -> f64 { t.top + t.head() + (i - t.from).to_f64() * LOG_ROW }
 
-/// Where a row is in the list and how high while it's closed.
+/// Where a row is in the list and how high it is.
 pub fn Scroll.rest_of(c: Scroll, row: LogRow) -> (f64, f64) {
     match row {
         .Asked(k) => (c.turns[k].top, c.turns[k].head())
         .Did(i) => (c.row_top(c.turns[c.turn_of(i)], i), LOG_ROW)
     }
-}
-
-/// How far the edge at `y` is from where it would be with nothing open. What opens grows to both sides, so it
-/// stays under the pointer, and nothing is covered.
-pub fn Scroll.shift(c: Scroll, y: f64) -> f64 {
-    let out: f64 = 0.0
-    for o in c.open { out += (if y <= c.rest_of(o.row).0 + 0.01 { -o.up } else { 1.0 - o.up }) * o.by * smooth(o.much) }
-    out
-}
-
-/// Which part of `by` a row should grow upwards: half, unless there's no room for that below what's at the top or
-/// above the end.
-pub fn Scroll.up_part(c: Scroll, row: LogRow, by: f64, high: f64) -> f64 {
-    let (top, tall) = c.rest_of(row)
-    let y = top + c.start(high)
-    let above = y - (if row is .Did(_) { TURN_HEAD } else if c.pinned(high) is .Some(_) { TURN_HEAD } else { 0.0 })
-    let below = high - y - tall
-    let up = std.f64.min(by / 2.0, std.f64.max(0.0, above))
-    if by - up > below { up = std.f64.min(by, by - std.f64.max(0.0, below)); up = std.f64.min(up, std.f64.max(by / 2.0, above)) }
-    up / std.f64.max(1.0, by)
 }
 
 /// The turn that a point of the list is in, or the last one before it.
@@ -287,13 +258,13 @@ pub fn Scroll.pinned(c: Scroll, high: f64) -> Option<(u64, f64)> {
     let at = c.start(high)
     let k = c.turn_at(-at)
     let t = c.turns[k]
-    if t.asked == NOWHERE || t.top + at + c.shift(t.top) >= 0.0 { return .None }
-    let end = t.top + t.tall() + at + c.shift(t.top + t.tall())
+    if t.asked == NOWHERE || t.top + at >= 0.0 { return .None }
+    let end = t.top + t.tall() + at
     if end <= 4.0 { return .None }
     .Some((k, std.f64.min(0.0, end - TURN_HEAD)))
 }
 
-/// The row the pointer is on, by where rows are while they're closed.
+/// The row the pointer is on.
 pub fn Scroll.row_under(c: Scroll, high: f64) -> Option<LogRow> {
     if c.y < 0.0 || c.y > high || c.turns.len() == 0 { return .None }
     if c.pinned(high) is .Some(p) { if c.y < p.1 + TURN_HEAD { return .Some(.Asked(p.0)) } }
@@ -308,21 +279,13 @@ pub fn Scroll.row_under(c: Scroll, high: f64) -> Option<LogRow> {
     if i < t.to { .Some(.Did(i)) } else { .None }
 }
 
-/// Goes on by `ms`: `now` is the row that's to be open. True while it moves.
-pub fn Scroll.step(mut c: Scroll, ms: f64, high: f64, now: Option<LogRow>) -> bool {
+/// Goes on by `ms`. True while it moves.
+pub fn Scroll.step(mut c: Scroll, ms: f64, high: f64) -> bool {
     c.aim = std.f64.max(0.0, std.f64.min(c.aim, c.most(high)))
     c.is = glide(c.is, c.aim, ms, 60.0)
     let waits = c.calm < CALM_MS && c.y >= 0.0
     c.calm = std.f64.min(1000.0, c.calm + ms)
-    let moving = c.is != c.aim || waits
-    for o in mut c.open {
-        let want: f64 = if now == .Some(o.row) { 1.0 } else { 0.0 }
-        // As fast as it takes to follow, and never at once.
-        o.much = if want > o.much { std.f64.min(want, o.much + ms / 150.0) } else { std.f64.max(want, o.much - ms / 130.0) }
-        if o.much != want { moving = true }
-    }
-    c.open.retain({ o => o.much > 0.0 || now == .Some(o.row) })
-    moving
+    c.is != c.aim || waits
 }
 
 /// The overview: how wide it is, how much higher the magnified turn gets, and how far that reaches.

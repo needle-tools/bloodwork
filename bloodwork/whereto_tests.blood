@@ -115,7 +115,7 @@ test "slow places are looked at once a day, and keep their size until then" {
 
 test "the menu's words name the folder when it's only about that one" {
     let m = Moved { since: 5, inside: "git", rows: [("/git/x", 2 * GB), (SWAP, 1 * GB)], rest: 300_000_000, notes: ["Mostly packages in node_modules", ""] }
-    assert moved_text([m]) == "5\tgit\t0\t0\tNo change\nx\t+2.0 GB\t/git/x\tMostly packages in node_modules\t${cell_level(2 * GB)}\t\nMemory moved to disk\t+1.0 GB\t/System/Volumes/VM\t\t${cell_level(GB)}\t\nEverything else\t+300 MB\t\tSmaller changes, and places it can't look at\t${cell_level(300_000_000)}\t\n\u{1}"
+    assert moved_text([m]) == "5\tgit\t0\t0\tNo change\nx\t+2.0 GB\t/git/x\tMostly packages in node_modules\t${cell_level(2 * GB)}\t\nMemory moved to disk\t+1.0 GB\t/System/Volumes/VM\t\t${cell_level(GB)}\t\nEverything else\t+300 MB\t\tSmaller changes\t${cell_level(300_000_000)}\t\n\u{1}"
 }
 
 /// Two projects whose build folders have the same name, and a folder that's in no project.
@@ -286,23 +286,23 @@ test "a file that's still being written is told with its place" {
 }
 
 test "what no place explains says why" {
-    assert left_by([]) == ("Came and went", "Gone again before Bloodwork could look")
-    assert left_by([Culprit { what: "wrote", who: "render", bytes: 20 * GB }]) == ("Came and went", "render wrote 20.0 GB, gone again before Bloodwork could look")
-    assert left_by([Culprit { what: "wrote", who: "mail", bytes: GB }]).1 == "Gone again before Bloodwork could look"
+    assert left_by([]) == ("Came and went", "Deleted again")
+    assert left_by([Culprit { what: "wrote", who: "render", bytes: 20 * GB }]) == ("Came and went", "render wrote 20.0 GB, deleted again")
+    assert left_by([Culprit { what: "wrote", who: "mail", bytes: GB }]).1 == "Deleted again"
     assert left_by([Culprit { what: "gone", who: "render", bytes: 20 * GB, path: "/tmp/x" }]) == ("Deleted files", "render still has them open")
-    assert left_by([Culprit { what: "snapshots", bytes: 1 }]) == ("Came and went", "Gone again before Bloodwork could look")
+    assert left_by([Culprit { what: "snapshots", bytes: 1 }]) == ("Came and went", "Deleted again")
     let after = spiked(still(), []).steps(86_400, 5)[1].clone()
-    assert after.rest == -20 * GB && after.left == "Came and went" && after.why == "What came just before is gone again"
+    assert after.rest == -20 * GB && after.left == "Came and went" && after.why == "Deleted again"
     // It stayed, so it's somewhere.
     let p = Places {}
     p.add(0, 100 * GB, ["/tmp"], [("/tmp/a", GB)])
     p.saw([Culprit { what: "snapshots", bytes: 0 }])
     p.add(3600, 120 * GB, ["/tmp"], [("/tmp/a", GB)])
-    assert left_in(p) == ("Elsewhere", "Places Bloodwork doesn't look at")
+    assert left_in(p) == ("Elsewhere", "Outside the measured folders")
     p.saw([Culprit { what: "wrote", who: "render", bytes: 19 * GB }])
     assert left_in(p) == ("Elsewhere", "render wrote 19.0 GB")
     p.saw([Culprit { what: "snapshots", bytes: 1 }])
-    assert left_in(p) == ("System snapshot", "Keeps files that were changed or deleted")
+    assert left_in(p) == ("System snapshot", "Holds changed and deleted files")
     // Many small changes are just that.
     let q = Places {}
     let (few, more): (Vec<(str, i64)>, Vec<(str, i64)>) = ([], [])
@@ -315,7 +315,7 @@ test "what no place explains says why" {
 test "the biggest entry comes first, also when no place has it" {
     let p = spiked([("/tmp/a", 2 * GB), (SWAP, 2 * GB)], [])
     let lines = steps_text([p.steps(86_400, 5)]).split("\n")
-    assert lines[1].starts_with("Came and went\t+19.0 GB\t\tGone again") && lines[2].starts_with("a\t+1.0 GB\t/tmp/a")
+    assert lines[1].starts_with("Came and went\t+19.0 GB\t\tDeleted again") && lines[2].starts_with("a\t+1.0 GB\t/tmp/a")
     // And when it's all there is.
     let q = spiked([("/tmp/a", GB), (SWAP, 2 * GB)], [])
     assert steps_text([q.steps(86_400, 5)]).split("\n")[1].starts_with("Came and went\t+20.0 GB")

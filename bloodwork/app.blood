@@ -20,14 +20,16 @@ pub enum Msg {
     Tip(str, str, str, ui.Rect)
     TipOff
     /// The pointer is that far down the list of steps, or below 0 when it left. The list scrolls.
-    LogAt(f32)
+    LogAt(f32, f32)
+    LogHit(f32)
     LogWheel(f32, bool)
     /// The pointer is over the overview of the turns, holds it, or lets go.
-    TurnOver(f32)
-    TurnHold(f32)
+    TurnOver(f32, f32)
+    TurnHold(f32, f32)
     TurnLet
-    /// To where a turn starts in the list.
-    ToTurn(u64)
+    /// The pointer came onto the card of a step, or left it, and scrolls its code.
+    FlyOver(bool)
+    FlyWheel(f32)
     /// What the session did altogether, or its steps.
     Recap
     Wheel { x: f32, y: f32, dx: f32, dy: f32, zoom: bool }
@@ -388,6 +390,7 @@ pub struct App {
     pub caught_up: bool = false
     /// How far the time here is from UTC, in seconds.
     pub zone_s: i64 = 0
+    pub fly: Flyout = Flyout {}
     /// How much is free on the disk, and how much fits.
     pub free: i64 = 0
     pub fits: i64 = 0
@@ -1356,6 +1359,13 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if there > 0.0 { s.lens = Quad { a: s.card.x, b: s.card.y, c: s.card.w, d: CARD_H } }
     s.lensed = glide(s.lensed, there, ms, 45.0)
     if s.lensed != there { s.fading = true }
+    // The card of a step is on glass, too.
+    if s.viewed() != 0 && s.reel.what == .Nothing && s.fly.much > 0.0 && !s.recaps() {
+        let (x, w) = s.fly_x()
+        let (y, h) = s.fly.now()
+        s.lens = Quad { a: s.ruler_at().0 + x, b: s.list_y() + s.fly.off_y + y.to_f32(), c: w, d: h.to_f32() }
+        s.lensed = std.f64.max(s.lensed, smooth(s.fly.much))
+    }
     if s.lensed > 0.0 {
         let (lens, much) = (s.lens, s.lensed.to_f32())
         for l in mut s.labels { l.alpha *= 1.0 - much * (1.0 - beside_card(lens, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 })) }
@@ -1484,6 +1494,9 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
     DesktopSys.set_glass([Quad { a: s.shade_w, b: s.shade_l.to_f32(), c: PANEL_W, d: s.shade_r.to_f32() }, s.lens, Quad { a: s.lensed.to_f32(), b: 9.0, c: s.glare().to_f32() },
         s.sheet, s.tip.is, Quad { a: s.sheeted.to_f32(), b: JUMP_ROUND, c: s.tip.on.to_f32(), d: 7.0 }])
 }
+
+/// Where the steps of a session are about, from the top of the window.
+pub fn App.list_y(s: App) -> f32 { s.h - s.watch_h() - s.watch.busy_h - s.log_h() }
 
 /// Details show for something that's selected, or when asked for.
 pub fn App.has_panel(s: App) -> bool { !s.map_only && !s.is_shut() && (s.selected != 0u32 || s.peek || s.tied is .Some(_)) }
@@ -1758,8 +1771,8 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     let orders: Vec<Goal> = []
     let here = s.whole_of(s.selected)
     if here is .Some(i) {
-        orders.push(Goal { name: "Isolate ${s.full.list[i].name}", about: "Only what it's connected to", icon: "isolate", go: .Isolate(i) })
-        orders.push(Goal { name: "History of ${s.full.list[i].name}", about: "Every commit, on the map", icon: "clock", go: .Tell(.Past(i)) })
+        orders.push(Goal { name: "Isolate ${s.full.list[i].name}", about: "", icon: "isolate", go: .Isolate(i) })
+        orders.push(Goal { name: "History of ${s.full.list[i].name}", about: "", icon: "clock", go: .Tell(.Past(i)) })
         orders.push(Goal { name: "Files of ${s.full.list[i].name}", about: "", icon: "file", go: .Browse_(i) })
     }
     for g in s.watch_goals() { orders.push(g.clone()) }
@@ -1768,12 +1781,11 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     for (name, icon, go) in [("Projects", "overview", Msg.Show(.Projects)), ("Disk", "disk", Msg.Show(.Disk)), ("Filters", "filter", Msg.FiltersOpen), ("Package versions", "package", Msg.Packages), ("Sessions", "clock", Msg.Tales), ("Replay everything agents did", "play", Msg.Tell(.All)), ("Save a snapshot", "camera", Msg.Export), ("Open a snapshot", "file", Msg.OpenShot), ("Map only", "maponly", Msg.MapOnly), ("Copy a picture of the map", "camera", Msg.Picture), (if s.settings.sound > 0.0 { "Sound off" } else { "Sound on" }, "sound", Msg.Mute), ("Settings", "theme", Msg.Theme)] {
         orders.push(Goal { name: name.clone(), about: "", icon: icon.clone(), go: go.clone() })
     }
-    // Rarely needed, so each says what it's for.
     orders.push(Goal { name: "Look at another folder", about: "Now: ${s.folder}", icon: "file", go: .ChooseFolder })
     if s.folder != folder_text(whole_disk(), "") { orders.push(Goal { name: "Look at the whole disk", about: "Now: ${s.folder}", icon: "disk", go: .WholeDisk }) }
     if s.version != "" { orders.push(s.update_goal()) }
-    orders.push(Goal { name: "Scan again", about: "Only if sizes look wrong", icon: "disk", go: .Rescan })
-    orders.push(Goal { name: "Reset growth to zero", about: "Folders show what grows from now on", icon: "disk", go: .Baseline })
+    orders.push(Goal { name: "Scan again", about: "", icon: "disk", go: .Rescan })
+    orders.push(Goal { name: "Reset growth to zero", about: "", icon: "disk", go: .Baseline })
     if s.filters.count() > 0 { orders.push(Goal { name: "Clear filters", about: "", icon: "filter", go: .KeepAll }) }
     s.found.clear()
     let query = std.text.trim(s.query).clone()
@@ -2115,25 +2127,37 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.moved <= 4.0 && !s.flying { if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 }; s.tied = .None; s.shut = .None; s.trail.clear(); s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
         }
         .Tip(key, text, keys, at) => { s.tip.over(key, text, keys, at); s.fading = true; return }
-        .LogAt(y) => { s.watch.scroll.y = y.to_f64(); s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
+        .LogHit(y) => {
+            s.watch.scroll.y = y.to_f64(); s.fading = true
+            match s.watch.scroll.row_under(s.log_h().to_f64()) {
+                .Some(.Asked(k)) => { s.watch.scroll.go_turn(k, 0.0, s.log_h().to_f64()); s.watch.scroll.calm = 0.0 }
+                .Some(.Did(i)) => { let d = s.watch.log.all[s.watch.scroll.rows[i]].d.clone(); if d.path != "" && d.act != .Gone { s.on(.ShowFull(d.path.clone()), live, study, model) } }
+                .None => {}
+            }
+            return
+        }
+        .LogAt(y, from) => { s.fly.off_y = from - s.list_y(); s.watch.scroll.y = y.to_f64(); s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
         .LogWheel(dy, precise) => {
             s.watch.scroll.wheel(dy.to_f64(), precise, s.log_h().to_f64())
             // With the fingers it has moved already. The rest can wait until they're still.
-            if !precise || s.watch.scroll.open.len() > 0 || s.watch.scroll.over >= 0.0 { s.fading = true } else if !s.fading { s.due = std.perf.now_ns() + 150_000_000 }
+            if !precise || s.fly.of is .Some(_) || s.watch.scroll.over >= 0.0 { s.fading = true } else if !s.fading { s.due = std.perf.now_ns() + 150_000_000 }
             return
         }
-        .TurnOver(y) => {
+        .TurnOver(y, from) => {
+            s.fly.off_y = from - s.list_y()
             s.watch.scroll.over_at(y.to_f64(), s.log_h().to_f64()); s.watch.scroll.y = -1.0; s.fading = true
             if s.watch.scroll.held { let high = s.log_h().to_f64(); if s.watch.scroll.band_at(s.watch.scroll.over, high) is .Some(b) { s.watch.scroll.go_turn(b.0, b.1, high) } }
             return
         }
-        .TurnHold(y) => {
+        .TurnHold(y, from) => {
+            s.fly.off_y = from - s.list_y()
             let high = s.log_h().to_f64()
             s.watch.scroll.over_at(y.to_f64(), high); s.watch.scroll.told = .Some(y.to_f64()); s.watch.scroll.held = true; s.fading = true
             if s.watch.scroll.band_at(s.watch.scroll.over, high) is .Some(b) { s.watch.scroll.go_turn(b.0, 0.0, high) }
             return
         }
-        .ToTurn(k) => { if k < s.watch.scroll.turns.len() { s.watch.scroll.go_turn(k, 0.0, s.log_h().to_f64()) }; s.watch.scroll.calm = 0.0; s.fading = true; return }
+        .FlyOver(on) => { s.fly.over = on; if on { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; s.fading = true; return }
+        .FlyWheel(dy) => { s.fly.down = std.f64.max(0.0, std.f64.min(s.fly.most(s.log_h().to_f64()), s.fly.down - dy.to_f64())); s.fading = true; return }
         .TurnLet => { s.watch.scroll.held = false; s.fading = true; return }
         .Recap => { let on = s.recaps(); s.watch.recap.choice = .Some(!on); s.watch.view = true; s.watch.fresh = true }
         .TipOff => { s.tip.leave(); s.fading = true; return }
@@ -2164,7 +2188,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.go(l.index.tree, if top || up == NONE { 0u32 } else { up }, l.version)
         } }
         .Reveal => { DesktopSys.show_in_finder(std.bytes.of_str(s.panel.path)); return }
-        .Baseline => { s.jump = false; s.order(live, 'b'); s.say("Growth counts from now on.") }
+        .Baseline => { s.jump = false; s.order(live, 'b'); s.say("Growth reset") }
         .ChooseFolder => {
             s.jump = false
             let path = ask_folder()
@@ -2388,7 +2412,7 @@ pub fn App.read_in(mut s: App, i: u64, path: str, study: Mutex<Study>) needs { L
     s.reader.open = true
     let want = path.clone()
     if want == "" { want = first_file(s.reader.files) }
-    if want != "" { s.reader.read(want) } else { s.reader.note = "Its files haven't been listed yet." }
+    if want != "" { s.reader.read(want) } else { s.reader.note = "No files listed yet" }
     s.reader.reveal(s.reader_h() - 40.0)
 }
 
