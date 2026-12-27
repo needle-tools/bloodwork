@@ -118,6 +118,12 @@ pub fn Track.draw_run(k: Track, mut out: Vec<Wire>, c: Pt, much: f64, now: i64, 
         push_line(mut out, p, p, 6.4, much * 0.25, tint, m)
         push_line(mut out, p, p, 3.0, much, 0xffffffu32, m)
     }
+    // How much of it is done, when it says so.
+    if k.going_now() is .Some(g) { if g.part() is .Some(part) {
+        push_arc(mut out, c, 24.0, 0.0, 6.2832, 1.6, much * 0.18, tint, m)
+        push_arc(mut out, c, 24.0, -1.5708, part * 6.2832, 2.2, much * 0.95, if g.failed > 0 { GONE } else { tint }, m)
+        return
+    } }
     let took = std.num.max(0i64, now - k.deeds[i].began)
     if took > 3000 { push_arc(mut out, c, 24.0, -1.5708, (took % 60_000).to_f64() / 60_000.0 * 6.2832, 1.0, much * 0.55, tint, m) }
 }
@@ -174,7 +180,17 @@ priv const FEED_W: f32 = 380.0
 priv fn draw_feed(s: App, mut v: ui.View<Msg>, root: u64) {
     let list = s.watch.feed(root)
     let now = s.now_ms
-    v.col("feed", ui.Box { w: .Fixed(FEED_W), h: .Hug, gap: 3.0, pad: ui.Insets { bottom: 8.0 } }) { mut v => for i in 0..list.len() {
+    let runs: Vec<Going> = []
+    for k in s.watch.tracks { if k.r.root == root && k.here { for g in k.r.going { runs.push(g.clone()) } } }
+    let listed: Vec<u64> = []
+    for a in list { listed.push(s.watch.tracks[a.0].deeds[a.1].id) }
+    // The one that's waited for gets the room, the others say how far they are.
+    let main = if runs.len() > 0 { runs[runs.len() - 1].pid } else { 0 }
+    for g in runs { if !g.beside { main = g.pid } }
+    v.col("feed", ui.Box { w: .Fixed(std.f32.max(FEED_W, TERM_W)), h: .Hug, gap: 3.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+      let shown: u64 = 0
+      for g in runs { if (g.deed == 0 || !listed.contains(g.deed)) && shown < 3 { shown += 1; draw_going(s, mut v, g, true, g.pid == main) } }
+      for i in 0..list.len() {
         let k = s.watch.tracks[list[i].0]
         let d = k.deeds[list[i].1]
         let goes = d.ended == 0
@@ -191,5 +207,81 @@ priv fn draw_feed(s: App, mut v: ui.View<Msg>, root: u64) {
             if d.note != "" { v.text_box("note", d.note, .Fixed(d.note.char_count().to_f32() * 6.6 + 2.0), .Fixed(14.0), words(mut v, 10.5, ui.FACE_MONO, if d.bad { GONE } else { MUTED })) }
             if took != "" { caption(mut v, "took", took) }
         }
+        for g in runs { if g.deed == d.id && d.id != 0 { draw_going(s, mut v, g, false, g.pid == main) } }
     } }
+}
+
+priv const TERM_W: f32 = 760.0
+priv const TERM_LINE: f32 = 14.0
+
+/// The command that the agent waits for, or the last one beside it.
+pub fn Track.going_now(k: Track) -> Option<Going> {
+    let out: Option<Going> = .None
+    for g in k.r.going { if !g.beside || out.is_none() { out = .Some(g.clone()) } }
+    out
+}
+
+/// What a session does, with how far that is.
+pub fn Track.told_now(k: Track, now: i64) -> str {
+    let what = k.r.said(now)
+    if k.r.doing != .Running { return what }
+    if k.going_now() is .Some(g) { if !g.beside && g.said() != "" { return "${g.said()}  $what" } }
+    what
+}
+
+/// The colour of a line, by what it says about how it goes.
+pub fn line_tint(line: str) -> u32 {
+    let t = lower(std.text.trim(line))
+    if t.starts_with("error") || t.starts_with("fatal") || t.contains(" error: ") || t.contains(": error") || t.starts_with("(fail)") || t.ends_with("... failed") || t.starts_with("--- fail") || t.starts_with("✕") || t.starts_with("✘") || t.starts_with("✗") || t.contains(" failed ") { return GONE }
+    if t.starts_with("(pass)") || t.ends_with("... ok") || t.starts_with("--- pass") || t.starts_with("✓") || t.starts_with("✔") { return 0x86b87au32 }
+    if t.starts_with("warning") || t.contains(" warning: ") { return NEEDS_YOU }
+    0xb4c0c4u32
+}
+
+/// A command while it runs: how far it is, the end of what it prints, and the programs that work for it.
+priv fn draw_going(s: App, mut v: ui.View<Msg>, g: Going, named: bool, main: bool) {
+    let wide: f32 = if s.terminal && main { TERM_W } else { 470.0 }
+    let most: u64 = if !main { 1 } else if s.terminal { std.num.max(8u64, (std.f32.max(0.0, s.h - 420.0) / TERM_LINE).to_u64()) } else { 7 }
+    let look = v.style(ui.Style { bg: .Some(pane(0x070b0eu32, if s.terminal && main { 0.93 } else { 0.8 })), hover_bg: .Some(pane(0x0c1216u32, 0.95)), radius: 11.0, fade_enter: true, enter_dy: 8.0, pad: ui.Insets { left: 30.0, right: 12.0, top: 7.0, bottom: 8.0 } })
+    v.col_ix(0x7000_0000 + g.pid.to_u64(), ui.Box { w: .Fixed(wide), h: .Hug, gap: 5.0, style: look }) { mut v =>
+        v.on_click(.Terminal)
+        let inner = wide - 42.0
+        if named { v.row("name", ui.Box { w: .Fixed(inner), h: .Fixed(16.0), align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "icon", g.act.icon(), 13.0, g.act.tint())
+            v.text_box("what", if g.what == "" { "A command" } else { g.what.clone() }, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+            caption(mut v, "beside", if g.beside { "in the background ${took_text(s.now_ms - g.began)}" } else { took_text(s.now_ms - g.began) })
+        } }
+        let said = g.said()
+        if said != "" { v.row("far", ui.Box { w: .Fixed(inner), h: .Fixed(14.0), align: .Center, gap: 10.0 }) { mut v =>
+            if g.part() is .Some(part) {
+                let tint = if g.failed > 0 { GONE } else { GREW_LINES }
+                v.row("bar", ui.Box { w: .Fixed(180.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.12)), radius: 2.0 }) }) { mut v =>
+                    v.col("done", ui.Box { w: .Fixed(std.f32.max(2.0, 180.0 * part.to_f32())), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(pane(tint, 0.95)), radius: 2.0 }) }) { mut _v => }
+                }
+            }
+            v.text("said", said, words(mut v, 10.5, ui.FACE_MONO, if g.failed > 0 { GONE } else { GREW_LINES }))
+            if g.now != "" { v.text_box("now", g.now, .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, MUTED)) }
+        } }
+        for i in 0..std.num.min(g.bad.len(), if main { 3u64 } else { 0 }) { v.row_ix(500 + i, ui.Box { w: .Fixed(inner), h: .Fixed(14.0), align: .Center, gap: 6.0 }) { mut v =>
+            icon(mut v, "icon", "failed", 11.0, GONE)
+            v.text_box("t", g.bad[i], .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, GONE))
+        } }
+        let n = g.lines.len()
+        if n > 0 { v.col("lines", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v => for i in (if n > most { n - most } else { 0 })..n {
+            // By its place, so a line that moves up doesn't fade over the next one.
+            v.row_ix(i + most - n + TOLD_LINES, ui.Box { w: .Fixed(inner), h: .Fixed(TERM_LINE), align: .Center }) { mut v => if g.lines[i] != "" { v.text_box("t", g.lines[i], .Fixed(inner), .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, line_tint(g.lines[i]))) } }
+        } } }
+        else if main { caption(mut v, "none", if g.unheard { "What it prints can't be read while it runs" } else { "Nothing printed yet" }) }
+        if main { for i in 0..std.num.min(g.workers.len(), if s.terminal { 6u64 } else { 3u64 }) {
+            let w = g.workers[i]
+            v.row_ix(600 + i, ui.Box { w: .Fixed(inner), h: .Fixed(14.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.row("load", ui.Box { w: .Fixed(24.0), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.1)), radius: 1.5 }) }) { mut v =>
+                    v.col("busy", ui.Box { w: .Fixed(24.0 * std.f64.min(1.0, w.cores).to_f32()), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(pane(0xff9d88u32, 0.95)), radius: 1.5 }) }) { mut _v => }
+                }
+                v.text_box("what", w.what, .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, 0x8d9a9eu32))
+                caption(mut v, "much", "${(w.cores * 100.0).to_u64()}% CPU  ${size_text(w.memory.to_i64())}")
+            }
+        } }
+        if g.log != "" { caption(mut v, "log", "from ${name_part(g.log)}") }
+    }
 }

@@ -1,0 +1,110 @@
+/// The programs that run on this Mac: who started whom, with which words, and where what they print goes.
+/// Only macOS is asked here, and it only tells about programs of the same person.
+namespace bloodwork
+
+pub shareable extern service ProcSys {
+    fn pids(mut out: [i32]) -> i32 = "proc_listallpids";
+    fn info(pid: i32, kind: i32, arg: u64, mut out: [u8]) -> i32 = "proc_pidinfo";
+    fn file_info(pid: i32, file: i32, kind: i32, mut out: [u8]) -> i32 = "proc_pidfdinfo";
+    fn system(@ptr name: [i32], many: u32, @ptr mut out: [u8], @ptr mut size: [u64], none: u64, zero: u64) -> i32 = "sysctl";
+    fn beat(@ptr mut out: [u32]) -> i32 = "mach_timebase_info";
+}
+
+// PROC_PIDT_SHORTBSDINFO, PROC_PIDTASKALLINFO, PROC_PIDLISTFDS and PROC_PIDFDVNODEPATHINFO, and how long the answers are.
+priv const SHORT: i32 = 13
+priv const SHORT_LEN: u64 = 64
+priv const WHOLE: i32 = 2
+priv const WHOLE_LEN: u64 = 232
+priv const OPEN_FILES: i32 = 1
+priv const FILE_PATH: i32 = 2
+priv const PATH_LEN: u64 = 1200
+
+/// A program that runs.
+pub struct Proc { pub pid: i32, pub up: i32, pub name: str }
+
+/// How long a program has run, how much of that on a core in nanoseconds, and how much memory it has.
+@derive(Copy)
+pub struct Load { pub began: i64 = 0, pub busy: u64 = 0, pub memory: u64 = 0 }
+
+priv fn word_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24 }
+priv fn long_at(b: [u8], at: u64) -> u64 { word_at(b, at).to_u64() | word_at(b, at + 4).to_u64() << 32 }
+priv fn until_zero(b: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(b[from..std.bytes.find_byte(b, from, to, 0)]) }
+
+/// All programs that this person may look at.
+pub fn all_procs() -> Vec<Proc> needs { ProcSys } {
+    let out: Vec<Proc> = []
+    if on_windows() { return out }
+    let ids: Vec<i32> = Vec.filled(8192, 0i32)
+    // It takes the room in bytes, and there are four times as many as numbers.
+    let n = ProcSys.pids(mut ids.slice_mut(0, 2048))
+    if n >= 512 { n = ProcSys.pids(mut ids.slice_mut(0, 8192)) }
+    let room: Vec<u8> = Vec.filled(SHORT_LEN, 0u8)
+    for i in 0..std.num.min(std.num.max(0i32, n).to_u64(), 8192) {
+        if ids[i] <= 0 || ProcSys.info(ids[i], SHORT, 0, mut room.slice_mut(0, SHORT_LEN)) != SHORT_LEN.to_i32() { continue }
+        out.push(Proc { pid: ids[i], up: word_at(room, 4).to_i32(), name: until_zero(room, 16, 32) })
+    }
+    out
+}
+
+/// The words a program was started with.
+pub fn args_of(pid: i32) -> Vec<str> needs { ProcSys } {
+    let room: Vec<u8> = Vec.filled(262_144, 0u8)
+    let size: Vec<u64> = [room.len()]
+    // CTL_KERN, KERN_PROCARGS2
+    let name: [i32; 3] = [1, 49, pid]
+    if on_windows() { return [] }
+    if ProcSys.system(name, 3, mut room.slice_mut(0, 262_144), mut size.slice_mut(0, 1), 0, 0) != 0 { return [] }
+    args_in(room[0..std.num.min(size[0], room.len())])
+}
+
+/// They come after how many there are and the path of the program, and before its settings, which nobody needs to see.
+pub fn args_in(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.len() < 8 { return out }
+    let many = word_at(b, 0).to_u64()
+    let at = std.bytes.find_byte(b, 4, b.len(), 0)
+    while at < b.len() && b[at] == 0 { at += 1 }
+    while out.len() < std.num.min(many, 512) && at < b.len() {
+        out.push(until_zero(b, at, b.len()))
+        at = std.bytes.find_byte(b, at, b.len(), 0) + 1
+    }
+    out
+}
+
+/// What a program costs.
+pub fn load_of(pid: i32) -> Load needs { ProcSys } {
+    let room: Vec<u8> = Vec.filled(WHOLE_LEN, 0u8)
+    if on_windows() { return Load {} }
+    if ProcSys.info(pid, WHOLE, 0, mut room.slice_mut(0, WHOLE_LEN)) != WHOLE_LEN.to_i32() { return Load {} }
+    // Its time is told in beats, and how long one takes depends on the processor.
+    let beat: Vec<u32> = [1, 1]
+    let _ = ProcSys.beat(mut beat.slice_mut(0, 2))
+    Load {
+        began: (long_at(room, 120) * 1000 + long_at(room, 128) / 1000).to_i64(), memory: long_at(room, 144)
+        busy: (long_at(room, 152) + long_at(room, 160)) * beat[0].to_u64() / std.num.max(1u64, beat[1].to_u64())
+    }
+}
+
+/// The file that a program writes to as its `file`th, or "" when that's a pipe, a screen or nothing.
+pub fn written_by(pid: i32, file: i32) -> str needs { ProcSys } {
+    let room: Vec<u8> = Vec.filled(PATH_LEN, 0u8)
+    if on_windows() { return "" }
+    if ProcSys.file_info(pid, file, FILE_PATH, mut room.slice_mut(0, PATH_LEN)) != PATH_LEN.to_i32() { return "" }
+    // Open for writing, and a plain file.
+    if word_at(room, 0) & 2 == 0 || word_at(room, 28) & 0xF000 != 0x8000 { return "" }
+    until_zero(room, 176, PATH_LEN)
+}
+
+/// All files that a program writes to.
+pub fn all_written_by(pid: i32) -> Vec<str> needs { ProcSys } {
+    let out: Vec<str> = []
+    if on_windows() { return out }
+    let room: Vec<u8> = Vec.filled(2048, 0u8)
+    let n = std.num.max(0i32, ProcSys.info(pid, OPEN_FILES, 0, mut room.slice_mut(0, 2048))).to_u64()
+    for i in 0..(std.num.min(n, 2048) / 8) {
+        if word_at(room, i * 8 + 4) != 1 { continue }
+        let path = written_by(pid, word_at(room, i * 8).to_i32())
+        if path != "" && !out.contains(path) { out.push(path) }
+    }
+    out
+}

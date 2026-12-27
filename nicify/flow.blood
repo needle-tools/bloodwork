@@ -1,0 +1,179 @@
+/// What a program prints while it still runs: its last lines as a terminal would show them, how its tests go,
+/// and how far it is.
+namespace nicify
+
+/// How many lines are kept, and how many names of tests that failed.
+const FLOW_LINES: u64 = 240
+const FLOW_BAD: u64 = 12
+
+/// Takes in what a program prints, piece by piece.
+pub struct Flow {
+    /// The last lines, without colors. The last one may not be complete yet.
+    lines: Vec<str> = []
+    /// What came after the last whole line, and whether the next letter starts it again.
+    open: Vec<u8> = []
+    back: bool = false
+    /// Tests as they're counted at the end, one by one, and by what only shows while they run.
+    t: Tally = Tally {}
+    one: Tally = Tally {}
+    ran: Tally = Tally {}
+    /// How many tests there are, when that's said, and the last step of how many.
+    planned: u64 = 0
+    step: u64 = 0
+    steps: u64 = 0
+    /// The test that runs now, when that's said.
+    pub now: str = ""
+    /// Goes up with everything that's taken in.
+    pub told: u64 = 0
+}
+
+/// How the tests went until now.
+pub fn Flow.passed(f: Flow) -> u64 { std.num.max(f.t.passed, std.num.max(f.one.passed, f.ran.passed)) }
+pub fn Flow.failed(f: Flow) -> u64 { std.num.max(f.t.failed, std.num.max(f.one.failed, f.ran.failed)) }
+pub fn Flow.skipped(f: Flow) -> u64 { std.num.max(f.t.skipped, std.num.max(f.one.skipped, f.ran.skipped)) }
+
+/// How much is done, and of how much. Nothing when the program doesn't say.
+pub fn Flow.part(f: Flow) -> Option<(u64, u64)> {
+    let done = f.passed() + f.failed() + f.skipped()
+    if f.planned > 0 && done > 0 { return .Some((std.num.min(done, f.planned), f.planned)) }
+    if f.steps > 0 { return .Some((std.num.min(f.step, f.steps), f.steps)) }
+    .None
+}
+
+/// The names of tests that failed, the first ones.
+pub fn Flow.bad(f: Flow) -> Vec<str> {
+    let out: Vec<str> = []
+    for (how, name) in f.t.names { if how == 'f' && out.len() < FLOW_BAD { out.push(name.clone()) } }
+    for (how, name) in f.ran.names { if how == 'f' && out.len() < FLOW_BAD && !out.contains(name) { out.push(name.clone()) } }
+    out
+}
+
+/// The last `most` lines, with the one that's still being written.
+pub fn Flow.last(f: Flow, most: u64) -> Vec<str> {
+    let all: Vec<str> = f.lines.clone()
+    let rest = shown_line(f.open)
+    if std.text.trim(rest) != "" { all.push(rest) }
+    if all.len() <= most { return all }
+    all[(all.len() - most)..all.len()].to_vec()
+}
+
+/// A line as a terminal shows it.
+priv fn shown_line(b: [u8]) -> str {
+    let t = without_colors(std.text.from_utf8_lossy(b))
+    if t.contains("\t") { t.replace("\t", "    ") } else { t }
+}
+
+/// Takes in the next piece. Lines that are written over are only counted the last time.
+pub fn Flow.feed(mut f: Flow, piece: [u8]) {
+    if piece.len() == 0 { return }
+    f.told += 1
+    let i: u64 = 0
+    while i < piece.len() {
+        let c = piece[i]
+        if c == 10 {
+            let line = shown_line(f.open)
+            f.open.clear(); f.back = false
+            f.hear(std.text.trim(line))
+            // One empty line says as much as many.
+            if std.text.trim(line) != "" || (f.lines.len() > 0 && f.lines[f.lines.len() - 1] != "") { f.lines.push(std.text.trim_end(line)) }
+            if f.lines.len() > FLOW_LINES * 2 { f.lines = f.lines[FLOW_LINES..f.lines.len()].to_vec() }
+        } else if c == 13 { f.back = true }
+        else {
+            if f.back { f.progress(std.text.trim(shown_line(f.open))); f.open.clear(); f.back = false }
+            // A program that never ends its line doesn't fill the memory.
+            if f.open.len() < 4000 { f.open.push(c) }
+        }
+        i += 1
+    }
+    if f.open.len() > 0 { f.progress(std.text.trim(shown_line(f.open))) }
+}
+
+priv fn Flow.hear(mut f: Flow, line: str) {
+    if line == "" { return }
+    f.progress(line)
+    if f.ran_one(line) { return }
+    named_test(mut f.t, mut f.one, line)
+    f.t.failed = std.num.max(f.t.failed, counted(line, "fail failed fails", "failed"))
+    f.t.passed = std.num.max(f.t.passed, counted(line, "pass passed passes", "passed"))
+    f.t.skipped = std.num.max(f.t.skipped, counted(line, "skip skipped skips", "skipped"))
+}
+
+/// Lines about a single test that a summary at the end makes needless, but that tell how it goes until then.
+priv fn Flow.ran_one(mut f: Flow, line: str) -> bool {
+    let b: [u8] = line
+    // Cargo: "running 12 tests", and "test shop::adds ... ok"
+    if line.starts_with("running ") && (line.ends_with(" tests") || line.ends_with(" test")) { f.planned += number_in(line[8..past_digits(b, 8)]); return true }
+    if line.starts_with("test ") {
+        let ends: [(str, u8)] = [(" ... ok", 'p'), (" ... FAILED", 'f'), (" ... ignored", 's')]
+        for (end, how) in ends {
+            if line.ends_with(end) { f.went(how, line[5..(b.len() - end.len())]); return true }
+        }
+    }
+    // Go: "=== RUN   TestAdds", and "--- PASS: TestAdds (0.00s)"
+    if line.starts_with("=== RUN") { f.now = std.text.trim(line[7..b.len()]); return true }
+    let starts: [(str, u8)] = [("--- PASS: ", 'p'), ("--- FAIL: ", 'f'), ("--- SKIP: ", 's')]
+    for (start, how) in starts {
+        if line.starts_with(start) { f.went(how, without_time(line[10..b.len()])); return true }
+    }
+    // Xcode: "Test Case '-[Shop adds]' passed (0.001 seconds)."
+    if line.starts_with("Test Case '") {
+        if line.ends_with(" started.") { f.now = quoted_part(line); return true }
+        let parts: [(str, u8)] = [("' passed (", 'p'), ("' failed (", 'f'), ("' skipped (", 's')]
+        for (word, how) in parts { if line.contains(word) { f.went(how, quoted_part(line)); return true } }
+    }
+    // Pytest: "tests/a.py::name PASSED [ 45%]". Its names are taken elsewhere, but not how many.
+    if line.contains("::") {
+        let marks: [(str, u8)] = [(" PASSED", 'p'), (" FAILED", 'f'), (" SKIPPED", 's')]
+        for (word, how) in marks { if line.contains(word) && !line.starts_with("FAILED ") { f.ran.count(how); return false } }
+    }
+    // A mark and a name, or a file with how many tests it has: "✓ src/a.test.ts (5 tests) 12ms"
+    let good = line.starts_with("✓") || line.starts_with("✔")
+    if (good && !line.contains("built in ") && !line.ends_with("modules transformed.")) || line.starts_with("✘") || line.starts_with("✗") {
+        let n: u64 = 1
+        let at = std.bytes.find(b, 0, b.len(), b" tests)")
+        if at < b.len() { let from = std.bytes.rfind_byte(b[0..at], '(') ?? at; if from < at && past_digits(b, from + 1) == at { n = number_in(line[(from + 1)..at]) } }
+        if good { f.ran.passed += n } else { f.ran.failed += 1 }
+    }
+    false
+}
+
+fn Flow.went(mut f: Flow, how: u8, name: str) { f.ran.count(how); if how == 'f' { f.ran.name(how, name) }; f.now = "" }
+
+/// What's between the first two quotes.
+priv fn quoted_part(line: str) -> str {
+    let b: [u8] = line
+    let from = std.bytes.find_byte(b, 0, b.len(), 39) + 1
+    if from >= b.len() { return "" }
+    line[from..std.bytes.find_byte(b, from, b.len(), 39)].clone()
+}
+
+/// How far it is, when a line says so: "[12/235]", "12/235 done", "[ 45%]", " 45%|####", "collected 12 items", "1..12".
+priv fn Flow.progress(mut f: Flow, line: str) {
+    let b: [u8] = line
+    if b.len() == 0 { return }
+    if line.starts_with("collected ") { f.planned = number_in(line[10..past_digits(b, 10)]); return }
+    if line.starts_with("1..") && past_digits(b, 3) == b.len() && b.len() > 3 { f.planned = number_in(line[3..b.len()]); return }
+    let i: u64 = 0
+    while i < b.len() {
+        if !is_num(b[i]) { i += 1; continue }
+        let end = past_digits(b, i)
+        // Only at the start of a line or in brackets, so a date, a path or a share of the disk isn't one.
+        let k = i
+        while k > 0 && b[k - 1] == 32 { k -= 1 }
+        let first = k == 0
+        let held = k > 0 && (b[k - 1] == '[' || b[k - 1] == '(')
+        if (first || held) && end - i < 8 && end + 1 < b.len() {
+            if b[end] == '/' && is_num(b[end + 1]) {
+                let stop = past_digits(b, end + 1)
+                let done = stop == b.len() || (if held { b[stop] == ']' || b[stop] == ')' } else { b[stop] == 32 })
+                let (n, all) = (number_in(line[i..end]), if stop - end < 9 { number_in(line[(end + 1)..stop]) } else { 0 })
+                if done && all > 1 && n <= all { f.step = n; f.steps = all; return }
+            }
+        }
+        if (first || held) && end - i < 4 && end < b.len() && b[end] == '%' {
+            let n = number_in(line[i..end])
+            if n <= 100 { f.step = n; f.steps = 100; return }
+        }
+        i = end
+    }
+}

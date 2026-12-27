@@ -6,6 +6,11 @@
 int getattrlistbulk(int fd, void *attrs, void *out, size_t n, uint64_t how) { (void)fd; (void)attrs; (void)out; (void)n; (void)how; return -1; }
 int getattrlistat(int fd, const char *path, void *attrs, void *out, size_t n, unsigned long how) { (void)fd; (void)path; (void)attrs; (void)out; (void)n; (void)how; return -1; }
 int getattrlist(const char *path, void *attrs, void *out, size_t n, unsigned long how) { (void)path; (void)attrs; (void)out; (void)n; (void)how; return -1; }
+int proc_listallpids(void *out, int n) { (void)out; (void)n; return 0; }
+int proc_pidinfo(int pid, int kind, uint64_t arg, void *out, int n) { (void)pid; (void)kind; (void)arg; (void)out; (void)n; return 0; }
+int proc_pidfdinfo(int pid, int file, int kind, void *out, int n) { (void)pid; (void)file; (void)kind; (void)out; (void)n; return 0; }
+int sysctl(int *name, unsigned many, void *out, size_t *n, void *none, size_t zero) { (void)name; (void)many; (void)out; (void)n; (void)none; (void)zero; return -1; }
+int mach_timebase_info(void *out) { (void)out; return -1; }
 #else
 uint64_t bloodwork_folder_open(const uint8_t *path, size_t len, uint64_t odd) { (void)path; (void)len; (void)odd; return 0; }
 int64_t bloodwork_folder_next(uint64_t folder, uint8_t *out, size_t n) { (void)folder; (void)out; (void)n; return -1; }

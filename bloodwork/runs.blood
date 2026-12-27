@@ -1,0 +1,286 @@
+/// The commands of agents while they run: which programs they started, what those print, and how far they are.
+/// Claude has a command write to a file, so all of it can be read as it comes. Of other agents, and where
+/// something like `tail` holds it back until the end, there are the programs and the logs they write.
+namespace bloodwork
+
+/// A program that works for a command.
+@derive(Eq)
+pub struct Worker { pub pid: i32 = 0, pub what: str = "", pub cores: f64 = 0.0, pub memory: u64 = 0, pub began: i64 = 0 }
+
+/// A command that runs, as the window gets to know it.
+pub struct Going {
+    /// Which tool it was, or 0 when that's too long ago.
+    pub deed: u64 = 0
+    pub pid: i32 = 0
+    pub act: Act = .Run
+    pub what: str = ""
+    pub began: i64 = 0
+    /// The agent doesn't wait for it.
+    pub beside: bool = false
+    /// Its last lines, and the log they're from when it isn't what the command itself prints.
+    pub lines: Vec<str> = []
+    pub log: str = ""
+    /// It prints to somewhere that nobody else can read.
+    pub unheard: bool = false
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    /// How much is done, of how much. 0 when it doesn't say.
+    pub done: u64 = 0
+    pub all: u64 = 0
+    pub now: str = ""
+    pub bad: Vec<str> = []
+    pub workers: Vec<Worker> = []
+}
+
+/// How many lines the window gets.
+pub const TOLD_LINES: u64 = 60
+
+/// How far it is, from 0 to 1.
+pub fn Going.part(g: Going) -> Option<f64> { if g.all == 0 { .None } else { .Some(std.f64.min(1.0, g.done.to_f64() / g.all.to_f64())) } }
+/// The same in a few words: "✓120 ✕1 of 235", or "45%".
+pub fn Going.said(g: Going) -> str {
+    let out: Vec<str> = []
+    if g.failed > 0 { out.push("✕${g.failed}") }
+    if g.passed > 0 { out.push("✓${g.passed}") }
+    if g.all == 100 && g.passed + g.failed == 0 { out.push("${g.done}%") }
+    else if g.all > 0 { out.push(if out.len() > 0 { "of ${g.all}" } else { "${g.done} of ${g.all}" }) }
+    std.text.join(out, " ")
+}
+
+/// Only letters and digits, so it doesn't matter how a command was quoted on its way.
+pub fn bare_words(text: str, most: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) { if (c >= 48 && c < 58) || (c >= 65 && c < 91) || (c >= 97 && c < 123) { out.push_byte(c); if out.len() >= most { break } } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+pub const MARK_LEN: u64 = 160
+/// A shorter one is in too many others.
+priv const LEAST_MARK: u64 = 8
+
+/// The session that a file with the output of a command belongs to, or "": ".../<session>/tasks/<command>.output".
+pub fn session_in(path: str) -> str {
+    if !path.ends_with(".output") { return "" }
+    let parts = path.split("/")
+    let n = parts.len()
+    if n >= 3 && parts[n - 2] == "tasks" { parts[n - 3].clone() } else { "" }
+}
+
+priv const SHELLS: str = " zsh bash sh dash fish ksh nu "
+/// They only pass on what others print, or wait.
+priv const HELPS: str = " tail head grep egrep cat tee cut tr sed awk sort uniq wc sleep caffeinate less xargs "
+priv const SCRIPT_READERS: str = " node python python3 Python ruby perl bun deno java "
+priv fn one_of_words(name: str, words: str) -> bool { words.contains(" $name ") }
+
+/// What a program is called with the words that say what it does. Settings are left out, as they can be secret.
+pub fn worker_words(args: Vec<str>, name: str) -> str {
+    if args.len() == 0 { return name.clone() }
+    let own = name_part(args[0])
+    if own.starts_with("-") { own = std.text.from_utf8_lossy(std.bytes.of_str(own)[1..own.len()]) }
+    let out: Vec<str> = []
+    let script = false
+    if one_of_words(own, SCRIPT_READERS) || one_of_words(own, SHELLS) {
+        for i in 1..args.len() {
+            if args[i].starts_with("-") { if args[i] == "-c" || args[i] == "-e" || args[i] == "-lc" { break }; continue }
+            // The script says more than what reads it.
+            out.push(name_part(args[i])); script = args[i].contains("/") || args[i].contains(".")
+            break
+        }
+        if !script { out = [own.clone()] }
+    } else { out.push(own.clone()) }
+    let first = std.text.join(out, " ")
+    for i in 1..args.len() {
+        let a = args[i]
+        if out.len() >= 4 { break }
+        if a.starts_with("-") || a.contains("=") || a.contains("\n") || a.contains("@") || a.char_count() > 48 || a == "" { if a == "-c" || a == "-e" || a == "-lc" { break }; continue }
+        let word = name_part(a)
+        if word == "" || word == first { continue }
+        // What follows a setting can be a secret, too, unless it's a path or a plain word.
+        if i > 1 && args[i - 1].starts_with("-") && !a.contains("/") { continue }
+        out.push(word)
+    }
+    shorter(std.text.join(out, " "), 60)
+}
+
+/// A shell, and what's needed to know whose it is.
+priv struct Shell { out: str, words: str, at: i64 = 0 }
+
+/// A command that's being looked at.
+priv struct Command_ {
+    pid: i32
+    /// The transcript it belongs to, and the tool.
+    owner: str
+    g: Going
+    /// What the command prints to, what is read now, and how far.
+    out: str
+    from: str = ""
+    at: u64 = 0
+    flow: nicify.Flow = nicify.Flow {}
+    /// How long each program was busy when that was looked at last.
+    busy: Map<i32, (u64, u64)> = Map.new<i32, (u64, u64)>()
+}
+
+/// All commands that run now.
+pub struct Floor {
+    shells: Map<i32, Shell> = Map.new<i32, Shell>()
+    others: Map<i32, str> = Map.new<i32, str>()
+    runs: Vec<Command_> = []
+    looked: u64 = 0
+    pub told: u64 = 0
+}
+
+/// Which of the sessions a command belongs to, and which of its tools it is. `session` is known for Claude.
+pub fn whose_is(words: str, session: str, open: Vec<Tail>) -> Option<(u64, u64)> {
+    let (best, much): (Option<(u64, u64)>, u64) = (.None, 0)
+    for i in 0..open.len() {
+        if session != "" && open[i].s.id != session && open[i].s.parent != session { continue }
+        for d in open[i].deeds {
+            if d.mark == "" || (session == "" && (d.mark.len() < LEAST_MARK || d.ended != 0)) || !words.contains(d.mark) { continue }
+            // The longest says it best, then one that still runs, then the last.
+            let n = d.mark.len() * 2 + (if d.ended == 0 { 1 } else { 0 })
+            if n >= much { much = n; best = .Some((i, d.id)) }
+        }
+    }
+    best
+}
+
+/// All programs below one, with how far below.
+pub fn all_below(all: Vec<Proc>, top: i32) -> Vec<(u64, u64)> {
+    let kids: Map<i32, Vec<u64>> = Map.new<i32, Vec<u64>>()
+    for i in 0..all.len() { let list = kids.remove(all[i].up) ?? []; list.push(i); kids.insert(all[i].up, list) }
+    let out: Vec<(u64, u64)> = []
+    let next: Vec<(i32, u64)> = [(top, 0)]
+    while next.len() > 0 && out.len() < 200 {
+        let (pid, deep) = next.pop() ?? (0, 0)
+        for i in kids.get(pid) ?? [] { if all[i].pid != pid { out.push((i, deep)); next.push((all[i].pid, deep + 1)) } }
+    }
+    out
+}
+
+/// How often all programs are looked at, while something runs and while nothing does.
+priv const PROCS_NS: u64 = 700_000_000
+priv const CALM_NS: u64 = 2_000_000_000
+/// How much is read at once, and of a file that's long already.
+priv const PIECE_LEN: u64 = 262_144
+
+/// Looks at the commands of these sessions, and says whether there's something new.
+pub fn Floor.look(mut f: Floor, open: Vec<Tail>, tick: u64) needs { ProcSys, std.sys.Fs } {
+    let busy = f.runs.len() > 0 || open.any({ a => a.deeds.any({ d => d.ended == 0 && d.mark != "" }) })
+    if f.looked == 0 || tick - f.looked > (if busy { PROCS_NS } else { CALM_NS }) { f.find(open, tick); f.looked = tick }
+    for r in mut f.runs { if r.read_on() { f.told += 1 } }
+}
+
+priv fn Floor.find(mut f: Floor, open: Vec<Tail>, tick: u64) needs { ProcSys } {
+    let all = all_procs()
+    let there: Set<i32> = Set.new<i32>()
+    for p in all { there.insert(p.pid) }
+    let (shells, others): (Map<i32, Shell>, Map<i32, str>) = (Map.new<i32, Shell>(), Map.new<i32, str>())
+    for p in all {
+        if !one_of_words(p.name, SHELLS) { continue }
+        // What a shell was started with and where it prints doesn't change.
+        if f.shells.remove(p.pid) is .Some(s) { shells.insert(p.pid, s); continue }
+        shells.insert(p.pid, Shell { out: written_by(p.pid, 1), words: bare_words(std.text.join(args_of(p.pid), " "), 20_000), at: load_of(p.pid).began })
+    }
+    for p in all { if f.others.remove(p.pid) is .Some(what) { others.insert(p.pid, what) } }
+    f.shells = shells; f.others = others
+    let gone = f.runs.len()
+    f.runs = f.runs.filter({ r => there.contains(r.pid) })
+    if f.runs.len() != gone { f.told += 1 }
+    for p in all {
+        if !f.shells.contains(p.pid) { continue }
+        let s = f.shells.get(p.pid) ?? Shell { out: "", words: "" }
+        if f.runs.any({ r => r.pid == p.pid }) { continue }
+        // The first one is the command, those below it are parts of it.
+        if f.runs.any({ r => r.pid == p.up }) { continue }
+        let session = session_in(s.out)
+        if session != "" { let up = f.shells.get(p.up) ?? Shell { out: "", words: "" }; if up.out == s.out { continue } }
+        let r = Command_ { pid: p.pid, owner: "", g: Going { pid: p.pid, began: s.at, what: "" }, out: if session != "" { s.out.clone() } else { "" } }
+        if whose_is(s.words, session, open) is .Some((i, id)) { r.owner = open[i].s.file.clone(); r.g.deed = id }
+        else if session != "" { if open.find_index({ a => a.s.id == session }) is .Some(i) { r.owner = open[i].s.file.clone() } }
+        if r.owner == "" { continue }
+        f.runs.push(move r)
+        f.told += 1
+    }
+    for r in mut f.runs { r.meet(all, open, mut f.others, tick) }
+    f.told += if f.runs.len() > 0 { 1 } else { 0 }
+}
+
+/// What works for the command now, and which tool it is.
+priv fn Command_.meet(mut r: Command_, all: Vec<Proc>, open: Vec<Tail>, mut known: Map<i32, str>, tick: u64) needs { ProcSys } {
+    let owner = r.owner.clone()
+    if open.find_index({ a => a.s.file == owner }) is .Some(i) { for d in open[i].deeds { if d.id == r.g.deed && d.id != 0 { r.g.act = d.act; r.g.what = d.what.clone(); r.g.beside = d.ended != 0 } } }
+    if r.g.deed == 0 { r.g.beside = true }
+    let (workers, helps): (Vec<Worker>, Vec<Worker>) = ([], [])
+    let log = ""
+    let busy: Map<i32, (u64, u64)> = Map.new<i32, (u64, u64)>()
+    let below = all_below(all, r.pid)
+    for (i, _deep) in below {
+        let p = all[i]
+        if !known.contains(p.pid) { known.insert(p.pid, worker_words(args_of(p.pid), p.name)) }
+        let what = known.get(p.pid) ?? p.name.clone()
+        // A log that's written beside what the command prints.
+        if log == "" {
+            let to = written_by(p.pid, 1)
+            if to != "" && to != r.out && session_in(to) == "" { log = to.clone() }
+            else if p.name == "tee" { for path in all_written_by(p.pid) { if path != r.out { log = path.clone(); break } } }
+        }
+        let l = load_of(p.pid)
+        let (was, then) = r.busy.get(p.pid) ?? (0, 0)
+        let cores = if then > 0 && tick > then && l.busy >= was { (l.busy - was).to_f64() / (tick - then).to_f64() } else { 0.0 }
+        busy.insert(p.pid, (l.busy, tick))
+        let w = Worker { pid: p.pid, what, cores, memory: l.memory, began: l.began }
+        // A shell that reads a script has its name.
+        if one_of_words(p.name, HELPS) || (one_of_words(p.name, SHELLS) && one_of_words(w.what, SHELLS)) { helps.push(move w) } else { workers.push(move w) }
+    }
+    if workers.len() == 0 { workers = helps.filter({ w => !one_of_words(w.what, SHELLS) }) }
+    workers.sort_by_key({ w => 0 - (w.cores * 1000.0).to_i64() * 1_000_000 + w.pid.to_i64() })
+    workers.truncate(6)
+    r.g.workers = workers
+    r.busy = busy
+    // The words of a command that nobody remembers are those of the program that works for it.
+    if r.g.what == "" && r.g.workers.len() > 0 { r.g.what = r.g.workers[0].what.clone() }
+    // What the command itself prints comes first, as long as it prints something.
+    if r.g.log == "" && r.flow.told == 0 && log != "" { r.g.log = log.clone(); r.from = ""; r.at = 0 }
+}
+
+/// Reads what came since the last time.
+priv fn Command_.read_on(mut r: Command_) -> bool needs { std.sys.Fs } {
+    if r.g.log != "" && r.out != "" && size_of(r.out) > 0 { r.g.log = ""; r.from = ""; r.at = 0; r.flow = nicify.Flow {} }
+    let path = if r.g.log != "" { r.g.log.clone() } else { r.out.clone() }
+    r.g.unheard = path == ""
+    if path == "" { return false }
+    let size = size_of(path)
+    // It began again.
+    if size < r.at { r.at = 0; r.flow = nicify.Flow {} }
+    if size == r.at { return false }
+    if size - r.at > PIECE_LEN { r.at = size - PIECE_LEN }
+    let piece = read_piece(path, r.at, size - r.at)
+    if piece.len() == 0 { return false }
+    r.at += piece.len()
+    r.from = path
+    r.flow.feed(piece)
+    r.g.lines = r.flow.last(TOLD_LINES)
+    r.g.passed = r.flow.passed(); r.g.failed = r.flow.failed()
+    let (done, all) = r.flow.part() ?? (0, 0)
+    r.g.done = done; r.g.all = all
+    r.g.now = r.flow.now.clone(); r.g.bad = r.flow.bad()
+    true
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 } }
+priv fn read_piece(path: str, at: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let f = std.sys.Fs.open(path, .ReadNonBlock)?
+        let into = std.bytes.Bytes.new()
+        try { let _ = std.sys.Fs.read_at(f, at, most, mut into)? } catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.close(move f)?
+        into.view_of().to_vec()
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+/// The commands of one transcript, those that the agent waits for last.
+pub fn Floor.of(f: Floor, file: str) -> Vec<Going> {
+    let out: Vec<Going> = []
+    for r in f.runs { if r.owner == file { out.push(r.g.clone()) } }
+    out.sort_by_key({ g => (if g.beside { 0i64 } else { 1_000_000_000_000_000i64 }) + g.began })
+    out
+}

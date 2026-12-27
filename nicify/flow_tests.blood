@@ -1,0 +1,57 @@
+/// Programs that are still at it.
+namespace nicify
+
+priv fn heard(text: str) -> Flow { let f = Flow {}; f.feed(text); f }
+
+test "tests are counted while they run, by what each tool prints" {
+    let cargo = heard("running 4 tests\ntest shop::adds ... ok\ntest shop::breaks ... FAILED\ntest shop::later ... ignored\n")
+    assert cargo.passed() == 1 && cargo.failed() == 1 && cargo.skipped() == 1 && cargo.bad() == ["shop::breaks"]
+    assert (cargo.part() ?? (0, 0)) == (3, 4)
+    let go = heard("=== RUN   TestAdds\n--- PASS: TestAdds (0.00s)\n=== RUN   TestSlow\n")
+    assert go.passed() == 1 && go.now == "TestSlow"
+    let bun = heard("a.test.ts:\n(pass) adds [0.1ms]\n(fail) breaks [2.19ms]\n")
+    assert bun.passed() == 1 && bun.failed() == 1 && bun.bad().len() == 1
+    let py = heard("collected 8 items\n\ntests/a.py::adds PASSED [ 12%]\ntests/a.py::breaks FAILED [ 25%]\n")
+    assert py.passed() == 1 && py.failed() == 1 && (py.part() ?? (0, 0)) == (2, 8)
+    let vitest = heard(" ✓ src/a.test.ts (5 tests) 12ms\n ✓ src/b.test.ts (3 tests) 4ms\n")
+    assert vitest.passed() == 8
+    let xcode = heard("Test Case '-[Shop adds]' started.\nTest Case '-[Shop adds]' passed (0.001 seconds).\nTest Case '-[Shop pays]' started.\n")
+    assert xcode.passed() == 1 && xcode.now == "-[Shop pays]"
+}
+
+test "the count at the end doesn't come on top" {
+    let f = heard("running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored\n")
+    assert f.passed() == 2 && f.failed() == 0
+    let bun = heard("(pass) adds [0.1ms]\n(pass) pays [0.1ms]\n\n 2 pass\n 0 fail\nRan 2 tests across 1 file.\n")
+    assert bun.passed() == 2 && bun.failed() == 0
+}
+
+test "how far it is comes from steps and percentages, not from dates and paths" {
+    assert (heard("[12/235] Compiling shop.c\n").part() ?? (0, 0)) == (12, 235)
+    assert (heard("[ 45%] Building shop.o\n").part() ?? (0, 0)) == (45, 100)
+    assert (heard(" 30%|###       | 3/10\r").part() ?? (0, 0)) == (30, 100)
+    assert (heard("120/700\n").part() ?? (0, 0)) == (120, 700)
+    for text in ["Seen on 12/24 at noon\n", "/dev/disk3 45% full\n", "src/3/4/a.ts\n", "12/24/2026 all good\n", "nothing\n"] { assert heard(text).part().is_none() }
+}
+
+test "it doesn't matter where a piece ends" {
+    let text = "running 2 tests\ntest größe ... ok\r\n\u{1b}[32mtest b ... ok\u{1b}[0m\nleft"
+    let b: [u8] = text
+    let f = Flow {}
+    for i in 0..b.len() { f.feed(b[i..(i + 1)]) }
+    assert f.passed() == 2 && f.last(9) == ["running 2 tests", "test größe ... ok", "test b ... ok", "left"]
+    assert f.last(9) == heard(text).last(9)
+}
+
+test "a line that's written over shows only how it is now" {
+    let f = heard("Loading 10%\rLoading 90%\rDone\n10/20\r11/20")
+    assert f.last(9) == ["Done", "11/20"] && (f.part() ?? (0, 0)) == (11, 20)
+}
+
+test "long output keeps its end, and many empty lines are one" {
+    let f = Flow {}
+    for i in 0..5000 { f.feed("line $i\n") }
+    assert f.last(2) == ["line 4998", "line 4999"] && f.lines.len() <= FLOW_LINES * 2
+    f.feed("a\n\n\n\nb\n")
+    assert f.last(3) == ["a", "", "b"]
+}

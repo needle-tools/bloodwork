@@ -54,6 +54,9 @@ pub struct Runner {
     /// What it did with its tools last, and how often that has changed.
     pub deeds: Vec<Deed> = []
     pub turns: u64 = 0
+    /// Its commands that run now, and how often anything about them has changed.
+    pub going: Vec<Going> = []
+    pub ran: u64 = 0
 }
 
 /// What the window and whoever looks at the transcripts tell each other. It's in the study.
@@ -432,7 +435,7 @@ pub fn runners(all: Vec<Tail>, now: i64) -> Vec<Runner> {
 /// Whether the window would show anything else.
 pub fn same_runners(a: Vec<Runner>, b: Vec<Runner>) -> bool {
     if a.len() != b.len() { return false }
-    for i in 0..a.len() { if a[i].key != b[i].key || a[i].root != b[i].root || a[i].title != b[i].title || a[i].doing != b[i].doing || a[i].what != b[i].what || a[i].since != b[i].since || a[i].turns != b[i].turns { return false } }
+    for i in 0..a.len() { if a[i].key != b[i].key || a[i].root != b[i].root || a[i].title != b[i].title || a[i].doing != b[i].doing || a[i].what != b[i].what || a[i].since != b[i].since || a[i].ran != b[i].ran || a[i].turns != b[i].turns { return false } }
     true
 }
 
@@ -523,8 +526,9 @@ pub fn copy_in_turn(study: Mutex<Study>, homes: Homes, mut seen: i64) needs { st
 }
 
 /// Looks at the sessions that are going on for as long as someone follows them, and sleeps otherwise.
-pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, DesktopSys, EventSys } {
+pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { ProcSys, std.sys.Fs, std.sys.Process, std.sys.Clock, DesktopSys, EventSys } {
     let open: Vec<Tail> = []
+    let floor = Floor {}
     let (seen, passed, checkouts): (Map<str, i64>, Map<str, i64>, Map<str, str>) = (Map.new<str, i64>(), Map.new<str, i64>(), Map.new<str, str>())
     let (looked_new, looked_all, titles_of): (u64, u64, u64) = (0, 0, 0)
     let database: i64 = 0
@@ -533,7 +537,7 @@ pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { std.sys.Fs, std.sys.
         if stop { return }
         if !on || away {
             // It starts from what's there then.
-            if !on { open.clear(); seen = Map.new<str, i64>(); passed = Map.new<str, i64>(); checkouts = Map.new<str, str>(); looked_all = 0 }
+            if !on { open.clear(); floor = Floor {}; seen = Map.new<str, i64>(); passed = Map.new<str, i64>(); checkouts = Map.new<str, str>(); looked_all = 0 }
             EventSys.linger()
             continue
         }
@@ -562,7 +566,9 @@ pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { std.sys.Fs, std.sys.
         open = open.filter({ r => (r.size > 0 || parents.0.any({ p => p.0 == r.s.file })) && (r.size == 0 || !r.over(now) || parents.1.contains(r.s.id)) })
         // Codex keeps names somewhere else, and whoever reads everything knows them.
         if told_of != titles_of { titles_of = told_of; for r in mut open { let file = r.s.file.clone(); let title = study.with { mut u => if u.briefs.len() == u.sessions.len() && u.sessions.find_index({ q => q.file == file }) is .Some(k) { u.briefs[k].title.clone() } else { "" } }; if title != "" { r.s.title = title } } }
+        floor.look(open, tick)
         let list = runners(open, now)
+        for r in mut list { r.going = floor.of(r.file); if r.going.len() > 0 { r.ran = floor.told } }
         for r in mut list { for d in mut r.deeds { if d.path != "" { d.path = main_checkout(d.path, mut checkouts) } } }
         let changed = study.with { mut u =>
             if !u.watched.on || (fresh.len() == 0 && same_runners(list, u.watched.all) && u.watched.version > 0) { return false }

@@ -1,0 +1,78 @@
+/// Commands that run.
+namespace bloodwork
+
+priv fn ran(id: u64, command: str, ended: i64) -> Deed { Deed { id, act: .Test, what: "Run the tests", began: 1000, ended, mark: bare_words(command, MARK_LEN) } }
+
+test "a program is found by the words of its command, however they're quoted" {
+    let a = Tail { s: Session { file: "/a.jsonl", id: "s-1" }, deeds: [ran(1, "make test", 0), ran(2, "cd /work/app && echo 'it works'; make test", 0)] }
+    let b = Tail { s: Session { file: "/b.jsonl", id: "s-2" }, deeds: [ran(3, "make test", 5000)] }
+    let words = bare_words("/bin/zsh -c source /x.sh && eval 'cd /work/app && echo '\"'\"'it works'\"'\"'; make test' < /dev/null", 9000)
+    // The longest one that fits.
+    assert (whose_is(words, "s-1", [a.clone(), b.clone()]) ?? (9, 9)) == (0, 2)
+    // One that the agent doesn't wait for has been answered already.
+    assert (whose_is(bare_words("zsh -c eval 'make test'", 900), "s-2", [a.clone(), b.clone()]) ?? (9, 9)) == (1, 3)
+    // Without knowing the session, it has to be one that runs, and more than a word.
+    assert whose_is(bare_words("sh -c 'make test'", 900), "", [b]).is_none()
+    assert (whose_is(bare_words("sh -c 'make test'", 900), "", [a.clone()]) ?? (9, 9)).0 == 0
+    assert whose_is(bare_words("zsh -l", 900), "s-1", [a]).is_none()
+}
+
+test "helpers run their commands in the session that started them" {
+    let main = Tail { s: Session { file: "/a.jsonl", id: "s-1" } }
+    let kid = Tail { s: Session { file: "/a/subagents/k.jsonl", id: "k", parent: "s-1" }, deeds: [ran(4, "cargo test shop", 0)] }
+    assert (whose_is(bare_words("zsh -c eval 'cargo test shop'", 900), "s-1", [main, kid]) ?? (9, 9)) == (1, 4)
+}
+
+test "the session is in the path of what a command prints" {
+    assert session_in("/private/tmp/claude-501/-work-app/s-1/tasks/b12.output") == "s-1"
+    assert session_in("/work/app/build.output") == "" && session_in("/work/s-1/tasks/b12.log") == "" && session_in("") == ""
+}
+
+test "a program is called by what it does, and settings stay out" {
+    assert worker_words(["/usr/bin/node", "--test", "/work/app/tests/shop.test.js"], "node") == "shop.test.js"
+    assert worker_words(["cargo", "test", "--token", "abc123", "shop"], "cargo") == "cargo test shop"
+    assert worker_words(["curl", "-H", "Authorization: x", "KEY=1", "me@shop.example"], "curl") == "curl"
+    assert worker_words(["bash", "/work/app/build.sh"], "bash") == "build.sh"
+    assert worker_words(["/bin/zsh", "-c", "echo secret"], "zsh") == "zsh"
+    assert worker_words([], "clang") == "clang"
+}
+
+test "the words a program was started with come without its settings" {
+    let raw = b"\x02\x00\x00\x00/bin/echo\x00\x00\x00echo\x00hi\x00SECRET=1\x00"
+    assert args_in(raw) == ["echo", "hi"] && args_in(b"").len() == 0
+}
+
+test "how far a command is, in a few words" {
+    assert Going { passed: 120, failed: 1, done: 121, all: 235 }.said() == "✕1 ✓120 of 235"
+    assert Going { done: 45, all: 100 }.said() == "45%" && Going { done: 3, all: 12 }.said() == "3 of 12"
+    assert Going {}.said() == "" && Going {}.part().is_none()
+}
+
+test "a command is watched from its first line until it's gone" {
+    provide { ProcSys, std.sys.Host, std.tasks.PoolTasks } {
+        if on_windows() { return }
+        std.r#test.with_temp_dir("bloodwork-runs", |given: str| {
+            let dir = tidy_path(given)
+            for d in ["s-1", "s-1/tasks"] { std.sys.Fs.create_dir("$dir/$d")? }
+            let out = "$dir/s-1/tasks/b1.output"
+            let command = "echo 'running 3 tests'; echo 'test a ... ok'; sleep 3; echo 'test b ... ok'"
+            let open: Vec<Tail> = [Tail { s: Session { file: "/a.jsonl", id: "s-1" }, deeds: [ran(1, command, 0)] }]
+            scope {
+                let shell = fork { let c = std.sys.command("/bin/zsh"); for a in ["-c", "exec > $out; eval '${command.replace("'", "'\"'\"'")}'"] { std.sys.arg(mut c, a) }; try { let _ = std.sys.run_bytes(c, 1000)? } catch { std.sys.IoError { .. } => {} } }
+                let f = Floor {}
+                let (half, whole): (bool, bool) = (false, false)
+                for i in 1..60 {
+                    f.look(open, i * 1_000_000_000)
+                    for g in f.of("/a.jsonl") {
+                        if g.passed == 1 && g.all == 3 && g.deed == 1 && !g.beside && g.lines.len() == 2 { half = true }
+                        if g.workers.len() > 0 && g.workers[0].what.starts_with("sleep") { whole = true }
+                    }
+                    if half && whole && f.of("/a.jsonl").len() == 0 { break }
+                    std.time.sleep(std.time.millis(100))
+                }
+                std.tasks.Task.join_ok(move shell)
+                assert half && whole && f.of("/a.jsonl").len() == 0
+            }
+        })?
+    }
+}
