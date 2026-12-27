@@ -405,3 +405,131 @@ int64_t bloodwork_frees(const uint8_t *path, uint64_t len) {
   close(dir);
   return sum;
 }
+
+// Bytes free on the disk of 'path', or -1. Much cheaper than what macOS says could be freed, so it can
+// be asked every other second.
+#include <sys/mount.h>
+int64_t bloodwork_free_now(const uint8_t *path, uint64_t len) {
+    char at[4096];
+    struct statfs s;
+    if (len >= sizeof at) return -1;
+    memcpy(at, path, len);
+    at[len] = 0;
+    return statfs(at, &s) == 0 ? (int64_t)s.f_bavail * s.f_bsize : -1;
+}
+
+// What each program had written and how much memory it had when that was last noted.
+#include <libproc.h>
+#include <stdio.h>
+#include <sys/resource.h>
+#include <sys/snapshot.h>
+#include <time.h>
+typedef struct { uint64_t start, wrote, memory; pid_t pid; } Was;
+static struct { Was *all; int n; time_t at; } g_was;
+
+static int by_pid(const void *a, const void *b) {
+    const pid_t x = ((const Was *)a)->pid, y = ((const Was *)b)->pid;
+    return (x > y) - (x < y);
+}
+
+static size_t say(uint8_t *out, size_t cap, size_t at, const char *what, const char *name, uint64_t bytes, const char *path) {
+    char line[2 * PROC_PIDPATHINFO_MAXSIZE];
+    const int n = snprintf(line, sizeof line, "%s\t%s\t%llu\t%s", what, name, (unsigned long long)bytes, path);
+    if (n < 0 || (size_t)n >= sizeof line || at + (size_t)n + 1 > cap) return at;
+    // A name can have anything in it.
+    for (int i = (int)strlen(what) + 1, tabs = 0; i < n; i++) {
+        if (line[i] == '\t' && tabs < 2 && (size_t)i >= strlen(what) + 1 + strlen(name)) { tabs++; continue; }
+        if ((unsigned char)line[i] < 32) line[i] = ' ';
+    }
+    line[n] = '\n';
+    memcpy(out + at, line, (size_t)n + 1);
+    return at + (size_t)n + 1;
+}
+
+static const char *name_of(pid_t pid, char path[PROC_PIDPATHINFO_MAXSIZE]) {
+    if (proc_pidpath(pid, path, PROC_PIDPATHINFO_MAXSIZE) <= 0) return "";
+    const char *cut = strrchr(path, '/');
+    return cut ? cut + 1 : path;
+}
+
+// The biggest file made since 'since' that a program is writing: its bytes, and whether it has no name anymore.
+static uint64_t open_file(pid_t pid, time_t since, char path[MAXPATHLEN], bool *gone) {
+    const int room = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    struct proc_fdinfo *fds = room > 0 ? malloc((size_t)room) : NULL;
+    const int n = fds ? proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, room) / (int)sizeof *fds : 0;
+    uint64_t most = 0;
+    for (int i = 0; i < n; i++) {
+        struct vnode_fdinfowithpath v;
+        if (fds[i].proc_fdtype != PROX_FDTYPE_VNODE) continue;
+        if (proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &v, sizeof v) < (int)sizeof v) continue;
+        const struct vinfo_stat *s = &v.pvip.vip_vi.vi_stat;
+        const uint64_t bytes = (uint64_t)s->vst_blocks * 512;
+        if (!(v.pfi.fi_openflags & FWRITE) || !S_ISREG(s->vst_mode) || s->vst_birthtime < since || bytes <= most) continue;
+        most = bytes;
+        *gone = s->vst_nlink == 0;
+        strlcpy(path, v.pvip.vip_path, MAXPATHLEN);
+    }
+    free(fds);
+    return most;
+}
+
+// Who used the disk since this was last asked with 'fresh', a line for each: what, a name, bytes and a path.
+// "memory" is the program whose memory grew most, "wrote" the one that wrote most, "file" and "gone" the
+// file it's writing, and "snapshots" how many the disk has. Only programs of this user can be asked.
+uint64_t bloodwork_busiest(const uint8_t *disk, uint64_t len, uint64_t fresh, uint8_t *out, uint64_t cap) {
+    const int guess = proc_listallpids(NULL, 0) + 64;
+    pid_t *pids = calloc((size_t)guess, sizeof *pids);
+    Was *now = calloc((size_t)guess, sizeof *now);
+    const int count = pids && now ? proc_listallpids(pids, guess * (int)sizeof *pids) : 0;
+    const time_t since = g_was.at;
+    Was hungry = { 0 }, busy = { 0 };
+    uint64_t grew = 0;
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        struct rusage_info_v4 r;
+        if (pids[i] <= 0 || proc_pid_rusage(pids[i], RUSAGE_INFO_V4, (rusage_info_t *)&r) != 0) continue;
+        const Was w = { r.ri_proc_start_abstime, r.ri_logical_writes, r.ri_phys_footprint, pids[i] };
+        now[n++] = w;
+        const Was *old = g_was.n ? bsearch(&w, g_was.all, (size_t)g_was.n, sizeof w, by_pid) : NULL;
+        if (old && old->start != w.start) old = NULL;
+        const uint64_t wrote = w.wrote - (old && old->wrote < w.wrote ? old->wrote : old ? w.wrote : 0);
+        const uint64_t more = w.memory - (old && old->memory < w.memory ? old->memory : old ? w.memory : 0);
+        if (more > grew) { grew = more; hungry = w; }
+        if (wrote > busy.wrote) { busy = w; busy.wrote = wrote; }
+    }
+    free(pids);
+    size_t at = 0;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    // The first time there's nothing to compare with.
+    if (since && hungry.pid) at = say(out, cap, at, "memory", name_of(hungry.pid, path), hungry.memory, "");
+    if (since && busy.pid) {
+        char file[MAXPATHLEN] = "";
+        bool gone = false;
+        const char *name = name_of(busy.pid, path);
+        // One that was already open then may have grown a lot since.
+        const uint64_t bytes = open_file(busy.pid, since - 600, file, &gone);
+        at = say(out, cap, at, "wrote", name, busy.wrote, "");
+        if (bytes) at = say(out, cap, at, gone ? "gone" : "file", name, bytes, file);
+    }
+    if (fresh && now) {
+        qsort(now, (size_t)n, sizeof *now, by_pid);
+        free(g_was.all);
+        g_was.all = now;
+        g_was.n = n;
+        g_was.at = time(NULL);
+    } else free(now);
+    char root[4096];
+    if (len < sizeof root) {
+        memcpy(root, disk, len);
+        root[len] = 0;
+        const int dir = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        struct attrlist want = { .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_BULK_REQUIRED };
+        char some[4096];
+        uint64_t held = 0;
+        bool known = dir >= 0;
+        for (int k; known && (k = fs_snapshot_list(dir, &want, some, sizeof some, 0)) != 0; held += (uint64_t)k) if (k < 0) known = false;
+        if (dir >= 0) close(dir);
+        if (known) at = say(out, cap, at, "snapshots", "", held, "");
+    }
+    return at;
+}

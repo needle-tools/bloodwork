@@ -226,3 +226,14 @@ uint64_t bloodwork_disk_room(const uint8_t *path, uint64_t len, uint8_t *out, ui
     memcpy(out + 8, &mine, 8);
     return 1;
 }
+
+int64_t bloodwork_free_now(const uint8_t *path, uint64_t len) {
+    wchar_t *at = win_path(path, len);
+    ULARGE_INTEGER mine;
+    BOOL ok = at && GetDiskFreeSpaceExW(at, &mine, NULL, NULL);
+    free(at);
+    return ok ? (int64_t)mine.QuadPart : -1;
+}
+
+// Which programs used the disk isn't known here yet.
+uint64_t bloodwork_busiest(const uint8_t *disk, uint64_t len, uint64_t fresh, uint8_t *out, uint64_t cap) { (void)disk; (void)len; (void)fresh; (void)out; (void)cap; return 0; }

@@ -241,3 +241,147 @@ test "a place beside the map is read once, and then only where something changed
         })?
     } }
 }
+
+/// A quiet hour, a spike, and five minutes later it's gone.
+priv fn spiked(sizes: Vec<(str, i64)>, doings: Vec<Culprit>) -> Places {
+    let p = Places {}
+    let parents: Vec<str> = ["/tmp", "/System/Volumes"]
+    p.add(0, 100 * GB, parents, [("/tmp/a", GB), (SWAP, 2 * GB)])
+    p.add(3600, 120 * GB, parents, sizes)
+    p.saw(doings)
+    p.add(3900, 100 * GB, parents, [("/tmp/a", GB), (SWAP, 2 * GB)])
+    p
+}
+
+test "memory that filled the disk names the program that used it" {
+    let p = spiked([("/tmp/a", GB), (SWAP, 21 * GB)], [Culprit { what: "memory", who: "render", bytes: 70 * GB }])
+    let m = p.steps(86_400, 5)[0]
+    m.locate(Tree.new(b"/git"), "/me")
+    assert m.rows == [(SWAP, 19 * GB)] && m.rest == GB && m.notes == ["render used 70.0 GB of memory"]
+    m.explain(Tree.new(b"/git"), "/me")
+    assert m.notes == ["render used 70.0 GB of memory"]
+    // One with less than what was moved isn't the reason.
+    let q = spiked([("/tmp/a", GB), (SWAP, 21 * GB)], [Culprit { what: "memory", who: "mail", bytes: GB }]).steps(86_400, 5)[0]
+    q.locate(Tree.new(b"/git"), "/me")
+    assert q.notes == ["Swap files, made when memory runs out"]
+}
+
+priv fn still() -> Vec<(str, i64)> { [("/tmp/a", GB), (SWAP, 2 * GB)] }
+priv fn film(path: str) -> Vec<Culprit> { [Culprit { what: "wrote", who: "render", bytes: 21 * GB }, Culprit { what: "file", who: "render", bytes: 20 * GB, path: path.clone() }] }
+/// What's said about the rest when a spike that no place has was done by these.
+priv fn left_by(doings: Vec<Culprit>) -> (str, str) { left_in(spiked(still(), doings)) }
+priv fn left_in(p: Places) -> (str, str) { let m = p.steps(86_400, 5)[0].clone(); (m.left.clone(), m.why.clone()) }
+
+test "a file that's still being written is told with its place" {
+    // In a place that's known, in one that was too small until now, and where nobody looks.
+    for (at, place) in [("/tmp/a/b/film.mov", "/tmp/a"), ("/tmp/new/film.mov", "/tmp/new"), ("/me/films/film.mov", "/me/films")] {
+        let m = spiked(still(), film(at)).steps(86_400, 5)[0]
+        m.locate(Tree.new(b"/git"), "/me")
+        assert m.rows == [(place.clone(), 20 * GB)] && m.rest == 0 && m.notes == ["render wrote film.mov"]
+    }
+    // What a look already found isn't counted twice.
+    let m = spiked([("/tmp/a", 21 * GB), (SWAP, 2 * GB)], film("/tmp/a/film.mov")).steps(86_400, 5)[0]
+    m.locate(Tree.new(b"/git"), "/me")
+    assert m.rows == [("/tmp/a", 20 * GB)] && m.rest == 0 && m.notes == ["render wrote film.mov"]
+}
+
+test "what no place explains says why" {
+    assert left_by([]) == ("Came and went", "Gone again before Bloodwork could look")
+    assert left_by([Culprit { what: "wrote", who: "render", bytes: 20 * GB }]) == ("Came and went", "render wrote 20.0 GB, gone again before Bloodwork could look")
+    assert left_by([Culprit { what: "wrote", who: "mail", bytes: GB }]).1 == "Gone again before Bloodwork could look"
+    assert left_by([Culprit { what: "gone", who: "render", bytes: 20 * GB, path: "/tmp/x" }]) == ("Deleted files", "render still has them open")
+    assert left_by([Culprit { what: "snapshots", bytes: 1 }]) == ("Came and went", "Gone again before Bloodwork could look")
+    let after = spiked(still(), []).steps(86_400, 5)[1].clone()
+    assert after.rest == -20 * GB && after.left == "Came and went" && after.why == "What came just before is gone again"
+    // It stayed, so it's somewhere.
+    let p = Places {}
+    p.add(0, 100 * GB, ["/tmp"], [("/tmp/a", GB)])
+    p.saw([Culprit { what: "snapshots", bytes: 0 }])
+    p.add(3600, 120 * GB, ["/tmp"], [("/tmp/a", GB)])
+    assert left_in(p) == ("Elsewhere", "Places Bloodwork doesn't look at")
+    p.saw([Culprit { what: "wrote", who: "render", bytes: 19 * GB }])
+    assert left_in(p) == ("Elsewhere", "render wrote 19.0 GB")
+    p.saw([Culprit { what: "snapshots", bytes: 1 }])
+    assert left_in(p) == ("System snapshot", "Keeps files that were changed or deleted")
+    // Many small changes are just that.
+    let q = Places {}
+    let (few, more): (Vec<(str, i64)>, Vec<(str, i64)>) = ([], [])
+    for i in 0..30 { few.push(("/tmp/$i", 30_000_000)); more.push(("/tmp/$i", 70_000_000)) }
+    q.add(0, 100 * GB, ["/tmp"], few)
+    q.add(3600, 100 * GB + 1_200_000_000, ["/tmp"], more)
+    assert left_in(q) == ("Everything else", "Smaller changes")
+}
+
+test "the biggest entry comes first, also when no place has it" {
+    let p = spiked([("/tmp/a", 2 * GB), (SWAP, 2 * GB)], [])
+    let lines = steps_text([p.steps(86_400, 5)]).split("\n")
+    assert lines[1].starts_with("Came and went\t+19.0 GB\t\tGone again") && lines[2].starts_with("a\t+1.0 GB\t/tmp/a")
+    // And when it's all there is.
+    let q = spiked([("/tmp/a", GB), (SWAP, 2 * GB)], [])
+    assert steps_text([q.steps(86_400, 5)]).split("\n")[1].starts_with("Came and went\t+20.0 GB")
+}
+
+test "a spike of a minute has its own piece of the day" {
+    let p = Places {}
+    let all: Vec<(i64, i64, i64)> = [(0, 100, 2), (3600, 101, 2), (3640, 119, 20), (3700, 119, 20), (3710, 100, 1), (3750, 100, 1)]
+    for l in all { p.add(l.0, l.1 * GB, ["/System/Volumes"], [(SWAP, l.2 * GB)]) }
+    assert p.steps(86_400, 5).map({ m => (m.since, m.until, m.came / GB) }) == [(0, 3600, 1), (3600, 3700, 18), (3700, 3750, -19)]
+}
+
+test "a drop of a gigabyte is worth a look, and what it falls to is kept" {
+    let p = Pulse {}
+    // The first one is what the others are compared with.
+    assert !p.beat(30 * GB) && !p.jumped(30 * GB)
+    assert !p.beat(30 * GB - 900_000_000) && p.beat(29 * GB) && p.jumped(29 * GB)
+    // Not again for the same, but for more.
+    assert !p.beat(29 * GB) && !p.beat(29 * GB - 400_000_000) && p.beat(20 * GB) && !p.beat(28 * GB)
+    p.start(20 * GB)
+    assert !p.jumped(20 * GB) && !p.beat(20 * GB) && p.jumped(21 * GB) && !p.beat(21 * GB)
+}
+
+test "quick looks don't pile up" {
+    let p = Places {}
+    p.add(1000, 100 * GB, ["/tmp"], [])
+    assert !p.may_hurry(1005) && p.may_hurry(1010)
+    for i in 1i64..40i64 { p.add(1000 + i * 20, 100 * GB, ["/tmp"], []) }
+    assert !p.may_hurry(1800) && p.may_hurry(1000 + 39 * 20 + 3600)
+}
+
+test "a glimpse knows memory and programs, and the rest is as the last look had it" {
+    let p = two_looks()
+    p.glimpse(Glimpse { at: 4700, used: 130 * GB, swap: 20 * GB, doings: [Culprit { what: "memory", who: "render", bytes: 50 * GB }] })
+    let last = p.looks[p.looks.len() - 1]
+    assert p.looks.len() == 3 && last.used == 130 * GB && last.doings.len() == 1
+    let q = Places {}
+    q.add(0, 100 * GB, ["/tmp", "/System/Volumes"], [("/tmp/a", GB), (SWAP, 2 * GB)])
+    q.glimpse(Glimpse { at: 60, used: 118 * GB, swap: 20 * GB })
+    let m = q.moved(86_400, 5)
+    assert m.rows == [(SWAP, 18 * GB)] && m.rest == 0
+}
+
+test "what programs did is kept, and files without it still work" {
+    let p = spiked([("/tmp/a", GB), (SWAP, 21 * GB)], [Culprit { what: "memory", who: "render", bytes: 70 * GB }, Culprit { what: "file", who: "render", bytes: 5, path: "/tmp/ä b" }])
+    let q = Places.unpack(p.pack().view_of())
+    assert q.looks.len() == 3 && q.looks[0].doings.len() == 0 && q.looks[1].doings == p.looks[1].doings
+    // Before, the file ended after the looks.
+    let plain = two_looks().pack().view_of().to_vec()
+    let old = plain[0..(plain.len() - 16)].to_vec()
+    for b in plain[(plain.len() - 8)..plain.len()] { old.push(b) }
+    assert Places.unpack(old).looks.len() == 2
+    // One that's cut inside of the new part is no good.
+    let raw = p.pack().view_of().to_vec()
+    let cut = raw[0..(raw.len() - 24)].to_vec()
+    for b in raw[(raw.len() - 8)..raw.len()] { cut.push(b) }
+    assert Places.unpack(cut).looks.len() == 0
+}
+
+test "what the system says about programs is read line by line" {
+    assert doings_of("memory\trender\t70\t\ngone\tmy tool\t5\t/tmp/a\nodd\n") == [Culprit { what: "memory", who: "render", bytes: 70 }, Culprit { what: "gone", who: "my tool", bytes: 5, path: "/tmp/a" }]
+    if !on_windows() { provide { EventSys } {
+        assert EventSys.free_now(b"/") > 0 && EventSys.free_now(b"/not/there") == -1
+        let raw = std.bytes.Bytes.zeroed(16_384)
+        let _ = EventSys.busiest(b"/", 1, mut raw.slice_mut(0, 16_384))
+        let n = EventSys.busiest(b"/", 0, mut raw.slice_mut(0, 16_384))
+        for d in doings_of(std.text.from_utf8_lossy(raw.view_of()[0..n])) { assert d.bytes >= 0 && (d.who != "" || d.what == "snapshots") }
+    } }
+}
