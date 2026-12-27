@@ -15,6 +15,45 @@ pub fn inline_script(u: Use) -> Option<Inline> {
     if script_written(u.command) is .Some(w) { .Some(shown_inline(w.language, w.code)) } else { .None }
 }
 
+/// The files that the script in a command works on, by the names that stand in it. What it only loads as code isn't one.
+pub fn script_files(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(w) = script_written(command) else { return out }
+    let b: [u8] = w.code
+    let i: u64 = 0
+    while i < b.len() {
+        let q = b[i]
+        if q != '"' && q != 39 && q != '`' { i += 1; continue }
+        let end = i + 1
+        while end < b.len() && b[end] != q && b[end] != 10 { end += if b[end] == 92 { 2 } else { 1 } }
+        if end >= b.len() { break }
+        // A text over several lines, or a quote in a comment.
+        if b[end] == 10 { i += 1; continue }
+        let text = w.code[(i + 1)..end].clone()
+        let before = std.text.trim_end(w.code[0..i])
+        if is_file_name(text) && !before.ends_with("from") && !before.ends_with("import") && !before.ends_with("import(") && !before.ends_with("require(") {
+            let name = last_names(text, 1)
+            if !out.contains(name) { out.push(name) }
+        }
+        i = end + 1
+    }
+    out
+}
+
+/// Whether a text of a script is the name of a file: with an ending, and nothing that's only filled in later.
+priv fn is_file_name(text: str) -> bool {
+    let b: [u8] = text
+    if b.len() < 3 || b.len() > 200 || text.contains("://") { return false }
+    for c in b { if is_ws(c) || c < 32 || among_bytes(c, b"{}<>|\\\"'()=,;:$%[]^#!&") { return false } }
+    let dot = b.len()
+    while dot > 0 && b[dot - 1] != '.' && b[dot - 1] != '/' { dot -= 1 }
+    if dot < 2 || b[dot - 1] != '.' || b[dot - 2] == '/' || b[dot - 2] == '.' || b.len() - dot > 7 || b.len() == dot { return false }
+    let letters: u64 = 0
+    for c in b[dot..b.len()] { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { letters += 1 } else if !(c >= '0' && c <= '9') { return false } }
+    letters > 0
+}
+priv fn among_bytes(c: u8, all: [u8]) -> bool { for x in all { if x == c { return true } }; false }
+
 /// All of a script on one line.
 pub fn Inline.line(s: Inline) -> str { one_line(s.code) }
 

@@ -5,12 +5,12 @@ namespace bloodwork
 /// Something for the GPU to draw: a plate, or a run of strokes in a lane.
 @derive(Copy)
 @repr(C)
-pub struct Go { pub slot: u32, pub plate: u32, pub index: u32, pub first: u32, pub count: u32, pub pad: u32 = 0 }
+pub struct Go { pub slot: u32, pub plate: u32, pub index: u32, pub first: u32, pub count: u32, pub card: u32 = 0 }
 
 /// A file to read, and what's known of it: when it last changed.
-pub struct PageAsk { pub path: str, pub stamp: i64, pub most: u64 = PAGE_WRAP }
+pub struct PageAsk { pub path: str, pub stamp: i64, pub most: u64 = PAGE_WRAP, pub card: bool = false }
 /// A file that was read. `fresh` are letters the atlas doesn't have yet, from place `from` on.
-pub struct PageRead { pub path: str, pub paper: Paper, pub stamp: i64, pub fresh: Vec<u32> = [], pub from: u32 = 0 }
+pub struct PageRead { pub path: str, pub paper: Paper, pub stamp: i64, pub fresh: Vec<u32> = [], pub from: u32 = 0, pub card: bool = false }
 
 /// A page that's on the GPU, in one of its places.
 pub struct Sheet { path: str = "", paper: Paper = Paper {}, stamp: i64 = 0, born: u64 = 0, used: u64 = 0, asked: u64 = 0 }
@@ -30,8 +30,9 @@ pub struct Held { folder: u32 = 0, name: str = "", spot: Spot = Spot {} }
 /// A file the view is on its way to, and a line in it. 0 is all of it.
 pub struct Aim { folder: u32 = 0, name: str = "", path: str = "", line: u64 = 0, near: bool = false }
 
-/// The GPU has this many places.
+/// The GPU has this many places for the map, and one for the card beside the steps.
 pub const DESK: u64 = 12
+pub const CARD_SLOT: u32 = 12
 pub const MOST_OPEN: u64 = 10
 pub const FOCUS_NS: u64 = 240_000_000
 pub const MOST_FILE: u64 = 2_097_152
@@ -74,15 +75,17 @@ pub fn run_pages(study: Mutex<Study>) needs { LexSys, DesktopSys, EventSys, std.
     let letters = Letters {}
     let first = true
     loop {
-        let (stop, ask) = study.with { mut s => (s.stop, std.mem.take(mut s.pages)) }
+        let (stop, ask, colours) = study.with { mut s => (s.stop, std.mem.take(mut s.pages), std.mem.replace(mut s.colours, false)) }
         if stop { return }
+        if colours && LexSys.lexer_ready() == 0 { first = false; LexSys.open_lexer(); DesktopSys.send('l') }
         if ask.len() == 0 { EventSys.doze(); continue }
         let again: Vec<PageAsk> = []
         for a in ask {
             let (stamp, size) = try { let f = std.sys.Fs.stat(a.path)?; (f.modified.ns, f.len) } catch { std.sys.IoError { .. } => (0i64, 0u64) }
             if stamp == a.stamp { continue }
-            if first && sort_for(a.path) == .Text { again.push(PageAsk { path: a.path.clone(), stamp: 0i64, most: a.most }) }
+            if first && sort_for(a.path) == .Text { again.push(PageAsk { path: a.path.clone(), stamp: 0i64, most: a.most, card: a.card }) }
             let got = read_page(a.path, stamp, size, mut letters, a.most)
+            got.card = a.card
             study.with { mut s => s.read.push(got.clone()) }
             DesktopSys.send('l')
         }
@@ -107,6 +110,7 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) ne
         if g.fresh.len() > 0 { DesktopSys.page_letters(g.from, g.fresh) }
         s.put_page(mut g)
     }
+    s.ask_card(version, study)
     let span = s.span()
     let view = view_of(s.map())
     // The map of an old commit has the folders of that day, but what's in the files is from today.
@@ -175,13 +179,14 @@ pub fn App.hold_page(mut s: App, t: Tree, version: u64) {
 
 /// Puts a page that was read in its place, if that's still waiting for it.
 pub fn App.put_page(mut s: App, mut g: PageRead) needs { DesktopSys } {
-    let at = s.desk.find_index({ p => p.path == g.path }) ?? NOWHERE
-    if at == NOWHERE { DesktopSys.drop_picture(g.paper.picture); return }
+    let at = if g.card { NOWHERE } else { s.desk.find_index({ p => p.path == g.path }) ?? NOWHERE }
+    if at == NOWHERE && !(g.card && s.flown.path == g.path) { DesktopSys.drop_picture(g.paper.picture); return }
     if !s.lettered { s.lettered = true; DesktopSys.page_letters(96u32, []) }
-    DesktopSys.put_page(at.to_u32(), g.paper.strokes, g.paper.picture)
+    DesktopSys.put_page(if g.card { CARD_SLOT } else { at.to_u32() }, g.paper.strokes, g.paper.picture)
     g.paper.picture = 0
     // The GPU has them now.
     g.paper.strokes = []
+    if g.card { s.flown.paper = std.mem.replace(mut g.paper, Paper {}); s.flown.stamp = g.stamp; s.flown.born = std.num.max(1u64, s.clock); s.fading = true; return }
     s.desk[at].paper = std.mem.replace(mut g.paper, Paper {})
     s.desk[at].stamp = g.stamp
     if s.desk[at].born == 0 { s.desk[at].born = if s.clock > 0 { s.clock } else { 1 } }
@@ -240,6 +245,7 @@ pub fn App.send_pages(s: App) needs { DesktopSys } {
             d.plate(slot, l.range_in(l.small, false), RANGE_TINT, much, 2.0, 3.0)
         }
     }
+    s.send_card(mut d)
     DesktopSys.set_pages(d.lanes, d.plates, d.steps)
 }
 

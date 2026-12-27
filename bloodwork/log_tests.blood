@@ -304,7 +304,7 @@ test "a card is all in sight, and scrolls when it's longer" {
     let f = Flyout {}
     f.show(FlyAsk { of: .Step(1), from_map: false, top: 380.0, end: 402.0 }, a_page(100), 400.0)
     for _i in 0..90 { let _ = f.step(8.0, .Some((380.0, 402.0)), 400.0) }
-    assert f.now() == (0.0, 400.0) && f.most(400.0) == f.page.tall() - 400.0
+    assert f.now() == (0.0, 400.0) && f.most(400.0) == (f.page.tall() - 400.0, 0.0)
     // Its row is gone, and so is the card.
     for _i in 0..90 { let _ = f.step(8.0, .None, 400.0) }
     assert f.of is .None
@@ -350,4 +350,115 @@ test "in a command only what's in quotes is a text, and programs are named" {
 
 test "a question is told with all its lines" {
     assert in_one_line("Make it blue\n\n  and round\n") == "Make it blue and round"
+}
+
+test "scrolling down shows what's further down, of the code or of what it printed" {
+    let f = Flyout {}
+    let p = a_page(100)
+    p.out_rows = p.rows.clone()
+    f.show(FlyAsk { of: .Step(1), from_map: false, top: 0.0, end: 22.0 }, p, 400.0)
+    let (code, out) = f.page.boxes(400.0)
+    assert code > 100.0 && out > 100.0 && code > out
+    f.wheel(30.0, 120.0, 400.0)
+    assert f.down == 30.0 && f.out_down == 0.0
+    f.wheel(50.0, 390.0, 400.0); f.wheel(-20.0, 390.0, 400.0)
+    assert f.down == 30.0 && f.out_down == 30.0
+    f.wheel(90_000.0, 390.0, 400.0); f.wheel(-90_000.0, 120.0, 400.0)
+    assert f.down == 0.0 && f.out_down == f.most(400.0).1
+}
+
+test "the light goes from row to row with the card, and is never on two rows in full" {
+    let f = Flyout { of: .Some(.Step(1)), much: 1.0, top: 11.0, end: 33.0 }
+    assert f.lights(0.0, 22.0) == 0.5 && f.lights(22.0, 44.0) == 0.5 && f.lights(44.0, 66.0) == 0.0
+}
+
+test "the overview's lens goes from one turn to the next without a jump" {
+    let (l, asked) = long_list(12, 5)
+    let c = Scroll {}
+    fill_list(l, asked, mut c, 400.0)
+    c.over = 200.0
+    let _ = c.aim_lens(9000.0, 400.0)
+    let .Some(b) = c.band_at(200.0, 400.0) else { assert false; return }
+    c.over = 200.0 + c.overview(400.0)[b.0].bar * 1.2
+    let was = c.overview(400.0)
+    for _i in 0..200 {
+        let _ = c.aim_lens(1.0, 400.0)
+        let now = c.overview(400.0)
+        for i in 0..now.len() { assert std.f64.abs(now[i].h - was[i].h) < 3.0 && std.f64.abs(now[i].y - was[i].y) < 3.0 }
+        was = move now
+    }
+}
+
+test "the list is joined to the part of the overview that it shows" {
+    let (l, asked) = long_list(40, 5)
+    let c = Scroll {}
+    fill_list(l, asked, mut c, 400.0)
+    let _ = c.aim_lens(9000.0, 400.0)
+    let .Some(low) = c.window(400.0) else { assert false; return }
+    c.aim = c.most(400.0); c.is = c.aim
+    let _ = c.aim_lens(9000.0, 400.0)
+    let .Some(top) = c.window(400.0) else { assert false; return }
+    assert std.f64.abs(top.0 - c.overview(400.0)[0].y) < 1.0 && top.1 > top.0 && low.0 > top.1 && low.1 <= 400.0
+    assert Scroll {}.window(400.0) is .None
+}
+
+priv fn looked_at(id: u64, at: i64, path: str) -> Deed { Deed { id, act: .Read, what: name_part(path), path: path.clone(), began: at, ended: at + 5 } }
+
+test "a picture that a command made is part of the command" {
+    assert names_file("for i in 1 2; do shrink cell$$i.png --out cell$${i}s.png; done", "cell1.png")
+    assert names_file("save('out/%03d.jpg' % n)", "007.jpg") == false && names_file("save('out/a%03d.jpg' % n)", "a007.jpg")
+    assert names_file("draw > map.png", "map.png") && names_file("ls cell*.png", "cell9.png")
+    assert !names_file("ls *.png", "map.png") && !names_file("shrink cell$$i.png", "map.png") && !names_file("cat a", "README")
+    let l = Log {}
+    let _ = l.hear([
+        Deed { id: 1, act: .Run, what: "Draw", how: "draw cell$$i.png", out: "also map.png", began: 10, ended: 90 },
+        looked_at(2, 11, "/w/cell1.png"), looked_at(3, 12, "/w/map.png"), looked_at(4, 13, "/w/other.png"), looked_at(5, 14, "/w/cell2.png")
+    ], true)
+    l.join_parts()
+    assert l.all.map({ e => e.part }) == [false, true, true, false, false]
+}
+
+test "what a command printed is kept without its colours, and without the middle when it's long" {
+    assert printed("\u{1b}[31mred\u{1b}[0m\n10%\r20%\rdone\r\nend") == "red\ndone\nend"
+    let long_ = "first\n"
+    for i in 0..2000 { long_ = "${long_}line $i\n" }
+    let out = printed("${long_}last")
+    assert out.starts_with("first\nline 0\n") && out.contains("\n…\nline ") && out.ends_with("line 1999\nlast") && out.len() < 4000
+}
+
+test "a picture is seen whole on the card and not bigger than it is, a text as far as there's room" {
+    let wide = file_fit(Paper { pic_w: 1000.0, pic_h: 500.0 }, 420.0, 600.0)
+    assert wide.0 == 220.0 && wide.1 == 220.0
+    assert file_fit(Paper { pic_w: 1000.0, pic_h: 5000.0 }, 420.0, 300.0) == (300.0, 300.0)
+    assert file_fit(Paper { pic_w: 60.0, pic_h: 40.0 }, 420.0, 600.0).1 == 60.0
+    let text = file_fit(Paper { rows: 400, lines: 400, chars: 60 }, 580.0, 300.0)
+    assert text.1 == 300.0 && text.0 > 5000.0
+    assert file_fit(Paper { note: "Not a text file" }, 420.0, 600.0) == (0.0, 0.0)
+}
+
+test "scrolling over a file moves the file, and below it the output" {
+    let f = Flyout { page: FlyPage { file_h: 100.0, file_all: 500.0, out: Vec.filled(60, "x"), out_rows: wrap_code(Vec.filled(60, "x"), 10) } }
+    f.wheel(50.0, 60.0, 400.0)
+    assert f.file_down == 50.0 && f.out_down == 0.0
+    f.wheel(9000.0, 60.0, 400.0)
+    assert f.file_down == 400.0
+    f.wheel(30.0, 300.0, 400.0)
+    assert f.file_down == 400.0 && f.out_down == 30.0
+}
+
+test "with few turns the overview only starts above the first" {
+    let c = Scroll {}
+    c.take([Turn_ { asked: 0, from: 0, to: 1, began: 1000, ended: 200_000 }], [0], [5], 500.0)
+    let _ = c.aim_lens(5000.0, 500.0)
+    let top = c.map_top(500.0)
+    assert top > 350.0 && top <= c.overview(500.0)[0].y
+}
+
+test "a script in quotes is found by its option, a plain text isn't" {
+    let raw = std.bytes.of_str("python3 -c \"\na=1\n\" && echo 'x\ny'\n")
+    let kinds: Vec<u8> = Vec.filled(raw.len(), PLAIN)
+    let _ = sure_of_quotes(raw, mut kinds, 0u8)
+    let found = quoted_scripts(raw, kinds)
+    assert found.len() == 1
+    assert std.text.from_utf8_lossy(raw[found[0].0..found[0].1]) == "\na=1\n"
 }

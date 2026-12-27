@@ -34,6 +34,49 @@ pub struct Deed {
     pub mark: str = ""
     /// The command itself, as it was written.
     pub how: str = ""
+    /// What came back: the start and the end of it, when there's much.
+    pub out: str = ""
+}
+
+priv const OUT_HEAD: u64 = 1200
+priv const OUT_TAIL: u64 = 2400
+
+/// What a tool printed without its colours, and without the middle when it's long.
+pub fn printed(result: str) -> str {
+    let raw = std.bytes.of_str(result)
+    let long_ = raw.len() > OUT_HEAD + OUT_TAIL + 200
+    let out: Vec<u8> = []
+    if !long_ { add_plain(raw, mut out); return std.text.from_utf8_lossy(out) }
+    // Whole lines, unless one is longer than all that's kept.
+    let (a, b) = (OUT_HEAD, raw.len() - OUT_TAIL)
+    let (x, y) = (a, b)
+    while x > a / 2 && raw[x] != 10 { x -= 1 }
+    if raw[x] != 10 { x = a; while x > 0 && raw[x] & 0xC0u8 == 0x80u8 { x -= 1 } }
+    while y < raw.len() - OUT_TAIL / 2 && raw[y - 1] != 10 { y += 1 }
+    if raw[y - 1] != 10 { y = b; while y < raw.len() && raw[y] & 0xC0u8 == 0x80u8 { y += 1 } }
+    add_plain(raw[0..x], mut out)
+    for c in b"\n\xe2\x80\xa6\n" { out.push(c) }
+    add_plain(raw[y..raw.len()], mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Adds `raw` without what a terminal takes as orders. A line that was written over is only what it said last.
+priv fn add_plain(raw: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    let line = out.len()
+    while i < raw.len() {
+        let c = raw[i]
+        if c == 27 && i + 1 < raw.len() && raw[i + 1] == '[' {
+            i += 2
+            while i < raw.len() && !(raw[i] >= 0x40u8 && raw[i] <= 0x7eu8) { i += 1 }
+            i += 1
+            continue
+        }
+        if c == 13 { if i + 1 < raw.len() { if raw[i + 1] != 10 && raw[i + 1] != 13 { out.truncate(line) } }; i += 1; continue }
+        if c == 10 { out.push(c); line = out.len(); i += 1; continue }
+        if c >= 32 || c == 9 { out.push(c) }
+        i += 1
+    }
 }
 
 /// How many lines a change added and removed. What's the same at the start and at the end isn't counted.
@@ -101,8 +144,13 @@ pub fn Tail.begin(mut a: Tail, move d: Deed) {
 pub fn Tail.end(mut a: Tail, id: u64, at: i64, bad: bool) {
     for d in mut a.deeds { if d.id == id && d.ended == 0 { d.ended = std.num.max(at, d.began + 1); d.bad = bad; a.turns += 1 } }
 }
+/// Keeps what a command printed, and why something else failed.
+fn Tail.gives(mut a: Tail, id: u64, result: str) {
+    for d in mut a.deeds { if d.id == id && (d.how != "" || d.bad) && d.out == "" && result != "" { d.out = printed(nicify.outcome(result).body); a.turns += 1 } }
+}
 /// How the one that's just done went, when what it gave back tells.
 fn Tail.tell(mut a: Tail, id: u64, result: str) {
+    a.gives(id, result)
     let i = a.uses.find_index({ u => u.0 == id }) ?? NOWHERE
     if i == NOWHERE { return }
     let (note, bad) = went(a.uses[i].1, result)
@@ -111,7 +159,7 @@ fn Tail.tell(mut a: Tail, id: u64, result: str) {
     if note == "" { if nicify.printed_so_far(a.uses[i].1, result) is .Some(p) { note = last_line(p.text) } }
     let shown = picture_of(a.uses[i].1, result, a.s.cwd)
     a.uses = a.uses.filter({ u => u.0 != id })
-    for d in mut a.deeds { if d.id == id { d.note = note.clone(); if bad { d.bad = true }; if d.path == "" && !d.bad { d.path = shown.clone() }; a.turns += 1 } }
+    for d in mut a.deeds { if d.id == id { if note != "" { d.note = note.clone() }; if bad { d.bad = true }; if d.path == "" && !d.bad { d.path = shown.clone() }; a.turns += 1 } }
 }
 /// Says what the elements that it clicks are called.
 fn Tail.name_elements(a: Tail, mut d: Deed, mut u: nicify.Use) {
@@ -178,16 +226,30 @@ priv fn most_telling(all: Vec<nicify.Did>) -> u64 {
 }
 
 /// What commands do. Of many at once, it's the one that matters most. `all` is what all of them do.
-priv fn what_did(did: Vec<nicify.Did>, all: str) -> (Act, str) {
+/// A script is told by the files it works on, and many tests by how many there are.
+priv fn what_did(did: Vec<nicify.Did>, all: str, command: str) -> (Act, str) {
     let best = most_telling(did)
     if best >= did.len() { return (.Run, "Prepare the shell") }
     let typed = if did[best] is .Does { doing: .Script, .. } { true } else { false }
+    let act = act_of_did(did[best]).0
+    if did[best] is .Test { targets, check: false, .. } { if targets.len() > 2 {
+        let said = nicify.plain(did[best].say())
+        let k = said.find(" tests ") ?? 0
+        if k > 0 { return (act, "${said[0..k]} tests in ${targets.len()} files") }
+    } }
+    let evals = if did[best] is .Runtime { action, .. } { action == "eval" } else { false }
+    if typed || evals {
+        let files = nicify.script_files(command)
+        let said = first_line(nicify.plain(did[best].say()))
+        let by = said.replace("Run inline ", "").replace("Evaluate ", "").replace(" script", "").replace(" expression", "")
+        if files.len() > 0 && !by.contains(" ") { return (act, shorter("Run $by on ${std.text.join(files[0..std.num.min(2u64, files.len())].to_vec(), ", ")}${if files.len() > 2 { " and ${files.len() - 2} more" } else { "" }}", 80)) }
+    }
     let one = !typed && all != "" && all.char_count() <= 60
     (act_of_did(did[best]).0, if one { all.clone() } else { shorter(first_line(nicify.plain(did[best].say())), 80) })
 }
 
 /// What a line for the shell does.
-pub fn command_told(command: str) -> (Act, str) { let n = nicify.nicify(command); what_did(n.did, if n.whole { n.text } else { "" }) }
+pub fn command_told(command: str) -> (Act, str) { let n = nicify.nicify(command); what_did(n.did, if n.whole { n.text } else { "" }, command) }
 
 /// What a tool that runs no command does, by the picture that goes with it.
 priv fn act_of_icon(u: nicify.Use) -> Act {
@@ -236,7 +298,7 @@ priv const MOST_HOW: u64 = 4000
 fn deed_as(u: nicify.Use, cwd: str) -> Deed {
     let d = Deed { act: .Run, what: shorter(first_line(u.text), 200) }
     if u.command != "" {
-        let (act, what) = what_did(u.did, if u.whole { u.text } else { "" })
+        let (act, what) = what_did(u.did, if u.whole { u.text } else { "" }, u.command)
         d.act = act
         d.what = what
         d.mark = bare_words(u.command, MARK_LEN)
@@ -252,6 +314,11 @@ fn deed_as(u: nicify.Use, cwd: str) -> Deed {
     if clears { files.retain({ f => f.change != .Deleted }) }
     if files.len() > 0 && (d.act == .Run || d.act == .Read || d.act == .Search || d.act.changes()) {
         let f = files[0]
+        // What it writes says more than the script or the look at something that's also in it.
+        let name = name_part(f.path)
+        if files.len() == 1 && u.command != "" && (d.act == .Read || d.act == .Search || d.what.starts_with("Run inline ") || d.what.contains(" on ")) && !d.what.contains(name) {
+            d.what = shorter("${match f.change { .Deleted => "Delete", .Added => "Create", .Written => "Write", .Edited => "Change" }} $name", 80)
+        }
         d.act = match f.change { .Deleted => .Gone, .Added => .New, .Written => .New, .Edited => .Edit }
         if files.len() == 1 {
             d.path = full_path(f.path, cwd)
@@ -262,8 +329,10 @@ fn deed_as(u: nicify.Use, cwd: str) -> Deed {
 }
 
 /// The text that a tool gave back, as Claude writes it down.
-fn result_in(line: [u8], at: u64) -> str {
-    let .Some(c) = field(line, at, b"content") else { return "" }
+fn result_in(line: [u8], at: u64) -> str { texts_in(line, at, b"content") }
+/// A member that's a text, or a list of them.
+fn texts_in(line: [u8], at: u64, name: [u8]) -> str {
+    let .Some(c) = field(line, at, name) else { return "" }
     if line[c] == '"' { return text_at(line, c, MOST_RESULT) }
     let out = ""
     if line[c] == '[' { for v in values(line, c) { let t = string_in(line, v, b"text", MOST_RESULT); if t != "" { out = if out == "" { t } else { "$out\n$t" } } } }
@@ -272,7 +341,7 @@ fn result_in(line: [u8], at: u64) -> str {
 const MOST_RESULT: u64 = 400_000
 
 /// How it went, by what it gave back: the words for it, and whether it failed.
-priv fn went(u: nicify.Use, result: str) -> (str, bool) {
+fn went(u: nicify.Use, result: str) -> (str, bool) {
     if result == "" { return ("", false) }
     let all = nicify.badges(u, result)
     // Other programs run tests, too.

@@ -3,7 +3,12 @@
 namespace bloodwork
 
 /// A step, and whether the session did it itself or one of its helpers.
-pub struct Done_ { pub d: Deed, pub top: bool = true }
+pub struct Done_ {
+    pub d: Deed
+    pub top: bool = true
+    /// It looks at something that the command before it is about.
+    pub part: bool = false
+}
 
 /// The steps of one session, the oldest first.
 pub struct Log {
@@ -17,7 +22,7 @@ pub struct Log {
     pub whole: bool = false
 }
 
-priv fn same_deed(a: Deed, b: Deed) -> bool { a.ended == b.ended && a.what == b.what && a.note == b.note && a.plus == b.plus && a.minus == b.minus && a.bad == b.bad && a.path == b.path && a.act == b.act }
+priv fn same_deed(a: Deed, b: Deed) -> bool { a.ended == b.ended && a.what == b.what && a.note == b.note && a.plus == b.plus && a.minus == b.minus && a.bad == b.bad && a.path == b.path && a.act == b.act && a.out.len() == b.out.len() }
 
 /// Takes in steps, and what's new about those that are known. Gives how many were done meanwhile.
 pub fn Log.hear(mut l: Log, all: Vec<Deed>, top: bool) -> u64 {
@@ -70,6 +75,63 @@ priv fn Log.sort(mut l: Log) {
     for i in 0..l.all.len() { l.at.insert(l.all[i].d.id, i) }
 }
 
+/// Finds the files that were only looked at because of the command before them, such as pictures it made.
+pub fn Log.join_parts(mut l: Log) {
+    let last = NOWHERE
+    for i in 0..l.all.len() {
+        if l.all[i].d.how.len() > 0 || l.all[i].d.act != .Read || l.all[i].d.path.len() == 0 {
+            l.all[i].part = false
+            last = i
+            continue
+        }
+        let part = false
+        if last != NOWHERE { if l.all[last].top == l.all[i].top && l.all[last].d.how.len() > 0 {
+            let name = name_part(l.all[i].d.path)
+            part = names_file(l.all[last].d.how, name) || l.all[last].d.out.contains(name)
+        } }
+        l.all[i].part = part
+        if !part { last = i }
+    }
+}
+
+/// Whether a command is about a file: by its name, or by one with a variable or a star in it, such as `cell$i.png`.
+pub fn names_file(command: str, name: str) -> bool {
+    if command.contains(name) { return true }
+    let (raw, own) = (std.bytes.of_str(command), std.bytes.of_str(name))
+    let dot = own.len()
+    while dot > 0 && own[dot - 1] != '.' { dot -= 1 }
+    if dot < 2 { return false }
+    let ext = own[(dot - 1)..own.len()]
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(raw, from, raw.len(), ext)
+        if at >= raw.len() { return false }
+        from = at + ext.len()
+        let start = at
+        while start > 0 && in_file_name(raw[start - 1]) { start -= 1 }
+        let glob: Vec<u8> = []
+        let sure: u64 = 0
+        let i = start
+        while i < at {
+            let c = raw[i]
+            i += 1
+            if c == '$' || c == '{' || c == '%' {
+                let braces = c == '{' || (c == '$' && i < at && raw[i] == '{')
+                if braces { while i < at && raw[i - 1] != '}' { i += 1 } }
+                else if c == '$' { while i < at && raw[i] != '.' && raw[i] != '-' && raw[i] != '$' && raw[i] != '*' { i += 1 } }
+                else { while i < at && raw[i] >= '0' && raw[i] <= '9' { i += 1 }; if i < at { i += 1 } }
+                glob.push('*')
+            }
+            else if c == '*' || c == '?' { glob.push('*') }
+            else { glob.push(c); sure += 1 }
+        }
+        if sure == 0 || sure == glob.len() { continue }
+        for c in ext { glob.push(c) }
+        if fits_glob(own, glob) { return true }
+    }
+}
+priv fn in_file_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80u8 || c == '_' || c == '-' || c == '.' || c == '$' || c == '{' || c == '}' || c == '*' || c == '?' || c == '%' || c == '@' }
+
 priv const READ_LANES: u64 = 6
 
 /// Reads a whole transcript for all that was done in it, and those of its helpers.
@@ -111,6 +173,7 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
     let high = s.log_h().to_f64()
     if s.watch.scroll.of != now {
         s.watch.scroll.of = now
+        s.watch.log.join_parts()
         // Until all of it has been read, only the questions since the first known step can have steps.
         let (turns, rows) = s.watch.log.turns(if s.watch.log.whole { s.watch.line.chapters } else { s.watch.log.known(s.watch.line.chapters) })
         let ids: Vec<u64> = Vec.with_capacity(rows.len())
@@ -130,7 +193,7 @@ pub fn App.log_w(s: App) -> f32 {
     let room = s.ruler_at().1 - s.map_w()
     std.f32.min(room, std.f32.max(320.0, std.f32.min(500.0, room * 0.38)))
 }
-priv const MAP_GAP: f32 = 12.0
+priv const MAP_GAP: f32 = 26.0
 /// It has its room from the start, or the list would jump when it comes.
 pub fn App.map_w(s: App) -> f32 { if s.ruler_at().1 > 560.0 { MAP_W + MAP_GAP } else { 0.0 } }
 
@@ -168,13 +231,14 @@ priv fn draw_log(s: App, mut v: ui.View<Msg>) {
     let all = std.f32.max(side + wide, s.ruler_at().1)
     v.stack("steps", ui.Box { w: .Fixed(all), h: .Fixed(high), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
         v.row("log", ui.Box { w: .Fixed(side + wide), h: .Fixed(high), style: v.style(ui.Style { snap_children: true }) }) { mut v => draw_log_row(s, mut v, side, wide, high) }
+        if side > 0.0 { draw_overview_hold(s, mut v, high.to_f64()) }
         draw_fly(s, mut v, high)
         draw_fly_hold(s, mut v)
     }
 }
 
 priv fn draw_log_row(s: App, mut v: ui.View<Msg>, side: f32, wide: f32, high: f32) {
-    if side > 0.0 { draw_overview(s, mut v, high); v.spacer("gap", .Fixed(MAP_GAP), .Fixed(1.0)) }
+    if side > 0.0 { draw_overview(s, mut v, high); draw_window(s, mut v, high) }
     v.stack("list", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v => draw_turns(s, mut v, wide, high) }
     v.on_input { move e => match e.kind {
         // Rows don't take clicks themselves, or they'd keep the pointer's movement to themselves, too.
@@ -201,12 +265,22 @@ priv fn draw_turns(s: App, mut v: ui.View<Msg>, wide: f32, high: f32) {
         let (a, b) = (std.f64.max(-12.0, top), std.f64.min(tall + 12.0, end))
         // One block, so it's plain where a turn starts and ends.
         set_at(mut v, 0x20_0000_0000 + k, 0.0, a, wide, b - a) { mut v => v.rect("back", ui.Box { w: .Fixed(wide), h: .Fixed((b - a).to_f32()), style: log_pane(mut v) }) }
+    }
+    if !s.fly.from_map && s.fly.much > 0.0 { set_at(mut v, 0x22_0000_0000, 0.0, s.fly.top, wide, s.fly.end - s.fly.top) { mut v => v.rect("lit", ui.Box { w: .Fixed(wide), h: .Fill, style: v.style(ui.Style { bg: .Some(pane(FLY_TINT, FLY_ALPHA * smooth(s.fly.much).to_f32())) }) }) } }
+    for k in first..c.turns.len() {
+        let t = c.turns[k]
+        let top = t.top + at
+        if top > tall { break }
+        if t.top + t.tall() + at < 0.0 { continue }
         let is_pinned = if pin is .Some(p) { p.0 == k } else { false }
+        let covered = if pin is .Some(p) { p.1 + TURN_HEAD } else { 0.0 }
         let from = t.from + (std.f64.max(0.0, -(at + t.top + t.head())) / LOG_ROW).to_u64()
         for i in from..t.to {
             let u = c.row_top(t, i)
             let y = u + at
             if y > tall { break }
+            // Behind the question there's nothing of it to see.
+            if is_pinned && y + LOG_ROW <= covered { continue }
             draw_step(s, mut v, i, y, wide)
         }
         if t.asked != NOWHERE && !is_pinned { draw_question(s, mut v, k, top, wide, false) }
@@ -223,11 +297,17 @@ priv fn draw_turns(s: App, mut v: ui.View<Msg>, wide: f32, high: f32) {
 
 /// Something at a place of a stack.
 priv fn set_at(mut v: ui.View<Msg>, ix: u64, x: f32, y: f64, w: f32, h: f64, body: |mut ui.View<Msg>| -> ()) {
-    v.col_ix(ix, ui.Box { w: .Fixed(x + w), h: .Fixed((y + h).to_f32()), pad: ui.Insets { left: x, top: y.to_f32() } }, body)
+    if y >= 0.0 { v.col_ix(ix, ui.Box { w: .Fixed(x + w), h: .Fixed((y + h).to_f32()), pad: ui.Insets { left: x, top: y.to_f32() } }, body); return }
+    // Room can't be negative, but what's too high for a column that holds on to its end sticks out at the top.
+    v.col_ix(ix, ui.Box { w: .Fixed(x + w), h: .Fixed(std.f64.max(0.0, y + h).to_f32()), justify: .End, pad: ui.Insets { left: x } }) { mut v => v.col("up", ui.Box { w: .Fixed(w), h: .Fixed(h.to_f32()) }, body) }
 }
 
-/// The step, question or turn that the card is about is lit, as far as the card is there.
-priv fn Flyout.lights(f: Flyout, of: FlyOf) -> f32 { if !f.from_map && f.of == .Some(of) { smooth(f.much).to_f32() } else { 0.0 } }
+/// How much of what's between two heights of the list is lit. The light is where the neck of the card starts, so it
+/// goes from row to row with it.
+pub fn Flyout.lights(f: Flyout, top: f64, end: f64) -> f32 {
+    if f.from_map || f.of is .None { return 0.0 }
+    (smooth(f.much) * std.f64.max(0.0, std.f64.min(1.0, (std.f64.min(end, f.end) - std.f64.max(top, f.top)) / (end - top)))).to_f32()
+}
 
 /// The panes that the steps and the overview are on.
 priv fn log_pane(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(pane(0x0b1318u32, 0.94)), border: .Some(pane(0xffffffu32, 0.055)), border_w: 1.0, radius: 9.0 }) }
@@ -237,8 +317,7 @@ priv fn draw_question(s: App, mut v: ui.View<Msg>, k: u64, y: f64, wide: f32, pi
     let t = s.watch.scroll.turns[k]
     if t.asked >= s.watch.line.chapters.len() { return }
     let q = s.watch.line.chapters[t.asked]
-    let c = s.watch.scroll
-    let lit = std.f32.max(s.fly.lights(.Turn(k)), if c.calm >= CALM_MS && c.row_under(s.log_h().to_f64()) == .Some(.Asked(k)) { 0.6 } else { 0.0 })
+    let lit = s.fly.lights(y, y + t.head())
     let high = t.head().to_f32()
     set_at(mut v, 0x21_0000_0000 + k, 0.0, y, wide, t.head()) { mut v =>
         draw_head(s, mut v, k, q, pinned, lit, wide, high)
@@ -247,7 +326,7 @@ priv fn draw_question(s: App, mut v: ui.View<Msg>, k: u64, y: f64, wide: f32, pi
 
 priv fn draw_head(s: App, mut v: ui.View<Msg>, k: u64, q: Chapter, pinned: bool, lit: f32, wide: f32, high: f32) {
     let tint = blend_tint(if pinned { 0x16232au32 } else { 0x121e24u32 }, FLY_TINT, lit)
-    v.stack("head", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(pane(tint, 1.0)), radii: .Some(ui.CornerRadii { tl: 9.0, tr: 9.0 * (1.0 - lit), br: 0.0, bl: 0.0 }), snap_children: true, clip_children: true }) }) { mut v =>
+    v.stack("head", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(pane(tint, 1.0)), radii: .Some(ui.CornerRadii { tl: 9.0, tr: 9.0 * (1.0 - lit), br: 0.0, bl: 0.0 }), snap_children: true }) }) { mut v =>
         set_at(mut v, 0, SIGN_X - 17.0, 7.0, 13.0, 13.0) { mut v => icon(mut v, "icon", "rounds", 12.0, ON_AIR) }
         let room = wide - SIGN_X - REPLAY_W
         set_at(mut v, 1, SIGN_X, 5.0, room, 17.0) { mut v => v.text_box("t", q.text, .Fixed(room), .Fixed(17.0), words(mut v, 13.0, ui.FACE_MEDIUM, 0xffffffu32)) }
@@ -265,16 +344,14 @@ priv fn blend_tint(a: u32, b: u32, t: f32) -> u32 {
 priv fn draw_step(s: App, mut v: ui.View<Msg>, i: u64, y: f64, wide: f32) {
     let e = s.watch.log.all[s.watch.scroll.rows[i]]
     let d = e.d
-    set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, LOG_ROW) { mut v => draw_step_row(s, mut v, i, e, wide) }
+    set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, LOG_ROW) { mut v => draw_step_row(s, mut v, e, wide) }
 }
 
-priv fn draw_step_row(s: App, mut v: ui.View<Msg>, i: u64, e: Done_, wide: f32) {
+priv fn draw_step_row(s: App, mut v: ui.View<Msg>, e: Done_, wide: f32) {
     let d = e.d
-    let c = s.watch.scroll
-    let lit = std.f32.max(s.fly.lights(.Step(d.id)), if c.calm >= CALM_MS && c.row_under(s.log_h().to_f64()) == .Some(.Did(i)) { 0.6 } else { 0.0 })
-    let left: f32 = if e.top { 0.0 } else { INSET }
+    let left: f32 = (if e.top { 0.0 } else { INSET }) + (if e.part { INSET } else { 0.0 })
     let room = std.f32.max(40.0, wide - WORDS_X - left - 12.0 - s.side_w(d))
-    v.stack("step", ui.Box { w: .Fixed(wide), h: .Fixed(LOG_ROW.to_f32()), style: v.style(ui.Style { bg: .Some(pane(FLY_TINT, FLY_ALPHA * lit)), snap_children: true, clip_children: true }) }) { mut v =>
+    v.stack("step", ui.Box { w: .Fixed(wide), h: .Fixed(LOG_ROW.to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
         set_at(mut v, 0, SIGN_X + left, 4.5, 13.0, 13.0) { mut v => icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) }
         set_at(mut v, 1, WORDS_X + left, 3.0, room, 16.0) { mut v => v.text_box("t", d.what, .Fixed(room), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT)) }
         // How long it took is always at the same place, and what it came to before that.
@@ -300,9 +377,11 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
     let (steps, lines): (u64, u64) = (1, 1)
     for t in c.turns { steps = std.num.max(steps, t.steps()); lines = std.num.max(lines, std.num.max(t.plus, t.minus)) }
     let at = c.start(high.to_f64())
-    let hot = if c.over >= 0.0 { if c.band_at(c.over, high.to_f64()) is .Some(b) { b.0 } else { NOWHERE } } else { NOWHERE }
+    let over = c.map_top(high.to_f64())
+    let tall = high.to_f64() - over
     v.stack("overview", ui.Box { w: .Fixed(MAP_W), h: .Fixed(high), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v =>
-        v.rect("back", ui.Box { w: .Fixed(MAP_W), h: .Fixed(high), style: log_pane(mut v) })
+        set_at(mut v, 0x2002, 0.0, over, MAP_W, tall) { mut v => v.rect("back", ui.Box { w: .Fixed(MAP_W), h: .Fixed(tall.to_f32()), style: log_pane(mut v) }) }
+        if c.window(high.to_f64()) is .Some(w) { set_at(mut v, 0x2001, 0.0, w.0, MAP_W, w.1 - w.0) { mut v => v.rect("window", ui.Box { w: .Fixed(MAP_W), h: .Fill, style: v.style(ui.Style { bg: .Some(pane(0xdcecf2u32, 0.06)) }) }) } }
         // What its card is about is part of the card.
         if s.fly.from_map && s.fly.much > 0.0 { set_at(mut v, 0x2000, 0.0, s.fly.top, MAP_W, s.fly.end - s.fly.top) { mut v => v.rect("lit", ui.Box { w: .Fixed(MAP_W), h: .Fill, style: v.style(ui.Style { bg: .Some(pane(FLY_TINT, FLY_ALPHA * smooth(s.fly.much).to_f32())) }) }) } }
         let from: u64 = 0
@@ -322,7 +401,7 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
                     let (p, q) = (std.f64.max(0.0, -top / t.tall()), std.f64.min(1.0, (high.to_f64() - top) / t.tall()))
                     g.line(ui.canvas.Pt { x: 2.0, y: (b.y + p * (b.h - 1.0)).to_f32() }, ui.canvas.Pt { x: 2.0, y: (b.y + std.f64.max(p * (b.h - 1.0) + 1.5, q * (b.h - 1.0))).to_f32() }, ui.canvas.StrokeStyle { width: 2.0, ink: pane(0xffffffu32, 0.9) })
                 }
-                let much: f32 = if b.turn == hot || seen { 1.0 } else { 0.62 }
+                let much: f32 = if seen { 1.0 } else { 0.62 + 0.38 * std.f64.min(1.0, (b.h - b.bar) / LENS).to_f32() }
                 let wide = TOOLS_W * (0.12 + 0.88 * sized_(t.steps(), steps))
                 let x = TOOLS_X
                 for k in t.kinds {
@@ -344,15 +423,35 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
             set_at(mut v, 0x1000 + b.turn, TOOLS_X.to_f32(), b.y + b.bar + 1.5, MAP_W - 10.0, 12.0) { mut v => v.text_box("t", std.text.join([ x.clone() for x in [brief_took(t.took()), files.clone()] if x != "" ], "  "), .Fixed(MAP_W - 10.0), .Fixed(11.0), v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_MONO), color: .Some(pane(0xffffffu32, 0.85 * light)) })) }
         } }
     }
+}
+
+/// What the pointer does in the overview.
+priv fn draw_overview_hold(s: App, mut v: ui.View<Msg>, high: f64) {
+    let over = s.watch.scroll.map_top(high)
+    set_at(mut v, 0x42, 0.0, over, MAP_W, high - over) { mut v => draw_map_hold(mut v, over.to_f32(), (high - over).to_f32()) }
+}
+priv fn draw_map_hold(mut v: ui.View<Msg>, by: f32, tall: f32) {
+    v.rect("hold", ui.Box { w: .Fixed(MAP_W), h: .Fixed(tall) })
     v.on_input { move e => match e.kind {
-        .Down { .. } => .Send(.TurnHold(e.y, e.rect.y))
-        .Move => .Send(.TurnOver(e.y, e.rect.y))
+        .Down { .. } => .Send(.TurnHold(e.y + by, e.rect.y - by))
+        .Move => .Send(.TurnOver(e.y + by, e.rect.y - by))
         .Up { .. } => .Send(.TurnLet)
         .Cancel => .Send(.TurnLet)
-        .Leave => .Send(.TurnOver(-1.0, e.rect.y))
+        .Leave => .Send(.TurnOver(-1.0, e.rect.y - by))
         .Wheel { dx: _, dy, precise } => .Send(.LogWheel(dy, precise))
         _ => .Pass
     } }
+}
+
+/// From the part of the overview that the list shows to the list itself.
+priv fn draw_window(s: App, mut v: ui.View<Msg>, high: f32) {
+    let c = s.watch.scroll
+    let much = if s.fly.from_map { 1.0 - smooth(s.fly.much).to_f32() } else { 1.0 }
+    v.canvas("window", ui.Size { w: MAP_GAP, h: high }) { mut g, _t => if c.window(high.to_f64()) is .Some(w) { if much > 0.0 {
+        let at = c.start(high.to_f64())
+        let (top, end) = (std.f64.max(0.5, at), std.f64.min(high.to_f64() - 0.5, at + c.all()))
+        draw_neck_sides(mut g, MAP_GAP, (w.0.to_f32(), w.1.to_f32()), (top.to_f32(), end.to_f32()), pane(0xdcecf2u32, 0.06 * much), ui.canvas.StrokeStyle { width: 1.0, ink: pane(0xdcecf2u32, 0.22 * much) })
+    } } }
 }
 
 priv fn draw_facts(s: App, mut v: ui.View<Msg>, t: Turn_, room: f32) {

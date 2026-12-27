@@ -330,8 +330,6 @@ pub fn Scroll.overview(c: Scroll, high: f64) -> Vec<Strip_> {
     let before: f64 = 0.0
     for i in 0..c.turns.len() {
         let far = i.to_f64() + 0.5 - f.to_f64() - part
-        // All of the turn that's looked at is in the lens, wherever in it one points.
-        if i == f { far = 0.0 }
         grown[i] = LENS * std.f64.exp(-(far * far) / (LENS_WIDE * LENS_WIDE))
         if i < f { before += grown[i] } else if i == f { before += grown[i] * part }
     }
@@ -342,6 +340,29 @@ pub fn Scroll.overview(c: Scroll, high: f64) -> Vec<Strip_> {
         let y = at[i] + by
         by += grown[i]
         if y + h > 0.0 && y < high { out.push(Strip_ { turn: i, y, h, bar: at[i + 1] - at[i] }) }
+    }
+    out
+}
+
+/// Where the overview starts: with few turns there's nothing above them.
+pub fn Scroll.map_top(c: Scroll, high: f64) -> f64 {
+    let bands = c.overview(high)
+    if bands.len() == 0 { return 0.0 }
+    std.f64.max(0.0, std.f64.floor((bands[0].y - MAP_ROOM) * 2.0) / 2.0)
+}
+priv const MAP_ROOM: f64 = 8.0
+
+/// What of the overview the list shows, from where to where.
+pub fn Scroll.window(c: Scroll, high: f64) -> Option<(f64, f64)> {
+    let at = c.start(high)
+    let out: Option<(f64, f64)> = .None
+    for b in c.overview(high) {
+        let t = c.turns[b.turn]
+        let top = t.top + at
+        if top + t.tall() <= 0.0 || top >= high { continue }
+        let from = b.y + std.f64.max(0.0, -top / t.tall()) * b.h
+        let to = b.y + std.f64.min(1.0, (high - top) / t.tall()) * b.h
+        out = .Some((if out is .Some(o) { o.0 } else { std.f64.max(0.0, from) }, std.f64.min(high, std.f64.max(to, from + 2.0))))
     }
     out
 }
@@ -364,13 +385,11 @@ pub fn Scroll.aim_lens(mut c: Scroll, ms: f64, high: f64) -> bool {
     if c.turns.len() == 0 { return false }
     let (at, up) = c.bands(high)
     let all = at[at.len() - 1]
-    let want = if c.over >= 0.0 { point_of(all, up, c.over) } else {
-        // From the first turn at its start to the last one at its end.
-        let y = -c.start(high) + (high - LIST_END) * c.looked(high)
-        let k = c.turn_at(y)
-        let t = c.turns[k]
-        at[k] + (at[k + 1] - at[k]) * std.f64.max(0.0, std.f64.min(0.999, (y - t.top) / t.tall()))
-    }
+    // From the first turn at its start to the last one at its end.
+    let k: u64 = if c.over < 0.0 { c.turn_at(-c.start(high) + (high - LIST_END) * c.looked(high)) } else { 0 }
+    if c.over >= 0.0 { let p = point_of(all, up, c.over); while k + 1 < c.turns.len() && at[k + 1] <= p { k += 1 } }
+    // Its middle, so all of a turn is in the lens wherever in it one points, and the lens glides to the next one.
+    let want = (at[k] + at[k + 1]) / 2.0
     if c.over < 0.0 { if c.stays is .Some(x) {
         let y = glide(x, c.looked(high), ms, 90.0)
         c.stays = if y == c.looked(high) { .None } else { .Some(y) }

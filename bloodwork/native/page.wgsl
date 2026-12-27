@@ -35,7 +35,11 @@ fn before(x: vec2f, fine: f32) -> vec2f {
   let size = vec2f(a.w * 0.5 * wide, a.w); let from_ = at - vec2f((size.x - a.z * wide) * 0.5, 0.0);
   let place = vec2f(f32(s.slot % 32u), f32(s.slot / 32u));
   return StrokeOut(clip(from_ + q * size), (place + q * vec2f(wide, 1.0)) / 32.0, s.tint, b.z * b.w, c.x, vec2f(0.0), 0.0); }
-@fragment fn stroke_f(in: StrokeOut) -> @location(0) vec4f {
+// On the card beside the steps, pages go right onto the screen instead of under the microscope.
+fn on_screen(c: vec4f) -> vec4f { return vec4f(select(shown(c.rgb), c.rgb, frame.srgb > 0.5), c.a); }
+@fragment fn stroke_f(in: StrokeOut) -> @location(0) vec4f { return stroke_ink(in); }
+@fragment fn stroke_card_f(in: StrokeOut) -> @location(0) vec4f { return on_screen(stroke_ink(in)); }
+fn stroke_ink(in: StrokeOut) -> vec4f {
   let ink = textureSampleBias(letters, flat_, in.uv, max(in.blur, 0.0) - 0.35).r;
   let part = before(in.uv + in.reach, in.fine) - before(in.uv - in.reach, in.fine);
   return vec4f(hex(in.tint), in.alpha * select(ink, part.x * part.y, in.blur < 0.0)); }
@@ -45,7 +49,9 @@ struct PlateOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @locatio
   let k = 512u + v / 6u * 2u; let q = corner(v % 6u);
   let box = nums[k]; let half_ = (box.zw - box.xy) * 0.5;
   return PlateOut(clip((box.xy + box.zw) * 0.5 + q * half_), q * half_, k); }
-@fragment fn plate_f(in: PlateOut) -> @location(0) vec4f {
+@fragment fn plate_f(in: PlateOut) -> @location(0) vec4f { return plate_ink(in); }
+@fragment fn plate_card_f(in: PlateOut) -> @location(0) vec4f { return on_screen(plate_ink(in)); }
+fn plate_ink(in: PlateOut) -> vec4f {
   let box = nums[in.k]; let about = nums[in.k + 1u]; let half_ = (box.zw - box.xy) * 0.5;
   let uv = in.p / (half_ * 2.0) + 0.5;
   let shot = textureSampleBias(picture, flat_, uv, about.z);

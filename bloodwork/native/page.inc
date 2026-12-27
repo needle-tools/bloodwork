@@ -3,18 +3,19 @@
 
 // These match the structs in page.blood and desk.blood.
 typedef struct { uint32_t row, at, slot, tint; } Stroke;
-typedef struct { uint32_t slot, plate, index, first, count, pad; } Go;
+typedef struct { uint32_t slot, plate, index, first, count, card; } Go;
 _Static_assert(sizeof(Stroke) == 16 && sizeof(Go) == 24, "layout shared with Blood and the shader");
 typedef struct { uint8_t *data; uint32_t w, h; } Shot;
 
-enum { PAGES = 12, SLOT_W = 32, SLOT_H = 64, ATLAS_W = 1024, ATLAS_H = 2048, NUMS = 1024 * 16 };
+enum { PAGES = 13, SLOT_W = 32, SLOT_H = 64, ATLAS_W = 1024, ATLAS_H = 2048, NUMS = 1024 * 16 };
 static struct {
     struct { Stroke *data; uint64_t count; Shot *picture; WGPUBuffer buf; WGPUTextureView view; WGPUBindGroup group; bool lost; } page[PAGES];
     uint8_t *atlas;
     WGPUTextureView letters, blank;
     WGPUBuffer nums;
     WGPUBindGroupLayout layout;
-    WGPURenderPipeline stroke, plate;
+    WGPURenderPipeline stroke, plate, card_stroke, card_plate;
+    float card[4];              // what of the window the card beside the steps has for a page
     float values[NUMS / 4];
     Go *steps;
     uint64_t count, room;
@@ -72,6 +73,8 @@ void bloodwork_pages_set(const float *lanes, uint64_t lane_count, const float *p
     P.count = count;
 }
 
+void bloodwork_page_card(const float *box, uint64_t count) { if (count == 4) memcpy(P.card, box, sizeof P.card); }
+
 // 1 when this page went away with the window's device and has to be put again.
 uint64_t bloodwork_page_lost(uint32_t i) { return i < PAGES && P.page[i].lost; }
 
@@ -81,10 +84,11 @@ static void pages_release(void) {
     if (P.letters) wgpuTextureViewRelease(P.letters);
     wgpuTextureViewRelease(P.blank); wgpuBufferRelease(P.nums); wgpuBindGroupLayoutRelease(P.layout);
     wgpuRenderPipelineRelease(P.stroke); wgpuRenderPipelineRelease(P.plate);
+    wgpuRenderPipelineRelease(P.card_stroke); wgpuRenderPipelineRelease(P.card_plate);
     P.letters = NULL; P.layout = NULL;
 }
 
-static void pages_prepare(WGPUDevice device, WGPUQueue queue, WGPUShaderModule module) {
+static void pages_prepare(WGPUDevice device, WGPUQueue queue, WGPUShaderModule module, WGPUTextureFormat format) {
     WGPUBindGroupLayoutEntry e[4];
     for (uint32_t i = 0; i < 4; i++) {
         e[i] = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
@@ -102,6 +106,8 @@ static void pages_prepare(WGPUDevice device, WGPUQueue queue, WGPUShaderModule m
     WGPUPipelineLayout layout = wgpuDeviceCreatePipelineLayout(device, &pd);
     pipeline(&P.stroke, module, layout, "stroke_v", "stroke_f", WGPUPrimitiveTopology_TriangleList, WGPUTextureFormat_RGBA16Float, false);
     pipeline(&P.plate, module, layout, "plate_v", "plate_f", WGPUPrimitiveTopology_TriangleList, WGPUTextureFormat_RGBA16Float, false);
+    pipeline(&P.card_stroke, module, layout, "stroke_v", "stroke_card_f", WGPUPrimitiveTopology_TriangleList, format, false);
+    pipeline(&P.card_plate, module, layout, "plate_v", "plate_card_f", WGPUPrimitiveTopology_TriangleList, format, false);
     wgpuPipelineLayoutRelease(layout);
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.size = NUMS; bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
@@ -150,14 +156,24 @@ static void pages_upload(WGPUQueue queue) {
     }
 }
 
-static void pages_draw(WGPURenderPassEncoder p) {
+static void pages_draw(WGPURenderPassEncoder p, bool card) {
     uint32_t bound = PAGES;
     for (uint64_t k = 0; k < P.count; k++) {
         const Go *g = &P.steps[k];
-        if (g->slot >= PAGES || !P.page[g->slot].group) continue;
+        if ((g->card != 0) != card || g->slot >= PAGES || !P.page[g->slot].group) continue;
         if (bound != g->slot) { bound = g->slot; wgpuRenderPassEncoderSetBindGroup(p, 1, P.page[bound].group, 0, NULL); }
-        wgpuRenderPassEncoderSetPipeline(p, g->plate ? P.plate : P.stroke);
+        wgpuRenderPassEncoderSetPipeline(p, card ? (g->plate ? P.card_plate : P.card_stroke) : g->plate ? P.plate : P.stroke);
         // The first corner says which lane or plate it is.
         wgpuRenderPassEncoderDraw(p, 6, g->plate ? 1 : g->count, g->index * 6, g->plate ? 0 : g->first);
     }
+}
+
+// The page on the card, over the finished picture. Only what's in its box is drawn.
+static void pages_draw_card(WGPURenderPassEncoder p, uint32_t width, uint32_t height, float scale) {
+    const float x = fmaxf(0, P.card[0] * scale), y = fmaxf(0, P.card[1] * scale);
+    const float right = fminf((float)width, (P.card[0] + P.card[2]) * scale), low = fminf((float)height, (P.card[1] + P.card[3]) * scale);
+    if (right - x < 1 || low - y < 1) return;
+    wgpuRenderPassEncoderSetScissorRect(p, (uint32_t)x, (uint32_t)y, (uint32_t)(right - x), (uint32_t)(low - y));
+    pages_draw(p, true);
+    wgpuRenderPassEncoderSetScissorRect(p, 0, 0, width, height);
 }

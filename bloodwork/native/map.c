@@ -329,7 +329,7 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     wgpuPipelineLayoutRelease(blur);
     wgpuPipelineLayoutRelease(layout);
     wgpuPipelineLayoutRelease(show);
-    pages_prepare(device, queue, module);
+    pages_prepare(device, queue, module, format);
     make_pipelines();
     wgpuShaderModuleRelease(module);
 
@@ -578,7 +578,7 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         run(p, &ground, 1);
         if (sunk) { wgpuRenderPassEncoderSetBindGroup(p, 1, M.sunk_group[1], 0, NULL); run(p, &compose, 1); }
         run(p, things, many);
-        pages_draw(p);
+        pages_draw(p, false);
         wgpuRenderPassEncoderEnd(p);
         wgpuRenderPassEncoderRelease(p);
         fill(encoder, M.soft[2], M.down, M.group, M.blur_group[0]);
@@ -596,6 +596,7 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
     wgpuRenderPassEncoderSetBindGroup(pass, 1, M.show_group, 0, NULL);
     wgpuRenderPassEncoderSetPipeline(pass, M.show);
     wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    pages_draw_card(pass, width, height, scale);
 }
 
 static void take(int which, const void *from, uint64_t count) {

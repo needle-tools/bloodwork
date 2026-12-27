@@ -278,13 +278,13 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
         if name.starts_with("request_user_input") { a.now(.Asking, "", at) } else { a.doing = .Running; a.heard = std.num.max(a.heard, at) }
         return
     }
-    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if field(line, p, b"call_id") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, false); a.tell(mark, string_in(line, p, b"output", MOST_RESULT)) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
+    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if field(line, p, b"call_id") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, false); a.tell(mark, texts_in(line, p, b"output")) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
     if !says(line, t, b"item_completed") { return }
     let .Some(i) = field(line, p, b"item") else { return }
     let .Some(k) = field(line, i, b"type") else { return }
     if says(line, k, b"UserMessage") { a.now(.Thinking, "", at); return }
     if says(line, k, b"FileChange") { a.codex_changes(line, i, at) }
-    if says(line, k, b"CommandExecution") { if field(line, i, b"command") is .Some(c) { a.codex_ran(line, i, c, at) }; if field(line, i, b"command") is .Some(c) { let all = values(line, c); if all.len() > 0 { a.now(.Running, command_told(text_at(line, all[all.len() - 1], 20_000)).1, at) } } }
+    if says(line, k, b"CommandExecution") { if field(line, i, b"command") is .Some(c) { let what = a.codex_ran(line, i, c, at); if what != "" { a.now(.Running, what, at) } } }
 }
 
 /// The files that Codex changed, with how much.
@@ -308,17 +308,36 @@ priv fn Tail.codex_changes(mut a: Tail, line: [u8], item: u64, at: i64) {
     }
 }
 
-/// A command of Codex that's done. It says what the tool that's still open is doing, if nothing did.
-priv fn Tail.codex_ran(mut a: Tail, line: [u8], item: u64, c: u64, at: i64) {
+/// A command of Codex that's done, with what it printed. It says what the tool that's still open is doing, if nothing
+/// did. It gives what the command does.
+priv fn Tail.codex_ran(mut a: Tail, line: [u8], item: u64, c: u64, at: i64) -> str {
     let all = values(line, c)
-    if all.len() == 0 { return }
-    let command = text_at(line, all[all.len() - 1], 20_000)
-    let (act, what) = command_told(command)
+    if all.len() == 0 { return "" }
+    let from = all[all.len() - 1]
+    let u = nicify.tool("Bash", "{\"command\":${std.text.from_utf8_lossy(line[from..value_end(line, from)])}}", "")
+    let d = deed_as(u, a.s.cwd)
+    let what = d.what.clone()
+    let result = string_in(line, item, b"aggregated_output", MOST_RESULT)
+    let (note, failed) = went(u, result)
+    d.note = note; d.out = printed(result)
     let bad = if field(line, item, b"exit_code") is .Some(v) { line[v] != '0' && line[v] != 'n' } else { false }
-    let i = a.deeds.find_index({ d => d.ended == 0 && (d.what == "" || d.script) }) ?? NOWHERE
-    if i != NOWHERE { a.deeds[i].script = false; a.deeds[i].act = act; a.deeds[i].what = what; a.deeds[i].bad = bad; a.turns += 1; return }
-    if a.deeds.any({ d => d.what == what && (d.ended == 0 || at - d.ended < 2000) }) { return }
-    a.begin(Deed { id: mark_of(std.bytes.of_str("$what $at")), act, what, began: at, ended: at + 1, bad })
+    d.bad = bad || failed
+    let took: i64 = 0
+    if field(line, item, b"duration") is .Some(t) { if line[t] == '{' {
+        if field(line, t, b"secs") is .Some(x) { took += whole_at(line, x) * 1000 }
+        if field(line, t, b"nanos") is .Some(x) { took += whole_at(line, x) / 1_000_000 }
+    } }
+    let i = a.deeds.find_index({ x => x.ended == 0 && (x.what == "" || x.script) }) ?? NOWHERE
+    if i == NOWHERE { i = a.deeds.find_index({ x => x.what == what && x.out == "" && (x.ended == 0 || at - x.ended < 2000) }) ?? NOWHERE }
+    if i != NOWHERE {
+        d.id = a.deeds[i].id; d.began = a.deeds[i].began; d.ended = a.deeds[i].ended
+        a.deeds[i] = move d
+        a.turns += 1
+        return what
+    }
+    d.id = mark_of(std.bytes.of_str("$what $at")); d.began = at - took; d.ended = std.num.max(at, d.began + 1)
+    a.begin(move d)
+    what
 }
 
 /// What someone sees of a tool of the agents that name their tools in lower case.
@@ -344,7 +363,7 @@ priv fn Tail.hear_pi(mut a: Tail, line: [u8]) {
     if says(line, role, b"user") { a.end_all(at); a.now(.Thinking, "", at); return }
     if says(line, role, b"toolResult") {
         let bad = if field(line, m, b"isError") is .Some(e) { line[e] == 't' } else { false }
-        if field(line, m, b"toolCallId") is .Some(id) { a.end(mark_of(line[id..string_end(line, id)]), at, bad) }
+        if field(line, m, b"toolCallId") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, bad); a.gives(mark, result_in(line, m)) }
         a.doing = .Thinking; a.since = at; a.heard = std.num.max(a.heard, at); return }
     if !says(line, role, b"assistant") { return }
     let said: str = ""
@@ -431,7 +450,8 @@ pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
 
 /// What it's doing at `now`, with what only the time tells.
 pub fn Tail.state(a: Tail, now: i64) -> Doing {
-    if a.tools.any({ p => p.doing == .Asking || (p.quick && now - p.at > QUICK_MS) }) { return .Asking }
+    // Next to a command, a quick one may only be queued.
+    if a.tools.any({ p => p.doing == .Asking }) || (a.tools.any({ p => p.quick && now - std.num.max(p.at, a.heard) > QUICK_MS }) && !a.tools.any({ p => !p.quick })) { return .Asking }
     if a.last is .Some(d) { if now - a.heard > SAID_MS { return d } }
     a.doing
 }

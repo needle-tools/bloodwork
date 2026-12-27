@@ -199,3 +199,26 @@ test "a file that a command writes counts as changed" {
     let _ = a.take(told_lines([claude_line("assistant", 1, uses("t1", "Bash", "{\"command\":\"echo flour > src/list.txt\"}"), "")]))
     assert a.deeds[0].act.changes() && a.deeds[0].path == "/work/app/src/list.txt"
 }
+
+test "a command of Codex keeps what it was, printed and took" {
+    let a = Tail { teller: .Codex }
+    let line = codex_line(9, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"npx vitest run a.test.js\"],\"aggregated_output\":\" Tests  2 failed | 5 passed (7)\",\"exit_code\":1,\"duration\":{\"secs\":3,\"nanos\":500000000}}}")
+    let _ = a.take(std.bytes.of_str("$line\n"))
+    assert a.deeds.len() == 1
+    let d = a.deeds[0]
+    assert d.what == "Run Vitest tests a.test.js" && d.how == "npx vitest run a.test.js" && d.out.contains("2 failed") && d.bad && d.note.contains("5") && d.ended - d.began == 3500
+}
+
+test "a quick step that's queued behind a command doesn't wait for a person" {
+    let a = Tail { teller: .Claude }
+    let read = "{\"type\":\"tool_use\",\"id\":\"r\",\"name\":\"Read\",\"input\":{\"file_path\":\"/w/a.png\"}}"
+    let run = "{\"type\":\"tool_use\",\"id\":\"b\",\"name\":\"Bash\",\"input\":{\"command\":\"make\"}}"
+    let all = ""
+    for x in [run, read] { all = "$all{\"type\":\"assistant\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"content\":[$x]}}\n" }
+    let _ = a.take(std.bytes.of_str(all))
+    let later = a.tools[0].at + 60_000
+    assert a.tools.len() == 2 && a.state(later) != .Asking
+    all = "$all{\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:59.000Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"content\":\"ok\"}]}}\n"
+    let _ = a.take(std.bytes.of_str(all))
+    assert a.tools.len() == 1 && a.state(later) != .Asking && a.state(later + 60_000) == .Asking
+}
