@@ -5,6 +5,18 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <signal.h>
 #import <ServiceManagement/ServiceManagement.h>
+
+/// With BLOODWORK_DRIVE a script uses the app without a window (see ui-webgpu/drive.inc). Then nothing leaves
+/// it: what would have happened is written down instead.
+bool bloodwork_kept_in(const char *what, const uint8_t *more, uint64_t len) {
+    const char *dir = getenv("BLOODWORK_DRIVE");
+    if (!dir) return false;
+    char at[1024]; snprintf(at, sizeof at, "%s/outside", dir);
+    FILE *f = what ? fopen(at, "a") : NULL;
+    if (f) { fprintf(f, "%s %.*s\n", what, (int)len, more ? (const char *)more : ""); fclose(f); }
+    return true;
+}
+#define kept_in bloodwork_kept_in
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/file.h>
@@ -85,7 +97,7 @@ static BloodworkMenu *g_menu;
 
 uint64_t bloodwork_login(void) { return SMAppService.mainAppService.status == SMAppServiceStatusEnabled; }
 
-void bloodwork_login_toggle(void) {
+void bloodwork_login_toggle(void) { if (kept_in("login item", NULL, 0)) return;
     @autoreleasepool {
         NSError *error = nil;
         SMAppService *app = SMAppService.mainAppService;
@@ -147,7 +159,7 @@ static void show_in_dock(bool on) {
     if (NSApp.activationPolicy != want) [NSApp setActivationPolicy:want];
 }
 
-void bloodwork_tray_open(uint64_t window) {
+void bloodwork_tray_open(uint64_t window) { if (kept_in(NULL, NULL, 0)) return;
     quit_on_signals();
     @autoreleasepool {
         g_menu = [BloodworkMenu new];
@@ -423,7 +435,7 @@ void bloodwork_tray_steps(const uint8_t *lists, uint64_t len) {
     }
 }
 
-void bloodwork_show_in_finder(const uint8_t *path, uint64_t len) {
+void bloodwork_show_in_finder(const uint8_t *path, uint64_t len) { if (kept_in("shown in Finder", path, len)) return;
     @autoreleasepool {
         // What was deleted since is shown by where it was.
         NSString *at = text(path, len);
@@ -446,7 +458,7 @@ uint64_t bloodwork_resources(uint8_t *out, uint64_t len) {
 }
 
 // Opens a file as text. What usually opens it might run it instead, as with scripts.
-void bloodwork_edit_file(const uint8_t *path, uint64_t len) {
+void bloodwork_edit_file(const uint8_t *path, uint64_t len) { if (kept_in("opened in the editor", path, len)) return;
     @autoreleasepool {
         NSURL *editor = [NSWorkspace.sharedWorkspace URLForApplicationToOpenContentType:UTTypeSourceCode] ?: [NSWorkspace.sharedWorkspace URLForApplicationToOpenContentType:UTTypePlainText];
         if (!editor) return;
@@ -486,7 +498,7 @@ void bloodwork_right_at(float *out, uint64_t n) {
 uint64_t bloodwork_choice(void) { return g_choice; }
 
 // One line each: a symbol, a tab and the words. An empty line is a gap.
-void bloodwork_choose(const uint8_t *lines, uint64_t len) {
+void bloodwork_choose(const uint8_t *lines, uint64_t len) { if (kept_in("menu", lines, len)) return;
     @autoreleasepool {
         static BloodworkChoice *target;
         if (!target) target = [BloodworkChoice new];
@@ -505,25 +517,25 @@ void bloodwork_choose(const uint8_t *lines, uint64_t len) {
     }
 }
 
-void bloodwork_copy_text(const uint8_t *p, uint64_t n) {
+void bloodwork_copy_text(const uint8_t *p, uint64_t n) { if (kept_in("copied", p, n)) return;
     @autoreleasepool { [NSPasteboard.generalPasteboard clearContents]; [NSPasteboard.generalPasteboard setString:text(p, n) forType:NSPasteboardTypeString]; }
 }
 
-void bloodwork_open_file(const uint8_t *path, uint64_t len) {
+void bloodwork_open_file(const uint8_t *path, uint64_t len) { if (kept_in("opened", path, len)) return;
     @autoreleasepool { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:text(path, len)]]; }
 }
 
 // After the window closes, so whatever was in use before gets the keyboard back.
-void bloodwork_step_back(void) {
+void bloodwork_step_back(void) { if (kept_in(NULL, NULL, 0)) return;
     @autoreleasepool { [NSApp hide:nil]; show_in_dock(false); }
 }
 
-void bloodwork_come_forward(void) {
+void bloodwork_come_forward(void) { if (kept_in(NULL, NULL, 0)) return;
     @autoreleasepool { show_in_dock(true); if (!NSApp.active) [NSApp activateIgnoringOtherApps:YES]; }
 }
 
 // Asks for a folder. Returns the path's length, or 0 when cancelled.
-uint64_t bloodwork_choose_folder(uint8_t *out, uint64_t room) {
+uint64_t bloodwork_choose_folder(uint8_t *out, uint64_t room) { if (kept_in("dialog to choose a folder", NULL, 0)) return 0;
     @autoreleasepool {
         [NSApp activateIgnoringOtherApps:YES];
         NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -547,7 +559,7 @@ static uint64_t put_path(NSURL *url, uint8_t *out, uint64_t room) {
     return n;
 }
 
-uint64_t bloodwork_choose_save(uint8_t *out, uint64_t room) {
+uint64_t bloodwork_choose_save(uint8_t *out, uint64_t room) { if (kept_in("dialog to save", NULL, 0)) return 0;
     @autoreleasepool {
         [NSApp activateIgnoringOtherApps:YES];
         NSSavePanel *panel = [NSSavePanel savePanel];
@@ -558,7 +570,7 @@ uint64_t bloodwork_choose_save(uint8_t *out, uint64_t room) {
     }
 }
 
-uint64_t bloodwork_choose_shot(uint8_t *out, uint64_t room) {
+uint64_t bloodwork_choose_shot(uint8_t *out, uint64_t room) { if (kept_in("dialog to open", NULL, 0)) return 0;
     @autoreleasepool {
         [NSApp activateIgnoringOtherApps:YES];
         NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -578,7 +590,7 @@ static NSAttributedString *words(NSString *text, double size, NSFontWeight weigh
 
 // Puts a picture of the map on the clipboard: the part between `left` and `right`, its names and a
 // line about what it shows. Each line of `labels` is x, y, width, size and colour, then the text.
-uint64_t bloodwork_copy_picture(const uint8_t *labels, uint64_t labels_len, const uint8_t *about, uint64_t about_len, float left, float right) {
+uint64_t bloodwork_copy_picture(const uint8_t *labels, uint64_t labels_len, const uint8_t *about, uint64_t about_len, float left, float right) { if (kept_in("picture copied", NULL, 0)) return 1;
     @autoreleasepool {
         uint32_t w = 0, h = 0;
         float k = 1;
@@ -647,7 +659,7 @@ uint64_t bloodwork_only_one(const uint8_t *path, uint64_t len) {
     }
 }
 
-void bloodwork_browse(const uint8_t *url, uint64_t len) { @autoreleasepool { NSURL *u = [NSURL URLWithString:text(url, len)]; if (u) [NSWorkspace.sharedWorkspace openURL:u]; } }
+void bloodwork_browse(const uint8_t *url, uint64_t len) { if (kept_in("opened", url, len)) return; @autoreleasepool { NSURL *u = [NSURL URLWithString:text(url, len)]; if (u) [NSWorkspace.sharedWorkspace openURL:u]; } }
 
 int64_t bloodwork_zone(void) { return NSTimeZone.localTimeZone.secondsFromGMT; }
 

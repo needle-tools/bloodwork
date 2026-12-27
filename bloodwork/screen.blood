@@ -109,6 +109,7 @@ priv fn draw_foot(s: App, mut v: ui.View<Msg>) {
             let calm = s.status == "Up to date"
             if s.mode == .Projects && s.projects.list.len() > 0 { caption(mut v, "many", "${count_text(s.projects.list.len())} projects") }
             caption(mut v, "size", s.detail)
+            if s.mode == .Disk && s.fits > 0 && s.shot == "" { caption(mut v, "free", "${size_text(s.free)} free") }
             if s.shot != "" { v.row("shot", ui.Box { w: .Hug, style: quiet(mut v, true) }) { mut v => v.on_click(.LeaveShot); caption(mut v, "t", "Snapshot, back to the disk") } }
             let doing = if !calm { s.status.clone() } else if s.mode == .Projects { s.doing.clone() } else { "" }
             if doing != "" { v.row("doing", ui.Box { w: .Hug, style: v.style(ui.Style { fade_enter: true, fade_exit: true, opacity: 0.8 }) }) { mut v => caption(mut v, "t", doing) } }
@@ -149,9 +150,9 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
             }
             if s.mode == .Projects && s.scope_ != .All {
                 v.row("scope", ui.Box { w: .Hug, h: .Fixed(28.0), style: last, align: .Center, gap: 6.0 }) { mut v =>
-                    v.on_click(.ShowAll)
+                    v.on_click(if here { .Everything } else { .ShowAll })
                     v.text("t", match s.scope_ { .Around(i) => "Only ${s.full.list[i].name}", .Crew => s.crew_name(), .Package(i) => s.full.packages[i].name.clone(), .All => "" }, words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
-                    icon(mut v, "x", "close", 9.0, MUTED)
+                    v.row("shut", ui.Box { w: .Fixed(18.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v => v.on_click(.ShowAll); icon(mut v, "x", "close", 9.0, MUTED) }
                 }
             }
             if s.cluster is .Some(c) { if c < s.projects.clusters.len() {
@@ -358,13 +359,14 @@ priv fn draw_rows(s: App, mut v: ui.View<Msg>) {
     let name = words(mut v, 11.5, ui.FACE_REGULAR, TEXT)
     let row = v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(8.0, 3.0), hover_bg: .Some(pane(0xffffffu32, 0.05)) })
     let h: u64 = 0
+    // What a step did changes with every step, so nothing fades there.
     // Rows belong to their section, so they stay themselves when another section comes in above.
     let (section, from) = (0u64, 0u64)
     for i in 0..s.panel.rows.len() {
         let r = s.panel.rows[i]
         if h < s.panel.heads.len() && s.panel.heads[h].0 == i {
             v.col("head${h}", ui.Box { pad: ui.Insets { left: 8.0, top: 14.0, bottom: 3.0 } }) { mut v => caption(mut v, "t", s.panel.heads[h].1) }
-            section = seed_bits(s.panel.heads[h].1.clone()) * 1000; from = i
+            section = if h == 0 { 1_000_000 } else { seed_bits(s.panel.heads[h].1.clone()) * 1000 }; from = i
             h += 1
         }
         v.col_ix(section + i - from, ui.Box { style: row, gap: 3.0 }) { mut v =>
@@ -386,7 +388,7 @@ priv fn draw_panel(s: App, mut v: ui.View<Msg>) {
         let back = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: TOP_H + 6.0, right: 14.0, bottom: 10.0 }, blocks_input: true, fade_enter: true, fade_exit: true })
         v.col("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fill, style: back }) { mut v =>
             // What it says about one cell fades over to what it says about the next.
-            v.col_ix((if s.reel.what != .Nothing && s.selected == 0u32 { 1_000_000_000_000u64 } else { 0u64 }) + s.selected.to_u64() + (if s.has_file() { seed_bits(s.file) } else { 0 }), ui.Box { w: .Fill, h: .Fill, gap: 3.0, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+            v.col_ix((if s.reel.what != .Nothing && s.selected == 0u32 { 1_000_000_000_000u64 } else { 0u64 }) + s.selected.to_u64() + (if s.has_file() { seed_bits(s.file) } else { 0 }), ui.Box { w: .Fill, h: .Fill, gap: 3.0, style: v.style(ui.Style { fade_enter: true, snap_children: s.reel.what != .Nothing }) }) { mut v =>
                 v.col("about", ui.Box { pad: ui.Insets.xy(8.0, 0.0), gap: 3.0 }) { mut v =>
                     v.text_box("title", s.panel.title, .Fill, .Fixed(20.0), words(mut v, 14.5, ui.FACE_MEDIUM, TEXT))
                     if s.panel.path != "" { v.text_box("path", folder_text(s.panel.path, s.home), .Fill, .Fixed(14.0), small) }
@@ -398,7 +400,7 @@ priv fn draw_panel(s: App, mut v: ui.View<Msg>) {
                 }
                 v.row("do", ui.Box { gap: if on_windows() { 0.0 } else { 4.0 }, pad: ui.Insets { left: if on_windows() { 0.0 } else { 2.0 }, top: 3.0 } }) { mut v =>
                     // A history's own details have the same buttons in the same places.
-                    let about: Option<u64> = if s.selected == 0u32 { if s.reel.what is .Past(k) { .Some(k) } else { .None } } else { s.whole_of(s.selected) }
+                    let about: Option<u64> = if s.has_file() { .None } else if s.selected == 0u32 { if s.reel.what is .Past(k) { .Some(k) } else { .None } } else { s.whole_of(s.selected) }
                     if s.mode == .Projects { if about is .Some(i) {
                         let alone = s.scope_ == .Around(i)
                         let past = s.reel.what == .Past(i)
@@ -407,7 +409,7 @@ priv fn draw_panel(s: App, mut v: ui.View<Msg>) {
                         tool(mut v, "past", "clock", "History", past, TEXT, if past { .Untell } else { .Tell(.Past(i)) })
                         tool(mut v, "files", "file", "Files", files, TEXT, if files { .CloseReader } else { .Browse_(i) })
                     } }
-                    if s.mode == .Disk && s.selected == 0u32 {
+                    if s.mode == .Disk && !s.has_file() {
                         let story = s.reel.what == .Mix && s.mix.sources.contains(.Disk)
                         tool(mut v, "story", "clock", "History", story, TEXT, if story { .Untell } else { .MixNow([Source.Disk].to_vec(), .Always) })
                     }
@@ -550,7 +552,7 @@ priv fn shell(s: App, mut sh: ui.app.Shell<Window, Msg>) needs { DesktopSys } {
         capacity: 8192
     })
     sh.on_change({ i => .Resized { w: i.w, h: i.h } })
-    if s.headless { sh.every("frame", std.time.millis(16), .Refresh) } else { sh.on_close(.Close) }
+    if s.headless || s.driven { sh.every("frame", std.time.millis(16), .Refresh) } else { sh.on_close(.Close) }
     if s.prefs.open { sh.window_with(.Settings, "Settings", settings); sh.on_close(.Set(.Shut)) }
     if s.prefs.reopen_at != 0 { sh.at("places", s.prefs.reopen_at, .Set(.Reopen)) }
     sh.fd(DesktopSys.wake_fd(), .Wake)
@@ -715,6 +717,8 @@ pub fn run_app(args: Vec<str>) -> u8
         if args[i] == "--jump" { s.jump = true }
         if args[i] == "--bench" { bench = true }
         if args[i] == "--headless-render" { s.headless = true }
+        // A script uses it, without a window: see ui-webgpu/drive.inc.
+        if args[i] == "--headless-daemon" { s.driven = true; s.settings.sound = 0.0 }
         // Only the menu-bar item, until someone opens the window.
         if args[i] == "--quiet" { s.shown = false }
     }
@@ -859,7 +863,7 @@ pub fn run_app(args: Vec<str>) -> u8
                     s.on(.Evidence, live, study, model)
                     for _i in 0..500 { if s.reader.open { break }; std.time.sleep(std.time.millis(10)); s.refresh(live, study) }
                 }
-                if bench { std.sys.Stdio.eprintln("replay frame: ${s.measure_reel(live, study)} us") }
+                if bench { std.sys.Stdio.eprintln("replay frame: ${s.measure_reel(live, study)}") }
             }
             if bench && s.mode == .Projects { std.sys.Stdio.eprintln("breakdown: ${s.measure_heaps(live)} us for ${s.full.list.len()} projects") }
             if file != "" && !s.headless { live.with { mut l => if s.selected != 0u32 { let _there = s.aim_at(l.index.tree, l.version, "${path_str(l.index.tree, s.selected)}/$file", 0) } } }

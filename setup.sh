@@ -152,7 +152,7 @@ cp -R .deps/blood/pkg/abi .deps/blood/pkg/ui .deps/blood/pkg/verify .deps/blood/
 mkdir -p "$ui/wgpu"
 cp -R .deps/wgpu/include .deps/wgpu/lib "$ui/wgpu/"
 rm -f "$ui/wgpu/lib/"*.dylib "$ui/wgpu/lib/"*.dll "$ui/wgpu/lib/"*.dll.lib "$ui/wgpu/lib/"*.pdb
-cp ui-webgpu/*.m ui-webgpu/*.h "$ui/mac/"
+cp ui-webgpu/*.m ui-webgpu/*.h ui-webgpu/drive.inc "$ui/mac/"
 cp ui-webgpu/wgpu_win.c "$ui/win/"
 "$python" ui-webgpu/patch.py "$ui"
 echo "$stamp" > .deps/stamp

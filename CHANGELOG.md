@@ -4,6 +4,10 @@
 
 ### Added
 
+- See what your agents did in the last day, week or month: which projects they changed, which session did how much, and what isn't committed yet. Pick Today, Week or Month in the Sessions list, or type "what agents did today" after ⌘K. "Replay last day" plays all of it.
+- See who changed a file: its details list the sessions and commits that did, with the agent that made each commit. A click goes to that moment.
+- See what can go when the disk is full: Disk shows how much is free, and how much packages, build files, caches and Unity's import cache take. A folder says whether it can be made again, and whether its project has work that isn't committed or pushed.
+- The disk's history lists when the disk filled up the most, what was gone again soon after, and which session worked in a folder while it grew.
 - Search every file on the disk as you type, by name, kind, size, date and place: press ⌘K and write `kind:3d >100MB`, `.mp4 changed:7d` or `castle in:shop -backup`. The buttons below the field do the same. "Show these on the map" lights up the folders they're in.
 - `bloodwork files` does the same in the terminal.
 - Follow agent sessions while they work, all of them or the ones you pick: with L, the button at the top, the Sessions list or Jump to. You see where each one is, what it's doing, and when it's waiting for you. Moving the map stops the view from going along, and F or Follow takes it back.

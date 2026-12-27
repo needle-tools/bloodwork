@@ -1,0 +1,199 @@
+/// What agents did in the last day, week or month: which projects changed, who did the most, and what
+/// nobody has committed yet.
+namespace bloodwork
+
+/// Work of a session in one hour, in one of the projects it's been in.
+@derive(Eq, Copy)
+pub struct Spell { pub hour: i64, pub at: u32, pub edits: u32 = 0, pub commits: u32 = 0 }
+
+@derive(Eq)
+pub struct Lately {
+    pub edits: u64 = 0
+    pub commits: u64 = 0
+    /// Sessions by place in `briefs`, and projects of the full list, each with its changes, the most first.
+    pub sessions: Vec<(u64, u64)> = []
+    pub projects: Vec<(u64, u64)> = []
+}
+
+pub fn hour_of(ms: i64) -> i64 { ms / 3_600_000 }
+
+/// Notes a step of a session. They're in order, more or less, so the hour is among the last ones.
+pub fn Brief.did(mut b: Brief, at: i64, project: u32, kind: u8) {
+    if kind != EDIT && kind != COMMIT { return }
+    let hour = hour_of(at)
+    let i = b.spells.len()
+    while i > 0 && i + 12 > b.spells.len() {
+        i -= 1
+        if b.spells[i].hour == hour && b.spells[i].at == project { if kind == EDIT { b.spells[i].edits += 1 } else { b.spells[i].commits += 1 }; return }
+    }
+    b.spells.push(Spell { hour, at: project, edits: if kind == EDIT { 1 } else { 0 }, commits: if kind == COMMIT { 1 } else { 0 } })
+}
+
+/// The first hour of what the list of sessions is about.
+pub fn App.since_hour(s: App) -> i64 { if s.since_days == 0 { i64.MIN } else { hour_of(s.now_s * 1000) - s.since_days * 24 } }
+
+/// A session and those it started, by place in `briefs`.
+priv fn App.family(s: App, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = [i]
+    let k: u64 = 0
+    while k < out.len() { for q in s.briefs[out[k]].kids { if q < s.briefs.len() && !out.contains(q) { out.push(q) } }; k += 1 }
+    out
+}
+
+/// How much a session and those it started changed in projects since an hour.
+pub fn App.changes_of(s: App, i: u64, since: i64) -> u64 {
+    let sum: u64 = 0
+    for k in s.family(i) { for q in s.briefs[k].spells { if q.hour >= since { sum += q.edits.to_u64() } } }
+    sum
+}
+
+pub fn changes_text(n: u64) -> str { if n == 1 { "1 change" } else { "${count_text(n)} changes" } }
+
+pub fn App.lately(s: App) -> Lately {
+    let since = s.since_hour()
+    let out = Lately {}
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..s.full.list.len() { at.insert(s.full.list[i].path.clone(), i) }
+    let much: Vec<u64> = Vec.filled(s.full.list.len(), 0u64)
+    for i in s.crew_list() {
+        let mine: u64 = 0
+        for k in s.family(i) {
+            let b = s.briefs[k]
+            for q in b.spells {
+                if q.hour < since { continue }
+                mine += q.edits.to_u64(); out.commits += q.commits.to_u64()
+                let p = at.get(b.at[q.at.to_u64()].0) ?? NOWHERE
+                if p != NOWHERE { much[p] += q.edits.to_u64() }
+            }
+        }
+        out.edits += mine
+        out.sessions.push((i, mine))
+    }
+    for i in 0..much.len() { if much[i] > 0 { out.projects.push((i, much[i])) } }
+    out.projects.sort_by_key({ p => -p.1.to_i64() })
+    out.sessions.sort_by_key({ q => -q.1.to_i64() })
+    out
+}
+
+pub fn days_text(days: i64) -> str { if days == 1 { "Last day" } else { "Last $days days" } }
+
+/// Whether the panel sums up what the list of sessions is about.
+pub fn App.sums_up(s: App) -> bool { s.since_days > 0 && s.tales && s.browse && !s.reviewing && s.mode == .Projects && s.selected == 0u32 && s.reel.what == .Nothing && !s.watch.on }
+
+pub fn App.describe_lately(s: App) -> Panel {
+    let l = s.lately()
+    let p = Panel { title: days_text(s.since_days), size: changes_text(l.edits) }
+    p.facts = "${sessions_text(l.sessions.len())}, ${if l.projects.len() == 1 { "1 project" } else { "${count_text(l.projects.len())} projects" }}, ${if l.commits == 1 { "1 commit" } else { "${count_text(l.commits)} commits" }}"
+    if l.projects.len() > 0 { p.heads.push((0, "Changed")) }
+    for i in 0..std.num.min(10u64, l.projects.len()) {
+        let (k, n) = l.projects[i]
+        let q = s.full.list[k]
+        p.rows.push(Row { name: q.name.clone(), value: count_text(n), share: share(n.to_i64(), l.projects[0].1.to_i64()), color: list_color(q), go: .Some(.GoTo(q.id)) })
+    }
+    if l.projects.len() > 10 { p.rows.push(Row { name: "${l.projects.len() - 10} more", value: "", color: MUTED, go: .Some(.CrewFlip) }) }
+    if l.sessions.len() > 0 { p.heads.push((p.rows.len(), "By")) }
+    for i in 0..std.num.min(8u64, l.sessions.len()) {
+        let (k, n) = l.sessions[i]
+        p.rows.push(Row { name: s.briefs[k].title.clone(), value: count_text(n), share: share(n.to_i64(), std.num.max(1i64, l.sessions[0].1.to_i64())), go: .Some(.Tell(.One(k))) })
+    }
+    let first = p.rows.len()
+    for (k, _n) in l.projects {
+        if k >= s.git.len() || p.rows.len() - first >= 10 { continue }
+        let g = s.git[k]
+        if g.known && g.local() > 0 { p.rows.push(Row { name: s.full.list[k].name.clone(), value: if g.local() == 1 { "1 file" } else { "${count_text(g.local())} files" }, color: MUTED, go: .Some(.GoTo(s.full.list[k].id)) }) }
+    }
+    if p.rows.len() > first { p.heads.push((first, "Not committed")) }
+    p
+}
+
+/// What a program would make again, if that's what a folder is or is in.
+pub fn remade(t: Tree, id: u32) -> str {
+    let at = id
+    while at != NONE && at != 0u32 {
+        let name = t.name(at)
+        for f in FILLED { if std.bytes.eq(std.bytes.of_str(f.0), name) && REMAKE.any({ r => r == f.1 }) {
+            let up = t.dirs[at.to_u64()].up
+            if f.0 != "Library" || (up != NONE && t.child(up, std.bytes.of_str("Assets")) != NONE) { return f.1.clone() }
+        } }
+        at = t.dirs[at.to_u64()].up
+    }
+    ""
+}
+
+/// What there is to know before a folder goes: whether it comes back, and what's only here.
+pub fn App.tell_loss(s: App, t: Tree, id: u32, mut p: Panel) {
+    let kind = remade(t, id)
+    if kind != "" { p.facts = "${heap_name(kind)}, can be made again" }
+    let at = id
+    while at != NONE && s.whole_of(at) is .None { at = t.dirs[at.to_u64()].up }
+    if at == NONE { return }
+    let .Some(k) = s.whole_of(at) else { return }
+    if k >= s.git.len() { return }
+    let g = s.git[k]
+    if !g.known { return }
+    // What can be made again isn't what is missing in the repository.
+    p.heads.push((p.rows.len(), if kind != "" { "Elsewhere in ${s.full.list[k].name}" } else { "In ${s.full.list[k].name}" }))
+    p.rows.push(Row { name: "Last commit", value: if g.last() == 0 { "never" } else { ago(g.last(), s.now_s) } })
+    if g.local() > 0 { p.rows.push(Row { name: "Not committed", value: if g.local() == 1 { "1 file" } else { "${count_text(g.local())} files" }, color: GREW }) }
+    if g.unpublished && g.upstream == "" { p.rows.push(Row { name: "Never pushed", value: "", color: GREW }) } else if g.ahead > 0 { p.rows.push(Row { name: "Not pushed", value: if g.ahead == 1 { "1 commit" } else { "${count_text(g.ahead)} commits" }, color: GREW }) }
+}
+
+/// How much is free, and what programs would make again.
+pub fn App.tell_room(s: App, mut p: Panel) {
+    if s.fits > 0 { p.facts = "${size_text(s.free)} free of ${size_text(s.fits)}" }
+    let some = s.heaps.filter({ h => h.kind == QUIET || REMAKE.any({ r => r == h.kind }) })
+    if some.len() == 0 { return }
+    let sum: i64 = 0
+    for h in some { if h.kind != QUIET { sum += h.bytes } }
+    p.heads.push((p.rows.len(), "Can be made again, ${size_text(sum)}"))
+    let most: i64 = 1
+    for h in some { most = std.num.max(most, h.bytes) }
+    for h in some { if h.kind != QUIET { p.rows.push(Row { name: heap_name(h.kind), value: size_text(h.bytes), share: share(h.bytes, most), color: GREW, go: .Some(.Heap_(h.kind.clone())) }) } }
+    for h in some { if h.kind == QUIET { p.rows.push(Row { name: "In projects ${lower(heap_name(QUIET))}", value: size_text(h.bytes), share: share(h.bytes, most), color: GREW, go: .Some(.Heap_(h.kind.clone())) }) } }
+}
+
+/// A change of a file: by a session, or with a commit.
+@derive(Eq)
+pub struct Wrote_ { pub at: i64, pub key: u64 = 0, pub times: u64 = 0, pub who: str = "", pub what: str = "",
+    /// The agent that made the commit.
+    pub by: str = "" }
+
+/// The sessions that changed the file at `path`, those they started counted as them, the latest first.
+pub fn who_wrote(all: Vec<Session>, briefs: Vec<Brief>, path: str) -> Vec<Wrote_> {
+    let out: Vec<Wrote_> = []
+    if all.len() != briefs.len() { return out }
+    let up: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..briefs.len() { for k in briefs[i].kids { up.insert(k, i) } }
+    for i in 0..all.len() {
+        let .Some(place) = all[i].places.find_index({ p => p == path }) else { continue }
+        let (n, at) = (0u64, 0i64)
+        for t in all[i].steps { if t.place.to_u64() == place && t.kind == EDIT && t.outcome != FAILED { n += 1; at = std.num.max(at, t.at) } }
+        if n == 0 { continue }
+        let top = i
+        for _k in 0..8 { let u = up.get(top) ?? NOWHERE; if u == NOWHERE { break }; top = u }
+        if out.find_index({ o => o.key == briefs[top].key }) is .Some(k) { out[k].times += n; out[k].at = std.num.max(out[k].at, at) } else { out.push(Wrote_ { at, key: briefs[top].key, times: n }) }
+    }
+    out.sort_by_key({ o => -o.at })
+    out.truncate(6)
+    out
+}
+
+/// The agent whose session committed then, in the folder `root`.
+pub fn who_committed(all: Vec<Session>, root: str, at: i64) -> str {
+    for s in all { if s.began <= at + 60_000 && s.ended >= at - 60_000 { for t in s.steps {
+        if t.kind == COMMIT && t.outcome != FAILED && t.at < at + 60_000 && t.at > at - 60_000 && s.places[t.place.to_u64()].starts_with(root) { return s.teller.name() }
+    } } }
+    ""
+}
+
+/// Who changed the selected file. A session goes on at the time it did.
+pub fn App.tell_wrote(s: App, mut p: Panel) {
+    if s.wrote.len() == 0 { return }
+    p.heads.push((p.rows.len(), "Changed by"))
+    let me = s.project_at(s.tied_to)
+    for w in s.wrote {
+        if w.key == 0 { p.rows.push(Row { name: w.what.clone(), value: "${if w.by != "" { w.by.clone() } else { shorter(w.who, 10) }}, ${ago(w.at / 1000, s.now_s)}", color: KEPT_, go: if me is .Some(k) { .Some(.CommitOf(k, w.at)) } else { .None } }); continue }
+        let .Some(k) = s.briefs.find_index({ b => b.key == w.key }) else { continue }
+        p.rows.push(Row { name: s.briefs[k].title.clone(), value: "${if w.times == 1 { "once" } else { "${count_text(w.times)}×" }}, ${ago(w.at / 1000, s.now_s)}", color: WROTE, go: .Some(.TellTime(.One(k), w.at)) })
+    }
+}

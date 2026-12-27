@@ -76,7 +76,7 @@ static void start_updates(void) {
 }
 
 // Shows the update that's waiting, or looks for one and says what it found.
-void bloodwork_update(void) {
+void bloodwork_update(void) { if (kept_in("updates", NULL, 0)) return;
     @autoreleasepool {
         if (!g_updates) return;
         g_updating = true;
@@ -85,9 +85,9 @@ void bloodwork_update(void) {
 }
 
 uint64_t bloodwork_update_on(void) { return g_updates && g_updates.updater.automaticallyChecksForUpdates; }
-void bloodwork_update_toggle(void) { @autoreleasepool { g_updates.updater.automaticallyChecksForUpdates = !bloodwork_update_on(); } }
+void bloodwork_update_toggle(void) { if (kept_in("updates", NULL, 0)) return; @autoreleasepool { g_updates.updater.automaticallyChecksForUpdates = !bloodwork_update_on(); } }
 uint64_t bloodwork_install_on(void) { return g_updates && g_updates.updater.automaticallyDownloadsUpdates; }
-void bloodwork_install_toggle(void) { @autoreleasepool { g_updates.updater.automaticallyDownloadsUpdates = !bloodwork_install_on(); } }
+void bloodwork_install_toggle(void) { if (kept_in("updates", NULL, 0)) return; @autoreleasepool { g_updates.updater.automaticallyDownloadsUpdates = !bloodwork_install_on(); } }
 uint64_t bloodwork_update_ready(void) { return g_ready; }
 
 static uint64_t put_text(NSString *s, uint8_t *out, uint64_t room) {

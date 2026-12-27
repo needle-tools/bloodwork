@@ -144,3 +144,7 @@ edit("win/shell_win.c",
 edit("win/shell_win.c",
      ("    int step = s->script_step++;\n    switch (step) {\n", "    int step = s->script_step++ + 7;\n    switch (step) {\n"),
      ("default: ev.kind = step < s->script_len ?", "default: ev.kind = step - 7 < s->script_len ?"))
+# For tests that use the app as a person would, without a window.
+edit("mac/shell_mac.m",
+     ("static uint64_t poll_headless_shell(\n", '#include "drive.inc"\n\nstatic uint64_t poll_headless_shell(\n'),
+     ("        return poll_headless_shell(host, s, wait_ms, ev_buf, ev_cap, on_live, ctx);", "        drive_headless(host, s->metal);\n        return poll_headless_shell(host, s, wait_ms, ev_buf, ev_cap, on_live, ctx);"))

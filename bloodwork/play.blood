@@ -217,6 +217,7 @@ pub fn App.show_when(mut s: App, w: When) {
 /// Goes to a beat, and shows everything if it's outside of the part that's shown.
 pub fn App.seek_beat(mut s: App, i: u64) {
     s.reel.playing = false; s.reel.then = false
+    s.follow_time()
     if i < s.reel.low || i > s.reel.last() { s.reel.low = 0; s.reel.high = u64.MAX; s.reel.time = .Always; s.reel.rule() }
     s.reel.aim = i.to_f64()
 }
@@ -267,8 +268,12 @@ pub fn App.on_ruler(s: App, x: f32, y: f32) -> bool {
 pub fn App.scrub(mut s: App, x: f32) {
     let (a, w) = s.ruler_at()
     s.reel.then = false
+    s.follow_time()
     s.reel.aim = s.reel.low.to_f64() + std.f64.max(0.0, std.f64.min(1.0, ((x - a) / w).to_f64())) * (s.reel.many() - 1).to_f64()
 }
+
+/// Whoever goes to another time wants to know what happened then, and not about the folder that was selected before.
+priv fn App.follow_time(mut s: App) { if s.selected != 0u32 && s.reel.what != .Nothing { s.selected = 0u32; s.file = ""; s.peek = true; s.listed += 1 } }
 
 /// Asks for what's behind the beat that's shown.
 pub fn App.evidence(mut s: App, study: Mutex<Study>) needs { EventSys } {
@@ -344,6 +349,7 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
             .Steps { file, helpers: _, teller: _ } => { if s.watch.line.lanes.len() > 0 { if s.watch.line.lanes[0].file == file { s.watch.log.recall(a.steps) } } }
             .Said(q) => s.take_said(q, a.goals)
             .Ties { path, around: _ } => s.take_ties(path, a.ties.clone())
+            .Wrote { path, root: _ } => { if path == s.tied_to { s.wrote = a.wrote.clone(); s.listed += 1 } }
             .Patch { root: _, id, base: _, path } => s.show_text(if path == "" { "$id.diff" } else { "${name_part(path)}.diff" }, a.text)
             .Work { root, files: _ } => { s.show_text("work.diff", a.text); s.reader.title = name_part(root) }
             .CommitAt { root: _, at: _ } => s.show_text("commit.diff", a.text)
@@ -403,6 +409,9 @@ pub fn when_text(ms: i64, zone_s: i64) -> str { "${past_time(ms, zone_s)} ${cloc
 /// How long something took.
 pub fn long(ms: i64) -> str { let m = ms / 60_000; if m < 1 { "under a minute" } else if m < 120 { "$m min" } else if m < 2880 { "${m / 60} h" } else { "${m / 1440} days" } }
 
+/// How many rows the files of a step take, whether it has as many or not.
+priv const STEP_ROWS: u64 = 3
+
 /// The side panel while something is played.
 pub fn App.describe_reel(s: App) -> Panel {
     let r = s.reel
@@ -437,18 +446,21 @@ pub fn App.describe_reel(s: App) -> Panel {
     p.path = "${when_text(b.at, s.zone_s)}, step ${count_text(i + 1 - std.num.min(i, r.low))} of ${count_text(r.many())}"
     if r.what is .One(k) { if k < s.briefs.len() {
         let a = s.briefs[k]
-        p.size = "${count_text(a.edits)} changes"
+        p.size = changes_text(s.changes_of(k, i64.MIN))
         p.facts = "${a.teller.name()}, ${long(a.ended - a.began)}, ${count_text(a.commits)} commits"
-    } } else { p.size = sessions_text(r.lanes.filter({ l => l.of == .Session }).len()); p.facts = r.lanes[b.lane.to_u64()].name.clone() }
+    } } else { p.size = sessions_text(r.lanes.filter({ l => l.of == .Session && l.up == NONE }).len()); p.facts = r.lanes[b.lane.to_u64()].name.clone() }
     p.heads.push((0, kind_verb(r.touches[b.first.to_u64()].kind)))
     for q in b.first..b.end {
-        if p.rows.len() >= 12 { break }
+        // What's below stays where it is while it plays.
+        if p.rows.len() == STEP_ROWS - 1 && b.end - q > 1u32 { p.rows.push(Row { name: "${b.end - q} more", value: "", color: MUTED, go: .Some(.Evidence) }); break }
         let t = r.touches[q.to_u64()]
         let path = r.places[t.place.to_u64()]
         let raw = std.bytes.of_str(path)
         let cut = std.bytes.rfind_byte(raw, '/') ?? 0
         p.rows.push(Row { name: std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()]), value: "", color: kind_tint(t.kind), go: .Some(.Evidence) })
     }
+    while p.rows.len() < STEP_ROWS { p.rows.push(Row { name: "", value: "" }) }
+    if r.what is .One(_) {} else { s.tell_worker(i, mut p) }
     // A commit is also a part of its project's history.
     for q in b.first..b.end {
         let t = r.touches[q.to_u64()]
@@ -460,6 +472,7 @@ pub fn App.describe_reel(s: App) -> Panel {
         for f in r.took.rounds[q].facts { p.rows.push(Row { name: f.0.clone(), value: f.1.clone() }) }
     } }
     if r.sized.len() > 0 { s.tell_grown(i, mut p) }
+    s.tell_changed(mut p)
     let took = r.took.facts()
     if took.len() > 0 {
         p.heads.push((p.rows.len(), "Took"))
@@ -561,9 +574,19 @@ pub fn App.show_quotes(mut s: App) {
     let ours = false
     for g in s.found { if g.head != "" { ours = g.head == SAID_HEAD }; if !ours { rest.push(g.clone()) } }
     let first = words_in(s.query).len() > 2
-    s.found = if first { [] } else { rest.clone() }
+    // A command with these words in its name is what someone is typing.
+    let orders: u64 = 0
+    if first { if rest.find_index({ g => g.head == "Commands" }) is .Some(i) {
+        let k = i + 1
+        while k < rest.len() && rest[k].head == "" { k += 1 }
+        let sorted: Vec<Goal> = rest[i..k].to_vec()
+        orders = sorted.len()
+        for q in 0..rest.len() { if q < i || q >= k { sorted.push(rest[q].clone()) } }
+        rest = move sorted
+    } }
+    s.found = if first { rest[0..orders].to_vec() } else { rest.clone() }
     s.append(SAID_HEAD, s.quotes)
-    if first { for g in rest { s.found.push(g.clone()) } }
+    if first { for g in rest[orders..rest.len()] { s.found.push(g.clone()) } }
     s.chosen = if at is .Some(go) { s.found.find_index({ g => g.go == go }) ?? 0 } else { 0 }
 }
 

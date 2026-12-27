@@ -4,7 +4,7 @@ namespace bloodwork
 /// A word to click that says how something is set. With a width, what's beside it stays in place when
 /// the word changes.
 priv fn setting(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: ui.Sizing, move msg: Msg) {
-    v.row(key, ui.Box { w, h: .Fixed(24.0), align: .Center, style: quiet(mut v, on) }) { mut v => v.on_click(move msg); caption(mut v, "t", label) }
+    v.row(key, ui.Box { w, h: .Fixed(24.0), align: .Center, style: quiet(mut v, on) }) { mut v => v.on_click(move msg); v.text_box("t", label, .Fixed(v.measure_text(label, ui.Font.sized(10.0, ui.FACE_MONO)) + 1.0), .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, MUTED)) }
 }
 
 priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
@@ -32,7 +32,7 @@ priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
             // The buttons and words come first, and the title and what's happening share what's left.
             let mono = ui.Font.sized(10.0, ui.FACE_MONO)
             let roomy = wide > 780.0
-            let rest = TOOL_W * (if r.chapters.len() > 0 { 8.0 } else { 5.0 }) + 100.0 + v.measure_text(when, mono) + v.measure_text("follow", mono)
+            let rest = TOOL_W * (if r.chapters.len() > 0 { 8.0 } else { 5.0 }) + 100.0 + v.measure_text(when, mono) + v.measure_text("follow", mono) + 18.0
                 + (if r.live != 0 { TOOL_W + 30.0 } else { 0.0 }) + (if past { v.measure_text(r.part(), mono) + 14.0 } else { 0.0 })
                 + (if roomy { 78.0 + (if !worked_ { 0.0 } else { v.measure_text("readswrites", mono) + 28.0 }) } else { 0.0 })
             let named = std.f32.min(v.measure_text(r.title, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 2.0, std.f32.max(60.0, std.f32.min(wide * (if r.what == .Mix { 0.16 } else { 0.32 }), wide - rest)))
@@ -169,11 +169,13 @@ priv fn draw_tales(s: App, mut v: ui.View<Msg>) {
         draw_entry(mut v, 1_000_000, "play", TEXT, "Replay them together", "", s.reel.what == .Picked, if s.reel.what == .Picked { .Untell } else { .Tell(.Picked) })
     }
     if !some && here == "" && s.sift == "" && !s.leaky && list.len() > 0 { draw_entry(mut v, 1_000_001, "live", TEXT, "Follow live", if s.at_work() > 0 { count_text(s.at_work()) } else { "" }, s.watch.on && s.watch.only.len() == 0, .Watch) }
-    if !some && here == "" && s.sift == "" && !s.leaky && list.len() > 0 { draw_entry(mut v, 1_000_000, "play", TEXT, "Everything agents did", "", s.reel.what == .All, if s.reel.what == .All { .Untell } else { .Tell(.All) }) }
+    if !some && here == "" && s.sift == "" && !s.leaky && list.len() > 0 { draw_entry(mut v, 1_000_000, "play", TEXT, if s.since_days > 0 { "Replay ${lower(days_text(s.since_days))}" } else { "Everything agents did" }, "", s.reel.what == .All || s.is_lately(), if s.reel.what == .All || s.is_lately() { .Untell } else if s.since_days > 0 { .MixNow([Source.Everyone, Source.Everywhere, Source.Disk].to_vec(), .Days(s.since_days)) } else { .Tell(.All) }) }
+    let since = s.since_hour()
     for k in 0..list.len() {
         if k >= 250 { break }
         let b = s.briefs[list[k]]
         let on = s.reel.what == .One(list[k])
+        let n = s.changes_of(list[k], since)
         let look = v.style(ui.Style { bg: if on { .Some(pane(0xffffffu32, 0.08)) } else { .None }, hover_bg: .Some(pane(0xffffffu32, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0) })
         v.col_ix(list[k], ui.Box { style: look, gap: 2.0 }) { mut v =>
             v.on_click(if on { .Untell } else { .Tell(.One(list[k])) })
@@ -185,7 +187,7 @@ priv fn draw_tales(s: App, mut v: ui.View<Msg>) {
                 if s.is_live(b) { v.row("live", ui.Box { w: .Fixed(24.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: quiet(mut v, s.watch.on && s.watch.only.contains(b.key)) }) { mut v => v.on_click(.WatchOnly(b.key)); icon(mut v, "icon", "live", 13.0, s.watch.tint_of(b.key)) } }
             }
             if s.leaky { v.text_box("keys", leak_text(b.leaks.map({ l => l.1 })), .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, NEEDS_YOU)) }
-            caption(mut v, "about", "${ago(b.ended / 1000, s.now_s)}, ${b.teller.name()}${if b.edits > 0 { ", ${if b.edits == 1 { "1 change" } else { "${count_text(b.edits)} changes" }}" } else { "" }}")
+            caption(mut v, "about", "${ago(b.ended / 1000, s.now_s)}, ${b.teller.name()}${if n > 0 { ", ${changes_text(n)}" } else { "" }}")
         }
     }
     if list.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => v.text("t", if s.briefs.len() == 0 { "Reading sessions" } else { "No sessions" }, words(mut v, 11.5, ui.FACE_REGULAR, MUTED)) } }

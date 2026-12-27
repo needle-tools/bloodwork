@@ -33,6 +33,8 @@ pub struct Mix {
     /// Where it was when it was put together anew, in milliseconds, and whether it was playing.
     at: i64 = 0
     going: bool = false
+    /// It plays already, and the rest joins in once it's read.
+    early: bool = false
 }
 
 /// This many repositories at once, the ones with the latest commits.
@@ -253,6 +255,9 @@ pub fn App.play_mix(mut s: App, sources: Vec<Source>, time: When, live: Mutex<Li
     for p in s.mix_repos(from, study) { if !s.mix.has(p, s.now_s) { wants.push(p.clone()) } }
     let disk = sources.contains(.Disk) && s.now_s - s.mix.moves_at > FRESH_S
     if wants.len() == 0 && !disk { s.build_mix(live, study); return }
+    // Sessions are there at once, so nobody has to wait for git.
+    s.mix.early = !s.headless && s.mix.sources.any({ a => a is .Session(_) || a == .Everyone })
+    if s.mix.early { s.build_mix(live, study); s.mix.early = s.reel.what == .Mix }
     s.awaited = .Mix
     s.doing = "Reading history"
     study.with { mut u => u.ask.push(.Pasts { wants: wants.clone(), disk }) }
@@ -280,13 +285,20 @@ priv fn App.mix_repos(s: App, from: i64, study: Mutex<Study>) -> Vec<Past_> {
 
 /// Takes what was read.
 pub fn App.take_pasts(mut s: App, move all: Vec<Past_>, move moves: Option<Vec<Moved>>, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys, DesktopSys } {
-    if moves is .Some(m) { s.mix.moves = m.clone(); s.mix.moves_at = s.now_s }
+    if moves is .Some(m) { let all = m.clone(); study.with { mut u => name_hands(mut all, u.sessions, u.briefs) }; s.mix.moves = move all; s.mix.moves_at = s.now_s }
     for p in all {
         s.mix.pasts = s.mix.pasts.filter({ q => q.root != p.root || (q.branch != p.branch && q.read >= 0) })
         s.mix.pasts.push(p.clone())
     }
     if s.awaited != .Mix { return }
     s.awaited = .Nothing; s.doing = ""
+    if s.mix.early {
+        s.mix.early = false
+        // Something else is shown by now.
+        if s.reel.what != .Mix || s.reel.beats.len() == 0 { return }
+        s.mix.at = s.reel.beats[s.reel.now()].at
+        s.mix.going = s.reel.playing || s.reel.then
+    }
     s.build_mix(live, study)
 }
 
@@ -327,6 +339,9 @@ priv fn App.build_mix(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs 
     s.reel.ask_chapters(study)
 }
 
+/// Whether it's what happened in the time that the list of sessions is about.
+pub fn App.is_lately(s: App) -> bool { s.reel.what == .Mix && s.since_days > 0 && s.mix.time == .Days(s.since_days) && s.mix.sources.contains(.Everyone) }
+
 /// The name of a source, and a few words about it.
 pub fn App.source_words(s: App, a: Source) -> (str, str) {
     match a {
@@ -358,6 +373,8 @@ pub fn App.mix_name(s: App) -> str {
 pub fn mix_goals() -> Vec<Goal> {
     let about = "Sessions, commits and disk growth"
     [
+        Goal { name: "What agents did today", about: "Projects, sessions, and what isn't committed", icon: "live", go: .Lately_(1) }
+        Goal { name: "What agents did this week", about: "Projects, sessions, and what isn't committed", icon: "live", go: .Lately_(7) }
         Goal { name: "Replay the last day", about: about.clone(), icon: "layers", go: .MixNow([Source.Everyone, Source.Everywhere, Source.Disk].to_vec(), .Days(1)) }
         Goal { name: "Replay the last week", about, icon: "layers", go: .MixNow([Source.Everyone, Source.Everywhere, Source.Disk].to_vec(), .Days(7)) }
         Goal { name: "How the disk filled up", about: "Where space went, over the last month", icon: "disk", go: .MixNow([Source.Disk].to_vec(), .Always) }
@@ -458,14 +475,124 @@ fn App.tell_moved(s: App, i: u64, mut p: Panel) {
     p.path = when_text(b.at, s.zone_s)
     if r.used_at(b.at) is .Some(u) { p.size = "${size_text(u)} used" }
     p.facts = "In ${span_text(m.until - m.since)}"
-    p.heads.push((0, "Changed"))
+    // They stay where they are while it plays.
+    let jumps = r.jumps()
+    if jumps.len() > 0 { p.heads.push((p.rows.len(), "Biggest jumps")) }
+    let most = jumps.fold(1i64, { m, j => std.num.max(m, j.came) })
+    for j in jumps {
+        let day = std.bytes.of_str(when_text(r.beats[j.beat].at, s.zone_s))
+        p.rows.push(Row { name: if j.passed { "${j.name}, gone again" } else { j.name.clone() }, value: "${std.text.from_utf8_lossy(day[5..day.len()])}  ${growth_text(j.came)}", share: share(j.came, most), color: if j.passed { MUTED } else { GREW }, go: .Some(.GoBeat(j.beat)) })
+    }
+    p.heads.push((p.rows.len(), "Changed"))
     let most = std.num.max(m.rows[0].1, -m.rows[0].1)
-    for q in m.rows {
-        p.rows.push(Row { name: if q.0 == "/" { m.left.clone() } else { place_name(q.0) }, value: growth_text(q.1), color: if q.1 > 0 { GREW } else { SHRANK }, share: share(std.num.max(q.1, -q.1), most) })
+    for i_ in 0..std.num.min(6u64, m.rows.len()) {
+        let q = m.rows[i_]
+        p.rows.push(Row { name: if q.0 == "/" { m.left.clone() } else { place_name(q.0) }, value: growth_text(q.1), go: if r.places.find_index({ x => x == q.0 }) is .Some(x) { r.place_go(x) } else { .None }, color: if q.1 > 0 { GREW } else { SHRANK }, share: share(std.num.max(q.1, -q.1), most) })
         for w in m.whys { if w.0 == q.0 { p.rows.push(Row { name: w.1.clone(), value: "", color: MUTED }) } }
+        for w in m.hands { if w.0 == q.0 { if s.briefs.find_index({ x => x.key == w.1 }) is .Some(x) { p.rows.push(Row { name: "Worked here: ${s.briefs[x].title}", value: "", color: MUTED, go: .Some(.TellTime(.One(x), m.until * 1000)) }) } } }
     }
     if m.left != "" && std.num.max(m.rest, -m.rest) > LEAST_MOVE { p.rows.push(Row { name: m.left.clone(), value: growth_text(m.rest), color: MUTED }); if m.why != "" { p.rows.push(Row { name: m.why.clone(), value: "", color: MUTED }) } }
     s.tell_grown(i, mut p)
+}
+
+@derive(Eq)
+pub struct Jump { pub beat: u64, pub name: str = "", pub came: i64 = 0, pub passed: bool = false }
+
+/// How long after it came something may leave again to count as passing.
+priv const PASSING_MS: i64 = 7_200_000
+
+/// The times when the disk filled up the most at once, where that went, and whether it was gone soon after.
+pub fn Reel.jumps(r: Reel) -> Vec<Jump> {
+    let out: Vec<Jump> = []
+    for k in 0..r.sized.len() {
+        let b = r.sized[k].to_u64()
+        if b < r.low || b > r.last() { continue }
+        let m = r.moves[r.beats[b].source]
+        // Counted as a whole: what a folder gained while others lost as much fills nothing.
+        if m.came < LEAST_MOVE { continue }
+        let best: (str, i64) = ("", 0)
+        for q in m.rows { if q.1 > best.1 { best = (if q.0 == "/" { m.left.clone() } else { place_name(q.0) }, q.1) } }
+        // A folder that's known says more than that it was elsewhere.
+        if m.rest > best.1 * 2 { best = (if m.left == "" { "Elsewhere" } else { m.left.clone() }, m.rest) }
+        let (level, least) = (m.came, m.came)
+        for j in (k + 1)..r.sized.len() {
+            let q = r.sized[j].to_u64()
+            if r.beats[q].at - r.beats[b].at > PASSING_MS { break }
+            level += r.moves[r.beats[q].source].came
+            least = std.num.min(least, level)
+        }
+        out.push(Jump { beat: b, name: best.0.clone(), came: m.came, passed: least * 5 < m.came })
+    }
+    out.sort_by_key({ o => (o.passed, -o.came) })
+    out.truncate(6)
+    out
+}
+
+/// Notes which session worked in the places that grew, for all growth nobody is known for.
+pub fn name_hands(mut all: Vec<Moved>, sessions: Vec<Session>, briefs: Vec<Brief>) {
+    if all.len() == 0 || sessions.len() != briefs.len() { return }
+    let top: Vec<u64> = []
+    for i in 0..briefs.len() { top.push(i) }
+    for i in 0..briefs.len() { for k in briefs[i].kids { if k < top.len() && !briefs[i].inner { top[k] = i } } }
+    let much: Map<(u64, u64, u64), u64> = Map.new<(u64, u64, u64), u64>()
+    let seen: Vec<(u64, u64, u64)> = []
+    let first = all[0].since * 1000
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        if s.ended < first { continue }
+        for t in s.steps {
+            if t.at <= first || t.place.to_u64() >= s.places.len() || (t.kind != EDIT && t.kind != ADDED && t.kind != READ && t.kind != COMMIT) { continue }
+            let (a, b) = (0u64, all.len())
+            while a < b { let m = (a + b) / 2; if all[m].until * 1000 < t.at { a = m + 1 } else { b = m } }
+            if a == all.len() || t.at <= all[a].since * 1000 { continue }
+            for q in 0..all[a].rows.len() {
+                let r = all[a].rows[q]
+                if r.1 <= 0 || !(is_below(s.places[t.place.to_u64()], r.0) || s.places[t.place.to_u64()] == r.0) { continue }
+                let key = (a, q, top[i])
+                if !much.contains(key) { seen.push(key) }
+                much.insert(key, (much.get(key) ?? 0) + 1)
+            }
+        }
+    }
+    let best: Map<(u64, u64), (u64, u64)> = Map.new<(u64, u64), (u64, u64)>()
+    let rows: Vec<(u64, u64)> = []
+    for k in seen {
+        let (row, n) = ((k.0, k.1), much.get(k) ?? 0)
+        if !best.contains(row) { rows.push(row) }
+        if n > (best.get(row) ?? (0u64, 0u64)).0 { best.insert(row, (n, k.2)) }
+    }
+    for m in mut all { m.hands = [] }
+    for q in rows { let who = (best.get(q) ?? (0u64, 0u64)).1; let path = all[q.0].rows[q.1].0.clone(); if !all[q.0].whys.any({ w => w.0 == path }) { all[q.0].hands.push((path, briefs[who].key)) } }
+}
+
+/// Where a click on a place goes.
+fn Reel.place_go(r: Reel, i: u64) -> Option<Msg> { if i < r.spots.len() && r.spots[i].0 != NONE && r.spots[i].0 != 0u32 { .Some(.GoTo(r.spots[i].0)) } else { .None } }
+
+/// Which session is at work at a beat. A click goes on with that one alone.
+fn App.tell_worker(s: App, i: u64, mut p: Panel) {
+    let b = s.reel.beats[i]
+    let l = s.reel.lanes[b.lane.to_u64()]
+    if l.of != .Session { return }
+    let up = if l.up == NONE { b.lane.to_u64() } else { l.up.to_u64() }
+    let key = mark_of(std.bytes.of_str(s.reel.lanes[up].file))
+    let k = s.briefs.find_index({ x => x.key == key }) ?? NOWHERE
+    if k == NOWHERE { return }
+    p.heads.push((p.rows.len(), if up == b.lane.to_u64() { "By" } else { "By a helper of" }))
+    p.rows.push(Row { name: s.briefs[k].title.clone(), value: s.briefs[k].teller.name(), color: MUTED, go: .Some(.TellTime(.One(k), b.at)) })
+}
+
+/// The files that what's shown changed most.
+fn App.tell_changed(s: App, mut p: Panel) {
+    let r = s.reel
+    if !(r.what is .One(_)) { return }
+    let much: Vec<u64> = Vec.filled(r.places.len(), 0u64)
+    for b in r.beats { for k in b.first..b.end { let t = r.touches[k.to_u64()]; if t.kind == EDIT || t.kind == ADDED { much[t.place.to_u64()] += 1 } } }
+    let all: Vec<(u64, u64)> = []
+    for i in 0..much.len() { if much[i] > 0 { all.push((i, much[i])) } }
+    if all.len() == 0 { return }
+    all.sort_by_key({ a => -a.1.to_i64() })
+    p.heads.push((p.rows.len(), if all.len() == 1 { "Changed 1 file" } else { "Changed ${count_text(all.len())} files" }))
+    for a in all { if p.rows.len() < 400 { p.rows.push(Row { name: place_name(r.places[a.0]), value: "${count_text(a.1)}×", share: share(a.1.to_i64(), all[0].1.to_i64()), color: WROTE, go: .Some(.PickFile(a.0)) }) } }
 }
 
 /// What grew and shrank most until now.
@@ -474,5 +601,6 @@ fn App.tell_grown(s: App, i: u64, mut p: Panel) {
     if all.len() == 0 { return }
     p.heads.push((p.rows.len(), "Since ${past_time(s.reel.first_look(), s.zone_s)}"))
     let most = std.num.max(all[0].1, -all[0].1)
-    for k in 0..std.num.min(8u64, all.len()) { p.rows.push(Row { name: place_name(s.reel.places[all[k].0]), value: growth_text(all[k].1), color: if all[k].1 > 0 { GREW } else { SHRANK }, share: share(std.num.max(all[k].1, -all[k].1), most) }) }
+    if s.fits > 0 { if s.reel.used_at(s.reel.beats[i].at) is .Some(u) { p.rows.push(Row { name: "Free on the disk", value: size_text(std.num.max(0i64, s.fits - u)), color: MUTED }) } }
+    for k in 0..std.num.min(8u64, all.len()) { p.rows.push(Row { name: if s.reel.places[all[k].0] == "/" { "Elsewhere" } else { place_name(s.reel.places[all[k].0]) }, value: growth_text(all[k].1), go: s.reel.place_go(all[k].0), color: if all[k].1 > 0 { GREW } else { SHRANK }, share: share(std.num.max(all[k].1, -all[k].1), most) }) }
 }

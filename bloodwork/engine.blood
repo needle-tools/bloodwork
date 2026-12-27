@@ -263,7 +263,13 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         }
         let n = EventSys.take(mut raw.slice_mut(0, EVENT_BYTES))
         if n == EVENTS_LOST { live.with { mut l => l.scan_again() } }
-        else if n > 0 { heard_to = live.with { mut l => if many { l.hear_seats(raw.view_of()[0..n]); heard_to } else { l.take_events(raw.view_of()[0..n], heard_to, EventSys.now()) } } }
+        else if n > 0 {
+            let (lost, waits) = live.with { mut l => (l.index.again.len(), l.naming) }
+            heard_to = live.with { mut l => if many { l.hear_seats(raw.view_of()[0..n]); heard_to } else { l.take_events(raw.view_of()[0..n], heard_to, EventSys.now()) } }
+            // It takes minutes of reading, so the log says why.
+            let now_lost: Vec<str> = live.with { mut l => if l.index.again.len() > lost && !waits { let all: Vec<str> = []; for id in l.index.again { all.push(path_str(l.index.tree, id)) }; all } else { [] } }
+            if now_lost.len() > 0 { std.sys.Stdio.eprintln("The system lost track of changes, so this is read again: ${std.text.join(now_lost, ", ")}") }
+        }
 
         // A disk came or went.
         if many { let m = EventSys.mounts(); if m != mounted { mounted = m; live.with { mut l => let _ = l.roll_call() } } }
@@ -286,7 +292,11 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         }
         if jobs.len() > 0 && !orders.stop {
             let began = std.perf.now_ns()
+            // Nobody waits for it, and nobody looks.
+            let calm = lanes == 1 && live.with { mut l => l.away || l.beside }
+            if calm { EventSys.yield_way(1) }
             let pieces = read_round(jobs, sieve, dev, lanes)
+            if calm { EventSys.yield_way(0) }
             // What was read while a disk went away says nothing about it.
             if many { let m = EventSys.mounts(); if m != mounted { mounted = m; live.with { mut l => let _ = l.roll_call() } } }
             live.with { mut l =>

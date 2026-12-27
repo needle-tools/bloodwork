@@ -102,7 +102,8 @@ pub fn worker_words(args: Vec<str>, name: str) -> str {
 }
 
 /// A shell, and what's needed to know whose it is.
-priv struct Shell { out: str, words: str, at: i64 = 0 }
+priv const YOUNG_NS: u64 = 3_000_000_000
+priv struct Shell { since: u64 = 0, out: str, words: str, at: i64 = 0 }
 
 /// A command that's being looked at.
 priv struct Command_ {
@@ -176,9 +177,10 @@ priv fn Floor.find(mut f: Floor, open: Vec<Tail>, tick: u64) needs { ProcSys } {
     let (shells, others): (Map<i32, Shell>, Map<i32, str>) = (Map.new<i32, Shell>(), Map.new<i32, str>())
     for p in all {
         if !one_of_words(p.name, SHELLS) { continue }
-        // What a shell was started with and where it prints doesn't change.
-        if f.shells.remove(p.pid) is .Some(s) { shells.insert(p.pid, s); continue }
-        shells.insert(p.pid, Shell { out: written_by(p.pid, 1), words: bare_words(std.text.join(args_of(p.pid), " "), 20_000), at: load_of(p.pid).began })
+        // What a shell was started with and where it prints only changes right after it started.
+        let since = tick
+        if f.shells.remove(p.pid) is .Some(s) { if tick - s.since > YOUNG_NS { shells.insert(p.pid, s); continue }; since = s.since }
+        shells.insert(p.pid, Shell { since, out: written_by(p.pid, 1), words: bare_words(std.text.join(args_of(p.pid), " "), 20_000), at: load_of(p.pid).began })
     }
     for p in all { if f.others.remove(p.pid) is .Some(what) { others.insert(p.pid, what) } }
     f.shells = shells; f.others = others
@@ -188,7 +190,11 @@ priv fn Floor.find(mut f: Floor, open: Vec<Tail>, tick: u64) needs { ProcSys } {
     for p in all {
         if !f.shells.contains(p.pid) { continue }
         let s = f.shells.get(p.pid) ?? Shell { out: "", words: "" }
-        if f.runs.any({ r => r.pid == p.pid }) { continue }
+        if f.runs.find_index({ r => r.pid == p.pid }) is .Some(i) {
+            // It was seen before it had opened what it prints to.
+            if f.runs[i].out == "" && session_in(s.out) != "" { f.runs[i].out = s.out.clone() }
+            continue
+        }
         // The first one is the command, those below it are parts of it.
         if f.runs.any({ r => r.pid == p.up }) { continue }
         let session = session_in(s.out)

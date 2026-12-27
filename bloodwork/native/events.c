@@ -575,3 +575,7 @@ uint64_t bloodwork_busiest(const uint8_t *disk, uint64_t len, uint64_t fresh, ui
 __attribute__((constructor)) static void leave_clouds_alone(void) {
     setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF);
 }
+
+// On the efficiency cores, and behind everyone else's reading.
+#include <sys/resource.h>
+void bloodwork_yield_way(uint64_t on) { (void)setpriority(PRIO_DARWIN_THREAD, 0, on ? PRIO_DARWIN_BG : 0); }

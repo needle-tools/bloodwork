@@ -1,0 +1,108 @@
+namespace bloodwork
+
+priv const HOUR_MS: i64 = 3_600_000
+
+/// Two sessions and a helper of the first, in two projects, at hour 1000.
+priv fn week() -> (Vec<Session>, Vec<Brief>) {
+    let one = Session { file: "/t/one", id: "one", title: "Bake bread", places: ["/work/oven/a.ts", "/work/shop/b.ts", "/tmp/x"], began: 100 * HOUR_MS, ended: 999 * HOUR_MS }
+    for (hour, place, kind) in [(100i64, 0u32, EDIT), (100, 0u32, EDIT), (998, 0u32, EDIT), (998, 1u32, EDIT), (998, 2u32, EDIT), (999, 0u32, COMMIT), (999, 0u32, READ)] { one.steps.push(Step { at: hour * HOUR_MS, line: 0, place, kind }) }
+    let kid = Session { file: "/t/kid", id: "kid", parent: "one", title: "Helper", places: ["/work/shop/b.ts"], ended: 999 * HOUR_MS, steps: [Step { at: 999 * HOUR_MS, line: 0, place: 0u32, kind: EDIT }] }
+    let two = Session { file: "/t/two", id: "two", title: "Water plants", places: ["/work/shop/b.ts"], ended: 990 * HOUR_MS, steps: [Step { at: 990 * HOUR_MS, line: 0, place: 0u32, kind: EDIT }] }
+    let all = [one, kid, two].to_vec()
+    let b = brief(all, ["/work/oven", "/work/shop"].to_vec())
+    (all, b)
+}
+
+priv fn yard() -> App needs { DesktopSys } {
+    let s = App { mode: .Projects, tales: true, browse: true, peek: true, now_s: 1000 * 3600 }
+    s.resize(1200.0, 800.0)
+    s.briefs = week().1
+    for i in 0..2 { let name = if i == 0 { "oven" } else { "shop" }; s.full.list.push(Project { id: (i + 1).to_u32(), path: "/work/$name", name, of: i }); s.by_id.insert((i + 1).to_u32(), i) }
+    s.git = [Git { known: true }, Git { known: true, unstaged: 1 }]
+    s
+}
+
+test "a time's changes are those made in it, in projects, with those of helpers" {
+    provide { DesktopSys } {
+        let s = yard()
+        s.since_days = 1
+        let l = s.lately()
+        assert l.edits == 4 && l.commits == 1
+        assert l.sessions == [(0u64, 3u64), (2u64, 1u64)]
+        assert l.projects == [(1u64, 3u64), (0u64, 1u64)]
+        assert s.changes_of(0, s.since_hour()) == 3
+        s.since_days = 0
+        assert s.changes_of(0, s.since_hour()) == 5
+    }
+}
+
+test "the panel sums up the time, and says what isn't committed" {
+    provide { DesktopSys } {
+        let s = yard()
+        assert !s.sums_up()
+        s.since_days = 1
+        assert s.sums_up()
+        let p = s.describe(Tree.new("/work"))
+        assert p.title == "Last day" && p.size == "4 changes" && p.facts == "2 sessions, 2 projects, 1 commit"
+        assert p.heads.map({ h => h.1.clone() }) == ["Changed", "By", "Not committed"]
+        assert p.rows[0].name == "shop" && p.rows[2].name == "Bake bread" && p.rows[4].name == "shop" && p.rows[4].value == "1 file"
+        // The same goes for what's replayed from here.
+        s.reel.what = .Mix; s.mix.time = .Days(1); s.mix.sources = [Source.Everyone]
+        assert s.is_lately() && !s.sums_up()
+    }
+}
+
+test "a file knows the sessions that changed it, helpers counted as whoever started them" {
+    let (all, b) = week()
+    let w = who_wrote(all, b, "/work/shop/b.ts")
+    assert w.map({ x => (x.key, x.times) }) == [(b[0].key, 2u64), (b[2].key, 1u64)] && w[0].at == 999 * HOUR_MS
+    assert who_wrote(all, b, "/work/shop/c.ts").len() == 0
+}
+
+test "what grew without a known reason has the session that worked there then" {
+    let (all, b) = week()
+    let moves = [
+        Moved { since: 997 * 3600, until: 999 * 3600, came: 900_000_000, rows: [("/work/shop", 600_000_000), ("/work/oven", 300_000_000), ("/work/other", 200_000_000)], whys: [("/work/oven", "tar wrote a.tar")] }
+        Moved { since: 999 * 3600, until: 1000 * 3600, came: 100_000_000, rows: [("/work/shop", 100_000_000)] }
+    ].to_vec()
+    name_hands(mut moves, all, b)
+    assert moves[0].hands == [("/work/shop", b[0].key)]
+    assert moves[1].hands.len() == 0
+}
+
+test "the biggest jumps are those that filled the disk, and those that passed come last" {
+    let r = Reel { what: .Mix }
+    let hour = 3600i64
+    r.add_moves([
+        Moved { since: 0, until: hour, came: 900_000_000, rows: [("/a/one", 900_000_000)] }
+        // As much left another place.
+        Moved { since: hour, until: 5 * hour, came: 1_000_000, rows: [("/a/two", 5_000_000_000), ("/a/one", -4_999_000_000)] }
+        Moved { since: 5 * hour, until: 6 * hour, came: 9_000_000_000, rows: [("/a/three", 9_000_000_000)] }
+        Moved { since: 6 * hour, until: 7 * hour, came: -8_900_000_000, rows: [("/a/three", -8_900_000_000)] }
+        Moved { since: 9 * hour, until: 10 * hour, came: 700_000_000, rows: [("/a/one", 100_000_000)], rest: 600_000_000, left: "Elsewhere" }
+    ], [])
+    r.order()
+    r.sign()
+    assert r.jumps().map({ j => (j.name.clone(), j.came, j.passed) }) == [("one", 900_000_000i64, false), ("Elsewhere", 700_000_000i64, false), ("three", 9_000_000_000i64, true)]
+}
+
+test "a commit names the agent that made it, and nobody when it was made by hand" {
+    let (all, _b) = week()
+    assert who_committed(all, "/work/oven", 999 * HOUR_MS + 9_000) == "Codex"
+    assert who_committed(all, "/work/shop", 999 * HOUR_MS) == "" && who_committed(all, "/work/oven", 998 * HOUR_MS) == ""
+}
+
+test "what's in a folder of packages can be made again, and Unity's folder only beside its assets" {
+    let t = Tree.new("/work")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 0, 0u32, ["node_modules", "Library", "game"]), mut more)
+    let _ = t.merge(listing(t.child(0u32, "game"), true, 0, 0u32, ["Assets", "Library"]), mut more)
+    let _ = t.merge(listing(t.child(0u32, "node_modules"), true, 0, 0u32, ["left"]), mut more)
+    assert remade(t, t.child(t.child(0u32, "node_modules"), "left")) == "packages" && remade(t, t.child(0u32, "game")) == ""
+    assert remade(t, t.child(0u32, "Library")) == "" && remade(t, t.child(t.child(0u32, "game"), "Library")) == "Unity's import cache"
+}
+
+test "a session without a title is called by what it was asked first, or by its folder" {
+    let b = brief([Session { file: "/t/a", asks: ["", "Bake a cake"] }, Session { file: "/t/b", cwd: "/work/oven" }].to_vec(), [])
+    assert b[0].title == "Bake a cake" && b[1].title == "Codex in oven"
+}

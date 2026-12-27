@@ -144,6 +144,13 @@ pub fn run_leaves(study: Mutex<Study>, model: Model, words: str, places: str) ne
             let a = if m is .Ties { path, around } { ties_of(study, path, around, m, git) } else if m is .Pasts { wants, disk } {
                 let moves: Option<Vec<Moved>> = if disk { .Some(try { Places.unpack(std.sys.Fs.read(places)?).story() } catch { std.sys.IoError { .. } => [] }) } else { .None }
                 Answer { to: .Pasts { wants: [], disk }, pasts: read_pasts(git, wants), moves }
+            } else if m is .Wrote { path, root } {
+                let w = answer_to(m, git)
+                w.wrote = study.with { mut s => who_wrote(s.sessions, s.briefs, path) }
+                for l in w.text.split("\n") { let q = l.split("\t"); if q.len() > 2 { w.wrote.push(Wrote_ { at: (q[0].parse_u64() ?? 0).to_i64() * 1000, who: q[1].clone(), what: q[2].clone() }) } }
+                study.with { mut s => for x in mut w.wrote { if x.key == 0 { x.by = who_committed(s.sessions, root, x.at) } } }
+                w.wrote.sort_by_key({ x => -x.at })
+                w
             } else { answer_to(m, git) }
             study.with { mut s => s.answers.push(a.clone()) }
         }

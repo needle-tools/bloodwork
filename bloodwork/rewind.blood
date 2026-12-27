@@ -228,6 +228,13 @@ priv fn draw_round_below(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Which session a question went to, when several are shown.
+priv fn App.whose(s: App, lane: u32) -> str {
+    if s.reel.what is .One(_) || lane.to_u64() >= s.reel.lanes.len() { return "" }
+    let key = mark_of(std.bytes.of_str(s.reel.lanes[lane.to_u64()].file))
+    match s.briefs.find_index({ b => b.key == key }) { .Some(k) => "  ${shorter(s.briefs[k].title, 60)}", .None => "" }
+}
+
 /// What was asked in the round it's at, and what that changed so far.
 priv fn draw_asked(s: App, mut v: ui.View<Msg>, wide: f32) {
     let r = s.reel
@@ -239,7 +246,7 @@ priv fn draw_asked(s: App, mut v: ui.View<Msg>, wide: f32) {
     for k in 0..std.num.min(6u64, list.len()) { shown.push(list[k]) }
     if r.picked is .Some(p) { if !shown.contains(p) { if shown.len() == 6 { shown[5] = p } else { shown.push(p) } } }
     v.col("asked", ui.Box { w: .Fixed(room), h: .Hug, gap: 5.0, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
-        caption(mut v, "at", "${clock_time(r.beats[r.now()].at, s.zone_s)}  ${i + 1} of ${r.chapters.len()}")
+        caption(mut v, "at", "${clock_time(r.beats[r.now()].at, s.zone_s)}  ${i + 1} of ${r.chapters.len()}${s.whose(c.lane)}")
         v.text_box("t", if c.text == "" { "Round ${i + 1}" } else { shorter(c.text, (room / 7.6).to_u64()) }, .Fixed(room), .Fixed(20.0), words(mut v, 15.0, ui.FACE_REGULAR, TEXT))
         v.row("files", ui.Box { w: .Fixed(room), h: .Fixed(20.0), align: .Center, gap: 6.0 }) { mut v =>
             caption(mut v, "n", if list.len() == 0 { "Nothing changed yet" } else if list.len() == 1 { "1 file changed" } else { "${count_text(list.len())} files changed" })
@@ -267,12 +274,14 @@ priv fn draw_chapters(s: App, mut v: ui.View<Msg>) {
     let here = if s.reel.what != .Nothing { r.chapter_at(r.now()) ?? NOWHERE } else { NOWHERE }
     v.col("panel", ui.Box { w: .Fixed(FILTERS_W + 80.0), style: sheet(mut v, 13.0), gap: 6.0 }) { mut v =>
         caption(mut v, "t", if r.chapters.len() == 1 { "1 round" } else { "${count_text(r.chapters.len())} rounds" })
-        let n = std.num.min(r.chapters.len(), 200)
+        // The one it's at first, however far down it is.
+        if here < r.chapters.len() { v.col("here", ui.Box {}) { mut v => draw_entry(mut v, here, "", ON_AIR, if r.chapters[here].text == "" { "Round ${here + 1}" } else { r.chapters[here].text.clone() }, when_text(r.chapters[here].at, s.zone_s), true, .GoBeat(r.chapters[here].beat)) } }
+        let n = r.chapters.len()
         let tall = std.f32.min(n.to_f32() * ENTRY_H, std.f32.max(80.0, s.h * 0.42))
         v.scroll("list", ui.Box { h: .Fixed(tall) }) { mut v => v.col("all", ui.Box {}) { mut v => for q in 0..n {
             let i = r.chapters.len() - 1 - q
             let c = r.chapters[i]
-            draw_entry(mut v, i, "", if i == here { ON_AIR } else { MUTED }, if c.text == "" { "Round ${i + 1}" } else { c.text.clone() }, clock_time(c.at, s.zone_s), i == here, .GoBeat(c.beat))
+            draw_entry(mut v, i, "", if i == here { ON_AIR } else { MUTED }, if c.text == "" { "Round ${i + 1}" } else { c.text.clone() }, when_text(c.at, s.zone_s), i == here, .GoBeat(c.beat))
         } } }
     }
 }

@@ -148,3 +148,6 @@ __attribute__((constructor)) static void set_up(void) {
     if (count == 1 && GetConsoleProcessList(here, 2) == 1) FreeConsole();
     if (GetConsoleWindow()) SetConsoleOutputCP(CP_UTF8);
 }
+
+// Behind everyone else's work and reading.
+void bloodwork_yield_way(uint64_t on) { (void)SetThreadPriority(GetCurrentThread(), on ? THREAD_MODE_BACKGROUND_BEGIN : THREAD_MODE_BACKGROUND_END); }

@@ -144,7 +144,7 @@ void bloodwork_edit_colours(const uint32_t *runs, uint64_t n) {
 }
 
 // Puts a new text in a file's place in one go. Its permissions and tags stay, and so does a link to it.
-uint64_t bloodwork_replace_file(const uint8_t *path, uint64_t path_len, const uint8_t *raw, uint64_t len) {
+uint64_t bloodwork_replace_file(const uint8_t *path, uint64_t path_len, const uint8_t *raw, uint64_t len) { if (kept_in("a file saved", path, path_len)) return 0;
     @autoreleasepool {
         NSURL *to = [NSURL fileURLWithPath:text(path, path_len)].URLByResolvingSymlinksInPath;
         NSFileManager *files = NSFileManager.defaultManager;

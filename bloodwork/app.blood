@@ -157,6 +157,8 @@ pub enum Msg {
     Quote(u64, u64)
     /// Plays something from what happened closest to a time, in milliseconds.
     TellTime(Told, i64)
+    /// What agents did in the last days.
+    Lately_(i64)
     /// Plays several things together, or adds one to what's played and leaves it out again.
     MixNow(Vec<Source>, When)
     MixWith(Source)
@@ -380,6 +382,9 @@ pub struct App {
     pub caught_up: bool = false
     /// How far the time here is from UTC, in seconds.
     pub zone_s: i64 = 0
+    /// How much is free on the disk, and how much fits.
+    pub free: i64 = 0
+    pub fits: i64 = 0
     pub mind: Mind = Mind {}
     pub now_ms: i64 = 0
     /// The beat that was last heard.
@@ -462,6 +467,8 @@ pub struct App {
     ties: Vec<FileTie> = []
     tied_to: str = ""
     ties_known: bool = false
+    /// Who changed the selected file, the latest first.
+    wrote: Vec<Wrote_> = []
     strands: Vec<Strand> = []
     strung: f64 = 0.0
     strung_from: Spot = Spot {}
@@ -559,6 +566,7 @@ pub struct App {
     busy: bool = true
     /// Rendering to an image: keep drawing, and end when the host says so.
     headless: bool = false
+    driven: bool = false
     /// For images of something on its way: how long the next frame takes, in milliseconds.
     frame_ms: f64 = 1.0e9
     pub settings: Settings = Settings {}
@@ -1040,7 +1048,8 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         }
         return p
     }
-    if s.mode == .Projects && project is .None && s.selected == 0u32 && s.heap != "" { for h in s.heaps { if h.kind == s.heap { return s.describe_heap(t, h) } } }
+    if s.selected == 0u32 && s.heap != "" { for h in s.heaps { if h.kind == s.heap { return s.describe_heap(t, h) } } }
+    if s.sums_up() { return s.describe_lately() }
     if s.mode == .Projects && project is .None && s.selected == 0u32 {
         p.title = if s.scope_ == .Crew { s.crew_name() } else if s.scope_ is .Around(k) { "Around ${s.full.list[k].name}" } else { "Projects" }
         p.size = count_text(s.projects.list.len())
@@ -1077,6 +1086,7 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         p.size = ""
         let m = s.map()
         if m.leaves_of(id) is .Some(k) { for f in m.shelf[k].files { if f.name == s.file { p.size = size_text(f.bytes) } } }
+        s.tell_wrote(mut p)
         s.tell_ties(mut p)
         return p
     }
@@ -1100,6 +1110,7 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         s.tell_sessions(q, mut p)
         s.tell_packages(q, mut p)
     }
+    if s.mode == .Disk { if id == 0u32 { s.tell_room(mut p) } else { s.tell_loss(t, id, mut p) } } else if project is .None { let kind = remade(t, id); if kind != "" { p.facts = "${heap_name(kind)}, can be made again" } }
     p.heads.push((p.rows.len(), "Inside"))
     let (kids, rest) = contents(t, id)
     let most: i64 = if kids.len() > 0 { kids[0].1 } else { 1 }
@@ -1166,12 +1177,14 @@ pub fn App.tell_packages(s: App, q: Project, mut p: Panel) {
     }
 }
 
-priv fn share(part: i64, whole: i64) -> f32 { if whole <= 0 { 0.0 } else { (part.to_f64() / whole.to_f64()).to_f32() } }
+pub fn share(part: i64, whole: i64) -> f32 { if whole <= 0 { 0.0 } else { (part.to_f64() / whole.to_f64()).to_f32() } }
 
 pub fn App.sentence(mut s: App, l: Live) needs { DiskSys } {
     let t = l.index.tree
     s.busy = l.phase == .Scanning
     s.based = l.place.based
+    let n = l.growth.samples.len()
+    if n > 0 { s.free = std.num.max(0i64, l.growth.size - l.growth.samples[n - 1].used); s.fits = l.growth.size }
     s.prefs.look(l, std.perf.now_ns())
     s.folder = if t.many() { "${l.seats.len()} places" } else { folder_text(std.text.from_utf8_lossy(t.root), s.home) }
     if l.phase == .Live { s.behind = 0 } else if s.behind == 0 { s.behind = std.perf.now_ns() }
@@ -1924,18 +1937,21 @@ pub fn App.measure(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> (u64, 
 
 /// Plays the reel from the start and says how long the work for a frame usually takes, and at worst.
 pub fn App.measure_reel(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> str needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
-    let times: Vec<u64> = []
+    // The quickest of three rounds, so that other programs don't count.
+    let times: Vec<(u64, u64)> = []
+    for i in 0..300 { times.push((u64.MAX, i)) }
     let was = s.reel.cursor
-    for i in 0..300 {
+    for _round in 0..3 { for i in 0..300 {
         s.reel.cursor = s.reel.low.to_f64() + (s.reel.many() - 1).to_f64() * i.to_f64() / 300.0; s.reel.aim = s.reel.cursor
         let at = std.perf.now_ns()
         s.refresh(live, study)
-        times.push((std.perf.now_ns() - at) / 1000)
-    }
+        times[i].0 = std.num.min(times[i].0, (std.perf.now_ns() - at) / 1000)
+    } }
     s.reel.cursor = was; s.reel.aim = was
     s.refresh(live, study)
-    times.sort_by_key({ t => t.to_i64() })
-    "usual ${times[150]}, slowest 1% ${times[296]}"
+    times.sort_by_key({ t => t.0.to_i64() })
+    let slow = std.text.join(times[290..300].to_vec().map({ t => "${t.0} at ${t.1}" }), ", ")
+    "usual ${times[150].0}, slowest 1% ${times[296].0} us ($slow)"
 }
 
 /// How long the bigger steps take, in microseconds, the quickest of a few tries: a search, a map of
@@ -2107,13 +2123,15 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 if s.mode == .Disk { s.disk.pan(-dx.to_f64(), -dy.to_f64()) } else { s.graph.pan(-dx.to_f64(), -dy.to_f64()) }
             }
         }
-        .Show(mode) => { s.waiting = false; if mode == .Disk { s.filters_open = false }; s.reader.open = false; s.jump = false; s.cluster = .None; s.turn_to(mode); s.selected = 0u32; s.hover = NONE; s.flying = false }
+        .Show(mode) => { s.waiting = false; s.heap = ""; if mode == .Disk { s.filters_open = false }; s.reader.open = false; s.jump = false; s.cluster = .None; s.turn_to(mode); s.selected = 0u32; s.hover = NONE; s.flying = false }
         .GoTo(id) => {
+            // Found by a search, it has nothing to do with what was played.
+            if s.jump && s.reel.what != .Nothing { s.untell() }
             s.jump = false; s.reader.open = false; s.listed += 1
             // A project that isn't on this map brings back the map of all of them.
             if s.mode == .Projects && s.scope_ != .All && s.whole_of(id) is .Some(_) && s.project_of(id) is .None { s.widen(); s.rescope(.All, true); s.turn = 1.0 }
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
+        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
             // Leaving a project's own cell goes back to all of them.
             let top = s.mode == .Projects && s.project_of(s.selected) is .Some(_)
@@ -2208,6 +2226,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .PatchOf(path) => { if s.reel.what is .Past(i) { let c = s.compared(); let root = s.full.list[i].path.clone(); study.with { mut u => u.ask.push(.Patch { root: root.clone(), id: c.1.clone(), base: c.0.clone(), path: path.clone() }) }; EventSys.nudge() } }
         .OnlyKind(k) => { s.reel.only = if s.reel.only == k { 255u8 } else { k }; s.listed += 1 }
         .CommitOf(i, at) => { if i < s.full.list.len() { let root = s.full.list[i].path.clone(); study.with { mut u => u.ask.push(.CommitAt { root: root.clone(), at }) }; EventSys.nudge() } }
+        .Lately_(d) => { s.untell(); s.jump = false; s.selected = 0u32; s.file = ""; s.turn_to(.Projects); s.tales = true; s.packs = false; s.browse = true; s.map_only = false; s.reviewing = false; s.leaky = false; s.only_live = false; s.sift = ""; s.since_days = d; s.peek = true; s.cluster = .None; s.listed += 1; s.make_room(); s.fly_to(s.graph.home()) }
         .SinceDays(d) => { s.since_days = d; s.reviewing = false; s.leaky = false; s.listed += 1 }
         .OnlyLive => { s.only_live = !s.only_live; s.reviewing = false; s.listed += 1 }
         .Pick_(key) => {
@@ -2311,7 +2330,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .OpenShot => { s.jump = false; s.choose_shot(); return }
         .LeaveShot => { s.next_shot = "-"; return }
         .Hush => { s.toast = ""; s.toast_until = 0; return }
-        .Everything => { s.selected = 0u32; s.cluster = .None; s.listed += 1; s.make_room(); s.fly_to(if s.mode == .Disk { s.disk.home() } else { s.graph.home() }) }
+        .Everything => { s.heap = ""; s.selected = 0u32; s.cluster = .None; s.listed += 1; s.make_room(); s.fly_to(if s.mode == .Disk { s.disk.home() } else { s.graph.home() }) }
     }
     s.refresh(live, study)
 }
@@ -2322,6 +2341,8 @@ pub fn App.reader_h(s: App) -> f64 { std.f64.max(60.0, s.h.to_f64() - (TOP_H.to_
 /// Shows a file on the map, or in the viewer when the map doesn't have it.
 pub fn App.show_there(mut s: App, full: str, line: u64, live: Mutex<Live>, study: Mutex<Study>) needs { LexSys, DesktopSys, std.sys.Fs } {
     s.jump = false; s.theme = false; s.filters_open = false; s.reader.open = false
+    // Whoever opens something else is done with what was played.
+    if s.reel.what != .Nothing { s.untell() }
     if !live.with({ mut l => s.uncover(l.index.tree, full); s.aim_at(l.index.tree, l.version, full, line) }) { s.read_full(full, study) }
 }
 
