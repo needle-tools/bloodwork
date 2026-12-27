@@ -142,6 +142,8 @@ Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, yo
 | ↑ ↓ | Previous and next folder or file, biggest first |
 | → ← | Into a folder, and back out. Also ⌘↓ ⌘↑ |
 | Space | View the file or the project's files, or play and pause |
+| ⌘Y | Quick Look |
+| ⌘O | Open in the usual app |
 | Home, 0 | Show everything |
 | + − | Zoom |
 | ⌘F, / | Search |

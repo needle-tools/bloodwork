@@ -24,18 +24,50 @@ test "what's lit up counts in every folder above it, whichever number a folder h
         let t = index_of(dir).tree
         // Sizes are what files take on the disk, in blocks of 4096. Windows keeps smaller files without one.
         let got = t.seek_files(".glb", t.calmness(), 0, dir, true)
+        let sums: Vec<i64> = if got.sifter is .Some(f) { f.sums.clone() } else { [] }
         assert got.count == 2 && got.bytes == 20480 && got.files.len() == 0
         for (path, much) in [("", 20480i64), ("/a", 20480), ("/a/b", 8192), ("/a/b/c", 8192), ("/z", 0)] {
             let at = t.locate(std.bytes.of_str("$dir$path"))
-            assert at.1 && got.sums[at.0.to_u64()] == much
+            assert at.1 && sums[at.0.to_u64()] == much
         }
         // A folder that's further up than its number says.
-        let sums: Vec<i64> = Vec.filled(t.dirs.len(), 0i64)
+        sums = Vec.filled(t.dirs.len(), 0i64)
         let (a, c) = (t.locate(std.bytes.of_str("$dir/a")).0, t.locate(std.bytes.of_str("$dir/a/b/c")).0)
         sums[a.to_u64()] = 5; sums[c.to_u64()] = 7
         t.sums_up(mut sums)
         assert sums[0] == 12 && sums[a.to_u64()] == 12
         let listed = t.seek_files("kind:3d by:size", t.calmness(), 0, dir, false)
         assert listed.files.map({ f => f.name.clone() }) == ["two.glb", "one.glb"] && listed.files[1].about.starts_with("~/a/b/c, ")
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "with a filter the map only has what fits, in every folder" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-sifted", |raw: str| {
+        let dir = tidy_path(raw)
+        for d in ["shop", "shop/cakes", "shop/notes", "shop/cakes/old"] { std.sys.Fs.create_dir("$dir/$d")? }
+        for (f, n) in [("shop/cakes/tart.glb", 9000u64), ("shop/cakes/tart.png", 40000), ("shop/cakes/tart.mp4", 90000), ("shop/cakes/old/bun.obj", 5000), ("shop/notes/list.md", 6000), ("shop/menu.usdz", 7000), ("shop/cakes/old/Tart sheet.md", 8000)] {
+            std.sys.Fs.write_atomic("$dir/$f", Vec.filled(n, 1u8))?
+        }
+        let t = index_of(dir).tree
+        let (shop, cakes, notes) = (t.locate(std.bytes.of_str("$dir/shop")).0, t.locate(std.bytes.of_str("$dir/shop/cakes")).0, t.locate(std.bytes.of_str("$dir/shop/notes")).0)
+        let got = t.seek_files("kind:3d", t.calmness(), 0, dir, true)
+        let .Some(f) = got.sifter else { assert false }
+        assert f.keep(cakes, t.shelf.files_in(cakes)).map({ x => x.name.clone() }) == ["tart.glb"]
+        assert contents(t, shop, f.sums).0.map({ k => k.0 }).filter({ k => k != FILES }) == [cakes]
+        assert !contents(t, shop, []).0.map({ k => k.0 }).all({ k => k != notes })
+        // Whatever is asked, each folder keeps as much as the search found in it.
+        for q in ["kind:3d", ".md", "tart", "tart .md", "cakes tart", "cakes/ta", "size:>8000", "kind:image", "tart -old", "in:cakes kind:3d", "changed:7d", "old/bun"] {
+            let .Some(g) = t.seek_files(q, t.calmness(), std.time.wall_ns() / 1_000_000_000, dir, true).sifter else { assert false }
+            let count: u64 = 0
+            for i in 0..t.dirs.len() {
+                let own = g.sums[i]
+                let k = t.dirs[i].first
+                while k != NONE { own -= g.sums[k.to_u64()]; k = t.dirs[k.to_u64()].next }
+                let sum: i64 = 0
+                for x in g.keep(i.to_u32(), t.shelf.files_in(i.to_u32())) { sum += x.bytes; count += 1 }
+                assert "$q in ${path_str(t, i.to_u32())}: $sum" == "$q in ${path_str(t, i.to_u32())}: $own"
+            }
+            assert count == t.seek_files(q, t.calmness(), std.time.wall_ns() / 1_000_000_000, dir, false).count
+        }
     })? } catch { std.sys.IoError { .. } => assert false } }
 }

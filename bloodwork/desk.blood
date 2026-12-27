@@ -12,8 +12,12 @@ pub struct PageAsk { pub path: str, pub stamp: i64, pub most: u64 = PAGE_WRAP, p
 /// A file that was read. `fresh` are letters the atlas doesn't have yet, from place `from` on.
 pub struct PageRead { pub path: str, pub paper: Paper, pub stamp: i64, pub fresh: Vec<u32> = [], pub from: u32 = 0, pub card: bool = false }
 
+/// How many points a side a picture is read at: enough for a small cell, or for the whole window.
+priv const SMALL_PIC: u64 = 512
+priv const WHOLE_PIC: u64 = 2048
+
 /// A page that's on the GPU, in one of its places.
-pub struct Sheet { path: str = "", paper: Paper = Paper {}, stamp: i64 = 0, born: u64 = 0, used: u64 = 0, asked: u64 = 0 }
+pub struct Sheet { path: str = "", paper: Paper = Paper {}, stamp: i64 = 0, born: u64 = 0, used: u64 = 0, asked: u64 = 0, fine: bool = false }
 
 /// A page in view: where it lies in `App.desk`, its cell, how much of it is there, and its layout.
 pub struct Shown_ { pub at: u64, pub part: f64, pub cx: f64, pub cy: f64, pub r: f64, pub folder: u32, pub name: str, pub lay: Spread }
@@ -31,9 +35,9 @@ pub struct Held { folder: u32 = 0, name: str = "", spot: Spot = Spot {} }
 pub struct Aim { folder: u32 = 0, name: str = "", path: str = "", line: u64 = 0, near: bool = false }
 
 /// The GPU has this many places for the map, and one for the card beside the steps.
-pub const DESK: u64 = 12
-pub const CARD_SLOT: u32 = 12
-pub const MOST_OPEN: u64 = 10
+pub const DESK: u64 = 40
+pub const CARD_SLOT: u32 = 40
+pub const MOST_OPEN: u64 = 36
 pub const FOCUS_NS: u64 = 240_000_000
 pub const MOST_FILE: u64 = 2_097_152
 /// How high a row gets when a click asks to read it.
@@ -55,7 +59,7 @@ pub fn read_page(path: str, stamp: i64, size: u64, mut letters: Letters, most: u
     let sort = sort_for(path)
     if sort != .Text {
         let room: [f32; 2] = [0.0; 2]
-        let handle = DesktopSys.read_picture(std.bytes.of_str(path), sort == .Preview, mut room)
+        let handle = DesktopSys.read_picture(std.bytes.of_str(path), sort == .Preview, most, mut room)
         if handle != 0 { return PageRead { path: path.clone(), stamp, paper: Paper { size, pic_w: room[0].to_f64(), pic_h: room[1].to_f64(), picture: handle } } }
         return PageRead { path: path.clone(), stamp, paper: Paper { size, note: if sort == .Picture { "This picture can't be read" } else { "No preview for this file" } } }
     }
@@ -82,13 +86,17 @@ priv fn read_seen(a: PageAsk) -> PageRead needs { DesktopSys, std.sys.Fs } {
 pub fn run_pages(study: Mutex<Study>) needs { LexSys, DesktopSys, EventSys, std.sys.Fs } {
     let letters = Letters {}
     let first = true
+    let again: Vec<PageAsk> = []
     loop {
-        let (stop, ask, colours) = study.with { mut s => (s.stop, std.mem.take(mut s.pages), std.mem.replace(mut s.colours, false)) }
+        let (stop, colours) = study.with { mut s => (s.stop, std.mem.replace(mut s.colours, false)) }
         if stop { return }
         if colours && LexSys.lexer_ready() == 0 { first = false; LexSys.open_lexer(); DesktopSys.send('l') }
-        if ask.len() == 0 { EventSys.doze(); continue }
-        let again: Vec<PageAsk> = []
+        // Someone looks at that right now, so it comes before the files.
+        tint_card(study)
+        // One at a time, so what has gone out of view in the meantime isn't read any more.
+        let ask: Vec<PageAsk> = study.with { mut s => if s.pages.len() == 0 { [] } else { let all = std.mem.take(mut s.pages); s.pages = all[1..all.len()].to_vec(); [all[0].clone()] } }
         for a in ask {
+            tint_card(study)
             let (stamp, size) = try { let f = std.sys.Fs.stat(a.path)?; (f.modified.ns, f.len) } catch { std.sys.IoError { .. } => (0i64, 0u64) }
             if a.seen_in != "" {
                 if a.stamp == 0 { let got = read_seen(a); study.with { mut s => s.read.push(got.clone()) }; DesktopSys.send('l') }
@@ -102,11 +110,15 @@ pub fn run_pages(study: Mutex<Study>) needs { LexSys, DesktopSys, EventSys, std.
             DesktopSys.send('l')
         }
         // The good colours need the GPU, and getting that ready would have kept the first page waiting.
+        if ask.len() > 0 { continue }
         if first && again.len() > 0 {
             first = false
             LexSys.open_lexer()
             study.with { mut s => for a in again { s.pages.push(a.clone()) } }
+            again.clear()
+            continue
         }
+        EventSys.doze()
     }
 }
 
@@ -130,7 +142,9 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) ne
     let near: Vec<(u64, f64)> = []
     for i in 0..s.map().cells.len() {
         let d = s.map().cells[i]
-        if d.id == LEAF && d.leaf != NONE && d.r > span * 0.08 && d.alpha > 0.2 { near.push((i, d.r)) }
+        if d.id != LEAF || d.leaf == NONE || d.r <= span * 0.045 || d.alpha <= 0.2 { continue }
+        if d.r <= span * 0.08 { let .Some(f) = s.map().leaf(d) else { continue }; if sort_for(f.name) == .Text { continue } }
+        near.push((i, d.r))
     }
     near.sort_by_key({ n => -(n.1 * 16.0).to_i64() })
     s.open.clear()
@@ -152,10 +166,15 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) ne
         s.desk[at].used = s.clock
         if DesktopSys.page_lost(at.to_u32()) == 1 { s.desk[at].asked = 0; s.desk[at].stamp = 0; s.desk[at].born = 0 }
         // When something changed on the disk, it may have been this file.
-        if s.desk[at].asked != version + 1 { s.desk[at].asked = version + 1; ask.push(PageAsk { path, stamp: s.desk[at].stamp, most: if s.settings.wrap { PAGE_WRAP } else { PAGE_WIDE } }) }
+// A picture is read again when its cell got much bigger or smaller, and what's there stays until then.
+        let shot = sort_for(path) != .Text
+        let fine = if s.desk[at].fine { d.r > span * 0.11 } else { d.r > span * 0.2 }
+        let other = shot && fine != s.desk[at].fine && s.desk[at].asked != 0
+        s.desk[at].fine = fine
+        if other || s.desk[at].asked != version + 1 { s.desk[at].asked = version + 1; ask.push(PageAsk { path, stamp: if other { 0 } else { s.desk[at].stamp }, most: if shot { if fine { WHOLE_PIC } else { SMALL_PIC } } else if s.settings.wrap { PAGE_WRAP } else { PAGE_WIDE } }) }
         let p = s.desk[at]
         if p.born == 0 { continue }
-        let part = if p.paper.note != "" { 0.0 } else { page_part(d.r, span) * d.alpha * (if s.headless { 1.0 } else { smooth((s.clock - p.born).to_f64() / FOCUS_NS.to_f64()) }) }
+        let part = if p.paper.note != "" { 0.0 } else { (if p.paper.pic_w > 0.0 { picture_part(d.r, span) } else { page_part(d.r, span) }) * d.alpha * (if s.headless { 1.0 } else { smooth((s.clock - p.born).to_f64() / FOCUS_NS.to_f64()) }) }
         if !s.headless && s.clock - p.born < FOCUS_NS { s.fading = true }
         // Its name moves up to the outline, as it does for a folder that opens.
         if s.mode == .Disk { s.disk.cells[n.0].open = part } else { s.graph.cells[n.0].open = part }
@@ -173,7 +192,18 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) ne
             if there is .Some(spot) { s.held = Held { folder, name, spot } }
         }
     }
-    if ask.len() > 0 { study.with { mut u => for a in ask { u.pages.push(a.clone()) } }; EventSys.rouse() }
+    if ask.len() > 0 {
+        // Whatever went out of view before it was read has to wait until it's back.
+        let late = study.with { mut u =>
+            let all = std.mem.take(mut u.pages)
+            let late: Vec<str> = []
+            for p in all { if p.card || s.desk.any({ d => d.path == p.path && d.used == s.clock }) { u.pages.push(p.clone()) } else { late.push(p.path.clone()) } }
+            for a in ask { u.pages.push(a.clone()) }
+            late
+        }
+        for d in mut s.desk { if late.contains(d.path) { d.asked = 0; d.stamp = 0 } }
+        EventSys.rouse()
+    }
     s.send_pages()
     s.name_pages(view, mid)
 }
@@ -236,7 +266,8 @@ pub fn App.send_pages(s: App) needs { DesktopSys } {
         // It comes into focus as it gets closer.
         let blur = (1.0 - o.part) * 3.0
         d.plate(slot, Pane { x: o.cx - o.r, y: o.cy - o.r, w: o.r * 2.0, h: o.r * 2.0 }, PAPER_TINT, o.part * 0.94, 0.0, 0.0)
-        if p.pic_w > 0.0 { d.plate(slot, l.pic, 0u32, o.part, blur, 1.0); continue }
+        // Around a picture its own colours go on, out of focus.
+        if p.pic_w > 0.0 { d.plate(slot, Pane { x: o.cx - o.r, y: o.cy - o.r, w: o.r * 2.0, h: o.r * 2.0 }, 0u32, o.part, 0.0, 4.0); d.plate(slot, l.pic, 0u32, o.part, blur, 1.0); continue }
         if p.rows == 0 { continue }
         let sheet = d.lane(l.sheet, l.sheet.pitch * LETTER, l.grid.rows, l.grid.step * l.sheet.pitch, l.letters, o.part, blur)
         for run in l.parts(p.rows) {

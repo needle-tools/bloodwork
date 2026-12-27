@@ -25,10 +25,50 @@ pub struct Harvest {
     /// Folders whose own name fits, the best first, and how many there are.
     pub dirs: Vec<u32> = []
     pub dir_count: u64 = 0
-    /// How much of what's in each folder was found, right in it. Empty unless asked for.
-    pub sums: Vec<i64> = []
+    /// Which files of any folder fit. Only when it's asked for.
+    pub sifter: Option<Sifter> = .None
     /// Microseconds for names, folders and files.
     pub took: Vec<u64> = []
+}
+
+/// Says which files of a folder fit what was asked, the same way as when they were looked for.
+pub struct Sifter {
+    /// The words it's from.
+    pub by: str = ""
+    /// How much of each folder fits.
+    pub sums: Vec<i64> = []
+    /// What each folder makes up for, and which words can go on in a file's name there.
+    dirs: Vec<u16> = []
+    ready: Vec<u16> = []
+    names: Vec<u8> = []
+    table: Vec<u64> = []
+    kinds: u64 = 0
+    want: Vec<u32> = []
+}
+
+/// The files of folder `id` that fit.
+pub fn Sifter.keep(f: Sifter, id: u32, files: Vec<Leaf>) -> Vec<Leaf> {
+    let n = files.len()
+    if n == 0 || id.to_u64() >= f.dirs.len() { return [] }
+    let (starts, text): (Vec<u32>, Vec<u8>) = ([0u32], [])
+    let (name, size, time): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    for i in 0..n {
+        for b in std.bytes.of_str(files[i].name) { text.push(b) }
+        starts.push(text.len().to_u32())
+        name.push(i.to_u32()); size.push(small_size(files[i].bytes)); time.push(files[i].time)
+    }
+    let marks: Vec<u32> = Vec.filled(n, 0u32)
+    mark_names(starts, text, 0, n, f.names, f.table, f.kinds, mut marks)
+    let want = f.want.clone()
+    want[7] = n.to_u32()
+    let got: Vec<u64> = Vec.filled(HITS_AT + n * 3, 0u64)
+    let d = id.to_u64()
+    let _sum = fit_run(name, size, time, marks, 0, n, 0, f.dirs[d].to_u32(), if d < f.ready.len() { f.ready[d] } else { 0u16 }, want, mut got)
+    let fits: Vec<bool> = Vec.filled(n, false)
+    for i in 0..got[HITS_AT - 1] { fits[got[HITS_AT + i * 3 + 1]] = true }
+    let out: Vec<Leaf> = []
+    for i in 0..n { if fits[i] { out.push(files[i].clone()) } }
+    out
 }
 
 /// Folders that are full of other people's files, or of what programs made. What's in them comes after everything else.
@@ -223,7 +263,10 @@ pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> 
     }
     t.folders_like(w, m, full, mut out)
     let folded = std.perf.now_ns()
-    if !w.folders { t.go_through_files(w, m, full, look, most, sums, mut out) }
+    if !w.folders {
+        let (each, limits) = t.go_through_files(w, m, full, look, most, sums, mut out)
+        if sums { out.sifter = .Some(Sifter { sums: each, dirs: std.mem.take(mut m.dirs), ready: std.mem.take(mut m.ready), names: names_.clone(), table: std.slice.to_vec(table), kinds: want, want: limits }) }
+    }
     let done = std.perf.now_ns()
     out.took = [(named - began) / 1000, (folded - named) / 1000, (done - folded) / 1000]
     out
@@ -251,7 +294,7 @@ priv fn Tree.folders_like(t: Tree, w: Wish, m: Marks, full: u16, mut out: Harves
     out.dirs = top.map({ x => x.1 })
 }
 
-priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u32>, most: u64, sums: bool, mut out: Harvest) needs { FileSys, std.tasks.Tasks } {
+priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u32>, most: u64, sums: bool, mut out: Harvest) -> (Vec<i64>, Vec<u32>) needs { FileSys, std.tasks.Tasks } {
     let want: Vec<u32> = [
         full.to_u32(), (full & IN_BIT).to_u32(), small_size(w.least), if w.most >= 0 { small_size(w.most) } else { 0xFFFF_FFFFu32 },
         small_time(w.since), if w.until >= 0 { small_time(w.until) } else { 0xFFFF_FFFFu32 },
@@ -283,7 +326,7 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
         }
         (got, each)
     })
-    if sums { out.sums = Vec.filled(t.dirs.len(), 0i64) }
+    let all: Vec<i64> = if sums { Vec.filled(t.dirs.len(), 0i64) } else { [] }
     for (p, each) in parts {
         out.count += p[0]
         out.bytes += p[1].to_i64()
@@ -293,11 +336,12 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
             let run = p[q + 2].to_u32()
             out.hits.push(Catch { score: p[q], file: p[q + 1].to_u32(), run, dir: t.shelf.folder_of(run) })
         }
-        for (d, b) in each { out.sums[d.to_u64()] = b.to_i64() }
+        for (d, b) in each { all[d.to_u64()] = b.to_i64() }
     }
     // The same order every time, also among equals.
     out.hits.sort_by({ a, b => if a.score != b.score { b.score.cmp(a.score) } else if a.run != b.run { a.run.cmp(b.run) } else { a.file.cmp(b.file) } })
     out.hits.truncate(most)
+    (all, want)
 }
 
 /// Where a file that was found is.

@@ -2,10 +2,10 @@
 namespace bloodwork
 
 @derive(Copy, Eq)
-pub enum Act { Read, Search, Edit, New, Gone, Run, Test, Build, Install, Commit, Push, Git, Web, Data, Wait, Helper }
+pub enum Act { Read, Search, Edit, New, Gone, Run, Test, Build, Install, Commit, Push, Git, Web, Data, Wait, Helper, Say }
 
 pub fn Act.icon(a: Act) -> str {
-    match a { .Read => "file", .Search => "search", .Edit => "changed", .New => "new", .Gone => "gone", .Run => "run", .Test => "test", .Build => "build", .Install => "package", .Commit | .Git => "commit", .Push => "push", .Web => "web", .Data => "data", .Wait => "clock", .Helper => "helper" }
+    match a { .Read => "file", .Search => "search", .Edit => "changed", .New => "new", .Gone => "gone", .Run => "run", .Test => "test", .Build => "build", .Install => "package", .Commit | .Git => "commit", .Push => "push", .Web => "web", .Data => "data", .Wait => "clock", .Helper => "helper", .Say => "said" }
 }
 pub const GREW_LINES: u32 = 0x9fe08a
 pub fn Act.tint(a: Act) -> u32 {
@@ -174,6 +174,30 @@ pub fn Tail.begin(mut a: Tail, move d: Deed) {
     if d.id != 0 { if a.deeds.find_index({ x => x.id == d.id }) is .Some(_) { return } }
     a.deeds.push(move d)
     if a.deeds.len() > MOST_DEEDS { if a.keeps { a.past.push(a.deeds[0].clone()) }; let left: Vec<Deed> = []; for i in 1..a.deeds.len() { left.push(a.deeds[i].clone()) }; a.deeds = left }
+}
+
+/// It says something. `v` is where that is in the line that's read.
+fn Tail.tells(mut a: Tail, v: u64, text: str, at: i64) {
+    let what = plain_said(text)
+    if what == "" { return }
+    let id = mark_of(std.bytes.of_str("${a.s.file} ${a.line_at + v}"))
+    if a.words.any({ w => w.id == id }) { return }
+    a.turns += 1
+    a.words.push(Deed { id, act: .Say, what, how: std.text.trim(text), began: at, ended: at + 1 })
+    if a.words.len() > MOST_DEEDS { if a.keeps { a.past.push(a.words[0].clone()) }; let left: Vec<Deed> = []; for i in 1..a.words.len() { left.push(a.words[i].clone()) }; a.words = left }
+}
+
+/// What's said without the marks that make it bold or code.
+pub fn plain_said(text: str) -> str {
+    let out: Vec<str> = []
+    for l in std.text.trim(text).split("\n") {
+        let t = std.text.trim(l)
+        while t.starts_with("#") { t = std.text.trim(t[1..t.len()]) }
+        t = std.text.trim(t.replace("**", "").replace("`", ""))
+        // A table or code says nothing in a few lines.
+        if t != "" && !t.starts_with("|") && !t.starts_with("---") { out.push(t) }
+    }
+    std.text.join(out, "\n")
 }
 
 /// A tool is done.

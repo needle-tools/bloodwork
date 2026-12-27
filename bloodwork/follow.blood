@@ -27,6 +27,12 @@ pub struct Tail {
     last: Option<Doing> = .None
     size: u64 = 0
     changed: i64 = 0
+    /// Where opencode's commands print to, which of its copies this is, the files of its commands, and whether
+    /// one of them waits until it's allowed to run.
+    shells: str = ""
+    made: i64 = 0
+    outs: Vec<(u64, str)> = []
+    held: bool = false
     /// How many places have been told, where all of it is read again each time.
     told: u64 = 0
     /// The last uses of tools, and how often anything about them has changed.
@@ -43,6 +49,8 @@ pub struct Tail {
     /// Whether the older ones are kept too, and those.
     pub keeps: bool = false
     pub past: Vec<Deed> = []
+    /// What it said last, between its tools.
+    pub words: Vec<Deed> = []
 }
 
 /// Somewhere a session has been.
@@ -66,6 +74,8 @@ pub struct Runner {
     /// Its commands that run now, and how often anything about them has changed.
     pub going: Vec<Going> = []
     pub ran: u64 = 0
+    /// What it said last.
+    pub words: Vec<Deed> = []
 }
 
 /// What the window and whoever looks at the transcripts tell each other. It's in the study.
@@ -184,7 +194,9 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
     let said: str = ""
     for v in values(line, c) {
         let .Some(k) = field(line, v, b"type") else { continue }
-        if says(line, k, b"text") { said = string_in(line, v, b"text", 60_000) }
+        if says(line, k, b"text") { said = string_in(line, v, b"text", 60_000); a.tells(v, said, at) }
+        // Notes on how far it is. Other thoughts aren't meant for anyone.
+        if says(line, k, b"thinking") && string_in(line, 0, b"thinkingDisplay", 20) == "updates" { a.tells(v, string_in(line, v, b"thinking", 60_000), at) }
         if !says(line, k, b"tool_use") { continue }
         let .Some(input) = field(line, v, b"input") else { continue }
         let .Some(id) = field(line, v, b"id") else { continue }
@@ -263,6 +275,11 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
     let .Some(p) = field(line, 0, b"payload") else { return }
     let .Some(t) = field(line, p, b"type") else { return }
     let at = time_in(line)
+    if says(line, t, b"message") {
+        let .Some(role) = field(line, p, b"role") else { return }
+        if says(line, role, b"assistant") { if field(line, p, b"content") is .Some(c) { for v in values(line, c) { a.tells(v, string_in(line, v, b"text", 60_000), at) } } }
+        return
+    }
     if says(line, t, b"task_started") { a.now(.Thinking, "", at); return }
     if says(line, t, b"turn_aborted") { a.end_all(at); a.now(.Finished, "", at); return }
     if says(line, t, b"task_complete") { a.end_all(at); a.ends(string_in(line, p, b"last_agent_message", 60_000), at); return }
@@ -372,7 +389,7 @@ priv fn Tail.hear_pi(mut a: Tail, line: [u8]) {
     let said: str = ""
     if field(line, m, b"content") is .Some(c) { for v in values(line, c) {
         let .Some(t) = field(line, v, b"type") else { continue }
-        if says(line, t, b"text") { said = string_in(line, v, b"text", 60_000) }
+        if says(line, t, b"text") { said = string_in(line, v, b"text", 60_000); a.tells(v, said, at) }
         if !says(line, t, b"toolCall") { continue }
         if field(line, v, b"arguments") is .Some(i) { let w = small_words(line, string_in(line, v, b"name", 40), i); a.now(w.0, w.1, at)
             let d = deed_of(line, string_in(line, v, b"name", 100), i, a.s.cwd)
@@ -386,35 +403,45 @@ priv fn Tail.hear_pi(mut a: Tail, line: [u8]) {
 /// Takes in one line of our copy of an opencode session.
 priv fn Tail.hear_open(mut a: Tail, line: [u8]) {
     let .Some(k) = field(line, 0, b"type") else { return }
-    if says(line, k, b"session") { return }
-    let at = if field(line, 0, b"at") is .Some(t) { whole_at(line, t) } else { 0i64 }
-    a.last = .None
-    if says(line, k, b"text") {
-        let mine = if field(line, 0, b"role") is .Some(r) { says(line, r, b"user") } else { false }
-        let said = string_in(line, 0, b"text", 60_000)
-        if !mine { a.last = .Some(if asks_back(said) { .Asking } else { .Finished }) }
-        a.now(.Thinking, if !mine && asks_back(said) { question_in(said) } else { "" }, at)
+    if says(line, k, b"session") { a.shells = string_in(line, 0, b"shells", 4000); return }
+    if says(line, k, b"so-far") {
+        let .Some(id) = field(line, 0, b"id") else { return }
+        let mark = mark_of(line[id..string_end(line, id)])
+        for d in mut a.deeds { if d.id == mark && d.ended == 0 { d.out = string_in(line, 0, b"text", 4000) } }
         return
     }
-    let .Some(i) = field(line, 0, b"input") else { return }
-    let w = small_words(line, string_in(line, 0, b"tool", 60), i)
-    let going = if field(line, 0, b"status") is .Some(v) { says(line, v, b"running") || says(line, v, b"pending") } else { false }
-    a.now(w.0, w.1, at)
-    let tool = string_in(line, 0, b"tool", 60)
-    let u = use_of(line, tool, i, "")
-    let d = deed_with(line, tool, i, a.s.cwd, u)
-    d.id = mark_of(std.bytes.of_str("$at ${d.what}"))
-    d.began = if field(line, 0, b"began") is .Some(t) { if line[t] == 'n' { at } else { whole_at(line, t) } } else { at }
-    let ended = if field(line, 0, b"ended") is .Some(t) { if line[t] == 'n' { 0 } else { whole_at(line, t) } } else { 0i64 }
-    d.ended = if going { 0 } else { std.num.max(d.began + 1, ended) }
-    let result = string_in(line, 0, b"output", MOST_RESULT)
-    let (note, failed) = if going { ("", false) } else { went(u, result) }
-    d.note = note; d.bad = failed || open_failed(line)
-    if d.how != "" || d.bad { d.out = printed(result) }
-    a.begin(move d)
-    // What it did last stays readable while it thinks about the answer.
-    if !going { a.doing = .Thinking }
+    if !says(line, k, b"state") { a.hear_claude(line) }
 }
+
+/// Which copy it is. One that was made anew has everything in other places.
+priv fn made_in(raw: [u8]) -> i64 {
+    let end = std.bytes.find_byte(raw, 0, raw.len(), 10)
+    if field(raw[0..end], 0, b"made") is .Some(v) { whole_at(raw[0..end], v) } else { 0i64 }
+}
+
+/// Finds the files that opencode's commands print to, and notices when one isn't allowed to run yet.
+pub fn find_shells(mut open: Vec<Tail>, now: i64) needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for a in open { if a.shells != "" && a.deeds.any({ d => d.ended == 0 && d.how != "" }) && !dirs.contains(a.shells) { dirs.push(a.shells.clone()) } }
+    for dir in dirs {
+        let (asked, whose): (Vec<i64>, Vec<(u64, u64)>) = ([], [])
+        for i in 0..open.len() { if open[i].shells == dir { for d in open[i].deeds { if d.how != "" { asked.push(d.began); whose.push((i, d.id)) } } } }
+        let first = asked[0]
+        for a in asked { first = std.num.min(first, a) }
+        let (names, times): (Vec<str>, Vec<i64>) = ([], [])
+        try { for e in std.sys.Fs.list(dir)? { let at = shell_began(e.name, now); if at >= first - 60 { names.push(e.name.clone()); times.push(at) } } } catch { std.sys.IoError { .. } => {} }
+        let found = shells_of(asked, times)
+        for i in 0..open.len() { if open[i].shells == dir { open[i].outs = []; open[i].held = false } }
+        for k in 0..found.len() {
+            let (i, id) = whose[k]
+            if found[k] is .Some(f) { open[i].outs.push((id, "$dir/${names[f]}")) }
+            else if now - asked[k] > HELD_MS && open[i].deeds.any({ d => d.id == id && d.ended == 0 }) { open[i].held = true }
+        }
+    }
+    for i in 0..open.len() { if open[i].held && !open[i].deeds.any({ d => d.ended == 0 && d.how != "" }) { open[i].held = false } }
+}
+/// A command that may run has a file sooner than this.
+priv const HELD_MS: i64 = 1200
 
 priv fn time_in(line: [u8]) -> i64 {
     let .Some(t) = field(line, 0, b"timestamp") else { return 0 }
@@ -426,9 +453,11 @@ priv fn time_in(line: [u8]) -> i64 {
 pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
     let teller = a.teller
     if raw.len() < a.s.done { a.s = Session { file: a.s.file.clone(), title: a.s.title.clone() }; a.tools.clear() }
-    // This one is written anew each time, and what's in it already may have changed.
     let known: u64 = 0
-    if teller == .OpenCode { known = a.told; a.s = Session { file: a.s.file.clone() }; a.deeds.clear() }
+    if teller == .OpenCode {
+        let made = made_in(raw)
+        if made != a.made { known = if a.made != 0 { a.told } else { 0 }; a.made = made; a.told = 0; a.s = Session { file: a.s.file.clone() }; a.deeds.clear(); a.words.clear(); a.tools.clear(); a.uses.clear() }
+    }
     let (at, first) = (a.s.done, a.s.steps.len())
     a.s.read_more(raw, teller)
     a.s.said = Words {}
@@ -438,7 +467,7 @@ pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
         // A question is asked where the session was started, and a hand-over isn't a place.
         if t.kind != PROMPT && t.kind != HANDOFF { steps.push(Hop { path: a.s.place(t), kind: t.kind, at: t.at }) }
     }
-    if teller == .OpenCode { a.told = steps.len(); if known > 0 { let fresh: Vec<Hop> = []; for i in std.num.min(known, steps.len())..steps.len() { fresh.push(steps[i].clone()) }; steps = move fresh } }
+    if teller == .OpenCode { a.told += steps.len(); if known > 0 { let fresh: Vec<Hop> = []; for i in std.num.min(known, steps.len())..steps.len() { fresh.push(steps[i].clone()) }; steps = move fresh } }
     let n = first
     while at < a.s.done {
         let end = std.bytes.find_byte(raw, at, a.s.done, 10)
@@ -463,7 +492,7 @@ pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
 /// What it's doing at `now`, with what only the time tells.
 pub fn Tail.state(a: Tail, now: i64) -> Doing {
     // Next to a command, a quick one may only be queued.
-    if a.tools.any({ p => p.doing == .Asking }) || (a.tools.any({ p => p.quick && now - std.num.max(p.at, a.heard) > QUICK_MS }) && !a.tools.any({ p => !p.quick })) { return .Asking }
+    if a.held || a.tools.any({ p => p.doing == .Asking }) || (a.tools.any({ p => p.quick && now - std.num.max(p.at, a.heard) > QUICK_MS }) && !a.tools.any({ p => !p.quick })) { return .Asking }
     if a.last is .Some(d) { if now - a.heard > SAID_MS { return d } }
     a.doing
 }
@@ -512,6 +541,7 @@ pub fn runners(all: Vec<Tail>, now: i64) -> Vec<Runner> {
         if helpers[i] > 0 && (r.doing == .Finished || r.what.starts_with("Handing over")) { r.doing = .Running; r.what = if helpers[i] == 1 { "1 helper at work" } else { "${helpers[i]} helpers at work" } }
         r.turns = a.turns
         r.deeds = a.deeds.clone()
+        r.words = a.words.clone()
         out.push(move r)
     }
     out
@@ -528,6 +558,8 @@ pub fn same_runners(a: Vec<Runner>, b: Vec<Runner>) -> bool {
 /// all of them, since an old one can be carried on.
 priv const GLANCE_MS: i64 = 200
 priv const NEW_NS: u64 = 2_000_000_000
+/// How often opencode's database is looked at, if anything in it changed.
+priv const COPY_NS: u64 = 400_000_000
 priv const ALL_NS: u64 = 20_000_000_000
 
 /// Transcripts in folders where something was added or removed since `seen`, which holds when each folder last changed.
@@ -603,20 +635,21 @@ priv fn missing_parents(open: Vec<Tail>, study: Mutex<Study>) -> (Vec<(str, Tell
 }
 
 /// Two of us copy these, but not at the same time.
-pub fn copy_in_turn(study: Mutex<Study>, homes: Homes, mut seen: i64) needs { std.sys.Fs, std.sys.Process } {
+pub fn copy_in_turn(study: Mutex<Study>, homes: Homes) needs { std.sys.Fs, UnpackSys } {
     let mine = study.with { mut u => let free = !u.copying; u.copying = true; free }
     if !mine { return }
-    copy_opencode(homes, mut seen)
-    study.with { mut u => u.copying = false }
+    let copies = study.with { mut u => std.mem.take(mut u.copies) }
+    copy_opencode(homes, mut copies)
+    study.with { mut u => u.copies = copies.clone(); u.copying = false }
 }
 
 /// Looks at the sessions that are going on for as long as someone follows them, and sleeps otherwise.
-pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { ProcSys, std.sys.Fs, std.sys.Process, std.sys.Clock, DesktopSys, EventSys } {
+pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { ProcSys, UnpackSys, std.sys.Fs, std.sys.Process, std.sys.Clock, DesktopSys, EventSys } {
     let open: Vec<Tail> = []
     let floor = Floor {}
     let (seen, passed, checkouts): (Map<str, i64>, Map<str, i64>, Map<str, str>) = (Map.new<str, i64>(), Map.new<str, i64>(), Map.new<str, str>())
     let (looked_new, looked_all, titles_of): (u64, u64, u64) = (0, 0, 0)
-    let database: i64 = 0
+    let copied: u64 = 0
     loop {
         let (stop, on, away, told_of) = study.with { mut u => (u.stop, u.watched.on, u.gaze == .Away, u.told_of) }
         if stop { return }
@@ -629,7 +662,7 @@ pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { ProcSys, std.sys.Fs,
         let now = std.time.wall_ns() / 1_000_000
         let tick = std.perf.now_ns()
         let found: Vec<Transcript> = []
-        if looked_new == 0 || tick - looked_new > NEW_NS { copy_in_turn(study, homes, mut database) }
+        if copied == 0 || tick - copied > COPY_NS { copy_in_turn(study, homes); copied = std.perf.now_ns() }
         if looked_all == 0 || tick - looked_all > ALL_NS { found = find_transcripts(homes) ?? []; looked_all = std.perf.now_ns(); looked_new = looked_all }
         else if tick - looked_new > NEW_NS { let files: Vec<str> = []; for r in open { files.push(r.s.file.clone()) }; found = new_transcripts(homes, files, mut seen); looked_new = std.perf.now_ns() }
         for f in found {
@@ -646,6 +679,7 @@ pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { ProcSys, std.sys.Fs,
                 if list.len() > 0 { fresh.push((mark_of(std.bytes.of_str(r.s.file)), move list)) }
             }
         }
+        find_shells(mut open, now)
         // One that others were started from stays for as long as they do.
         let parents = missing_parents(open, study)
         for p in parents.0 { open.push(Tail { s: Session { file: p.0.clone() }, teller: p.1 }) }

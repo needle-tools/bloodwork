@@ -13,8 +13,8 @@ pub struct Sought {
     pub files: Vec<Goal> = []
     pub dirs: Vec<Goal> = []
     pub dir_count: u64 = 0
-    /// How much of what's in each folder and below fits. Only when it's for the map.
-    pub sums: Vec<i64> = []
+    /// What it takes to show only this on the map. Only when that's what it's for.
+    pub sifter: Option<Sifter> = .None
     /// Microseconds it took.
     pub took: u64 = 0
     /// Names of files aren't all known yet.
@@ -75,7 +75,7 @@ pub fn Tree.seek_files(t: Tree, query: str, calm: Vec<u8>, now: i64, home: str, 
         let (id, path) = (h.dirs[i], path_str(t, h.dirs[i]))
         out.dirs.push(Goal { name: name_part(path), about: "${short_place(std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(path.len() - name_part(path).len() - 1)]), home)}, ${size_text(t.dirs[id.to_u64()].total)}", icon: "folder", go: .GoThere(id) })
     }
-    if light { out.sums = h.sums.map({ x => x }); t.sums_up(mut out.sums) }
+    if light && h.sifter is .Some(f) { let g = f.clone(); g.by = query.clone(); t.sums_up(mut g.sums); out.sifter = .Some(move g) }
     out.took = (std.perf.now_ns() - began) / 1000
     out
 }
@@ -132,17 +132,30 @@ pub fn App.show_sought(mut s: App) {
 /// Takes what the seeker found.
 pub fn App.take_sought(mut s: App, study: Mutex<Study>) {
     let .Some(got) = study.with({ mut u => std.mem.replace(mut u.sought, .None) }) else { return }
-    if got.sums.len() > 0 { s.glow = got.sums.clone(); s.glow_by = got.query.clone(); s.listed += 1; return }
+    if got.sifter is .Some(_) { s.sift(got.sifter.clone()); s.listed += 1; return }
     s.sought = got.clone()
     s.listed += 1
     if s.jump && std.text.trim(s.query) == s.sought.query { s.show_sought() }
 }
 
-/// How much of a cell is among what's lit up, 1 when nothing is.
-pub fn App.lit_of(s: App, t: Tree, d: Drawn) -> f64 {
-    if s.glow.len() == 0 { return 1.0 }
-    let at = if d.id == FILES || d.id == REST || d.id == LEAF { d.up } else { d.id }
-    if at.to_u64() >= s.glow.len() || at.to_u64() >= t.dirs.len() || s.glow[at.to_u64()] <= 0 { return 0.0 }
-    // A folder with little of it in there is faint, but there.
-    0.35 + 0.65 * std.f64.sqrt(std.f64.min(1.0, s.glow[at.to_u64()].to_f64() / std.f64.max(1.0, t.dirs[at.to_u64()].total.to_f64())))
+/// Shows only what a filter leaves, or everything again.
+pub fn App.sift(mut s: App, move by: Option<Sifter>) {
+    let only: Vec<i64> = if by is .Some(f) { f.sums.map({ x => x }) } else { [] }
+    s.glow_by = if by is .Some(f) { f.by.clone() } else { "" }
+    s.disk.sift(only.clone())
+    s.graph.sift(move only)
+    s.sifter = move by
+    s.refit = true
+}
+
+/// After a filter came or went the cells are elsewhere, so the view goes along with what's selected, or shows everything.
+pub fn App.refit_view(mut s: App, t: Tree, version: u64) {
+    if !s.refit { return }
+    s.refit = false
+    let only = s.map().only
+    let id = s.selected
+    let there = id != 0u32 && id.to_u64() < t.dirs.len() && (only.len() == 0 || (id.to_u64() < only.len() && only[id.to_u64()] > 0))
+    if s.map().at_home() { if !there { s.selected = 0u32 }; return }
+    if there { let to = if s.mode == .Disk { s.disk.frame(t, id, version) } else { s.graph.frame(t, id, version) }; s.fly_to(to) }
+    else { s.selected = 0u32; let to = s.map().home(); s.fly_to(to) }
 }

@@ -4,18 +4,16 @@ namespace bloodwork
 
 /// A cell that stands for one file. `Drawn.leaf` says which.
 pub const LEAF: u32 = 0xFFFF_FFFCu32
-/// Files drawn one by one. Smaller ones share a cell, whose `leaf` is `NONE`.
+/// Files drawn one by one. Smaller ones share a cell, whose `leaf` is `NONE` and which opens to the next ones.
 priv const MOST_LEAVES: u64 = 220
 
-pub struct Leaf { pub name: str, pub bytes: i64 }
+pub struct Leaf { pub name: str, pub bytes: i64, pub time: u32 = 0 }
 
 /// What's known about one folder's files, biggest first.
 pub struct Leaves {
     pub files: Vec<Leaf> = []
-    pub kids: Vec<Kid> = []
-    /// Files in the shared cell, and what they take.
-    pub rest: u64 = 0
-    pub rest_bytes: i64 = 0
+    /// Where they are: the biggest, then what each shared cell opens to. Packed when someone gets there.
+    pub parts: Vec<Vec<Kid>> = []
     /// What the index said about the folder when they were read.
     own: i64 = 0
     count: u32 = 0
@@ -54,27 +52,44 @@ pub fn type_of(name: str) -> (str, u32) {
     ("File", 0x46586au32)
 }
 
-/// Packs a folder's files into the unit circle.
+/// Packs a folder's files into the unit circle, the biggest first.
 pub fn pack_leaves(move files: Vec<Leaf>, own: i64, count: u32) -> Leaves {
     files.sort_by_key({ f => -f.bytes })
-    let out = Leaves { own, count }
-    let bytes: Vec<i64> = []
-    for i in 0..files.len() {
-        if i < MOST_LEAVES { bytes.push(files[i].bytes) } else { out.rest += 1; out.rest_bytes += files[i].bytes }
-    }
-    let shown = bytes.len()
-    if out.rest > 0 { bytes.push(out.rest_bytes) }
-    let spots = pack(folder_radii(bytes))
-    for i in 0..bytes.len() {
-        let look = if i < shown {
-            Look { tint: blend(0x414f60u32, type_of(files[i].name).1, 0.85, 1.0), phase: (seed_of(std.bytes.of_str(files[i].name)) * TAU).to_f32() }
-        } else { Look { tint: 0x2a3440 } }
-        out.kids.push(Kid { id: if i < shown { i.to_u32() } else { NONE }, weight: bytes[i], spot: spots[i], look })
-    }
-    files.truncate(shown)
-    out.files = move files
+    let out = Leaves { files, own, count }
+    out.turn_to_part(0)
     out
 }
+
+/// Files in the shared cell that opens to part `page`.
+pub fn Leaves.rest_of(l: Leaves, page: u32) -> u64 { l.files.len() - std.num.min(share_on(MOST_LEAVES, page.to_u64()).0, l.files.len()) }
+
+/// Packs part `page`, and those before it.
+pub fn Leaves.turn_to_part(mut l: Leaves, page: u64) {
+    while l.parts.len() <= page {
+        let (from, size) = share_on(MOST_LEAVES, l.parts.len())
+        let (a, b) = (std.num.min(from, l.files.len()), std.num.min(from + size, l.files.len()))
+        let bytes: Vec<i64> = []
+        for i in a..b { bytes.push(l.files[i].bytes) }
+        let left: i64 = 0
+        for i in b..l.files.len() { left += l.files[i].bytes }
+        // The cell for the rest has its place by size, like the others.
+        let at = if b == l.files.len() { NOWHERE } else { bytes.find_index({ x => x < left }) ?? bytes.len() }
+        if at != NOWHERE { bytes.push(left); let i = bytes.len() - 1; while i > at { bytes[i] = bytes[i - 1]; i -= 1 }; bytes[at] = left }
+        let spots = pack(folder_radii(bytes))
+        let kids: Vec<Kid> = []
+        for i in 0..bytes.len() {
+            if i == at { kids.push(Kid { id: NONE, weight: left, spot: spots[i], was: spots[i], look: Look { tint: 0x2a3440 } }); continue }
+            let q = a + i - (if at != NOWHERE && i > at { 1 } else { 0 })
+            let name = l.files[q].name.clone()
+            let look = Look { tint: blend(0x414f60u32, type_of(name).1, 0.85, 1.0), phase: (seed_of(std.bytes.of_str(name)) * TAU).to_f32() }
+            kids.push(Kid { id: q.to_u32(), weight: l.files[q].bytes, spot: spots[i], was: spots[i], look })
+        }
+        l.parts.push(move kids)
+    }
+}
+
+/// All of them have to be read once more. Until then they stay as they are.
+pub fn DiskMap.reread(mut m: DiskMap) { for l in mut m.shelf { l.own = -1 } }
 
 /// The files of folder `id`, if they've been read.
 pub fn DiskMap.leaves_of(m: DiskMap, id: u32) -> Option<u64> {
@@ -96,10 +111,10 @@ pub fn DiskMap.put_leaves(mut m: DiskMap, t: Tree, id: u32, move files: Vec<Leaf
     let d = t.dirs[id.to_u64()]
     let packed = pack_leaves(move files, t.own(id), d.files)
     if m.leaves_of(id) is .Some(k) {
-        for n in mut packed.kids {
+        for n in mut packed.parts[0] {
             n.was = Spot { x: n.spot.x, y: n.spot.y, r: 0.0 }
             if n.id == NONE { continue }
-            for o in m.shelf[k].kids { if o.id != NONE { if m.shelf[k].files[o.id.to_u64()].name == packed.files[n.id.to_u64()].name { n.was = o.spot; break } } }
+            for o in m.shelf[k].parts[0] { if o.id != NONE { if m.shelf[k].files[o.id.to_u64()].name == packed.files[n.id.to_u64()].name { n.was = o.spot; break } } }
         }
         packed.born = m.shelf[k].born
         packed.turned = m.now

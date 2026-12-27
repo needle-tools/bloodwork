@@ -2,6 +2,7 @@
 // on a pipe, so the app sleeps until one arrives.
 #include <stdatomic.h>
 #import <AppKit/AppKit.h>
+#import <Quartz/Quartz.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <signal.h>
 #import <ServiceManagement/ServiceManagement.h>
@@ -469,6 +470,10 @@ void bloodwork_edit_file(const uint8_t *path, uint64_t len) { if (kept_in("opene
 // The menu for what's under the pointer. A right click tells Blood where it was, Blood says what can be
 // done there, and then the choice comes back the same way.
 static NSPoint g_right;
+// Where the left button went down, and the file it can carry from there.
+static NSEvent *g_held;
+static NSString *g_held_path, *g_under;
+static NSEvent *follow_button(NSEvent *e);
 static NSView *g_right_in;
 static uint64_t g_choice;
 
@@ -479,6 +484,7 @@ static uint64_t g_choice;
 @end
 
 static void hear_right_clicks(void) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged handler:^NSEvent *(NSEvent *e) { return follow_button(e); }];
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown handler:^NSEvent *(NSEvent *e) {
         NSView *view = e.window.contentView;
         if (!view || e.window.level != NSNormalWindowLevel || is_settings(e.window)) return e;
@@ -523,6 +529,78 @@ void bloodwork_copy_text(const uint8_t *p, uint64_t n) { if (kept_in("copied", p
 
 void bloodwork_open_file(const uint8_t *path, uint64_t len) { if (kept_in("opened", path, len)) return;
     @autoreleasepool { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:text(path, len)]]; }
+}
+
+// Quick Look for one file or folder. The window keeps the keyboard, so the arrows go on through the files and
+// the same key closes it again.
+@interface BloodworkLook : NSObject <QLPreviewPanelDataSource>
+@property (strong) NSURL *at;
+@end
+@implementation BloodworkLook
+- (NSInteger)numberOfPreviewItemsInPreviewPanel:(QLPreviewPanel *)panel { (void)panel; return self.at ? 1 : 0; }
+- (id<QLPreviewItem>)previewPanel:(QLPreviewPanel *)panel previewItemAtIndex:(NSInteger)i { (void)panel; (void)i; return (id<QLPreviewItem>)self.at; }
+@end
+
+static BloodworkLook *g_look;
+static bool looking(void) { return QLPreviewPanel.sharedPreviewPanelExists && QLPreviewPanel.sharedPreviewPanel.visible; }
+
+// Opens it, or closes it when it's open. With `follow` it only changes what an open one shows.
+void bloodwork_quick_look(const uint8_t *path, uint64_t len, uint8_t follow) {
+    if (follow && !looking()) return;
+    if (kept_in("looked at", path, len)) return;
+    @autoreleasepool {
+        if (!follow && looking()) { [QLPreviewPanel.sharedPreviewPanel orderOut:nil]; return; }
+        if (!g_look) g_look = [BloodworkLook new];
+        NSURL *at = [NSURL fileURLWithPath:text(path, len)];
+        if (follow && [g_look.at isEqual:at]) return;
+        g_look.at = at;
+        QLPreviewPanel *panel = QLPreviewPanel.sharedPreviewPanel;
+        panel.dataSource = g_look;
+        [panel reloadData];
+        if (!follow) [panel orderFront:nil];
+    }
+}
+
+// Dragging a file out. Once it has begun the window hears nothing of the mouse, so it's told that the
+// button is up, right where it went down.
+@interface BloodworkCarry : NSObject <NSDraggingSource>
+@end
+@implementation BloodworkCarry
+- (NSDragOperation)draggingSession:(NSDraggingSession *)s sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)s;
+    return context == NSDraggingContextOutsideApplication ? NSDragOperationCopy | NSDragOperationLink | NSDragOperationGeneric : NSDragOperationNone;
+}
+- (void)draggingSession:(NSDraggingSession *)s endedAtPoint:(NSPoint)p operation:(NSDragOperation)o {
+    (void)s; (void)o; (void)p;
+    NSWindow *w = g_held.window;
+    NSEvent *up = w ? [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:g_held.locationInWindow modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:0] : nil;
+    if (up) [NSApp postEvent:up atStart:NO];
+}
+@end
+
+// Says which file is under the pointer, so that the button can take it along from there. Empty for none.
+void bloodwork_hold(const uint8_t *path, uint64_t len) {
+    if (kept_in(len ? "can be dragged" : NULL, path, len)) return;
+    @autoreleasepool { g_under = len ? text(path, len) : nil; }
+}
+
+// The window never hears of a move that carries something.
+static NSEvent *follow_button(NSEvent *e) {
+    if (e.type == NSEventTypeLeftMouseDown) { g_held = e; g_held_path = g_under; return e; }
+    if (!g_held_path || e.window != g_held.window) return e;
+    const NSPoint a = g_held.locationInWindow, b = e.locationInWindow;
+    if (hypot(b.x - a.x, b.y - a.y) < 5) return nil;
+    NSString *at = g_held_path;
+    g_held_path = nil;
+    NSView *view = e.window.contentView;
+    if (![NSFileManager.defaultManager fileExistsAtPath:at]) return e;
+    static BloodworkCarry *source;
+    if (!source) source = [BloodworkCarry new];
+    NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:[NSURL fileURLWithPath:at]];
+    const NSPoint p = [view convertPoint:b fromView:nil];
+    [item setDraggingFrame:NSMakeRect(p.x - 24, p.y - 24, 48, 48) contents:[NSWorkspace.sharedWorkspace iconForFile:at]];
+    [view beginDraggingSessionWithItems:@[ item ] event:e source:source];
+    return nil;
 }
 
 // After the window closes, so whatever was in use before gets the keyboard back.

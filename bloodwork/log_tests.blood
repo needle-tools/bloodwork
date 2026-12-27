@@ -499,3 +499,28 @@ test "output says in one colour how a line went" {
     assert bad[0].to.to_u64() == r.lines[1].len()
     assert r.inks_of(0).len() > 0
 }
+
+test "what the agent says is above the steps it did for that, and isn't counted as one" {
+    let l = Log { of: 1 }
+    let _ = l.hear([step_at(1, 100, 10), step_at(2, 300, 10)], true)
+    let _ = l.hear([Deed { id: 50, act: .Say, what: "First I look at the bread, and then at everything else that is in the oven right now.", how: "x", began: 300, ended: 301 }], true)
+    l.break_up(300.0)
+    let (turns, rows) = l.turns([Chapter { beat: 0, at: 50, line: 0, text: "Bake" }])
+    assert rows.map({ i => l.all[i].d.id }) == [1, 50, 2]
+    let t = turns[0]
+    assert t.steps() == 2 && t.kinds.len() == 1 && !t.under(0) && t.under(2)
+    // It's as high as its lines, and the pointer finds each row where it's drawn.
+    assert t.high_of(1) > LOG_ROW * 1.5 && t.high_of(2) == LOG_ROW
+    for i in 0..3u64 { assert t.row_at(t.down(i) + 1.0) == i && t.row_at(t.down(i + 1) - 1.0) == i }
+    assert t.row_at(10_000.0) == 3
+}
+
+test "the words between the tools of each agent are heard" {
+    let claude = Tail { s: Session { file: "/a/x.jsonl" } }
+    let all = "{\"type\":\"assistant\",\"timestamp\":\"2026-01-02T10:00:00.000Z\",\"thinkingDisplay\":\"updates\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"The oven is hot.\"}]}}\n{\"type\":\"assistant\",\"timestamp\":\"2026-01-02T10:00:01.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Private\"},{\"type\":\"text\",\"text\":\"**Now** the `dough`.\"}]}}\n"
+    let _ = claude.take(std.bytes.of_str(all))
+    assert claude.words.map({ w => w.what.clone() }) == ["The oven is hot.", "Now the dough."]
+    let codex = Tail { s: Session { file: "/a/rollout-1.jsonl" }, teller: .Codex }
+    let _ = codex.take(std.bytes.of_str("{\"timestamp\":\"2026-01-02T10:00:00.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"I knead it.\"}]}}\n{\"timestamp\":\"2026-01-02T10:00:00.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"Rules\"}]}}\n"))
+    assert codex.words.map({ w => w.what.clone() }) == ["I knead it."]
+}

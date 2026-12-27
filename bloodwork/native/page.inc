@@ -7,7 +7,7 @@ typedef struct { uint32_t slot, plate, index, first, count, card; } Go;
 _Static_assert(sizeof(Stroke) == 16 && sizeof(Go) == 24, "layout shared with Blood and the shader");
 typedef struct { uint8_t *data; uint32_t w, h; } Shot;
 
-enum { PAGES = 13, SLOT_W = 32, SLOT_H = 64, ATLAS_W = 1024, ATLAS_H = 2048, NUMS = 1024 * 16 };
+enum { PAGES = 41, SLOT_W = 32, SLOT_H = 64, ATLAS_W = 1024, ATLAS_H = 2048, NUMS = 1024 * 16 };
 static struct {
     struct { Stroke *data; uint64_t count; Shot *picture; WGPUBuffer buf; WGPUTextureView view; WGPUBindGroup group; bool lost; } page[PAGES];
     uint8_t *atlas;

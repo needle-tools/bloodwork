@@ -6,7 +6,7 @@ namespace bloodwork
 pub const FILES: u32 = 0xFFFF_FFFEu32
 pub const REST: u32 = 0xFFFF_FFFDu32
 
-/// Subfolders drawn one by one. Smaller ones share a cell.
+/// Subfolders drawn one by one. Smaller ones share a cell, which opens to the next ones.
 priv const MAX_KIDS: u64 = 160
 /// A cell this many pixels wide starts to show what's inside it, and at the second size it's fully open.
 priv const OPEN_FROM: f64 = 46.0
@@ -127,6 +127,8 @@ pub struct Drawn {
     pub top: u64 = 0
     /// Which of its folder's files it is.
     pub leaf: u32 = 0
+    /// For a shared cell, which part of its folder it opens to.
+    pub page: u32 = 0
 }
 
 /// A cubic curve, bent sideways in the middle, as the shader reads it. With both ends in one place
@@ -210,7 +212,9 @@ pub struct DiskMap {
     pub moving: bool = false
     nests: Vec<Nest> = []
     /// Which of `nests` belongs to a folder.
-    at: Map<u32, u64> = Map.new<u32, u64>()
+    at: Map<u64, u64> = Map.new<u64, u64>()
+    /// How much of each folder a filter leaves, with everything below. Empty without a filter.
+    pub only: Vec<i64> = []
     packs: u64 = 0
     /// Files that have been read, which folder each belongs to, and folders to read next.
     pub shelf: Vec<Leaves> = []
@@ -220,15 +224,56 @@ pub struct DiskMap {
 
 priv fn weight_of(d: Dir) -> i64 { if d.total > 0 { d.total } else { 0 } }
 
+/// How much of a folder counts: all of it, or what a filter leaves.
+priv fn counted(t: Tree, id: u32, only: Vec<i64>) -> i64 {
+    if t.shut(id) { return 0 }
+    if only.len() == 0 { return weight_of(t.dirs[id.to_u64()]) }
+    if id.to_u64() < only.len() { only[id.to_u64()] } else { 0 }
+}
+
+/// How many things the shared cells of `most` things at first take: a part, and where it starts. Each part is bigger
+/// than the one before, so even tens of thousands are a few steps away.
+pub fn share_on(most: u64, page: u64) -> (u64, u64) {
+    let (from, size) = (0u64, most)
+    for _i in 0..page { from += size; size = std.num.min(size * 3, 2000u64) }
+    (from, size)
+}
+
+/// Every subfolder with something in it, largest first.
+pub fn subfolders(t: Tree, id: u32, only: Vec<i64>) -> Vec<(u32, i64)> {
+    let all: Vec<(u32, i64)> = []
+    let at = t.dirs[id.to_u64()].first
+    while at != NONE {
+        let w = counted(t, at, only)
+        if w > 0 { all.push((at, w)) }
+        at = t.dirs[at.to_u64()].next
+    }
+    all.sort_by_key({ k => -k.1 })
+    all
+}
+
+/// One part of what's in `id`. The first has its files, and all but the last a cell for the next.
+priv fn contents_on(t: Tree, id: u32, only: Vec<i64>, page: u64) -> (Vec<(u32, i64)>, u64) {
+    if page == 0 { return contents(t, id, only) }
+    let all = subfolders(t, id, only)
+    let (from, size) = share_on(MAX_KIDS, page)
+    let (a, b) = (std.num.min(from, all.len()), std.num.min(from + size, all.len()))
+    let out = all[a..b].to_vec()
+    let left: i64 = 0
+    for k in all[b..all.len()] { left += k.1 }
+    if left > 0 { out.push((REST, left)); out.sort_by_key({ k => -k.1 }) }
+    (out, all.len() - b)
+}
+
 /// The biggest subfolders of `id` that aren't hidden, largest first, then its files and what's left.
-pub fn contents(t: Tree, id: u32) -> (Vec<(u32, i64)>, u64) {
+pub fn contents(t: Tree, id: u32, only: Vec<i64>) -> (Vec<(u32, i64)>, u64) {
     let top: Vec<(u32, i64)> = []
     let count: u64 = 0
     let sum: i64 = 0
     let at = t.dirs[id.to_u64()].first
     while at != NONE {
         let d = t.dirs[at.to_u64()]
-        let w = if t.shut(at) { 0i64 } else { weight_of(d) }
+        let w = counted(t, at, only)
         if w > 0 {
             count += 1
             sum += w
@@ -246,7 +291,7 @@ pub fn contents(t: Tree, id: u32) -> (Vec<(u32, i64)>, u64) {
     for k in top { shown += k.1 }
     let rest = count - top.len()
     if sum > shown { top.push((REST, sum - shown)) }
-    let own = if (t.dirs[id.to_u64()].flags & OUT) != 0u8 { 0i64 } else { t.own(id) }
+    let own = if (t.dirs[id.to_u64()].flags & OUT) != 0u8 { 0i64 } else if only.len() == 0 { t.own(id) } else if id.to_u64() < only.len() { only[id.to_u64()] - sum } else { 0i64 }
     if own > 0 { top.push((FILES, own)) }
     top.sort_by_key({ k => -k.1 })
     (top, rest)
@@ -307,20 +352,29 @@ priv fn folder_look(t: Tree, up: u32, id: u32) -> Look {
     Look { tint: blend(own, lineage(t.name(id)), 0.78, 0.79), phase: (seed_of(t.name(id)) * TAU).to_f32() }
 }
 
-priv fn DiskMap.nest_of(m: DiskMap, id: u32) -> Option<u64> {
-    try { .Some(m.at.get(id)?) } catch { std.NotFound { .. } => .None }
+priv fn DiskMap.nest_of(m: DiskMap, id: u32) -> Option<u64> { m.nest_on(id, 0) }
+priv fn DiskMap.nest_on(m: DiskMap, id: u32, page: u64) -> Option<u64> {
+    try { .Some(m.at.get((page << 32) | id.to_u64())?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Shows only what a filter leaves, or everything again when `only` is empty.
+pub fn DiskMap.sift(mut m: DiskMap, move only: Vec<i64>) {
+    m.only = move only
+    for n in mut m.nests { n.checked = NOWHERE }
+    m.reread()
 }
 
 /// Makes sure `id` has an arrangement. False when this frame has no time left for it.
-priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, version: u64) -> bool {
-    let known = m.nest_of(id)
+priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, page: u64, version: u64) -> bool {
+    let known = m.nest_on(id, page)
     if known is .Some(k) { if m.nests[k].checked == version { return true } }
     if m.packs >= PACKS_PER_FRAME { m.pending = true; return known is .Some(_) }
-    let (now, rest) = contents(t, id)
+    let (now, rest) = contents_on(t, id, m.only, page)
     if known is .Some(k) {
         m.nests[k].checked = version
+        m.nests[k].rest = rest
         if still_fits(m.nests[k], now) { return true }
-        m.packs += 1
+        m.packs += 1 + now.len() / MAX_KIDS
         let next = arrange(t, id, now, rest, version)
         let part = m.along_(m.nests[k].turned, TURN_NS)
         for n in mut next.kids {
@@ -334,17 +388,17 @@ priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, version: u64) -> bool {
         m.nests[k] = move next
         return true
     }
-    m.packs += 1
-    m.at.insert(id, m.nests.len())
+    m.packs += 1 + now.len() / MAX_KIDS
+    m.at.insert((page << 32) | id.to_u64(), m.nests.len())
     let fresh = arrange(t, id, now, rest, version)
     fresh.born = m.now
     m.nests.push(move fresh)
     true
 }
 
-/// Folders packed into the shared cell of `id`.
-pub fn DiskMap.rest_of(m: DiskMap, id: u32) -> u64 {
-    if m.nest_of(id) is .Some(k) { m.nests[k].rest } else { 0 }
+/// Folders packed into a shared cell of `id`, the one that opens to part `page`.
+pub fn DiskMap.rest_of(m: DiskMap, id: u32, page: u32) -> u64 {
+    if m.nest_on(id, std.num.max(page, 1u32).to_u64() - 1) is .Some(k) { m.nests[k].rest } else { 0 }
 }
 
 /// Cells too small to draw fade away before they're gone.
@@ -377,15 +431,16 @@ pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
         i += 1
         let project = m.tops.len() > 0 && d.up == NONE
         let (from, full) = if project { (PROJECT_FROM, PROJECT_FULL) } else { (OPEN_FROM, OPEN_FULL) }
-        if d.id == REST || d.id == LEAF || d.r < from { continue }
-        if d.id == FILES { m.open_files(t, i - 1, d.up, (d.r - from) / (full - from)); continue }
-        if d.id != 0u32 && t.is_free(d.id) { continue }
-        if !m.ensure(t, d.id, version) { continue }
+        if d.r < from || (d.id == LEAF && d.leaf != NONE) { continue }
+        if d.id == FILES || d.id == LEAF { m.open_files(t, i - 1, d.up, (d.r - from) / (full - from)); continue }
+        let (home, page) = if d.id == REST { (d.up, d.page.to_u64()) } else { (d.id, 0u64) }
+        if home != 0u32 && t.is_free(home) { continue }
+        if !m.ensure(t, home, page, version) { continue }
         // With nothing but loose files inside, they need no cell around them.
-        if m.nest_of(d.id) is .Some(ix) { if m.nests[ix].kids.len() == 1 && m.nests[ix].kids[0].id == FILES { m.open_files(t, i - 1, d.id, (d.r - from) / (full - from)); continue } }
+        if m.nest_on(home, page) is .Some(ix) { if m.nests[ix].kids.len() == 1 && m.nests[ix].kids[0].id == FILES { m.open_files(t, i - 1, home, (d.r - from) / (full - from)); continue } }
         let open = std.f64.min(1.0, (d.r - from) / (full - from))
         let turn: f64 = 1.0
-        if m.nest_of(d.id) is .Some(ix) {
+        if m.nest_on(home, page) is .Some(ix) {
             open *= m.along_(m.nests[ix].born, BORN_NS)
             turn = m.along_(m.nests[ix].turned, TURN_NS)
         }
@@ -393,21 +448,21 @@ pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
         let within = if project { d.r * 0.96 } else { d.r }
         m.cells[i - 1].open = if d.id == 0u32 { 1.0 } else { open }
         let fresh: Vec<Drawn> = []
-        if m.nest_of(d.id) is .Some(ix) {
+        if m.nest_on(home, page) is .Some(ix) {
             for k in m.nests[ix].kids {
                 let at = between(k.was, k.spot, turn)
                 let x = d.x + at.x * within
                 let y = d.y + at.y * within
                 let r = at.r * within
                 if r < MIN_RADIUS || x + r < 0.0 || y + r < 0.0 || x - r > m.w || y - r > m.h { continue }
-                fresh.push(Drawn { id: k.id, up: d.id, weight: k.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: k.look, top: d.top })
+                fresh.push(Drawn { id: k.id, up: home, weight: k.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: k.look, top: d.top, page: if k.id == REST { page.to_u32() + 1u32 } else { 0u32 } })
             }
         }
         for f in fresh { m.cells.push(f) }
     }
 }
 
-/// Shows the files of `folder` inside cell `at`, once they've been read.
+/// Shows the files of `folder` inside cell `at`, once they've been read: the biggest, or the next ones in a cell for the rest.
 priv fn DiskMap.open_files(mut m: DiskMap, t: Tree, at: u64, folder: u32, part: f64) {
     let .Some(k) = m.want_leaves(t, folder) else { return }
     let d = m.cells[at]
@@ -415,13 +470,15 @@ priv fn DiskMap.open_files(mut m: DiskMap, t: Tree, at: u64, folder: u32, part: 
     let turn = m.along_(m.shelf[k].turned, TURN_NS)
     m.cells[at].open = open
     let fresh: Vec<Drawn> = []
-    for n in m.shelf[k].kids {
+    let page = d.page.to_u64()
+    m.shelf[k].turn_to_part(page)
+    for n in m.shelf[k].parts[page] {
         let spot = between(n.was, n.spot, turn)
         let x = d.x + spot.x * d.r
         let y = d.y + spot.y * d.r
         let r = spot.r * d.r
         if r < MIN_RADIUS || x + r < 0.0 || y + r < 0.0 || x - r > m.w || y - r > m.h { continue }
-        fresh.push(Drawn { id: LEAF, up: folder, weight: n.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: n.look, top: d.top, leaf: n.id })
+        fresh.push(Drawn { id: LEAF, up: folder, weight: n.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: n.look, top: d.top, leaf: n.id, page: if n.id == NONE { d.page + 1u32 } else { 0u32 } })
     }
     for f in fresh { m.cells.push(f) }
 }
@@ -532,21 +589,25 @@ pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
     if m.tops.len() > 0 && skip == 0 { return m.home() }
     for k in skip..chain.len() {
         let kid = chain[chain.len() - 1 - k]
-        m.packs = 0
-        let _ = m.ensure(t, up, version)
-        let spot = Spot {}
-        if m.nest_of(up) is .Some(ix) {
-            for n in m.nests[ix].kids {
-                if n.id == kid || (n.id == REST && spot.r == 0.0) { spot = n.spot }
-                if n.id == kid { break }
+        let page: u64 = 0
+        let last = false
+        while !last {
+            m.packs = 0
+            let _ = m.ensure(t, up, page, version)
+            let (spot, found) = (Spot {}, false)
+            if m.nest_on(up, page) is .Some(ix) {
+                for n in m.nests[ix].kids { if n.id == kid { spot = n.spot; found = true; break }; if n.id == REST { spot = n.spot } }
             }
+            // Among the smaller ones it's further in.
+            last = found || spot.r == 0.0
+            if spot.r == 0.0 { break }
+            r *= within
+            within = 1.0
+            x += spot.x * r
+            y += spot.y * r
+            r *= spot.r
+            page += 1
         }
-        if spot.r == 0.0 { break }
-        r *= within
-        within = 1.0
-        x += spot.x * r
-        y += spot.y * r
-        r *= spot.r
         up = kid
     }
     m.centred(x, y, std.f64.min(m.free_w(), m.free_h()) * 0.46 / r)
@@ -557,9 +618,19 @@ pub fn DiskMap.prepare(mut m: DiskMap, t: Tree, id: u32, version: u64) {
     let at = id
     while at != NONE {
         m.packs = 0
-        let _done = m.ensure(t, at, version)
+        let _done = m.ensure(t, at, 0, version)
         if at == 0u32 { break }
+        let kid = at
         at = t.dirs[at.to_u64()].up
+        // Its parent may have it among the smaller ones.
+        let page: u64 = 0
+        while at != NONE {
+            m.packs = 0
+            let _part = m.ensure(t, at, page, version)
+            let .Some(ix) = m.nest_on(at, page) else { break }
+            if m.nests[ix].kids.any({ n => n.id == kid }) || !m.nests[ix].kids.any({ n => n.id == REST }) { break }
+            page += 1
+        }
     }
     let _known = m.want_leaves(t, id)
 }
@@ -586,26 +657,41 @@ pub fn DiskMap.where_is(mut m: DiskMap, t: Tree, folder: u32, name: str) -> Opti
     if m.nest_of(up) is .Some(ix) { if m.nests[ix].kids.len() != 1 || m.nests[ix].kids[0].id != FILES { let .Some(next) = m.step_to(here, up, FILES, within) else { return .None }; here = next } }
     let .Some(k) = m.leaves_of(folder) else { return .None }
     let turn = m.along_(m.shelf[k].turned, TURN_NS)
-    for n in m.shelf[k].kids {
-        if n.id == NONE { continue }
-        if m.shelf[k].files[n.id.to_u64()].name != name { continue }
-        let p = between(n.was, n.spot, turn)
-        return .Some(Spot { x: here.x + p.x * here.r, y: here.y + p.y * here.r, r: p.r * here.r })
+    let page: u64 = 0
+    loop {
+        m.shelf[k].turn_to_part(page)
+        let next: Option<Spot> = .None
+        for n in m.shelf[k].parts[page] {
+            if n.id != NONE { if m.shelf[k].files[n.id.to_u64()].name != name { continue } }
+            let p = between(n.was, n.spot, turn)
+            let there = Spot { x: here.x + p.x * here.r, y: here.y + p.y * here.r, r: p.r * here.r }
+            if n.id != NONE { return .Some(there) }
+            next = .Some(there)
+        }
+        let .Some(deeper) = next else { return .None }
+        here = deeper
+        page += 1
     }
-    .None
 }
 
 /// Where cell `kid` of `up` is, when `up` is at `here`.
 priv fn DiskMap.step_to(mut m: DiskMap, here: Spot, up: u32, kid: u32, within: f64) -> Option<Spot> {
-    let .Some(ix) = m.nest_of(up) else { return .None }
-    let turn = m.along_(m.nests[ix].turned, TURN_NS)
-    for n in m.nests[ix].kids {
-        if n.id != kid { continue }
-        let p = between(n.was, n.spot, turn)
-        let r = here.r * within
-        return .Some(Spot { x: here.x + p.x * r, y: here.y + p.y * r, r: p.r * r })
+    let (at, wide, page) = (here, within, 0u64)
+    loop {
+        let .Some(ix) = m.nest_on(up, page) else { return .None }
+        let turn = m.along_(m.nests[ix].turned, TURN_NS)
+        let next: Option<Spot> = .None
+        for n in m.nests[ix].kids {
+            if n.id != kid && n.id != REST { continue }
+            let p = between(n.was, n.spot, turn)
+            let r = at.r * wide
+            let there = Spot { x: at.x + p.x * r, y: at.y + p.y * r, r: p.r * r }
+            if n.id == kid { return .Some(there) }
+            next = .Some(there)
+        }
+        let .Some(deeper) = next else { return .None }
+        at = deeper; wide = 1.0; page += 1
     }
-    .None
 }
 
 /// Moves the view along with something that went from `was` to `now`, so it doesn't move on screen.

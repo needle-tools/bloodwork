@@ -17,6 +17,11 @@ pub struct Turn_ {
     pub plus: u64 = 0
     pub minus: u64 = 0
     pub bad: u64 = 0
+    /// How many steps it had, and where each of its rows ends, from the first one's start. Without them all are alike.
+    pub did: u64 = 0
+    pub ends: Vec<f64> = []
+    /// The first of its rows with something the agent said.
+    pub said: u64 = NOWHERE
 }
 
 pub const LOG_ROW: f64 = 22.0
@@ -26,9 +31,19 @@ priv const NO_HEAD: f64 = 6.0
 priv const TURN_FOOT: f64 = 6.0
 priv const TURN_GAP: f64 = 10.0
 
-pub fn Turn_.steps(t: Turn_) -> u64 { t.to - t.from }
+pub fn Turn_.steps(t: Turn_) -> u64 { t.did }
+/// How far down in the turn's rows one starts.
+fn Turn_.down(t: Turn_, i: u64) -> f64 { if i <= t.from { 0.0 } else if i - t.from <= t.ends.len() { t.ends[i - t.from - 1] } else { (i - t.from).to_f64() * LOG_ROW } }
+pub fn Turn_.high_of(t: Turn_, i: u64) -> f64 { t.down(i + 1) - t.down(i) }
+/// The row at a height below its head, or `to` below the last one.
+pub fn Turn_.row_at(t: Turn_, y: f64) -> u64 {
+    let (a, b) = (t.from, t.to)
+    while a < b { let m = (a + b) / 2; if t.down(m + 1) <= y { a = m + 1 } else { b = m } }
+    a
+}
+pub fn Turn_.under(t: Turn_, i: u64) -> bool { t.said != NOWHERE && i > t.said }
 pub fn Turn_.head(t: Turn_) -> f64 { if t.asked == NOWHERE { NO_HEAD } else { TURN_HEAD } }
-pub fn Turn_.tall(t: Turn_) -> f64 { t.head() + t.steps().to_f64() * LOG_ROW + TURN_FOOT }
+pub fn Turn_.tall(t: Turn_) -> f64 { t.head() + t.down(t.to) + TURN_FOOT }
 pub fn Turn_.took(t: Turn_) -> i64 { std.num.max(0i64, t.ended - t.began) }
 
 /// The steps that are done, in turns. A question that hasn't been read yet starts none.
@@ -44,7 +59,7 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
                 now.to = rows.len()
                 // A command in the background may end long after the turn that started it.
                 now.ended = std.num.min(now.ended, asked[k].at)
-                if now.asked != NOWHERE || now.steps() > 0 { out.push(move now) }
+                if now.asked != NOWHERE || now.to > now.from { out.push(move now) }
                 now = Turn_ { asked: k, from: rows.len(), to: rows.len(), began: asked[k].at, ended: asked[k].at }
                 seen = Map.new<str, bool>()
             }
@@ -56,7 +71,10 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
         if ended == 0 || l.all[i].d.what.len() == 0 { continue }
         if now.asked == NOWHERE && now.began == 0 { now.began = began }
         rows.push(i)
+        now.ends.push((if now.ends.len() > 0 { now.ends[now.ends.len() - 1] } else { 0.0 }) + l.all[i].tall())
         now.ended = std.num.max(now.ended, ended)
+        if act == .Say { if now.said == NOWHERE { now.said = rows.len() - 1 }; continue }
+        now.did += 1
         let q = now.kinds.find_index({ x => x.0 == act }) ?? NOWHERE
         if q == NOWHERE { now.kinds.push((act, 1)) } else { now.kinds[q].1 += 1 }
         if bad { now.bad += 1; continue }
@@ -65,7 +83,7 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
         if l.all[i].d.path.len() > 0 && !seen.contains(l.all[i].d.path) { seen.insert(l.all[i].d.path.clone(), true); now.files += 1 }
     }
     now.to = rows.len()
-    if now.asked != NOWHERE || now.steps() > 0 { out.push(move now) }
+    if now.asked != NOWHERE || now.to > now.from { out.push(move now) }
     let y: f64 = 0.0
     for t in mut out { t.kinds.sort_by_key({ x => -x.1.to_i64() }); t.top = y; y += t.tall() + TURN_GAP }
     (out, rows)
@@ -118,7 +136,7 @@ pub fn past_setup(command: str) -> str {
 
 /// The name of a kind of tool.
 pub fn Act.word(a: Act) -> str {
-    match a { .Read => "Read", .Search => "Search", .Edit => "Edit", .New => "New files", .Gone => "Delete", .Run => "Commands", .Test => "Tests", .Build => "Builds", .Install => "Install", .Commit => "Commits", .Push => "Push", .Git => "Git", .Web => "Web", .Data => "Database", .Wait => "Waiting", .Helper => "Subagents" }
+    match a { .Read => "Read", .Search => "Search", .Edit => "Edit", .New => "New files", .Gone => "Delete", .Run => "Commands", .Test => "Tests", .Build => "Builds", .Install => "Install", .Commit => "Commits", .Push => "Push", .Git => "Git", .Web => "Web", .Data => "Database", .Wait => "Waiting", .Helper => "Subagents", .Say => "Comments" }
 }
 
 /// `text` in lines of at most `per` letters, and at most `most` of them. The last one says when there's more.
@@ -215,8 +233,8 @@ pub fn Scroll.take(mut c: Scroll, move turns: Vec<Turn_>, move rows: Vec<u64>, m
     let last: u64 = if c.ids.len() > 0 { c.ids[c.ids.len() - 1] } else { 0 }
     let kept: Option<(u64, f64)> = .None
     if c.aim > LOG_ROW * 1.5 { for t in c.turns {
-        if t.steps() == 0 || t.top + t.tall() + at < 0.0 { continue }
-        let i = std.num.min(t.to - 1, t.from + (std.f64.max(0.0, -(at + t.top + t.head())) / LOG_ROW).to_u64())
+        if t.to == t.from || t.top + t.tall() + at < 0.0 { continue }
+        let i = std.num.min(t.to - 1, t.row_at(-(at + t.top + t.head())))
         kept = .Some((c.ids[i], c.row_top(t, i)))
         break
     } }
@@ -230,16 +248,16 @@ pub fn Scroll.take(mut c: Scroll, move turns: Vec<Turn_>, move rows: Vec<u64>, m
         } } }
     }
     // At its end it slides up to make room.
-    else if was > 0.0 && all > was && c.ids.len() > 0 { if c.ids[c.ids.len() - 1] != last { c.is = std.f64.min(c.is + all - was, LOG_ROW * 4.0) } }
+    else if was > 0.0 && all > was && c.ids.len() > 0 { if c.ids[c.ids.len() - 1] != last { c.is = std.f64.min(c.is + all - was, LOG_ROW * 6.0) } }
 }
 
-pub fn Scroll.row_top(c: Scroll, t: Turn_, i: u64) -> f64 { t.top + t.head() + (i - t.from).to_f64() * LOG_ROW }
+pub fn Scroll.row_top(c: Scroll, t: Turn_, i: u64) -> f64 { t.top + t.head() + t.down(i) }
 
 /// Where a row is in the list and how high it is.
 pub fn Scroll.rest_of(c: Scroll, row: LogRow) -> (f64, f64) {
     match row {
         .Asked(k) => (c.turns[k].top, c.turns[k].head())
-        .Did(i) => (c.row_top(c.turns[c.turn_of(i)], i), LOG_ROW)
+        .Did(i) => { let t = c.turns[c.turn_of(i)]; (c.row_top(t, i), t.high_of(i)) }
     }
 }
 
@@ -278,7 +296,7 @@ pub fn Scroll.row_under(c: Scroll, high: f64) -> Option<LogRow> {
     let into = y - t.top
     if into >= t.tall() { return .None }
     if into < t.head() { return if t.asked == NOWHERE { .None } else { .Some(.Asked(k)) } }
-    let i = t.from + ((into - t.head()) / LOG_ROW).to_u64()
+    let i = t.row_at(into - t.head())
     if i < t.to { .Some(.Did(i)) } else { .None }
 }
 

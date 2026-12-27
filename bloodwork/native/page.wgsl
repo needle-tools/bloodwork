@@ -61,8 +61,17 @@ fn plate_ink(in: PlateOut) -> vec4f {
     let far = length(in.p) / half_.x;
     let grain = textureSampleLevel(specimen, round_, uv * 1.7, 1.0).r - 0.502;
     return vec4f(tint * (1.0 + grain * 0.10 - 0.16 * far * far), about.y * (1.0 - steps(0.845, 0.975, far))); }
+  if (kind == 4u) {
+    // The picture once more, over all of the cell and far out of focus.
+    let size = vec2f(textureDimensions(picture)); let way = size / min(size.x, size.y);
+    let lod = f32(textureNumLevels(picture)) - 4.0; let at = in.p / (half_ * 2.0) / way * 0.9 + 0.5; let step = 0.09 / way;
+    var sum = vec4f(0.0);
+    for (var i = 0u; i < 9u; i++) { sum += textureSampleLevel(picture, flat_, at + (vec2f(f32(i % 3u), f32(i / 3u)) - 1.0) * step, max(lod, 0.0)); }
+    let far = length(in.p) / half_.x; let c = sum.rgb / max(sum.a, 0.004);
+    return vec4f(light(min(c, vec3f(1.0))) * (0.42 - 0.14 * far * far), sum.a / 9.0 * about.y * (1.0 - steps(0.86, 0.965, far))); }
   if (kind == 1u) {
-    let edge = min(half_.x - abs(in.p.x), half_.y - abs(in.p.y));
+    let round = min(half_.x, half_.y) * 0.035; let from_c = abs(in.p) - half_ + round;
+    let edge = round - length(max(from_c, vec2f(0.0))) - min(max(from_c.x, from_c.y), 0.0);
     let c = shot.rgb / max(shot.a, 0.004);
     return vec4f(light(min(c, vec3f(1.0))), shot.a * about.y * clamp(edge * frame.scale + 0.5, 0.0, 1.0)); }
   let from_ = abs(in.p) - half_ + about.z; let edge = length(max(from_, vec2f(0.0))) + min(max(from_.x, from_.y), 0.0) - about.z;

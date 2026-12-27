@@ -25,6 +25,9 @@ pub struct FlyPage {
     pub rows: Vec<CodeRow> = []
     /// Its colours are guessed, because the model wasn't there yet.
     pub plain: bool = false
+    /// The step it's about, and whether that's something the agent said.
+    pub of: u64 = 0
+    pub said: bool = false
     /// What the command printed.
     pub out: Reader = Reader {}
     pub out_rows: Vec<CodeRow> = []
@@ -190,26 +193,68 @@ pub fn wrap_code(lines: Vec<str>, per: u64) -> Vec<CodeRow> {
 }
 
 /// A command laid out and in colours, `per` letters wide.
-priv fn FlyPage.take_code(mut p: FlyPage, how: str, per: u64) needs { LexSys } {
+priv fn FlyPage.take_code(mut p: FlyPage, how: str, per: u64) {
     p.code.take("command.sh", std.bytes.of_str(nicify.laid_out(how, per)))
     if p.code.note != "" { return }
-    p.plain = !p.code.colour_parts()
-    if p.plain { p.code.colour() }
+    p.code.colour()
+    p.plain = true
     p.rows = wrap_code(p.code.lines, per)
 }
 
+/// What the agent said, with its marks in colours.
+priv fn FlyPage.take_said(mut p: FlyPage, text: str, per: u64) {
+    p.code.take("said.md", std.bytes.of_str(text))
+    if p.code.note != "" { return }
+    p.code.colour()
+    p.rows = wrap_code(p.code.lines, per)
+    // It's prose, so what doesn't fit goes on at the edge. A list goes on below its words.
+    for k in 0..p.rows.len() { if p.rows[k].from > 0 {
+        let l = p.code.lines[p.rows[k].line]
+        p.rows[k].deep = if l.starts_with("- ") || l.starts_with("* ") { 2 } else if l.len() > 3 && l[1..3] == ". " { 3 } else { 0 }
+    } }
+}
+
 /// What a command printed, in the colours of code. What says how it went keeps a colour for that.
-priv fn FlyPage.take_out(mut p: FlyPage, out: str) needs { LexSys } {
+priv fn FlyPage.take_out(mut p: FlyPage, out: str) {
     let raw = std.bytes.of_str(std.text.join(plain_lines(out), "\n"))
     p.out.take("output.txt", raw)
-    p.colour_out()
-}
-priv fn FlyPage.colour_out(mut p: FlyPage) needs { LexSys } {
     if p.out.lines.len() == 0 { return }
-    let kinds = kinds_of(p.out.whole())
-    if kinds.len() == 0 { p.plain = true; kinds = Vec.filled(p.out.whole().len(), PLAIN) }
-    p.out.colour_as(kinds)
+    p.out.colour_as(Vec.filled(p.out.whole().len(), PLAIN))
     p.out.tint_lines()
+    p.plain = true
+}
+
+/// The texts of a card, on their way to get their colours and back. The model takes a while, and may still be at work
+/// on something else, so the window never waits for it.
+pub struct TintAsk { pub of: u64, pub code: Reader, pub out: Reader }
+
+/// Colours what the card has, if anyone waits for that.
+pub fn tint_card(study: Mutex<Study>) needs { LexSys, DesktopSys } {
+    if LexSys.lexer_ready() == 0 { return }
+    let ask = study.with { mut u => std.mem.take(mut u.to_tint) }
+    let .Some(t) = ask else { return }
+    let _ = t.code.lines.len() > 0 && t.code.colour_parts()
+    if t.out.lines.len() > 0 {
+        let kinds = kinds_of(t.out.whole())
+        if kinds.len() > 0 { t.out.colour_as(kinds); t.out.tint_lines() }
+    }
+    study.with { mut u => u.tinted = .Some(TintAsk { of: t.of, code: t.code.clone(), out: t.out.clone() }) }
+    DesktopSys.send('l')
+}
+
+/// Sends the texts of the card to be coloured, and takes them when they are.
+priv fn App.tint_fly(mut s: App, study: Mutex<Study>) needs { LexSys, EventSys } {
+    let got = study.with { mut u => std.mem.take(mut u.tinted) }
+    if got is .Some(t) { if t.of == s.fly.page.of {
+        if t.code.lines.len() > 0 { s.fly.page.code.inks = t.code.inks.clone(); s.fly.page.code.starts = t.code.starts.clone() }
+        if t.out.lines.len() > 0 { s.fly.page.out.inks = t.out.inks.clone(); s.fly.page.out.starts = t.out.starts.clone() }
+    } }
+    if !s.fly.page.plain || LexSys.lexer_ready() == 0 { return }
+    s.fly.page.plain = false
+    let none = Reader {}
+    let t = TintAsk { of: s.fly.page.of, code: if s.fly.page.said { move none } else { s.fly.page.code.clone() }, out: s.fly.page.out.clone() }
+    study.with { mut u => u.to_tint = .Some(t.clone()) }
+    EventSys.rouse()
 }
 
 /// Gives lines that say how something went one colour each.
@@ -343,6 +388,8 @@ priv fn App.fly_ask(s: App, high: f64) -> Option<FlyAsk> {
     }
     if c.calm < CALM_MS { return .None }
     let row = c.row_under(high)?
+    // All of it is in the list already.
+    if row is .Did(i) { let e = s.watch.log.all[c.rows[i]]; if e.d.act == .Say && e.shown() { return .None } }
     .Some(FlyAsk { of: match row { .Did(i) => .Step(s.watch.log.all[c.rows[i]].d.id), .Asked(k) => .Turn(k) }, from_map: false, top: 0.0, end: 0.0 })
 }
 
@@ -362,7 +409,7 @@ priv fn App.fly_row(s: App, of: FlyOf, from_map: bool, high: f64) -> Option<(f64
             if c.pinned(high) is .Some(p) { if p.0 == k { y = p.1 } }
             .Some((y, y + c.turns[k].head()))
         }
-        .Step(id) => { for i in 0..c.rows.len() { if s.watch.log.all[c.rows[i]].d.id == id { let y = c.rest_of(.Did(i)).0 + at; return if y < -LOG_ROW || y > high - c.foot { .None } else { .Some((y, y + LOG_ROW)) } } }; .None }
+        .Step(id) => { for i in 0..c.rows.len() { if s.watch.log.all[c.rows[i]].d.id == id { let (y, h) = c.rest_of(.Did(i)); y += at; return if y < -h || y > high - c.foot { .None } else { .Some((y, y + h)) } } }; .None }
     }
 }
 
@@ -374,24 +421,20 @@ pub fn App.fly_x(s: App) -> (f32, f32) {
     (std.f32.max(0.0, std.f32.min(edge + FLY_GAP, all - w)), w)
 }
 
-pub fn App.fly_on(mut s: App, ms: f64, high: f64) needs { LexSys, DesktopSys } {
+pub fn App.fly_on(mut s: App, ms: f64, high: f64, study: Mutex<Study>) needs { LexSys, DesktopSys, EventSys } {
     let ask = s.fly_ask(high)
     if s.fly.picks(ms, ask, s.watch.scroll.calm < CALM_MS) { if ask is .Some(a) {
         let place = s.fly_row(a.of, a.from_map, high) ?? (0.0, LOG_ROW)
         let page = s.fly_page(a)
         s.fly.show(FlyAsk { of: a.of, from_map: a.from_map, top: place.0, end: place.1 }, move page, high)
     } }
-    if s.fly.page.plain && LexSys.lexer_ready() == 1 {
-        s.fly.page.plain = false
-        if s.fly.page.rows.len() > 0 { let _ = s.fly.page.code.colour_parts() }
-        s.fly.page.colour_out()
-    }
+    s.tint_fly(study)
     s.fit_file(high)
     let row: Option<(f64, f64)> = if s.fly.of is .Some(of) { s.fly_row(of, s.fly.from_map, high) } else { .None }
     if s.fly.step(ms, row, high) { s.fading = true }
 }
 
-priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { LexSys, DesktopSys } {
+priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
     let p = FlyPage { wide: 380.0 }
     let c = s.watch.scroll
     let edge = if a.from_map { MAP_W } else { s.map_w() + s.log_w() }
@@ -415,7 +458,10 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { LexSys, DesktopSys } 
             let e = s.watch.log.all[c.rows[i]]
             let d = e.d
             p.icon = if d.bad { "failed" } else { d.act.icon() }; p.tint = if d.bad { GONE } else { d.act.tint() }
-            if d.how != "" && d.how != d.what {
+            p.of = d.id
+            p.said = d.act == .Say
+            if p.said { p.tint = TEXT; p.take_said(without_keys(d.how), ((std.f32.min(room, 620.0) - (FLY_PAD + FLY_INSET) * 2.0) / letter).to_u64()); p.wide = 620.0 }
+            else if d.how != "" && d.how != d.what {
                 p.take_code(without_keys(d.how), ((std.f32.min(room, 620.0) - (FLY_PAD + FLY_INSET) * 2.0) / letter).to_u64())
                 let longest: u64 = 0
                 for r in p.rows { longest = std.num.max(longest, r.deep + r.to - r.from) }
@@ -437,9 +483,9 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { LexSys, DesktopSys } 
                 p.wide = std.f32.max(p.wide, if sort_for(d.path) == .Text { 620.0 } else { 460.0 })
             }
             p.wide = std.f32.min(room, p.wide)
-            p.title = title_lines(d.what, p.wide, 6)
+            if !p.said { p.title = title_lines(d.what, p.wide, 6) }
             p.facts.push((when_text(d.began, s.zone_s), MUTED))
-            if took_text(d.ended - d.began) != "" { p.facts.push((took_text(d.ended - d.began), FACT)) }
+            if !p.said && took_text(d.ended - d.began) != "" { p.facts.push((took_text(d.ended - d.began), FACT)) }
             if !e.top { p.facts.push(("subagent", FACT)) }
             for x in extras_of(d) { p.facts.push((x.0.clone(), if x.1 == MUTED { FACT } else { x.1 })) }
             if d.path != "" { p.path = wrap_words(near_home(d.path, s.home), ((p.wide - FLY_PAD * 2.0) / letter).to_u64(), 3) }
@@ -661,7 +707,7 @@ priv fn draw_fly_words(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
     let p = s.fly.page
     let room = w - FLY_PAD * 2.0
     let y = FLY_PAD.to_f64()
-    set_at(mut v, 1, FLY_PAD, y + 1.5, 13.0, 13.0) { mut v => icon(mut v, "icon", p.icon, 13.0, p.tint) }
+    if p.title.len() > 0 { set_at(mut v, 1, FLY_PAD, y + 1.5, 13.0, 13.0) { mut v => icon(mut v, "icon", p.icon, 13.0, p.tint) } }
     for i in 0..p.title.len() { set_at(mut v, 100 + i, FLY_PAD + 21.0, y, room - 21.0, FLY_TITLE) { mut v => v.text_box("t", p.title[i], .Fixed(room - 21.0), .Fixed(16.0), words(mut v, 12.5, ui.FACE_MEDIUM, 0xffffffu32)) }; y += FLY_TITLE }
     set_at(mut v, 2, FLY_PAD, y, room, FLY_FACTS) { mut v => draw_fly_facts(mut v, p.facts, room) }
     y += FLY_FACTS

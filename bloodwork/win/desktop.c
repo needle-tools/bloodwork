@@ -105,6 +105,9 @@ void bloodwork_open_file(const uint8_t *path, uint64_t len) {
     free(at);
 }
 
+// Windows has nothing that shows any file in passing, so it's opened. Nothing follows the selection.
+void bloodwork_quick_look(const uint8_t *path, uint64_t len, uint8_t follow) { if (!follow) bloodwork_open_file(path, len); }
+
 void bloodwork_browse(const uint8_t *url, uint64_t len) {
     if (len < 8 || memcmp(url, "https://", 8)) return;
     wchar_t *at = win_wide(url, len);

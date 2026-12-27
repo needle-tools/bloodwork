@@ -103,40 +103,9 @@ size_t win_plain(const wchar_t *path, size_t n, uint8_t *out, size_t room) {
 int64_t win_unix(LARGE_INTEGER t) { return t.QuadPart / 10000000 - 11644473600ll; }
 
 // Shells of Windows don't say where they are, as the ones on a Mac do. UTF-8 for what's printed.
-// `program --ask-database FILE STATEMENTS` prints what a database answers, as the sqlite3 program of
-// a Mac does. Windows has only the library.
-static int print_row(void *none, int n, char **value, char **name) {
-    (void)none; (void)name;
-    for (int i = 0; i < n; i++) { if (i) putchar('|'); if (value[i]) fputs(value[i], stdout); }
-    putchar('\n');
-    return 0;
-}
-static int ask_database(const wchar_t *file, const wchar_t *what, bool only_read) {
-    HMODULE lib = LoadLibraryExW(L"winsqlite3.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!lib) return 3;
-    int (*open)(const char *, void **, int, const char *) = (void *)GetProcAddress(lib, "sqlite3_open_v2");
-    int (*wait)(void *, int) = (void *)GetProcAddress(lib, "sqlite3_busy_timeout");
-    int (*run)(void *, const char *, int (*)(void *, int, char **, char **), void *, char **) = (void *)GetProcAddress(lib, "sqlite3_exec");
-    int (*shut)(void *) = (void *)GetProcAddress(lib, "sqlite3_close");
-    if (!open || !wait || !run || !shut) return 3;
-    const size_t n = wcslen(what) * 3 + 1;
-    char path[8192], *text = malloc(n), *wrong = NULL;
-    void *db = NULL;
-    path[win_utf8(file, wcslen(file), (uint8_t *)path, sizeof path - 1)] = 0;
-    text[win_utf8(what, wcslen(what), (uint8_t *)text, n - 1)] = 0;
-    _setmode(_fileno(stdout), _O_BINARY);
-    bool fine = open(path, &db, only_read ? 1 : 2 | 4, NULL) == 0;
-    if (fine) { wait(db, 2000); fine = run(db, text, print_row, NULL, &wrong) == 0; }
-    if (wrong) fprintf(stderr, "%s\n", wrong);
-    if (db) shut(db);
-    fflush(stdout);
-    return fine ? 0 : 1;
-}
-
 __attribute__((constructor)) static void set_up(void) {
     int count = 0;
     wchar_t **words = CommandLineToArgvW(GetCommandLineW(), &count), self[4096];
-    if (words && count == 4 && !wcsncmp(words[1], L"--ask-database", 14)) ExitProcess((UINT)ask_database(words[2], words[3], wcscmp(words[1], L"--ask-database-to-write")));
     LocalFree(words);
     const DWORD len = GetModuleFileNameW(NULL, self, 4096);
     if (len && len < 4096) SetEnvironmentVariableW(L"BLOODWORK_SELF", self);

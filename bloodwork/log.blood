@@ -8,6 +8,8 @@ pub struct Done_ {
     pub top: bool = true
     /// It looks at something that the command before it is about.
     pub part: bool = false
+    /// What it says, in lines as they're shown.
+    pub lines: Vec<str> = []
 }
 
 /// The steps of one session, the oldest first.
@@ -20,6 +22,7 @@ pub struct Log {
     /// What was done before anyone looked has been asked for.
     pub asked: bool = false
     pub whole: bool = false
+    per: u64 = 0
 }
 
 priv fn same_deed(a: Deed, b: Deed) -> bool { a.ended == b.ended && a.what == b.what && a.note == b.note && a.plus == b.plus && a.minus == b.minus && a.bad == b.bad && a.path == b.path && a.act == b.act && a.out.len() == b.out.len() }
@@ -35,7 +38,7 @@ pub fn Log.hear(mut l: Log, all: Vec<Deed>, top: bool) -> u64 {
             if l.all[k].d.ended == 0 && d.ended != 0 { done += 1 }
             l.all[k].d = d.clone()
         } else {
-            if l.all.len() > 0 { if l.all[l.all.len() - 1].d.began > d.began { late = true } }
+            if l.all.len() > 0 { if in_line(l.all[l.all.len() - 1].d) > in_line(d) { late = true } }
             l.at.insert(d.id, l.all.len())
             l.all.push(Done_ { d: d.clone(), top })
             if d.ended != 0 { done += 1 }
@@ -69,8 +72,29 @@ pub fn Log.recall(mut l: Log, all: Vec<Done_>) {
     l.sort()
 }
 
+/// Where it goes in the list. What's said comes before what's done then.
+priv fn in_line(d: Deed) -> i64 { d.began * 2 + (if d.act == .Say { 0 } else { 1 }) }
+
+/// Breaks up what was said, for a list this wide.
+pub fn Log.break_up(mut l: Log, wide: f32) {
+    let per = ((wide - SIGN_X - 14.0) / SAID_LETTER).to_u64()
+    let anew = per != l.per
+    l.per = per
+    for i in 0..l.all.len() { if l.all[i].d.act == .Say && (anew || l.all[i].lines.len() == 0) { l.all[i].lines = wrap_words(without_keys(l.all[i].d.what), per, SAID_MOST) } }
+}
+
+/// How high a row is, without the others of its turn.
+pub fn Done_.tall(e: Done_) -> f64 { if e.d.act == .Say { std.num.max(1u64, e.lines.len()).to_f64() * SAID_LINE + SAID_ROOM } else { LOG_ROW } }
+/// Whether all that was said is in its lines.
+pub fn Done_.shown(e: Done_) -> bool { e.lines.len() > 0 && !e.lines[e.lines.len() - 1].ends_with(" …") && !e.d.how.contains("```") && !e.d.how.contains("\n|") }
+priv const SAID_LINE: f64 = 17.0
+priv const SAID_ROOM: f64 = 13.0
+priv const SAID_MOST: u64 = 3
+/// How wide a letter of it is, a bit more than most need.
+priv const SAID_LETTER: f32 = 6.6
+
 priv fn Log.sort(mut l: Log) {
-    l.all.sort_by_key({ e => e.d.began })
+    l.all.sort_by_key({ e => in_line(e.d) })
     l.at = Map.new<u64, u64>()
     for i in 0..l.all.len() { l.at.insert(l.all[i].d.id, i) }
 }
@@ -79,6 +103,7 @@ priv fn Log.sort(mut l: Log) {
 pub fn Log.join_parts(mut l: Log) {
     let last = NOWHERE
     for i in 0..l.all.len() {
+        if l.all[i].d.act == .Say { continue }
         if l.all[i].d.how.len() > 0 || l.all[i].d.act != .Read || l.all[i].d.path.len() == 0 {
             l.all[i].part = false
             last = i
@@ -143,11 +168,12 @@ pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> Vec<Done_> need
         try {
             let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f))?
             let a = Tail { s: Session { file: f.clone() }, teller, keeps: true }
-            if teller == .Claude { for u in uses_in(map.view_of(), READ_LANES) { a.ready.insert(u.0, u.1.clone()) } }
+            if teller == .Claude || teller == .OpenCode { for u in uses_in(map.view_of(), READ_LANES) { a.ready.insert(u.0, u.1.clone()) } }
             let _ = a.take(map.view_of())
             try { map.close()? } catch { _ => {} }
             for d in a.past { out.push(Done_ { d: d.clone(), top: i == 0 }) }
             for d in a.deeds { out.push(Done_ { d: d.clone(), top: i == 0 }) }
+            for d in a.words { out.push(Done_ { d: d.clone(), top: i == 0 }) }
         } catch { std.sys.IoError { .. } => {} }
     }
     out
@@ -159,7 +185,7 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
     if key == 0 { return }
     let fresh = s.watch.log.of != key
     if fresh { s.watch.log = Log { of: key }; s.watch.scroll = Scroll {}; s.fly = Flyout {} }
-    for k in s.watch.tracks { if k.r.root == key { let _ = s.watch.log.hear(k.deeds, k.top()) } }
+    for k in s.watch.tracks { if k.r.root == key { let _ = s.watch.log.hear(k.deeds, k.top()); let _ = s.watch.log.hear(k.r.words, k.top()) } }
     let files = s.watch.line.files()
     if !s.watch.log.asked && files.len() > 0 && s.watch.line_of == key {
         s.watch.log.asked = true
@@ -170,11 +196,12 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
     }
     let named: u64 = 0
     for c in s.watch.line.chapters { if c.text != "" { named += 1 } }
-    let now: [u64; 3] = [s.watch.log.version, s.watch.line_told, s.watch.line.chapters.len() * 1000 + named]
+    let now: [u64; 3] = [s.watch.log.version * 4096 + s.log_w().to_u64(), s.watch.line_told, s.watch.line.chapters.len() * 1000 + named]
     let high = s.log_h().to_f64()
     if s.watch.scroll.of != now {
         s.watch.scroll.of = now
         s.watch.log.join_parts()
+        s.watch.log.break_up(s.log_w())
         // Until all of it has been read, only the questions since the first known step can have steps.
         let (turns, rows) = s.watch.log.turns(if s.watch.log.whole { s.watch.line.chapters } else { s.watch.log.known(s.watch.line.chapters) })
         let ids: Vec<u64> = Vec.with_capacity(rows.len())
@@ -187,7 +214,7 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
     if s.watch.scroll.foot != foot || s.live_rows(high).any({ r => r.beats }) { s.fading = true }
     if s.watch.scroll.step(ms, high) { s.fading = true }
     if s.watch.scroll.aim_lens(ms, high) { s.fading = true }
-    s.fly_on(ms, high)
+    s.fly_on(ms, high, study)
 }
 
 /// How much room the steps have.
@@ -210,6 +237,8 @@ priv const WORDS_X: f32 = 49.0
 /// The button at the right of a question, and how much further in the steps of a subagent are.
 priv const REPLAY_W: f32 = 34.0
 priv const INSET: f32 = 14.0
+/// How much further in steps are that follow something the agent said.
+priv const UNDER: f32 = 6.0
 /// How wide letters are, a bit more than they need.
 priv const MONO_LETTER: f32 = 6.35
 
@@ -283,14 +312,14 @@ priv fn draw_turns(s: App, mut v: ui.View<Msg>, wide: f32, high: f32) {
         if t.top + t.tall() + at < 0.0 { continue }
         let is_pinned = if pin is .Some(p) { p.0 == k } else { false }
         let covered = if pin is .Some(p) { p.1 + TURN_HEAD } else { 0.0 }
-        let from = t.from + (std.f64.max(0.0, -(at + t.top + t.head())) / LOG_ROW).to_u64()
+        let from = t.row_at(-(at + t.top + t.head()))
         for i in from..t.to {
             let u = c.row_top(t, i)
             let y = u + at
             if y > tall { break }
             // Behind the question there's nothing of it to see.
-            if is_pinned && y + LOG_ROW <= covered { continue }
-            draw_step(s, mut v, i, y, wide)
+            if is_pinned && y + t.high_of(i) <= covered { continue }
+            draw_step(s, mut v, i, y, wide, t.under(i))
         }
         if t.asked != NOWHERE && !is_pinned { draw_question(s, mut v, k, top, wide, false) }
     }
@@ -350,19 +379,30 @@ priv fn blend_tint(a: u32, b: u32, t: f32) -> u32 {
     out
 }
 
-priv fn draw_step(s: App, mut v: ui.View<Msg>, i: u64, y: f64, wide: f32) {
+priv fn draw_step(s: App, mut v: ui.View<Msg>, i: u64, y: f64, wide: f32, under: bool) {
     let e = s.watch.log.all[s.watch.scroll.rows[i]]
     let d = e.d
-    set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, LOG_ROW) { mut v => draw_step_row(s, mut v, e, wide) }
+    if d.act == .Say { set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, e.tall()) { mut v => draw_said(mut v, e, wide) }; return }
+    set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, LOG_ROW) { mut v => draw_step_row(s, mut v, e, wide, under) }
 }
 
-priv fn draw_step_row(s: App, mut v: ui.View<Msg>, e: Done_, wide: f32) {
+/// What the agent said, over the steps that it did for that.
+priv fn draw_said(mut v: ui.View<Msg>, e: Done_, wide: f32) {
+    let left: f32 = if e.top { 0.0 } else { INSET }
+    let room = wide - SIGN_X - left - 8.0
+    v.stack("said", ui.Box { w: .Fixed(wide), h: .Fixed(e.tall().to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+        set_at(mut v, 0, SIGN_X + left - 13.0, 14.5, 5.0, 5.0) { mut v => v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.85)), radius: 2.5 }) }) }
+        for i in 0..e.lines.len() { set_at(mut v, 1 + i, SIGN_X + left, 8.0 + i.to_f64() * SAID_LINE, room, SAID_LINE) { mut v => v.text_box("t", e.lines[i], .Fixed(room), .Fixed(SAID_LINE.to_f32()), words(mut v, 12.5, ui.FACE_REGULAR, 0xf2f7f8u32)) } }
+    }
+}
+
+priv fn draw_step_row(s: App, mut v: ui.View<Msg>, e: Done_, wide: f32, under: bool) {
     let d = e.d
-    let left: f32 = (if e.top { 0.0 } else { INSET }) + (if e.part { INSET } else { 0.0 })
+    let left: f32 = (if e.top { 0.0 } else { INSET }) + (if e.part { INSET } else { 0.0 }) + (if under { UNDER } else { 0.0 })
     let room = std.f32.max(40.0, wide - WORDS_X - left - 12.0 - s.side_w(d))
     v.stack("step", ui.Box { w: .Fixed(wide), h: .Fixed(LOG_ROW.to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
         set_at(mut v, 0, SIGN_X + left, 4.5, 13.0, 13.0) { mut v => icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) }
-        set_at(mut v, 1, WORDS_X + left, 3.0, room, 16.0) { mut v => v.text_box("t", d.what, .Fixed(room), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT)) }
+        set_at(mut v, 1, WORDS_X + left, 3.0, room, 16.0) { mut v => v.text_box("t", d.what, .Fixed(room), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, if under { 0xb4c2c7u32 } else { TEXT })) }
         // How long it took is always at the same place, and what it came to before that.
         set_at(mut v, 2, WORDS_X, 0.0, wide - WORDS_X - 10.0, LOG_ROW) { mut v => draw_side(mut v, extras_of(d), brief_took(d.ended - d.began), wide - WORDS_X - 10.0, 1.0) }
     }

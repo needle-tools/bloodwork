@@ -22,7 +22,7 @@ test "files become cells inside their folder's files, biggest first, once they w
     assert !m.wanted.contains(0u32)
     let .Some(k) = m.leaves_of(0u32) else { assert false }
     assert m.shelf[k].files[0].name == "big.png"
-    assert m.shelf[k].kids[0].spot.r > m.shelf[k].kids[1].spot.r
+    assert m.shelf[k].parts[0][0].spot.r > m.shelf[k].parts[0][1].spot.r
 }
 
 test "a file cell is found under the pointer and knows its file" {
@@ -45,15 +45,34 @@ test "a file cell is found under the pointer and knows its file" {
     assert found
 }
 
-test "very many files share a cell for the small ones, and nothing gets lost" {
+test "very many files share a cell for the small ones, which opens until the last one is there" {
     let names: Vec<(str, i64)> = []
-    for i in 0..1000u64 { names.push(("f$i.bin", 1000 + i.to_i64())) }
+    for i in 0..5000u64 { names.push(("f$i.bin", 1000 + i.to_i64())) }
     let l = pack_leaves(holding(names), 0, 0u32)
-    assert l.rest == 1000 - l.files.len()
-    assert l.kids.len() == l.files.len() + 1
-    let sum = l.rest_bytes
-    for f in l.files { sum += f.bytes }
-    assert sum == 1000 * 1000 + 999 * 1000 / 2
+    assert l.rest_of(1u32) == 4780
+    let (seen, page) = (0u64, 0u64)
+    loop {
+        l.turn_to_part(page)
+        seen += l.parts[page].filter({ k => k.id != NONE }).len()
+        if !l.parts[page].any({ k => k.id == NONE }) { break }
+        page += 1
+    }
+    assert seen == 5000 && page <= 4 && l.rest_of((page + 1).to_u32()) == 0
+}
+
+test "zooming into the cell for the rest shows more files" {
+    let t = sample()
+    let m = DiskMap {}
+    m.cam = m.home()
+    let names: Vec<(str, i64)> = []
+    for i in 0..900u64 { names.push(("f$i.bin", 1000 + i.to_i64())) }
+    m.put_leaves(t, 0u32, holding(names))
+    m.prepare(t, 0u32, 1)
+    let .Some(spot) = m.where_is(t, 0u32, "f0.bin") else { assert false }
+    m.cam = Camera { x: spot.x, y: spot.y, zoom: 60.0 / spot.r }
+    for _i in 0..4 { m.layout(t, 1) }
+    let .Some(hit) = m.hit(m.cx(), m.cy()) else { assert false }
+    assert (m.leaf(m.cells[hit]) ?? Leaf { name: "", bytes: 0 }).name == "f0.bin"
 }
 
 test "a file's kind comes from the end of its name" {

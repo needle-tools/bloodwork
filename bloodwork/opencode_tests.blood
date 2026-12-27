@@ -1,0 +1,153 @@
+/// opencode's databases as its versions make them, with made-up sessions.
+namespace bloodwork
+
+priv const OLD_TABLES: str = "create table session(id text,project_id text,parent_id text,title text,directory text,time_updated int); create table message(id text,session_id text,time_created int,time_updated int,data text); create table part(id text,message_id text,session_id text,time_created int,time_updated int,data text);"
+priv const NEW_TABLES: str = "create table session_v2(id text,project_id text,parent_id text,title text,directory text,time_updated int,time_busy int,time_idle int); create table session_message(id text,session_id text,type text,seq int,time_created int,time_updated int,data text);"
+priv const PART_TABLE: str = "create table session_part(message_id text,session_id text,ordinal int,type text,call_id text,time_updated int,data text);"
+
+priv fn sql(db: str, what: str) needs { UnpackSys } { assert ask_base(db, what, true).is_some() }
+
+priv fn homes_in(dir: str) -> Homes { Homes { claude: "$dir/none", codex: "$dir/none", opencode: "$dir/opencode.db", copies: "$dir/copies" } }
+
+priv fn text_in(path: str) -> str needs { std.sys.Fs } { let m = map_file(path); let t = std.text.from_utf8_lossy(m.view_of()); unmap(move m); t }
+
+priv fn heard_from(path: str) -> Tail needs { std.sys.Fs } {
+    let a = Tail { s: Session { file: path.clone() }, teller: .OpenCode }
+    let m = map_file(path)
+    let _ = a.take(m.view_of())
+    unmap(move m)
+    a
+}
+
+test "times are written like Claude's" {
+    for t in [0i64, 951_782_400_000, 1_772_359_200_123, 1_798_675_199_999] { assert time_of(std.bytes.of_str(iso(t))) == t }
+    assert iso(951_782_400_000) == "2000-02-29T00:00:00.000Z"
+}
+
+test "opencode's database becomes files that are read like the others" {
+    provide { UnpackSys, std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-opencode", |given: str| {
+            let dir = tidy_path(given)
+            let homes = homes_in(dir)
+            let db = homes.opencode.clone()
+            sql(db, "$OLD_TABLES insert into session values('ses_a','p','','Price of bread','/work/bakery',3000),('ses_b','p','ses_a','Child session - x','/work/bakery',2500); insert into message values('m1','ses_a',1000,1000,'{\"role\":\"user\"}'),('m2','ses_a',1100,1100,'{\"role\":\"assistant\",\"modelID\":\"m\"}'); insert into part values('p1','m1','ses_a',1000,1000,'{\"type\":\"text\",\"text\":\"What does bread cost?\"}'),('p2','m2','ses_a',2000,2000,'{\"type\":\"tool\",\"tool\":\"edit\",\"callID\":\"c1\",\"state\":{\"status\":\"completed\",\"input\":{\"filePath\":\"/work/bakery/price.ts\",\"oldString\":\"1\",\"newString\":\"2\"},\"output\":\"ok\",\"metadata\":{\"diff\":\"--- a\\n+++ b\\n@@ -1 +1 @@\\n-1\\n+2\\n\"},\"time\":{\"start\":1900,\"end\":2000}}}'),('p3','m2','ses_a',2100,2100,'{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"c2\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"git commit -m bread\"},\"metadata\":{\"output\":\"half way\"},\"time\":{\"start\":2100}}}')")
+            let c = OpenCopies {}
+            copy_opencode(homes, mut c)
+            let words = "$dir/words"
+            let (all, _n) = read_transcripts([], find_transcripts(homes) ?? [], 2, words)
+            assert all.len() == 2
+            let a = all[all.find_index({ s => s.id == "ses_a" }) ?? 9]
+            assert a.teller == .OpenCode && a.title == "Price of bread" && a.asks == ["What does bread cost?"]
+            assert a.steps.map({ t => t.kind })[0..2].to_vec() == [PROMPT, EDIT]
+            assert all[all.find_index({ s => s.id == "ses_b" }) ?? 9].parent == "ses_a"
+            let t = heard_from(a.file)
+            assert t.deeds.len() == 2 && t.deeds[0].plus == 1 && t.deeds[0].minus == 1 && t.deeds[1].out == "half way" && t.deeds[1].ended == 0
+            // It goes on, and the other one's deleted. What was written stays as it is.
+            let before = text_in(a.file)
+            std.time.sleep(std.time.millis(20))
+            sql(db, "update part set time_updated=9000, data='{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"c2\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"git commit -m bread\"},\"output\":\"[main 1a2b3c4] bread\",\"metadata\":{\"exit\":0},\"time\":{\"start\":2100,\"end\":9000}}}' where id='p3'; update session set time_updated=9000 where id='ses_a'; delete from session where id='ses_b'")
+            copy_opencode(homes, mut c)
+            assert text_in(a.file).starts_with(before) && text_in(a.file).len() > before.len()
+            let (later, _m) = read_transcripts(move all, find_transcripts(homes) ?? [], 2, words)
+            assert later.len() == 1 && later[0].steps.map({ t => t.kind }) == [PROMPT, EDIT, COMMIT] && later[0].asks.len() == 1
+            // What it said before isn't there twice.
+            let w = map_file(words)
+            let there: Map<u64, u64> = Map.new<u64, u64>()
+            there.insert(mark_of(std.bytes.of_str(later[0].file)), 0)
+            assert tally(w.view_of(), ["bread"], there)[0].counts[0] == 4.4
+            unmap(move w)
+        })?
+    }
+}
+
+test "the copy of an opencode session has the end of a long output, and why something failed" {
+    provide { UnpackSys, std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-opencode-out", |given: str| {
+            let dir = tidy_path(given)
+            let homes = homes_in(dir)
+            let long_ = "first ${"x".repeat(30_000)} last"
+            sql(homes.opencode, "$NEW_TABLES insert into session_v2 values('ses_a','p',null,null,'/work',9000,8000,9000); insert into session_message values('m1','ses_a','user',1,1000,1000,'{\"text\":\"Bake\"}'),('m2','ses_a','assistant',2,1100,9000,'{\"finish\":\"stop\",\"time\":{\"completed\":9000},\"model\":{\"id\":\"baker\"},\"cost\":0.25,\"tokens\":{\"input\":100,\"output\":20,\"reasoning\":5,\"cache\":{\"read\":50,\"write\":0}},\"content\":[{\"type\":\"tool\",\"id\":\"a\",\"name\":\"shell\",\"time\":{\"created\":1100,\"ran\":2000,\"completed\":5000},\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"bake\"},\"content\":[{\"type\":\"text\",\"text\":\"$long_\"},{\"type\":\"text\",\"text\":\"Exit code: 1\"}],\"metadata\":{\"exit\":1}}},{\"type\":\"tool\",\"id\":\"b\",\"name\":\"read\",\"time\":{\"created\":5100,\"ran\":5100,\"completed\":5200},\"state\":{\"status\":\"error\",\"input\":{\"path\":\"/work/oven\"},\"error\":{\"type\":\"x\",\"message\":\"Not allowed\"}}},{\"type\":\"text\",\"text\":\"Burnt.\"}]}'),('m3','ses_a','idle',3,9000,9000,'{\"outcome\":\"succeeded\"}')")
+            let c = OpenCopies {}
+            copy_opencode(homes, mut c)
+            let a = heard_from("$dir/copies/ses_a.jsonl")
+            assert a.deeds.len() == 2
+            assert a.deeds[0].out.contains("first x") && a.deeds[0].out.ends_with("x last") && a.deeds[0].bad && a.deeds[0].ended - a.deeds[0].began == 3000
+            assert a.deeds[1].out == "Not allowed" && a.deeds[1].bad
+            assert a.doing == .Finished
+            // What it took, as it says so itself.
+            let sum = told_in("$dir/copies/ses_a.jsonl")
+            assert (match sum.cost() { .Whole(n) => n == 250_000_000, _ => false }) && sum.usage().output == 25 && sum.usage().cached == 50
+        })?
+    }
+}
+
+test "a session of today's opencode is told while it goes on, and nothing twice" {
+    provide { UnpackSys, std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-opencode-live", |given: str| {
+            let dir = tidy_path(given)
+            let homes = homes_in(dir)
+            let db = homes.opencode.clone()
+            let path = "$dir/copies/ses_n.jsonl"
+            sql(db, "$OLD_TABLES $NEW_TABLES $PART_TABLE insert into session_v2 values('ses_n','p1',null,null,'/work',1000,1000,null); insert into session_message values('m1','ses_n','user',1,1000,1000,'{\"text\":\"Draw it\"}'),('m2','ses_n','assistant',2,1100,1100,'{\"model\":{\"id\":\"m\"},\"time\":{\"created\":1100}}'); insert into session_part values('m2','ses_n',0,'text',null,1100,'{\"type\":\"text\",\"text\":\"I will\"}'),('m2','ses_n',1,'tool','c1',1200,'{\"type\":\"tool\",\"id\":\"c1\",\"name\":\"shell\",\"time\":{\"created\":1200},\"state\":{\"status\":\"streaming\",\"input\":\"\"}}')")
+            let c = OpenCopies {}
+            copy_opencode(homes, mut c)
+            assert heard_from(path).deeds.len() == 0 && text_in(path).contains("I will")
+            std.time.sleep(std.time.millis(20))
+            sql(db, "update session_part set time_updated=1300,data='{\"type\":\"tool\",\"id\":\"c1\",\"name\":\"shell\",\"time\":{\"created\":1200,\"ran\":1300},\"state\":{\"status\":\"running\",\"input\":{\"command\":\"draw\"}}}' where call_id='c1'")
+            copy_opencode(homes, mut c)
+            let a = heard_from(path)
+            assert a.deeds.len() == 1 && a.deeds[0].ended == 0 && a.doing != .Finished
+            std.time.sleep(std.time.millis(20))
+            sql(db, "update session_part set time_updated=1400,data='{\"type\":\"tool\",\"id\":\"c1\",\"name\":\"shell\",\"time\":{\"created\":1200,\"ran\":1300,\"completed\":1400},\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"draw\"},\"content\":[{\"type\":\"text\",\"text\":\"done\"},{\"type\":\"file\",\"uri\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==\",\"mime\":\"image/png\"}],\"metadata\":{\"exit\":0}}}' where call_id='c1'")
+            copy_opencode(homes, mut c)
+            let m = map_file(path)
+            // What's read already isn't read again.
+            let was = a.told
+            let hops = a.take(m.view_of())
+            unmap(move m)
+            assert hops.len() == 0 && a.told == was
+            assert a.deeds.len() == 1 && a.deeds[0].ended == 1400 && a.deeds[0].seen_in != "" && !a.deeds[0].bad
+            let all = text_in(path)
+            assert all.split("I will").len() == 2 && all.split("\"tool_use_id\"").len() == 2
+        })?
+    }
+}
+
+test "of the same session in both tables, the one that says more is taken" {
+    provide { UnpackSys, std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-opencode-both", |given: str| {
+            let dir = tidy_path(given)
+            let homes = homes_in(dir)
+            let rows = "insert into message values('m1','ses_a',1,1,'{\"role\":\"user\"}'),('m2','ses_b',1,1,'{\"role\":\"user\"}'); insert into part values('p1','m1','ses_a',1,1,'{\"type\":\"text\",\"text\":\"old one\"}'),('p2','m2','ses_b',1,1,'{\"type\":\"text\",\"text\":\"old one\"}'); insert into session_message values('m1','ses_a','user',1,1,1,'{\"text\":\"new one\"}'),('m2','ses_b','user',1,1,1,'{\"text\":\"new one\"}');"
+            sql(homes.opencode, "$OLD_TABLES $NEW_TABLES insert into session values('ses_a','p','','A','/w',5),('ses_b','p','','B','/w',5); insert into session_v2 values('ses_a','p',null,'A','/w',5,null,null),('ses_b','p',null,'B','/w',8,null,null); $rows")
+            let c = OpenCopies {}
+            copy_opencode(homes, mut c)
+            assert text_in("$dir/copies/ses_a.jsonl").contains("old one") && text_in("$dir/copies/ses_b.jsonl").contains("new one")
+        })?
+    }
+}
+
+test "a command without a file waits until it may run" {
+    // Named after the time, without its first digits.
+    let now = 1_798_440_000_000i64
+    let raw = (now % 68_719_476_736) * 4096
+    let hex = ""
+    for _i in 0..12 { let d = (raw % 16).to_u64(); hex = "${"0123456789abcdef"[d..(d + 1)]}$hex"; raw /= 16 }
+    assert shell_began("sh_${hex}abc.out", now + 5000) == now && shell_began("other.out", now) == 0
+    let found = shells_of([100, 5000, 9000], [150, 9020])
+    assert found[0] == .Some(0u64) && found[1].is_none() && found[2] == .Some(1u64)
+}
+
+test "patches and tools of servers are told in Claude's words" {
+    provide { UnpackSys, std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-opencode-patch", |given: str| {
+            let dir = tidy_path(given)
+            let homes = homes_in(dir)
+            sql(homes.opencode, "$OLD_TABLES insert into session values('ses_a','p','','A','/w',5); insert into message values('m1','ses_a',1,1,'{\"role\":\"assistant\"}'); insert into part values('p1','m1','ses_a',1,1,'{\"type\":\"tool\",\"tool\":\"apply_patch\",\"callID\":\"c\",\"state\":{\"status\":\"completed\",\"output\":\"ok\",\"input\":{\"patchText\":\"*** Begin Patch\\n*** Update File: a.ts\\n@@\\n-one\\n+two\\n*** Add File: b.ts\\n+new\\n*** End Patch\"},\"time\":{\"start\":1,\"end\":2}}}'),('p2','m1','ses_a',2,2,'{\"type\":\"tool\",\"tool\":\"browser_take_picture\",\"callID\":\"d\",\"state\":{\"status\":\"completed\",\"output\":\"\",\"input\":{},\"time\":{\"start\":3,\"end\":4}}}')")
+            let c = OpenCopies {}
+            copy_opencode(homes, mut c)
+            let all = text_in("$dir/copies/ses_a.jsonl")
+            assert all.contains("\"file_path\":\"a.ts\",\"old_string\":\"one\\n\",\"new_string\":\"two\\n\"") && all.contains("\"file_path\":\"b.ts\"") && all.contains("\"mcp__browser__take_picture\"")
+        })?
+    }
+}

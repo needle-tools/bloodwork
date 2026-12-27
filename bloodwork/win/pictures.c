@@ -205,10 +205,10 @@ static Shot *drawing(const wchar_t *path, float *size, int most) {
 
 #define DROP(p) do { if (p) (p)->lpVtbl->Release(p); } while (0)
 
-// Reads a picture, or what Explorer shows for a file, to at most `MOST` points a side. Gives a handle
+// Reads a picture, or what Explorer shows for a file, to at most `most` points a side. Gives a handle
 // for the map and the picture's own size, or 0. Slow, so not for the ui's thread.
-static uint64_t shot_of(wchar_t *path, const uint8_t *bytes, uint64_t len, bool any, float *size) {
-    enum { MOST = 2048 };
+static uint64_t shot_of(wchar_t *path, const uint8_t *bytes, uint64_t len, bool any, uint64_t most, float *size) {
+    const int MOST = most > 2048 ? 2048 : (int)most;
     IWICStream *held = NULL;
     Shot *p = NULL;
     const bool com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
@@ -272,13 +272,13 @@ done:
     return (uint64_t)(uintptr_t)p;
 }
 
-uint64_t bloodwork_picture_read(const uint8_t *raw, uint64_t len, bool any, float *size, uint64_t room) {
+uint64_t bloodwork_picture_read(const uint8_t *raw, uint64_t len, bool any, uint64_t most, float *size, uint64_t room) {
     wchar_t *path = win_shown(raw, len);
     if (room < 2 || !path) { free(path); return 0; }
-    return shot_of(path, NULL, 0, any, size);
+    return shot_of(path, NULL, 0, any, most, size);
 }
 
 // The same for a picture that isn't in a file of its own.
 uint64_t bloodwork_picture_of(const uint8_t *bytes, uint64_t len, float *size, uint64_t room) {
-    return room < 2 || !len || len > UINT32_MAX ? 0 : shot_of(NULL, bytes, len, false, size);
+    return room < 2 || !len || len > UINT32_MAX ? 0 : shot_of(NULL, bytes, len, false, 2048, size);
 }

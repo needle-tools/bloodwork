@@ -7,6 +7,8 @@
 #include <initguid.h>
 #include <wincodec.h>
 #include <windowsx.h>
+#include <shlobj.h>
+#include <shellapi.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +20,10 @@ HWND g_window;
 static POINT g_right;
 static uint64_t g_choice;
 enum { CHOOSE = WM_APP + 77 };
+// The file under the pointer, the one the button went down on, and where. Blood says which from its own thread.
+static SRWLOCK g_over_mu = SRWLOCK_INIT;
+static wchar_t *g_over, *g_held;
+static POINT g_held_at;
 
 static float scale_of(void) { const UINT dpi = g_window ? GetDpiForWindow(g_window) : 96; return dpi ? (float)dpi / 96 : 1; }
 
@@ -40,9 +46,57 @@ static void choose_now(wchar_t *lines) {
     if (got > 0) { g_choice = (uint64_t)(got - 1); bloodwork_ui_send('p'); }
 }
 
+void bloodwork_hold(const uint8_t *path, uint64_t len) {
+    wchar_t *new = len ? win_shown(path, len) : NULL;
+    AcquireSRWLockExclusive(&g_over_mu);
+    wchar_t *old = g_over;
+    g_over = new;
+    ReleaseSRWLockExclusive(&g_over_mu);
+    free(old);
+}
+
+// Runs until the file is dropped. The window is told that the button is up, right where it went down.
+static void carry_now(HWND w, wchar_t *path) {
+    const HRESULT ole = OleInitialize(NULL);
+    PIDLIST_ABSOLUTE item = NULL;
+    if (SUCCEEDED(SHParseDisplayName(path, NULL, &item, 0, NULL))) {
+        IShellFolder *folder = NULL;
+        PCUITEMID_CHILD child = NULL;
+        IDataObject *data = NULL;
+        if (SUCCEEDED(SHBindToParent(item, &IID_IShellFolder, (void **)&folder, &child))) {
+            DWORD done = 0;
+            if (SUCCEEDED(IShellFolder_GetUIObjectOf(folder, w, 1, &child, &IID_IDataObject, NULL, (void **)&data))) { SHDoDragDrop(w, data, NULL, DROPEFFECT_COPY | DROPEFFECT_LINK, &done); IDataObject_Release(data); }
+            IShellFolder_Release(folder);
+        }
+        CoTaskMemFree((void *)item);
+    }
+    if (SUCCEEDED(ole)) OleUninitialize();
+    free(path);
+    DefSubclassProc(w, WM_LBUTTONUP, 0, MAKELPARAM(g_held_at.x, g_held_at.y));
+}
+
+// True for a move that belongs to a file being taken along.
+static bool carries(HWND w, WPARAM a, LPARAM b) {
+    if (!g_held || !(a & MK_LBUTTON)) return false;
+    if (abs(GET_X_LPARAM(b) - g_held_at.x) <= GetSystemMetrics(SM_CXDRAG) && abs(GET_Y_LPARAM(b) - g_held_at.y) <= GetSystemMetrics(SM_CYDRAG)) return true;
+    wchar_t *path = g_held;
+    g_held = NULL;
+    carry_now(w, path);
+    return true;
+}
+
 static LRESULT CALLBACK window_hears(HWND w, UINT what, WPARAM a, LPARAM b, UINT_PTR id, DWORD_PTR none) {
     (void)id; (void)none;
     switch (what) {
+        case WM_LBUTTONDOWN:
+            free(g_held);
+            AcquireSRWLockShared(&g_over_mu);
+            g_held = g_over ? _wcsdup(g_over) : NULL;
+            ReleaseSRWLockShared(&g_over_mu);
+            g_held_at = (POINT){ GET_X_LPARAM(b), GET_Y_LPARAM(b) };
+            break;
+        case WM_LBUTTONUP: free(g_held); g_held = NULL; break;
+        case WM_MOUSEMOVE: if (carries(w, a, b)) return 0; break;
         case WM_RBUTTONDOWN: return 0;
         case WM_RBUTTONUP: g_right = (POINT){ GET_X_LPARAM(b), GET_Y_LPARAM(b) }; bloodwork_ui_send('r'); return 0;
         case CHOOSE: choose_now((wchar_t *)b); return 0;

@@ -192,10 +192,10 @@ void bloodwork_letters(uint8_t *atlas, uint32_t across, uint32_t slot_w, uint32_
 
 typedef struct { uint8_t *data; uint32_t w, h; } Shot;
 
-// Reads a picture, or what the system shows for a file, to at most `MOST` points a side. Gives a handle
+// Reads a picture, or what the system shows for a file, to at most `most` points a side. Gives a handle
 // for the map and the picture's own size, or 0. Slow, so not for the ui's thread.
-static uint64_t shot_of(NSString *name, NSData *data_, bool any, float *size) {
-    enum { MOST = 2048 };
+static uint64_t shot_of(NSString *name, NSData *data_, bool any, uint64_t most, float *size) {
+    const int MOST = most > 2048 ? 2048 : (int)most;
     @autoreleasepool {
         NSURL *url = name ? [NSURL fileURLWithPath:name] : nil;
         CGImageRef image = NULL;
@@ -252,16 +252,16 @@ static uint64_t shot_of(NSString *name, NSData *data_, bool any, float *size) {
     }
 }
 
-uint64_t bloodwork_picture_read(const uint8_t *path, uint64_t len, bool any, float *size, uint64_t room) {
+uint64_t bloodwork_picture_read(const uint8_t *path, uint64_t len, bool any, uint64_t most, float *size, uint64_t room) {
     if (room < 2) return 0;
     @autoreleasepool {
         NSString *name = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
-        return name ? shot_of(name, nil, any, size) : 0;
+        return name ? shot_of(name, nil, any, most, size) : 0;
     }
 }
 
 // The same for a picture that isn't in a file of its own.
 uint64_t bloodwork_picture_of(const uint8_t *bytes, uint64_t len, float *size, uint64_t room) {
     if (room < 2 || !len) return 0;
-    @autoreleasepool { return shot_of(nil, [NSData dataWithBytes:bytes length:len], false, size); }
+    @autoreleasepool { return shot_of(nil, [NSData dataWithBytes:bytes length:len], false, 2048, size); }
 }
