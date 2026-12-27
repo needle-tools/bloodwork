@@ -36,6 +36,8 @@ pub struct Tail {
     page: nicify.Page = nicify.Page {}
     /// Helpers that its scripts keep for later ones.
     kept: Map<str, str> = Map.new<str, str>()
+    /// What tools were used for, by their marks, when that has been worked out before.
+    ready: Map<u64, nicify.Use> = Map.new<u64, nicify.Use>()
     /// Whether the older ones are kept too, and those.
     pub keeps: bool = false
     pub past: Vec<Deed> = []
@@ -186,9 +188,11 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
         let (doing, what, quick) = tool_words(line, string_in(line, v, b"name", 100), input)
         a.now(doing, what, at)
         if doing != .Asking {
-            let d = deed_of(line, string_in(line, v, b"name", 100), input, a.s.cwd)
-            d.id = mark_of(line[id..string_end(line, id)]); d.began = at
-            let u = use_of(line, string_in(line, v, b"name", 100), input, "")
+            let mark = mark_of(line[id..string_end(line, id)])
+            let name = string_in(line, v, b"name", 100)
+            let u = if a.ready.remove(mark) is .Some(r) { r } else { use_of(line, name, input, "") }
+            let d = deed_with(line, name, input, a.s.cwd, u)
+            d.id = mark; d.began = at
             a.name_elements(mut d, mut u)
             a.keep(d.id, move u)
             a.begin(move d)
@@ -197,6 +201,50 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
     }
     if string_in(line, m, b"stop_reason", 40) == "end_turn" && a.tools.len() == 0 && (said != "" || a.doing != .Asking) { a.ends(said, at) }
     a.heard = std.num.max(a.heard, at)
+}
+
+/// How much of a transcript one lane takes at a time.
+priv const LOG_PART: u64 = 2_097_152
+
+/// What all tools of a Claude transcript were used for. That's most of the work of reading one, and no step needs
+/// another one for it, so it's done by several lanes.
+fn uses_in(raw: [u8], lanes: u64) -> Vec<(u64, nicify.Use)> needs { std.tasks.Tasks } {
+    let parts = (raw.len() + LOG_PART - 1) / LOG_PART
+    let next = std.sync.Atomic.new(0u64)
+    let done = std.tasks.run_workers<Vec<(u64, nicify.Use)>>(std.num.min(lanes, parts), { _lane =>
+        let out: Vec<(u64, nicify.Use)> = []
+        loop {
+            let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if k >= parts { break }
+            // The lines that start in this part.
+            let at = if k == 0 { 0 } else { std.bytes.find_byte(raw, k * LOG_PART - 1, raw.len(), 10) + 1 }
+            while at < std.num.min(raw.len(), (k + 1) * LOG_PART) {
+                let end = std.bytes.find_byte(raw, at, raw.len(), 10)
+                if end >= raw.len() { break }
+                uses_of_line(raw[at..end], mut out)
+                at = end + 1
+            }
+        }
+        out
+    })
+    let all: Vec<(u64, nicify.Use)> = []
+    for d in done { for u in d { all.push(u.clone()) } }
+    all
+}
+
+priv fn uses_of_line(line: [u8], mut out: Vec<(u64, nicify.Use)>) {
+    if line.len() < 3 || line[0] != '{' { return }
+    let .Some(t) = field(line, 0, b"type") else { return }
+    if !says(line, t, b"assistant") { return }
+    let .Some(m) = field(line, 0, b"message") else { return }
+    let .Some(c) = field(line, m, b"content") else { return }
+    for v in values(line, c) {
+        let .Some(k) = field(line, v, b"type") else { continue }
+        if !says(line, k, b"tool_use") { continue }
+        let .Some(input) = field(line, v, b"input") else { continue }
+        let .Some(id) = field(line, v, b"id") else { continue }
+        out.push((mark_of(line[id..string_end(line, id)]), use_of(line, string_in(line, v, b"name", 100), input, "")))
+    }
 }
 
 /// Someone wrote something, or stopped it.

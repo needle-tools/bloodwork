@@ -32,6 +32,8 @@ pub struct Deed {
     pub script: bool = false
     /// The start of its command, by which the program that runs it is found.
     pub mark: str = ""
+    /// The command itself, as it was written.
+    pub how: str = ""
 }
 
 /// How many lines a change added and removed. What's the same at the start and at the end isn't counted.
@@ -227,14 +229,18 @@ priv fn act_in_words(about: str, d: Deed, u: nicify.Use) -> Act {
 priv const OF_COMMITS: str = "git commit commits branch branches diff diffs status change changes changed history log remote remotes stash stashes worktree worktrees tag tags merge reflog staged repo repository"
 priv fn is_among(word: str, all: str) -> bool { all.split(" ").contains(word) }
 
-/// What the use of a tool is as a deed. 
+/// More of a command than this isn't kept.
+priv const MOST_HOW: u64 = 600
+
+/// What the use of a tool is as a deed.
 fn deed_as(u: nicify.Use, cwd: str) -> Deed {
-    let d = Deed { act: .Run, what: shorter(first_line(u.text), 80) }
+    let d = Deed { act: .Run, what: shorter(first_line(u.text), 200) }
     if u.command != "" {
         let (act, what) = what_did(u.did, if u.whole { u.text } else { "" })
         d.act = act
         d.what = what
         d.mark = bare_words(u.command, MARK_LEN)
+        d.how = shorter(past_setup(u.command), MOST_HOW)
     }
     else { d.act = act_of_icon(u) }
     let all = nicify.edits_of(u.calls)
@@ -285,8 +291,10 @@ fn used_after(line: [u8], tool: str, input: u64, space: str, mut kept: Map<str, 
     nicify.tool_after(tool, if line[input] == '"' { text_at(line, input, MOST_RESULT) } else { std.text.from_utf8_lossy(line[input..end]) }, space, mut kept)
 }
 
-/// A tool of an agent as a deed, by whichever names it goes.
-priv fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed {
+fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed { deed_with(line, tool, input, cwd, use_of(line, tool, input, "")) }
+
+/// A tool of an agent as a deed, by whichever names it goes, and what's known of its use.
+fn deed_with(line: [u8], tool: str, input: u64, cwd: str, u: nicify.Use) -> Deed {
     let name = lower(tool)
     let path = string_in(line, input, b"file_path", 4000)
     for other in ["filePath", "notebook_path", "path"] { if path == "" { path = string_in(line, input, std.bytes.of_str(other), 4000) } }
@@ -306,7 +314,6 @@ priv fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed {
     if name == "bash" || name == "shell" || name == "exec_command" || name == "shell_command" {
         let command = string_in(line, input, b"command", 20_000)
         if command == "" { command = string_in(line, input, b"cmd", 20_000) }
-        let u = use_of(line, tool, input, "")
         let d = deed_as(u, cwd)
         let about = string_in(line, input, b"description", 200)
         if about != "" { d.act = act_in_words(about, d, u); d.what = shorter(about, 80) }
@@ -317,7 +324,7 @@ priv fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed {
         if about != "" { return Deed { act: .Wait, what: shorter(about, 80) } }
     }
     if name.ends_with("evaluate_script") { return Deed { act: .Run, what: "Run a script in the page" } }
-    let d = deed_as(use_of(line, tool, input, ""), cwd)
+    let d = deed_as(u, cwd)
     if d.what != "" && !d.what.starts_with("{") { return d }
     // Tools that others add have long names, whose last part says what they do.
     let words = tool.split("__")

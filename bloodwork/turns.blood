@@ -1,0 +1,430 @@
+/// The turns of a session: what the person asked, and all that was done for it. They're blocks in the list of
+/// steps, and bands in the overview beside it, where the one that's looked at is magnified.
+namespace bloodwork
+
+pub struct Turn_ {
+    /// Which question it is, or NOWHERE for what was done before the first one.
+    pub asked: u64 = NOWHERE
+    /// Its steps among the rows, and where it is in the list, in points from the list's start.
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub top: f64 = 0.0
+    pub began: i64 = 0
+    pub ended: i64 = 0
+    /// What kinds of tools it used, the most used first.
+    pub kinds: Vec<(Act, u64)> = []
+    pub files: u64 = 0
+    pub plus: u64 = 0
+    pub minus: u64 = 0
+    pub bad: u64 = 0
+}
+
+pub const LOG_ROW: f64 = 22.0
+/// A question with its facts, or the edge of a block that has none, the room below its steps, and between blocks.
+pub const TURN_HEAD: f64 = 44.0
+priv const NO_HEAD: f64 = 6.0
+priv const TURN_FOOT: f64 = 6.0
+priv const TURN_GAP: f64 = 10.0
+
+pub fn Turn_.steps(t: Turn_) -> u64 { t.to - t.from }
+pub fn Turn_.head(t: Turn_) -> f64 { if t.asked == NOWHERE { NO_HEAD } else { TURN_HEAD } }
+pub fn Turn_.tall(t: Turn_) -> f64 { t.head() + t.steps().to_f64() * LOG_ROW + TURN_FOOT }
+pub fn Turn_.took(t: Turn_) -> i64 { std.num.max(0i64, t.ended - t.began) }
+
+/// The steps that are done, in turns. A question that hasn't been read yet starts none.
+pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
+    let (out, rows): (Vec<Turn_>, Vec<u64>) = ([], [])
+    let k: u64 = 0
+    let now = Turn_ {}
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..(l.all.len() + 1) {
+        let last = i == l.all.len()
+        while k < asked.len() && (last || asked[k].at <= l.all[i].d.began) {
+            if asked[k].text != "" {
+                now.to = rows.len()
+                // A command in the background may end long after the turn that started it.
+                now.ended = std.num.min(now.ended, asked[k].at)
+                if now.asked != NOWHERE || now.steps() > 0 { out.push(move now) }
+                now = Turn_ { asked: k, from: rows.len(), to: rows.len(), began: asked[k].at, ended: asked[k].at }
+                seen = Map.new<str, bool>()
+            }
+            k += 1
+        }
+        if last { break }
+        // Copying each step would be most of the work.
+        let (began, ended, act, bad) = (l.all[i].d.began, l.all[i].d.ended, l.all[i].d.act, l.all[i].d.bad)
+        if ended == 0 || l.all[i].d.what.len() == 0 { continue }
+        if now.asked == NOWHERE && now.began == 0 { now.began = began }
+        rows.push(i)
+        now.ended = std.num.max(now.ended, ended)
+        let q = now.kinds.find_index({ x => x.0 == act }) ?? NOWHERE
+        if q == NOWHERE { now.kinds.push((act, 1)) } else { now.kinds[q].1 += 1 }
+        if bad { now.bad += 1; continue }
+        if !act.changes() { continue }
+        now.plus += l.all[i].d.plus; now.minus += l.all[i].d.minus
+        if l.all[i].d.path.len() > 0 && !seen.contains(l.all[i].d.path) { seen.insert(l.all[i].d.path.clone(), true); now.files += 1 }
+    }
+    now.to = rows.len()
+    if now.asked != NOWHERE || now.steps() > 0 { out.push(move now) }
+    let y: f64 = 0.0
+    for t in mut out { t.kinds.sort_by_key({ x => -x.1.to_i64() }); t.top = y; y += t.tall() + TURN_GAP }
+    (out, rows)
+}
+
+/// What it came to, in a few words.
+pub fn Turn_.facts(t: Turn_) -> Vec<str> {
+    let out: Vec<str> = []
+    if brief_took(t.took()) != "" { out.push(brief_took(t.took())) }
+    if t.steps() > 0 { out.push(if t.steps() == 1 { "1 step" } else { "${count_text(t.steps())} steps" }) }
+    if t.files > 0 { out.push(if t.files == 1 { "1 file" } else { "${count_text(t.files)} files" }) }
+    out
+}
+
+/// How much of a turn each kind of tool was, in percent.
+pub fn Turn_.shares(t: Turn_) -> Vec<(Act, u64)> { let n = std.num.max(1u64, t.steps()); t.kinds.map({ x => (x.0, (x.1 * 200 / n + 1) / 2) }) }
+
+/// How long something took, in as few letters as it takes to compare.
+pub fn brief_took(ms: i64) -> str {
+    let s = ms / 1000
+    if s < 60 { return took_text(ms) }
+    let min = (s + 30) / 60
+    if min < 60 { "$min min" } else { let tenths = (min + 3) / 6; "${tenths / 10}${if tenths % 10 > 0 { ".${tenths % 10}" } else { "" }} h" }
+}
+
+/// A command without what only gets it ready: going to a folder and setting variables.
+pub fn past_setup(command: str) -> str {
+    let raw = std.bytes.of_str(command)
+    let from: u64 = 0
+    while from < raw.len() {
+        let end = from
+        let quote: u8 = 0
+        while end < raw.len() {
+            let b = raw[end]
+            if quote != 0 { if b == quote { quote = 0 } }
+            else if b == '"' || b == '\'' { quote = b }
+            else if b == ';' || b == '\n' || (b == '&' && end + 1 < raw.len() && raw[end + 1] == '&') { break }
+            end += 1
+        }
+        let part = std.text.trim(command[from..end])
+        let first = part.split(" ")[0]
+        let sets = first.contains("=") && !first.starts_with("-") && part == first
+        if !(part == "" || first == "cd" || first == "export" || first == "set" || sets) { break }
+        // With nothing after it, getting ready is all it does.
+        if end >= raw.len() { return std.text.trim(command) }
+        from = end + (if raw[end] == '&' { 2 } else { 1 })
+    }
+    std.text.trim(command[from..command.len()])
+}
+
+/// The name of a kind of tool.
+pub fn Act.word(a: Act) -> str {
+    match a { .Read => "Read", .Search => "Search", .Edit => "Edit", .New => "New files", .Gone => "Delete", .Run => "Commands", .Test => "Tests", .Build => "Builds", .Install => "Install", .Commit => "Commits", .Push => "Push", .Git => "Git", .Web => "Web", .Data => "Database", .Wait => "Waiting", .Helper => "Subagents" }
+}
+
+/// `text` in lines of at most `per` letters, and at most `most` of them. The last one says when there's more.
+pub fn wrap_words(text: str, per: u64, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let n: u64 = 0
+    for part in text.split("\n") {
+        for w in part.split(" ") {
+            if w == "" { continue }
+            let rest = w.clone()
+            let long_ = rest.char_count()
+            // A long path starts right here instead of leaving most of a line empty.
+            if n > 0 && n + 1 + long_ > per && long_ > 24 && n + 9 < per {
+                let head = std.bytes.of_str(shorter(rest, per - n))
+                let cut = head.len() - 3
+                out.push("$line ${std.text.from_utf8_lossy(head[0..cut])}")
+                rest = "${rest[cut..rest.len()]}"; long_ = rest.char_count(); line = ""; n = 0
+                if out.len() > most { break }
+            }
+            if n > 0 && n + 1 + long_ > per { out.push(line); line = ""; n = 0; if out.len() > most { break } }
+            // A path or a key may be longer than a line.
+            while long_ > per {
+                let head = std.bytes.of_str(shorter(rest, per + 1))
+                let cut = head.len() - 3
+                out.push(std.text.from_utf8_lossy(head[0..cut]))
+                rest = "${rest[cut..rest.len()]}"
+                long_ = rest.char_count()
+                if out.len() > most { break }
+            }
+            line = if n == 0 { rest.clone() } else { "$line $rest" }
+            n = n + long_ + (if n == 0 { 0 } else { 1 })
+        }
+        if n > 0 { out.push(line); line = ""; n = 0 }
+        if out.len() > most { break }
+    }
+    if out.len() > most { out.truncate(most); out[most - 1] = "${shorter(out[most - 1], per - 1)} …" }
+    out
+}
+
+/// A row: a step by its place among the rows, or the question of a turn.
+@derive(Copy, Eq)
+pub enum LogRow { Did(u64), Asked(u64) }
+
+/// A line of what a row says when it's open.
+pub struct More { pub text: str, pub mono: bool = false, pub tint: u32 = MUTED }
+
+/// A row that opens or closes, how far it is, how much higher it gets and which part of that upwards, and what it says then. `cut` when its words
+/// didn't fit before.
+pub struct Opened { pub row: LogRow, pub much: f64 = 0.0, pub by: f64 = 0.0, pub up: f64 = 0.5, pub cut: bool = false, pub title: Vec<str> = [], pub more: Vec<More> = [] }
+
+/// How the list stands.
+pub struct Scroll {
+    /// How far it's scrolled up from its end, in points, and where that's going.
+    pub is: f64 = 0.0
+    pub aim: f64 = 0.0
+    /// Where the pointer is in it, from its top, or below 0, and for how long it hasn't been scrolled.
+    pub y: f64 = -1.0
+    pub calm: f64 = 1000.0
+    pub open: Vec<Opened> = []
+    /// Places in the log, and the ids of what's there.
+    pub rows: Vec<u64> = []
+    ids: Vec<u64> = []
+    pub turns: Vec<Turn_> = []
+    /// The pointer in the overview, or below 0, whether it's held down there, and the point that's magnified.
+    pub over: f64 = -1.0
+    pub held: bool = false
+    lens: f64 = -1.0
+    /// Where it was clicked: the card would only be in the way of the turn one went to. And where the overview stays while the
+    /// pointer is on it.
+    pub told: Option<f64> = .None
+    pub stays: Option<f64> = .None
+    of: [u64; 3] = [0u64; 3]
+}
+
+/// Below the last block, so there's room for its last step to open.
+priv const LIST_END: f64 = 14.0
+/// For how long after scrolling nothing opens.
+pub const CALM_MS: f64 = 140.0
+
+pub fn Scroll.all(c: Scroll) -> f64 { let n = c.turns.len(); if n == 0 { 0.0 } else { c.turns[n - 1].top + c.turns[n - 1].tall() } }
+pub fn Scroll.most(c: Scroll, high: f64) -> f64 { std.f64.max(0.0, c.all() + LIST_END - high) }
+/// Where the list's start is, from the top of what's seen of it. Whole pixels, so all rows move alike.
+pub fn Scroll.start(c: Scroll, high: f64) -> f64 { std.f64.round((high - LIST_END - c.all() + c.is) * 2.0) / 2.0 }
+
+/// Goes with the fingers, or glides for a wheel that clicks.
+pub fn Scroll.wheel(mut c: Scroll, dy: f64, precise: bool, high: f64) {
+    c.aim = std.f64.max(0.0, std.f64.min(c.most(high), c.aim - (if precise { dy } else { dy * 3.0 })))
+    if precise { c.is = c.aim }
+    if c.over >= 0.0 { c.stays = .Some(c.looked(high)) }
+    c.calm = 0.0
+}
+
+/// Takes in new turns, with the ids of the rows. Whoever reads further up keeps what they read where it is, whatever
+/// comes before or after it.
+pub fn Scroll.take(mut c: Scroll, move turns: Vec<Turn_>, move rows: Vec<u64>, move ids: Vec<u64>, high: f64) {
+    let at = c.start(high)
+    let was = c.all()
+    let last: u64 = if c.ids.len() > 0 { c.ids[c.ids.len() - 1] } else { 0 }
+    let kept: Option<(u64, f64)> = .None
+    if c.aim > LOG_ROW * 1.5 { for t in c.turns {
+        if t.steps() == 0 || t.top + t.tall() + at < 0.0 { continue }
+        let i = std.num.min(t.to - 1, t.from + (std.f64.max(0.0, -(at + t.top + t.head())) / LOG_ROW).to_u64())
+        kept = .Some((c.ids[i], c.row_top(t, i)))
+        break
+    } }
+    c.open = c.open.filter({ o => match o.row { .Did(i) => i < ids.len() && i < c.ids.len() && ids[i] == c.ids[i], .Asked(k) => k < turns.len() && k < c.turns.len() && turns[k].began == c.turns[k].began } })
+    c.turns = move turns; c.rows = move rows; c.ids = move ids
+    let all = c.all()
+    if kept is .Some(k) {
+        for t in c.turns { for i in t.from..t.to { if c.ids[i] == k.0 {
+            let by = (all - was) - (c.row_top(t, i) - k.1)
+            c.is += by; c.aim += by
+            return
+        } } }
+    }
+    // At its end it slides up to make room.
+    else if was > 0.0 && all > was && c.ids.len() > 0 { if c.ids[c.ids.len() - 1] != last { c.is = std.f64.min(c.is + all - was, LOG_ROW * 4.0) } }
+}
+
+pub fn Scroll.row_top(c: Scroll, t: Turn_, i: u64) -> f64 { t.top + t.head() + (i - t.from).to_f64() * LOG_ROW }
+
+/// Where a row is in the list and how high while it's closed.
+pub fn Scroll.rest_of(c: Scroll, row: LogRow) -> (f64, f64) {
+    match row {
+        .Asked(k) => (c.turns[k].top, c.turns[k].head())
+        .Did(i) => (c.row_top(c.turns[c.turn_of(i)], i), LOG_ROW)
+    }
+}
+
+/// How far the edge at `y` is from where it would be with nothing open. What opens grows to both sides, so it
+/// stays under the pointer, and nothing is covered.
+pub fn Scroll.shift(c: Scroll, y: f64) -> f64 {
+    let out: f64 = 0.0
+    for o in c.open { out += (if y <= c.rest_of(o.row).0 + 0.01 { -o.up } else { 1.0 - o.up }) * o.by * smooth(o.much) }
+    out
+}
+
+/// Which part of `by` a row should grow upwards: half, unless there's no room for that below what's at the top or
+/// above the end.
+pub fn Scroll.up_part(c: Scroll, row: LogRow, by: f64, high: f64) -> f64 {
+    let (top, tall) = c.rest_of(row)
+    let y = top + c.start(high)
+    let above = y - (if row is .Did(_) { TURN_HEAD } else if c.pinned(high) is .Some(_) { TURN_HEAD } else { 0.0 })
+    let below = high - y - tall
+    let up = std.f64.min(by / 2.0, std.f64.max(0.0, above))
+    if by - up > below { up = std.f64.min(by, by - std.f64.max(0.0, below)); up = std.f64.min(up, std.f64.max(by / 2.0, above)) }
+    up / std.f64.max(1.0, by)
+}
+
+/// The turn that a point of the list is in, or the last one before it.
+pub fn Scroll.turn_at(c: Scroll, y: f64) -> u64 {
+    let (a, b): (u64, u64) = (0, c.turns.len())
+    while a + 1 < b { let m = (a + b) / 2; if c.turns[m].top <= y { a = m } else { b = m } }
+    a
+}
+priv fn Scroll.turn_of(c: Scroll, i: u64) -> u64 {
+    let (a, b): (u64, u64) = (0, c.turns.len())
+    while a + 1 < b { let m = (a + b) / 2; if c.turns[m].from <= i { a = m } else { b = m } }
+    a
+}
+
+/// The turn whose question stays at the top while its steps go by, and where that is.
+pub fn Scroll.pinned(c: Scroll, high: f64) -> Option<(u64, f64)> {
+    if c.turns.len() == 0 { return .None }
+    let at = c.start(high)
+    let k = c.turn_at(-at)
+    let t = c.turns[k]
+    if t.asked == NOWHERE || t.top + at + c.shift(t.top) >= 0.0 { return .None }
+    let end = t.top + t.tall() + at + c.shift(t.top + t.tall())
+    if end <= 4.0 { return .None }
+    .Some((k, std.f64.min(0.0, end - TURN_HEAD)))
+}
+
+/// The row the pointer is on, by where rows are while they're closed.
+pub fn Scroll.row_under(c: Scroll, high: f64) -> Option<LogRow> {
+    if c.y < 0.0 || c.y > high || c.turns.len() == 0 { return .None }
+    if c.pinned(high) is .Some(p) { if c.y < p.1 + TURN_HEAD { return .Some(.Asked(p.0)) } }
+    let y = c.y - c.start(high)
+    if y < 0.0 { return .None }
+    let k = c.turn_at(y)
+    let t = c.turns[k]
+    let into = y - t.top
+    if into >= t.tall() { return .None }
+    if into < t.head() { return if t.asked == NOWHERE { .None } else { .Some(.Asked(k)) } }
+    let i = t.from + ((into - t.head()) / LOG_ROW).to_u64()
+    if i < t.to { .Some(.Did(i)) } else { .None }
+}
+
+/// Goes on by `ms`: `now` is the row that's to be open. True while it moves.
+pub fn Scroll.step(mut c: Scroll, ms: f64, high: f64, now: Option<LogRow>) -> bool {
+    c.aim = std.f64.max(0.0, std.f64.min(c.aim, c.most(high)))
+    c.is = glide(c.is, c.aim, ms, 60.0)
+    let waits = c.calm < CALM_MS && c.y >= 0.0
+    c.calm = std.f64.min(1000.0, c.calm + ms)
+    let moving = c.is != c.aim || waits
+    for o in mut c.open {
+        let want: f64 = if now == .Some(o.row) { 1.0 } else { 0.0 }
+        // As fast as it takes to follow, and never at once.
+        o.much = if want > o.much { std.f64.min(want, o.much + ms / 150.0) } else { std.f64.max(want, o.much - ms / 130.0) }
+        if o.much != want { moving = true }
+    }
+    c.open.retain({ o => o.much > 0.0 || now == .Some(o.row) })
+    moving
+}
+
+/// The overview: how wide it is, how much higher the magnified turn gets, and how far that reaches.
+pub const MAP_W: f32 = 108.0
+priv const LENS: f64 = 24.0
+priv const LENS_WIDE: f64 = 0.85
+priv const LENS_ROOM: f64 = 34.0
+
+/// How high a turn is in the overview before that's fitted to the room: more for one that took longer.
+priv fn Turn_.weight(t: Turn_) -> f64 { 3.0 + std.f64.min(42.0, std.f64.sqrt(t.took().to_f64() / 60_000.0) * 1.3) }
+
+/// Where the turns are in an overview `high` points high with nothing magnified, one more than there are, and
+/// how far that is moved up when there are too many of them.
+priv fn Scroll.bands(c: Scroll, high: f64) -> (Vec<f64>, f64) {
+    let out: Vec<f64> = [0.0]
+    for t in c.turns { out.push(out[out.len() - 1] + t.weight()) }
+    let all = out[out.len() - 1]
+    let room = high - LENS_ROOM
+    let by = std.f64.max(0.5, std.f64.min(1.6, room / std.f64.max(1.0, all)))
+    for y in mut out { y *= by }
+    let over = all * by - room
+    // With few turns they're at the end, next to the end of the list.
+    if over <= 0.0 { return (out, over) }
+    (out, over * (c.stays ?? c.looked(high)))
+}
+
+/// How far down in all turns the list is, from 0 to 1.
+pub fn Scroll.looked(c: Scroll, high: f64) -> f64 { let most = c.most(high); if most <= 0.0 { 1.0 } else { 1.0 - c.is / most } }
+
+/// The overview's bands: the turn, where it starts, how high it is, and how high without the lens.
+pub struct Strip_ { pub turn: u64, pub y: f64, pub h: f64, pub bar: f64 }
+
+pub fn Scroll.overview(c: Scroll, high: f64) -> Vec<Strip_> {
+    let out: Vec<Strip_> = []
+    if c.turns.len() == 0 { return out }
+    let (at, up) = c.bands(high)
+    let p = c.lens
+    let f: u64 = 0
+    while f + 1 < c.turns.len() && at[f + 1] <= p { f += 1 }
+    let part = std.f64.max(0.0, std.f64.min(1.0, (p - at[f]) / (at[f + 1] - at[f])))
+    let grown = Vec.filled(c.turns.len(), 0.0f64)
+    let before: f64 = 0.0
+    for i in 0..c.turns.len() {
+        let far = i.to_f64() + 0.5 - f.to_f64() - part
+        // All of the turn that's looked at is in the lens, wherever in it one points.
+        if i == f { far = 0.0 }
+        grown[i] = LENS * std.f64.exp(-(far * far) / (LENS_WIDE * LENS_WIDE))
+        if i < f { before += grown[i] } else if i == f { before += grown[i] * part }
+    }
+    // Room for the lens is made evenly from the first to the last, so both ends stay in sight.
+    let by: f64 = LENS_ROOM * p / at[at.len() - 1] - up - before
+    for i in 0..c.turns.len() {
+        let h = at[i + 1] - at[i] + grown[i]
+        let y = at[i] + by
+        by += grown[i]
+        if y + h > 0.0 && y < high { out.push(Strip_ { turn: i, y, h, bar: at[i + 1] - at[i] }) }
+    }
+    out
+}
+
+/// The point of all turns, `all` high while nothing is magnified, that's at a height of the overview.
+priv fn point_of(all: f64, up: f64, y: f64) -> f64 { std.f64.max(0.0, std.f64.min(all - 0.001, (y + up) / (1.0 + LENS_ROOM / all))) }
+
+/// The turn at a height of the overview, and how far into it that is, from 0 to 1.
+pub fn Scroll.band_at(c: Scroll, y: f64, high: f64) -> Option<(u64, f64)> {
+    if c.turns.len() == 0 { return .None }
+    let (at, up) = c.bands(high)
+    let p = point_of(at[at.len() - 1], up, y)
+    let f: u64 = 0
+    while f + 1 < c.turns.len() && at[f + 1] <= p { f += 1 }
+    .Some((f, (p - at[f]) / (at[f + 1] - at[f])))
+}
+
+/// Moves the lens to the pointer, or to what the list shows. True while it moves.
+pub fn Scroll.aim_lens(mut c: Scroll, ms: f64, high: f64) -> bool {
+    if c.turns.len() == 0 { return false }
+    let (at, up) = c.bands(high)
+    let all = at[at.len() - 1]
+    let want = if c.over >= 0.0 { point_of(all, up, c.over) } else {
+        // From the first turn at its start to the last one at its end.
+        let y = -c.start(high) + (high - LIST_END) * c.looked(high)
+        let k = c.turn_at(y)
+        let t = c.turns[k]
+        at[k] + (at[k + 1] - at[k]) * std.f64.max(0.0, std.f64.min(0.999, (y - t.top) / t.tall()))
+    }
+    if c.over < 0.0 { if c.stays is .Some(x) {
+        let y = glide(x, c.looked(high), ms, 90.0)
+        c.stays = if y == c.looked(high) { .None } else { .Some(y) }
+    } }
+    c.lens = if c.lens < 0.0 { want } else { glide(c.lens, want, ms, if c.over >= 0.0 { 24.0 } else { 45.0 }) }
+    c.lens != want || (c.over < 0.0 && c.stays is .Some(_))
+}
+
+/// The pointer is at `y` of the overview, or gone below 0. What's under it stays there.
+pub fn Scroll.over_at(mut c: Scroll, y: f64, high: f64) {
+    if y >= 0.0 && c.over < 0.0 && c.stays is .None { c.stays = .Some(c.looked(high)) }
+    if c.told is .Some(x) { if std.f64.abs(y - x) > 3.0 { c.told = .None } }
+    c.over = y
+}
+
+/// Goes to a turn, `part` of the way into it.
+pub fn Scroll.go_turn(mut c: Scroll, k: u64, part: f64, high: f64) {
+    let t = c.turns[k]
+    c.aim = std.f64.max(0.0, std.f64.min(c.most(high), c.all() + LIST_END - high - t.top - part * std.f64.max(0.0, t.tall() - high * 0.5)))
+}

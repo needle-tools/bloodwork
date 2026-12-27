@@ -22,6 +22,12 @@ pub enum Msg {
     /// The pointer is that far down the list of steps, or below 0 when it left. The list scrolls.
     LogAt(f32)
     LogWheel(f32, bool)
+    /// The pointer is over the overview of the turns, holds it, or lets go.
+    TurnOver(f32)
+    TurnHold(f32)
+    TurnLet
+    /// To where a turn starts in the list.
+    ToTurn(u64)
     /// What the session did altogether, or its steps.
     Recap
     Wheel { x: f32, y: f32, dx: f32, dy: f32, zoom: bool }
@@ -1340,7 +1346,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if s.viewed() != 0 && s.reel.what == .Nothing {
         let (left, _) = s.ruler_at()
         let high = if s.recaps() { std.f32.min(560.0, s.h - TOP_H - s.watch_h()) } else { s.log_h() + s.watch.busy_h }
-        let list = Quad { a: left, b: s.h - s.watch_h() - high, c: if s.recaps() { RECAP_W } else { 250.0 }, d: high }
+        let list = Quad { a: left, b: s.h - s.watch_h() - high, c: if s.recaps() { RECAP_W } else { s.map_w() + s.log_w() }, d: high }
         for l in mut s.labels { l.alpha *= beside_card(list, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
     }
     // Nor do they run into what's written below.
@@ -1486,6 +1492,8 @@ pub fn App.has_panel(s: App) -> bool { !s.map_only && !s.is_shut() && (s.selecte
 pub fn App.make_room(mut s: App) {
     let left = if s.browse && !s.map_only { BROWSE_W.to_f64() } else { 0.0 }
     let right = if s.has_panel() { PANEL_W.to_f64() } else { 0.0 }
+    // The steps of a session are beside what they're about, when there's room for both.
+    if s.viewed() != 0 && s.reel.what == .Nothing && !s.recaps() && s.watch.scroll.turns.len() > 0 { let list = (20.0 + s.map_w() + s.log_w()).to_f64(); if s.w.to_f64() - left - right - list > 420.0 { left += list } }
     let top: f64 = if s.map_only { 30.0 } else { TOP_H.to_f64() + 6.0 }
     let bottom: f64 = if s.reel.what != .Nothing { REEL_H.to_f64() + (if s.reel.chapters.len() > 0 { 72.0 } else { 0.0 }) } else if s.watch.on { s.watch_h().to_f64() } else if s.map_only { 14.0 } else { 34.0 }
     s.disk.make_room(left, right, top, bottom)
@@ -2108,7 +2116,25 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         }
         .Tip(key, text, keys, at) => { s.tip.over(key, text, keys, at); s.fading = true; return }
         .LogAt(y) => { s.watch.scroll.y = y.to_f64(); s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
-        .LogWheel(dy, precise) => { s.watch.scroll.wheel(dy.to_f64(), precise, s.log_h().to_f64()); s.fading = true; return }
+        .LogWheel(dy, precise) => {
+            s.watch.scroll.wheel(dy.to_f64(), precise, s.log_h().to_f64())
+            // With the fingers it has moved already. The rest can wait until they're still.
+            if !precise || s.watch.scroll.open.len() > 0 || s.watch.scroll.over >= 0.0 { s.fading = true } else if !s.fading { s.due = std.perf.now_ns() + 150_000_000 }
+            return
+        }
+        .TurnOver(y) => {
+            s.watch.scroll.over_at(y.to_f64(), s.log_h().to_f64()); s.watch.scroll.y = -1.0; s.fading = true
+            if s.watch.scroll.held { let high = s.log_h().to_f64(); if s.watch.scroll.band_at(s.watch.scroll.over, high) is .Some(b) { s.watch.scroll.go_turn(b.0, b.1, high) } }
+            return
+        }
+        .TurnHold(y) => {
+            let high = s.log_h().to_f64()
+            s.watch.scroll.over_at(y.to_f64(), high); s.watch.scroll.told = .Some(y.to_f64()); s.watch.scroll.held = true; s.fading = true
+            if s.watch.scroll.band_at(s.watch.scroll.over, high) is .Some(b) { s.watch.scroll.go_turn(b.0, 0.0, high) }
+            return
+        }
+        .ToTurn(k) => { if k < s.watch.scroll.turns.len() { s.watch.scroll.go_turn(k, 0.0, s.log_h().to_f64()) }; s.watch.scroll.calm = 0.0; s.fading = true; return }
+        .TurnLet => { s.watch.scroll.held = false; s.fading = true; return }
         .Recap => { let on = s.recaps(); s.watch.recap.choice = .Some(!on); s.watch.view = true; s.watch.fresh = true }
         .TipOff => { s.tip.leave(); s.fading = true; return }
         .Leave => { s.over_ruler = -1.0; s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }

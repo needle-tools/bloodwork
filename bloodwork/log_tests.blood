@@ -18,59 +18,197 @@ test "steps are kept once each, however often they're told, and in the order the
     assert l.all[3].d.ended == 490
 }
 
-test "what was asked stands before what was done for it" {
+/// `n` turns of a question and `each` steps, and one step before the first question.
+priv fn long_list(n: u64, each: u64) -> (Log, Vec<Chapter>) {
     let l = Log { of: 1 }
-    let _ = l.hear([step_at(1, 100, 10), step_at(2, 200, 10), step_at(3, 300, 0)], true)
-    let rows = l.rows([Chapter { beat: 0, at: 50, line: 0, text: "First" }, Chapter { beat: 1, at: 150, line: 0, text: "Second" }, Chapter { beat: 2, at: 500, line: 0 }])
-    assert rows == [LogRow.Asked(0), LogRow.Did(0), LogRow.Asked(1), LogRow.Did(1)]
+    let (all, asked): (Vec<Deed>, Vec<Chapter>) = ([], [])
+    all.push(step_at(1, 10, 5))
+    for k in 0..n {
+        asked.push(Chapter { beat: k, at: (k + 1).to_i64() * 1_000_000, line: k, text: "Question $k" })
+        for i in 0..each { all.push(step_at(2 + k * each + i, (k + 1).to_i64() * 1_000_000 + (i + 1).to_i64() * 1000, 500)) }
+    }
+    let _ = l.hear(all, true)
+    (l, asked)
 }
 
-test "a list bulges around the pointer, but not at it, and rows keep their order" {
-    let (by, big) = swell(0.0, 1.0)
-    assert by == 0.0 && big > 1.3
-    assert swell(300.0, 1.0).1 < 1.01 && swell(80.0, 0.0).0 == 0.0
-    let last = -1000.0
-    for i in 0..60 { let off = (i.to_f64() - 30.0) * LOG_ROW; let at = off + swell(off, 1.0).0; assert at > last + LOG_ROW * 0.9; last = at }
-    // Neighbours touch: each is as far away as both are high.
-    for i in 0..5 {
-        let off = i.to_f64() * LOG_ROW
-        let (a, b) = (swell(off, 1.0), swell(off + LOG_ROW, 1.0))
-        let far = LOG_ROW + b.0 - a.0
-        assert std.f64.abs(far - LOG_ROW * (a.1 + b.1) / 2.0) < 1.6
+priv fn fill_list(l: Log, asked: Vec<Chapter>, mut c: Scroll, high: f64) {
+    let (turns, rows) = l.turns(asked)
+    let ids = rows.map({ i => l.all[i].d.id })
+    c.take(move turns, move rows, move ids, high)
+}
+
+test "steps belong to the question they were done for" {
+    let l = Log { of: 1 }
+    let _ = l.hear([step_at(1, 100, 10), step_at(2, 200, 10), step_at(3, 300, 0), edit_of(9, .New, "/g/a.ts", 7, 0)], true)
+    let (turns, rows) = l.turns([Chapter { beat: 0, at: 50, line: 0, text: "First" }, Chapter { beat: 1, at: 150, line: 0, text: "Second" }, Chapter { beat: 2, at: 160, line: 0 }, Chapter { beat: 3, at: 20_000, line: 0, text: "Third" }])
+    assert turns.map({ t => t.asked }) == [0, 1, 3]
+    // What goes on isn't among them, and a question that hasn't been read starts nothing.
+    assert turns[0].steps() == 1 && turns[1].steps() == 2 && turns[2].steps() == 0 && rows.len() == 3
+    assert turns[1].files == 1 && turns[1].plus == 7 && turns[1].took() == 9010 - 150
+    // They're below each other, with room between.
+    assert turns[1].top > turns[0].top + turns[0].tall() && turns[2].top > turns[1].top + turns[1].tall()
+}
+
+test "a turn says what it took: files once each, failures, and shares of its tools" {
+    let l = Log { of: 1 }
+    let bad = step_at(5, 5000, 100); bad.bad = true
+    let _ = l.hear([edit_of(1, .Edit, "/g/a.ts", 3, 1), edit_of(2, .Edit, "/g/a.ts", 2, 0), step_at(3, 3000, 90_000), move bad], true)
+    let (turns, _rows) = l.turns([Chapter { beat: 0, at: 500, line: 0, text: "Go" }])
+    let t = turns[0]
+    assert t.files == 1 && t.plus == 5 && t.minus == 1 && t.bad == 1
+    assert t.shares().map({ x => x.1 }) == [50, 50]
+    assert t.facts() == ["2 min", "4 steps", "1 file"]
+}
+
+test "the list goes exactly as far as the fingers do, and ends at both ends" {
+    let (l, asked) = long_list(50, 20)
+    let c = Scroll {}
+    fill_list(l, asked, mut c, 400.0)
+    let was = c.start(400.0)
+    c.wheel(-120.0, true, 400.0)
+    assert c.start(400.0) - was == 120.0 && c.is == c.aim
+    c.wheel(20.0, true, 400.0)
+    assert c.start(400.0) - was == 100.0
+    c.wheel(-9.0e9, true, 400.0)
+    assert c.start(400.0) == 0.0
+    c.wheel(9.0e9, true, 400.0)
+    assert c.aim == 0.0
+    // A wheel that clicks gets there in a moment.
+    c.wheel(-10.0, false, 400.0)
+    assert c.is == 0.0 && c.aim == 30.0
+    for _i in 0..90 { let _ = c.step(8.0, 400.0, .None) }
+    assert c.is == 30.0
+}
+
+test "whoever reads further up isn't moved by what comes before or after it" {
+    let (l, asked) = long_list(30, 20)
+    let c = Scroll {}
+    fill_list(l, asked, mut c, 400.0)
+    c.wheel(-4000.0, true, 400.0)
+    c.y = 200.0
+    let .Some(.Did(i)) = c.row_under(400.0) else { assert false; return }
+    let id = l.all[c.rows[i]].d.id
+    let screen = c.start(400.0) + c.rest_of(.Did(i)).0
+    let _ = l.hear([step_at(90_001, 90_000_000, 10), step_at(90_002, 90_100_000, 10)], true)
+    l.recall([Done_ { d: step_at(90_003, 20, 10) }, Done_ { d: step_at(90_004, 30, 10) }])
+    fill_list(l, asked, mut c, 400.0)
+    let now = c.rows.find_index({ r => l.all[r].d.id == id }) ?? 0
+    assert now == i + 2 && std.f64.abs(c.start(400.0) + c.rest_of(.Did(now)).0 - screen) < 0.6
+    // At its end it slides up to make room, and is there again in a moment.
+    let e = Scroll {}
+    fill_list(l, asked, mut e, 400.0)
+    let _ = l.hear([step_at(90_009, 99_000_000, 10)], true)
+    fill_list(l, asked, mut e, 400.0)
+    assert e.is == LOG_ROW && e.aim == 0.0
+}
+
+test "a row opens around the pointer and stays under it" {
+    let (l, asked) = long_list(3, 8)
+    let c = Scroll {}
+    fill_list(l, asked, mut c, 400.0)
+    c.y = 250.0
+    let on = c.row_under(400.0)
+    let .Some(row) = on else { assert false; return }
+    c.open.push(Opened { row, by: 40.0 })
+    for _i in 0..40 { let _ = c.step(8.0, 400.0, on) }
+    assert c.open[0].much == 1.0 && c.row_under(400.0) == on
+    let (top, high) = c.rest_of(row)
+    let at = c.start(400.0)
+    assert top + at + c.shift(top) <= 250.0 && top + at + c.shift(top) + high + 40.0 >= 250.0
+    // Those around it make room, so nothing is covered.
+    assert c.shift(top - LOG_ROW) == -20.0 && c.shift(top + high) == 20.0
+    // It closes when the pointer leaves, and is forgotten.
+    for _i in 0..40 { let _ = c.step(8.0, 400.0, .None) }
+    assert c.open.len() == 0 && c.shift(top + high) == 0.0
+}
+
+test "a row opens to where there's room" {
+    let (l, asked) = long_list(3, 40)
+    let c = Scroll {}
+    fill_list(l, asked, mut c, 400.0)
+    c.wheel(-300.0, true, 400.0)
+    let at = c.start(400.0)
+    // Right below the question at the top it grows down, at the end up, and in between to both sides.
+    let cases: Vec<(f64, f64, f64)> = [(50.0, 0.0, 0.2), (390.0, 0.8, 1.0), (200.0, 0.5, 0.5)]
+    for x in cases {
+        c.y = x.0
+        let .Some(row) = c.row_under(400.0) else { assert false; return }
+        let up = c.up_part(row, 60.0, 400.0)
+        assert up >= x.1 && up <= x.2
+        let (top, high) = c.rest_of(row)
+        assert at + top - up * 60.0 >= TURN_HEAD - LOG_ROW && at + top + high + (1.0 - up) * 60.0 <= 400.0 + LOG_ROW
     }
 }
 
-test "only the rows in sight are drawn, whatever the list has" {
+test "the question stays at the top while its steps go by, and the next one pushes it away" {
+    let (l, asked) = long_list(10, 40)
     let c = Scroll {}
-    for i in 0..50_000 { c.rows.push(.Did(i)) }
-    let (a, b) = c.seen(400.0)
-    assert b == 50_000 && b - a < 24
-    c.wheel(-600_000.0, true, 400.0)
-    for _i in 0..200 { let _ = c.step(16.0, 400.0) }
-    let (x, y) = c.seen(400.0)
-    assert x < y && y < 30_000 && y - x < 26
-    // It ends at both ends.
-    c.wheel(-9.0e9, true, 400.0)
-    assert c.aim == c.most(400.0)
-    c.wheel(9.0e9, true, 400.0)
-    assert c.aim == 0.0
+    fill_list(l, asked, mut c, 400.0)
+    let t = c.turns[5]
+    c.aim = c.most(400.0) - t.top - 300.0; c.is = c.aim
+    assert c.pinned(400.0) == .Some((5, 0.0))
+    c.y = 10.0
+    assert c.row_under(400.0) == .Some(.Asked(5))
+    c.aim = c.most(400.0) - t.top - t.tall() + 20.0; c.is = c.aim
+    let .Some(p) = c.pinned(400.0) else { assert false; return }
+    assert p.0 == 5 && std.f64.abs(p.1 - (20.0 - TURN_HEAD)) < 0.6
+    c.aim = c.most(400.0) - t.top; c.is = c.aim
+    assert c.pinned(400.0) is .None
 }
 
-test "whoever reads further up isn't moved by what comes at the end" {
+test "the overview has every turn, longer ones higher, and magnifies the one that's pointed at" {
+    let (l, asked) = long_list(12, 5)
+    let _ = l.hear([step_at(900, 4_002_000, 990_000)], true)
     let c = Scroll {}
-    for i in 0..500 { c.rows.push(.Did(i)) }
-    c.wheel(-2000.0, true, 400.0)
-    for _i in 0..200 { let _ = c.step(16.0, 400.0) }
-    let was = c.place(400, 400.0).0
-    c.grew(3)
-    for i in 0..3 { c.rows.push(.Did(500 + i)) }
-    let _ = c.step(16.0, 400.0)
-    assert std.f64.abs(c.place(400, 400.0).0 - was) < 0.01
-    // At the end it slides up to make room.
-    let e = Scroll {}
-    for i in 0..500 { e.rows.push(.Did(i)) }
-    e.grew(1); e.rows.push(.Did(500))
-    assert e.is == LOG_ROW && e.aim == 0.0
+    fill_list(l, asked, mut c, 400.0)
+    c.over = 350.0
+    for _i in 0..60 { let _ = c.aim_lens(8.0, 400.0) }
+    let all = c.overview(400.0)
+    assert all.len() == c.turns.len()
+    let .Some(b) = c.band_at(350.0, 400.0) else { assert false; return }
+    // What's pointed at is there, and higher than the others.
+    let mine = all[b.0]
+    assert mine.turn == b.0 && mine.y <= 350.0 && mine.y + mine.h >= 350.0 && mine.h > 24.0
+    for i in 1..all.len() { assert std.f64.abs(all[i].y - all[i - 1].y - all[i - 1].h) < 0.001 }
+    // The fourth one took minutes.
+    c.over = 390.0
+    for _i in 0..60 { let _ = c.aim_lens(8.0, 400.0) }
+    let far = c.overview(400.0)
+    assert far[4].h > far[2].h * 1.5
+}
+
+test "with more turns than fit, the overview goes along, and a click goes to a turn" {
+    let (l, asked) = long_list(2000, 2)
+    let c = Scroll {}
+    fill_list(l, asked, mut c, 400.0)
+    let _ = c.aim_lens(8.0, 400.0)
+    let all = c.overview(400.0)
+    assert all.len() < 400 && all[all.len() - 1].turn == c.turns.len() - 1
+    c.go_turn(700, 0.0, 400.0); c.is = c.aim
+    assert std.f64.abs(c.start(400.0) + c.turns[700].top) < 1.0
+    let _ = c.aim_lens(9000.0, 400.0)
+    // One of those in sight is magnified.
+    assert c.overview(400.0).any({ b => b.turn >= 700 && b.turn < 704 && b.h > 20.0 })
+}
+
+test "a command is told without what gets it ready" {
+    assert past_setup("cd ~/git/shop; export A=1 B=2; PATH=x:y\nmake test") == "make test"
+    assert past_setup("cd /a && ls -la") == "ls -la"
+    assert past_setup("cd '/a; b' && A=1 make x=2") == "A=1 make x=2"
+    assert past_setup("cd /a") == "cd /a" && past_setup("ls; cd b") == "ls; cd b"
+}
+
+test "how long something took fits in a narrow column" {
+    assert brief_took(400) == "" && brief_took(45_000) == "45 s" && brief_took(70_000) == "1 min" && brief_took(3_000_000) == "50 min"
+    assert brief_took(3_600_000) == "1 h" && brief_took(5_400_000) == "1.5 h"
+}
+
+test "words are wrapped, and long ones are cut" {
+    assert wrap_words("one two three four", 9, 5) == ["one two", "three", "four"]
+    assert wrap_words("a\n\nb", 9, 5) == ["a", "b"]
+    assert wrap_words("abcdefghij kl", 4, 9) == ["abcd", "efgh", "ij", "kl"]
+    let cut = wrap_words("one two three four five six", 9, 2)
+    assert cut.len() == 2 && cut[1].ends_with("…")
 }
 
 test "a session is added up: files once each, new ones stay new, and failures are counted" {
@@ -106,7 +244,7 @@ test "a session that ends stays, and is what one looks at until there's another"
 }
 
 test "a whole session is read, not only what it did last, with its helpers apart" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         std.r#test.with_temp_dir("bloodwork-log", |given: str| {
         let dir = given
         let write = [("main", 90u64), ("helper", 3u64)]
@@ -124,5 +262,56 @@ test "a whole session is read, not only what it did last, with its helpers apart
         for e in all { if e.top { top += 1 } else { sub += 1 } }
         assert top == 90 && sub == 3 && all[0].d.path == "/work/app/0.ts"
         })?
+    }
+}
+
+test "a path is in the deepest project around it, and not in one whose name only starts alike" {
+    let s = App {}
+    for p in ["/g/shop", "/g/shop/web", "/g/shopping"] { s.full.list.push(Project { id: 0, path: p.clone(), name: p.clone() }) }
+    assert s.project_at("/g/shop") == .Some(0) && s.project_at("/g/shop/web/a.ts") == .Some(1)
+    assert s.project_at("/g/shop/webb/a.ts") == .Some(0) && s.project_at("/g/shopping/a") == .Some(2)
+    assert s.project_at("/g/sho") is .None && s.project_at("/x") is .None
+}
+
+test "the overview stays still under the pointer, and its card makes way after a click" {
+    let (l, asked) = long_list(200, 6)
+    let c = Scroll {}
+    fill_list(l, asked, mut c, 400.0)
+    c.over_at(200.0, 400.0)
+    let _ = c.aim_lens(1000.0, 400.0)
+    let .Some(was) = c.band_at(200.0, 400.0) else { assert false; return }
+    c.told = .Some(200.0)
+    c.go_turn(was.0, 0.0, 400.0)
+    for _i in 0..90 { let _ = c.step(8.0, 400.0, .None); let _ = c.aim_lens(8.0, 400.0) }
+    assert c.band_at(200.0, 400.0) == .Some(was) && c.told is .Some(_)
+    c.over_at(206.0, 400.0)
+    assert c.told is .None
+    // Gone, it glides to what the list shows, and then goes along again.
+    c.over_at(-1.0, 400.0)
+    assert c.aim_lens(8.0, 400.0)
+    for _i in 0..400 { let _ = c.aim_lens(8.0, 400.0) }
+    assert c.stays is .None && !c.aim_lens(8.0, 400.0)
+}
+
+test "longer turns are higher in the overview, up to many hours" {
+    let c = Scroll { turns: [ Turn_ { asked: 0, began: 0, ended: m * 60_000 } for m in [1i64, 30, 180, 600] ] }
+    let all = c.overview(400.0)
+    for i in 1..4 { assert all[i].bar > all[i - 1].bar * 1.2 }
+}
+
+test "a long path starts on the line it's on" {
+    let all = wrap_words("cat /a/long/path/that/goes/on/and/on/for/ever.txt; ls", 30, 9)
+    assert all.len() == 2 && all[0].starts_with("cat /a/long") && all[0].char_count() <= 30
+    assert std.text.join(all, "") == "cat /a/long/path/that/goes/on/and/on/for/ever.txt; ls"
+}
+
+test "what the tools of a transcript were used for is the same from several lanes" {
+    provide { std.tasks.PoolTasks } {
+        let text = ""
+        for i in 0..40 { text = "$text{\"type\":\"user\",\"message\":{\"content\":\"go on\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t$i\",\"name\":\"Bash\",\"input\":{\"command\":\"cat file$i.txt\",\"description\":\"${std.text.repeat("x", 70_000)}\"}}]}}\n" }
+        let one = uses_in(std.bytes.of_str(text), 1)
+        let more = uses_in(std.bytes.of_str(text), 4)
+        assert text.len() > 2_097_152 && one.len() == 40 && more.len() == 40
+        for u in one { assert more.any({ x => x.0 == u.0 && x.1.command == u.1.command }) }
     }
 }
