@@ -157,6 +157,11 @@ pub enum Msg {
     Quote(u64, u64)
     /// Plays something from what happened closest to a time, in milliseconds.
     TellTime(Told, i64)
+    /// Plays several things together, or adds one to what's played and leaves it out again.
+    MixNow(Vec<Source>, When)
+    MixWith(Source)
+    MixOpen
+    MixSift(str)
     /// Chooses the branch and the time of a history.
     PastOpen
     ShowBranch(str)
@@ -340,9 +345,13 @@ pub struct App {
     cast: Vec<bool> = []
     /// What was asked for and hasn't come yet, and where to start it.
     awaited: Told = .Nothing
+    /// What's played together.
+    pub mix: Mix = Mix {}
     start_at: u64 = 0
     /// The same as a time in milliseconds.
     start_time: i64 = 0
+    /// Whether it plays on from there.
+    start_on: bool = false
     /// The branch to show of a history, by git's full name, and the panel to choose it in.
     branch: str = ""
     past_open: bool = false
@@ -526,6 +535,8 @@ pub struct App {
     tip: Tip = Tip {}
     /// How much of the search is there, and where it is.
     sheeted: f64 = 0.0
+    /// How far what's below the search is out of the way.
+    covered_: f64 = 0.0
     sheet: Quad = Quad {}
     /// The first map grows in, from the middle outwards.
     welcomed: bool = false
@@ -1436,10 +1447,12 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
     let captions: f64 = if s.map_only { 0.0 } else { 1.0 }
     s.away = glide(s.away, away, ms, 95.0)
     s.captions = glide(s.captions, captions, ms, 95.0)
-    let sheeted: f64 = if s.jump { 1.0 } else { 0.0 }
+    let sheeted: f64 = if s.jump || s.mix.open { 1.0 } else { 0.0 }
     s.sheeted = glide(s.sheeted, sheeted, ms, 60.0)
-    if s.jump { s.sheet = s.jump_box() }
-    if s.sheeted != sheeted { s.fading = true }
+    if s.jump { s.sheet = s.jump_box() } else if s.mix.open { s.sheet = s.mix_box() }
+    let over: f64 = if s.jump { 1.0 } else { 0.0 }
+    s.covered_ = glide(s.covered_, over, ms, 60.0)
+    if s.sheeted != sheeted || s.covered_ != over { s.fading = true }
     s.tip_on(ms)
     let told: f64 = if s.reel.what != .Nothing && s.reel.chapters.len() > 0 { 1.0 } else { 0.0 }
     s.asked_ = glide(s.asked_, told, ms, 95.0)
@@ -1729,6 +1742,7 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
         orders.push(Goal { name: "Files of ${s.full.list[i].name}", about: "", icon: "file", go: .Browse_(i) })
     }
     for g in s.watch_goals() { orders.push(g.clone()) }
+    for g in mix_goals() { orders.push(g.clone()) }
     if s.scope_ != .All { orders.push(Goal { name: "Show all projects", about: "", icon: "overview", go: .ShowAll }) }
     for (name, icon, go) in [("Projects", "overview", Msg.Show(.Projects)), ("Disk", "disk", Msg.Show(.Disk)), ("Filters", "filter", Msg.FiltersOpen), ("Package versions", "package", Msg.Packages), ("Sessions", "clock", Msg.Tales), ("Replay everything agents did", "play", Msg.Tell(.All)), ("Save a snapshot", "camera", Msg.Export), ("Open a snapshot", "file", Msg.OpenShot), ("Map only", "maponly", Msg.MapOnly), ("Copy a picture of the map", "camera", Msg.Picture), (if s.settings.sound > 0.0 { "Sound off" } else { "Sound on" }, "sound", Msg.Mute), ("Settings", "theme", Msg.Theme)] {
         orders.push(Goal { name: name.clone(), about: "", icon: icon.clone(), go: go.clone() })
@@ -1742,7 +1756,7 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     if s.filters.count() > 0 { orders.push(Goal { name: "Clear filters", about: "", icon: "filter", go: .KeepAll }) }
     s.found.clear()
     let query = std.text.trim(s.query).clone()
-    if query == "" { s.quotes.clear(); s.offer("Commands", orders, "", 13, true); s.chosen = 0; return }
+    if query == "" { s.quotes.clear(); s.offer("Commands", orders, "", 16, true); s.chosen = 0; return }
     let projects: Vec<Goal> = []
     for p in s.full.list { projects.push(Goal { name: p.name.clone(), about: "${kind_word(p)}${size_text(p.bytes)}", icon: if kind_icon(p) == "" { host_icon(p) } else { kind_icon(p) }, go: .GoTo(p.id) }) }
     let packages: Vec<Goal> = []
@@ -1850,6 +1864,7 @@ pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
     if s.reel.what != .Nothing && y > s.h - REEL_H { return false }
     if s.watch.on && y > s.h - s.watch_h() { return false }
     // A click beside it closes it, one inside is its own.
+    if s.mix.open && is_inside(s.mix_box(), x, y) { return false }
     if s.past_open && x > (m.w - m.right).to_f32() - FILTERS_W - 24.0 && y > s.h * 0.3 { return false }
     if s.jump || s.reader.open || x.to_f64() < m.left || x.to_f64() > m.w - m.right { return false }
     if s.filters_open && x > (m.w - m.right).to_f32() - FILTERS_W - 14.0 && y < m.top.to_f32() + 450.0 { return false }
@@ -1912,7 +1927,7 @@ pub fn App.measure_reel(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> s
     let times: Vec<u64> = []
     let was = s.reel.cursor
     for i in 0..300 {
-        s.reel.cursor = (s.reel.beats.len() - 1).to_f64() * i.to_f64() / 300.0; s.reel.aim = s.reel.cursor
+        s.reel.cursor = s.reel.low.to_f64() + (s.reel.many() - 1).to_f64() * i.to_f64() / 300.0; s.reel.aim = s.reel.cursor
         let at = std.perf.now_ns()
         s.refresh(live, study)
         times.push((std.perf.now_ns() - at) / 1000)
@@ -2022,7 +2037,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.scrubbing = true; s.reel.playing = false; s.past_open = false; s.scrub(x) }
         .Down { x, y, clicks } => {
             if !s.on_map(x, y) { return }
-            s.theme = false; s.filters_open = false; s.past_open = false
+            s.theme = false; s.filters_open = false; s.past_open = false; s.mix.open = false
             s.aim = Aim {}
             s.pressed = true; s.moved = 0.0; s.px = x; s.py = y; s.flying = false; s.zoom_left = 0.0
             if s.tag_at(x.to_f64(), y.to_f64()) is .None && s.skim(x.to_f64(), y.to_f64()) { s.skimming = true; s.pressed = false; return }
@@ -2098,7 +2113,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             // A project that isn't on this map brings back the map of all of them.
             if s.mode == .Projects && s.scope_ != .All && s.whole_of(id) is .Some(_) && s.project_of(id) is .None { s.widen(); s.rescope(.All, true); s.turn = 1.0 }
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
+        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
             // Leaving a project's own cell goes back to all of them.
             let top = s.mode == .Projects && s.project_of(s.selected) is .Some(_)
@@ -2231,9 +2246,13 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Tales => { s.jump = false; s.tales = if s.browse { !s.tales } else { true }; s.packs = false; s.browse = true; s.map_only = false; s.sift = ""; s.listed += 1; s.rearrange() }
         .Tell(what) => { s.branch = ""; s.tell(what, 0, live, study) }
         .TellTime(what, at) => { s.branch = ""; s.start_time = at; s.tell(what, 0, live, study) }
-        .PastOpen => { s.past_open = !s.past_open; s.past_sift = ""; s.past_years = s.reel.years(); s.past_months = s.reel.months(s.reel.time.year()); s.jump = false }
+        .MixNow(all, time) => { s.branch = ""; s.mix.at = 0; s.play_mix(all, time, live, study) }
+        .MixWith(one) => s.mix_with(one, live, study)
+        .MixOpen => s.mix_open()
+        .MixSift(q) => { s.mix.sift = q.clone() }
+        .PastOpen => { s.mix.open = false; s.past_open = !s.past_open; s.past_sift = ""; s.past_years = s.reel.years(); s.past_months = s.reel.months(s.reel.time.year()); s.jump = false }
         .SiftPast(q) => s.past_sift = q.clone()
-        .ShowWhen(w) => s.show_when(w)
+        .ShowWhen(w) => { if s.reel.what == .Mix || w is .Between(_, _) || !(s.reel.what is .Past(_)) { if s.reel.beats.len() > 0 { s.mix.at = s.reel.beats[s.reel.now()].at; s.mix.going = s.reel.playing }; let all = s.sources_now().clone(); s.play_mix(all, w, live, study) } else { s.show_when(w) } }
         .ShowBranch(name) => { s.branch = name.clone(); let what = s.reel.what; s.tell(what, 0, live, study) }
         .TellFrom(i, line) => s.tell(.One(i), line, live, study)
         .Quote(i, line) => {

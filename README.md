@@ -71,6 +71,10 @@ Play a project's commits by branch, year or month. Marks above the timeline are 
 
 ![Commit 31 of 39 in sourdough-shop compared with an older one, with the lines added and removed in each file](docs/history.webp)
 
+### Everything together
+
+Replay sessions, the commits of several repositories and disk growth together, in the order they happened. Press the layers button in a replay to add something or leave it out, and choose the time. In Disk mode, History shows how the disk filled up: how much each place grew or shrank, and how full the disk was.
+
 ### Search
 
 ⌘K searches projects, packages, agent transcripts and every file on the disk, including those git ignores. Narrow files down with the buttons, or write it:

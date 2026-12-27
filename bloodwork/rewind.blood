@@ -3,21 +3,28 @@
 namespace bloodwork
 
 /// A question that started a round of work, and which beat of the reel that is.
-pub struct Chapter { pub beat: u64, pub at: i64, pub line: u64, pub text: str = "" }
+pub struct Chapter { pub beat: u64, pub at: i64, pub line: u64, pub text: str = "", pub lane: u32 = 0 }
 
-/// What the session itself was asked, not those it started.
+/// With more sessions than this, questions would be all over the ruler.
+priv const MOST_ASKED: u64 = 12
+
+/// What the sessions themselves were asked, not those they started.
 pub fn Reel.find_chapters(mut r: Reel) {
     r.chapters = []
+    let tops: u64 = 0
+    for i in 0..r.lanes.len() { if r.lanes[i].of == .Session && r.lanes[i].up.to_u64() == i { tops += 1 } }
+    if tops > MOST_ASKED { return }
     for i in 0..r.beats.len() {
         let b = r.beats[i]
-        if b.lane == 0u32 && b.end > b.first { if r.touches[b.first.to_u64()].kind == PROMPT { r.chapters.push(Chapter { beat: i, at: b.at, line: b.source }) } }
+        if b.lane == r.top_of(i) && b.end > b.first { if r.touches[b.first.to_u64()].kind == PROMPT { r.chapters.push(Chapter { beat: i, at: b.at, line: b.source, lane: b.lane }) } }
     }
 }
 
-/// The round that a beat belongs to.
+/// The round that a beat belongs to: the last one of its own session, or of any for what isn't one's.
 pub fn Reel.chapter_at(r: Reel, beat: u64) -> Option<u64> {
     let out: Option<u64> = .None
-    for i in 0..r.chapters.len() { if r.chapters[i].beat <= beat { out = .Some(i) } }
+    let mine = r.top_of(beat)
+    for i in 0..r.chapters.len() { if r.chapters[i].beat <= beat && (mine == NONE || r.chapters[i].lane == mine) { out = .Some(i) } }
     out
 }
 
@@ -30,18 +37,21 @@ pub fn Reel.round_from(r: Reel, beat: u64, back: bool) -> Option<u64> {
 
 /// Puts in what was asked, once it has been read.
 pub fn Reel.name_chapters(mut r: Reel, file: str, lines: Vec<u64>, texts: Vec<str>) {
-    if r.files.len() == 0 { return }
-    if r.files[0] != file { return }
-    for i in 0..std.num.min(lines.len(), texts.len()) { for c in mut r.chapters { if c.line == lines[i] { c.text = texts[i].clone() } } }
+    let .Some(lane) = r.lanes.find_index({ l => l.of == .Session && l.file == file }) else { return }
+    for i in 0..std.num.min(lines.len(), texts.len()) { for c in mut r.chapters { if c.lane.to_u64() == lane && c.line == lines[i] { c.text = texts[i].clone() } } }
 }
 
 pub fn Reel.ask_chapters(r: Reel, study: Mutex<Study>) needs { EventSys } {
-    let lines: Vec<u64> = []
-    for c in r.chapters { if c.text == "" { lines.push(c.line) } }
-    if lines.len() == 0 { return }
-    let file = r.files[0].clone()
-    study.with { mut u => u.ask.push(.Chapters { file: file.clone(), lines: lines.clone(), teller: teller_of_file(file) }) }
-    EventSys.nudge()
+    let any = false
+    for i in 0..r.lanes.len() {
+        let lines: Vec<u64> = []
+        for c in r.chapters { if c.text == "" && c.lane.to_u64() == i { lines.push(c.line) } }
+        if lines.len() == 0 { continue }
+        let file = r.lanes[i].file.clone()
+        study.with { mut u => u.ask.push(.Chapters { file: file.clone(), lines: lines.clone(), teller: teller_of_file(file) }) }
+        any = true
+    }
+    if any { EventSys.nudge() }
 }
 
 /// The only one that's followed, or 0.
@@ -74,9 +84,8 @@ pub fn App.reel_of_one(s: App, i: u64, root: str, study: Mutex<Study>) -> Reel {
     let r = Reel { what: .One(i) }
     study.with { mut u => if i < u.sessions.len() && i < u.briefs.len() {
         r.title = u.sessions[i].title.clone()
-        r.add_session(u.sessions[i], 0u32, root)
-        let lane: u32 = 1
-        for k in u.briefs[i].kids { r.add_session(u.sessions[k], lane, root); lane += 1u32 }
+        let lane = r.add_session(u.sessions[i], NONE, root)
+        for k in u.briefs[i].kids { let _ = r.add_session(u.sessions[k], lane, root) }
     } }
     r
 }
@@ -146,7 +155,8 @@ priv fn draw_ruler(mut v: ui.View<Msg>, r: Reel, wide: f32, live: bool, much: f3
     v.stack("ruler", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H) }) { mut v =>
         let n = r.bars.len()
         let step = wide / std.f32.max(1.0, n.to_f32())
-        let past = r.what is .Past(_)
+        // Without a session there's nothing that was only read.
+        let past = !r.lanes.any({ l => l.of == .Session })
         let marked = if r.picked is .Some(p) { r.marks_of(p, n) } else { [] }
         let at = if live { wide } else if r.many() > 1 { ((r.cursor - r.low.to_f64()) / (r.many() - 1).to_f64()).to_f32() * wide } else { 0.0 }
         v.row("bars", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H), align: .End }) { mut v => for i in 0..n {
@@ -168,6 +178,18 @@ priv fn draw_ruler(mut v: ui.View<Msg>, r: Reel, wide: f32, live: bool, much: f3
                 v.rect("b", ui.Box { w: .Fixed(w), h: .Fixed(1.5 + r.bars[i].to_f32() * 3.0), style: v.style(ui.Style { bg: .Some(pane(LOOKED, (0.2 + 0.45 * lit) * dim)) }) })
             }
         } }
+        // How full the disk was, and commits.
+        if r.heights.len() == n || r.signs.len() == n { v.row("level", ui.Box { w: .Fixed(wide), h: .Fixed(RULER_H), align: .Start }) { mut v => for i in 0..n {
+            let lit: f32 = if i.to_f32() * step <= at { 1.0 } else { 0.55 }
+            v.stack_ix(i, ui.Box { w: .Fixed(step), h: .Fixed(RULER_H) }) { mut v =>
+                if r.heights.len() == n && r.heights[i] >= 0.0 { v.col("h", ui.Box { w: .Fixed(step + 0.4), h: .Fixed(RULER_H), justify: .End }) { mut v =>
+                    let tall = 2.0 + r.heights[i].to_f32() * (RULER_H - 9.0)
+                    v.rect("line", ui.Box { w: .Fixed(step + 0.4), h: .Fixed(1.4), style: v.style(ui.Style { bg: .Some(pane(LEVEL, 0.9 * lit)) }) })
+                    v.rect("fill", ui.Box { w: .Fixed(step + 0.4), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pane(LEVEL, 0.11 * lit)) }) })
+                } }
+                if r.signs.len() == n && r.signs[i] > 0.0 { v.rect("commit", ui.Box { w: .Fixed(std.f32.max(1.6, step * 0.5)), h: .Fixed(1.5 + 6.5 * r.signs[i].to_f32()), style: v.style(ui.Style { bg: .Some(pane(KEPT_, 0.95 * lit)), radius: 0.8 }) }) }
+            }
+        } } }
         // Where a round begins. When there are too many, they'd be a line.
         if r.chapters.len() > 0 && r.many() > 1 {
             let last: f32 = -9.0
@@ -188,6 +210,8 @@ priv fn draw_ruler(mut v: ui.View<Msg>, r: Reel, wide: f32, live: bool, much: f3
     }
 }
 pub const ON_AIR: u32 = 0xff5d5d
+/// The disk on the ruler.
+pub const LEVEL: u32 = 0x7dd7ed
 
 /// What was asked in the round below the pointer.
 priv fn draw_round_below(s: App, mut v: ui.View<Msg>) {

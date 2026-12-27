@@ -76,6 +76,7 @@ static const struct { NSString *__unsafe_unretained name; int box; NSString *__u
     { @"before", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M18 6l-9 6 9 6zM6 6v12'/></g>" },
     { @"after", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M6 6l9 6-9 6zM18 6v12'/></g>" },
     { @"results", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='6.500' cy='12' r='3'/><circle cx='18.500' cy='5.500' r='1.800'/><circle cx='18.500' cy='12' r='1.800'/><circle cx='18.500' cy='18.500' r='1.800'/><path d='M9.300 10.600L16.900 6.400M9.700 12h7M9.300 13.400L16.900 17.600'/></g>" },
+    { @"layers", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3.500L20.500 8L12 12.500L3.500 8zM3.500 12.200L12 16.700l8.500-4.500M3.500 16.300L12 20.800l8.500-4.500'/></g>" },
     { @"rounds", 24, @"<g fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M9 6.500h11M9 12h11M9 17.500h11M4.500 6.500h.1M4.500 12h.1M4.500 17.500h.1'/></g>" },
     { @"all", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='7' cy='8' r='3'/><circle cx='17' cy='8' r='3'/><circle cx='12' cy='17' r='3'/></g>" },
     { @"mark-plate", 24, @"<rect x='1' y='1' width='22' height='22' rx='6' fill='white'/>" },

@@ -1,0 +1,478 @@
+/// Several things played together on the map: sessions, repositories, and how the disk filled up.
+/// Whatever is added or left out, and whatever time is chosen, it stays at the moment it was at.
+namespace bloodwork
+
+/// Something that can be played.
+@derive(Eq)
+pub enum Source {
+    /// A session and those it started, by key.
+    Session(u64)
+    /// The commits of the repository in a folder.
+    Repo(str)
+    Disk
+    /// All sessions, and all repositories.
+    Everyone
+    Everywhere
+}
+
+/// The past of a repository, as it was read. Without `since` it's all of it.
+@derive(Eq)
+pub struct Past_ { pub root: str, pub branch: str = "", pub since: i64 = 0, pub read: i64 = 0, pub history: History = History {} }
+
+pub struct Mix {
+    pub sources: Vec<Source> = []
+    pub time: When = .Always
+    /// What the panel lists. It stays while the panel is open, so nothing moves when it's clicked.
+    pub offer: Vec<Source> = []
+    pub open: bool = false
+    pub sift: str = ""
+    /// What was read already.
+    pasts: Vec<Past_> = []
+    moves: Vec<Moved> = []
+    moves_at: i64 = 0
+    /// Where it was when it was put together anew, in milliseconds, and whether it was playing.
+    at: i64 = 0
+    going: bool = false
+}
+
+/// This many repositories at once, the ones with the latest commits.
+priv const MOST_REPOS: u64 = 80
+/// How long something that was read is good for, in seconds.
+priv const FRESH_S: i64 = 120
+priv const YEAR_S: i64 = 366 * 86_400
+/// How many places are told of each look at the disk.
+priv const MOST_MOVED: u64 = 12
+
+/// Adds a source, or leaves it out.
+pub fn with_source(all: Vec<Source>, one: Source) -> Vec<Source> {
+    let out = all.filter({ s => s != one })
+    if out.len() == all.len() { out.push(one.clone()) }
+    out
+}
+
+/// What changed from each look at the disk to the next, oldest first.
+pub fn Places.story(p: Places) -> Vec<Moved> {
+    let out: Vec<Moved> = []
+    for i in 1..std.num.max(1u64, p.looks.len()) {
+        let m = p.between(i - 1, i, MOST_MOVED)
+        // Nobody knows where it went, but it did come.
+        if m.rows.len() == 0 && (m.came >= SPIKE || m.came <= -SPIKE) { m.rows.push(("/", m.came)) }
+        if m.rows.len() > 0 { out.push(move m) }
+    }
+    out
+}
+
+/// Adds how the disk filled up.
+pub fn Reel.add_moves(mut r: Reel, all: Vec<Moved>, level: Vec<Sample>) {
+    let lane = r.lanes.len().to_u32()
+    for m in all {
+        let first = r.touches.len().to_u32()
+        for q in m.rows { let place = r.place_of(q.0); r.touches.push(Touch { place, kind: if q.1 > 0 { SWELLED } else { FREED }, much: q.1 }) }
+        r.beats.push(Beat { at: m.until * 1000, lane, first, end: r.touches.len().to_u32(), source: r.moves.len() })
+        r.moves.push(m.clone())
+    }
+    r.level = level.clone()
+    r.lanes.push(Voice { of: .Disk, name: "Disk", up: lane })
+}
+
+/// How much was on the disk at a time in milliseconds: on the line between two samples.
+pub fn Reel.used_at(r: Reel, at: i64) -> Option<i64> {
+    let n = r.level.len()
+    if n == 0 { return .None }
+    let s = at / 1000
+    if s < r.level[0].at { return .None }
+    let (a, b) = (0u64, n)
+    while b - a > 1 { let m = (a + b) / 2; if r.level[m].at <= s { a = m } else { b = m } }
+    if a + 1 >= n { return .Some(r.level[a].used) }
+    let (x, y) = (r.level[a], r.level[a + 1])
+    .Some(x.used + ((y.used - x.used).to_f64() * (s - x.at).to_f64() / std.num.max(1i64, y.at - x.at).to_f64()).to_i64())
+}
+
+/// How much every place grew or shrank from the start of what's shown up to beat `i`, the most first.
+pub fn Reel.grown(r: Reel, i: u64) -> Vec<(u64, i64)> {
+    let sums: Map<u32, i64> = Map.new<u32, i64>()
+    let seen: Vec<u32> = []
+    for b in r.sized {
+        if b.to_u64() < r.low { continue }
+        if b.to_u64() > i { break }
+        for k in r.beats[b.to_u64()].first..r.beats[b.to_u64()].end {
+            let t = r.touches[k.to_u64()]
+            if !sums.contains(t.place) { seen.push(t.place) }
+            sums.insert(t.place, (sums.get(t.place) ?? 0) + t.much)
+        }
+    }
+    let out: Vec<(u64, i64)> = []
+    for p in seen { let n = sums.get(p) ?? 0; if n != 0 { out.push((p.to_u64(), n)) } }
+    out.sort_by_key({ o => -std.num.max(o.1, -o.1) })
+    out
+}
+
+/// When the first change of the disk that's shown was.
+pub fn Reel.first_look(r: Reel) -> i64 {
+    for b in r.sized { if b.to_u64() >= r.low { return r.beats[b.to_u64()].at } }
+    r.beats[r.low].at
+}
+
+/// Works out what the ruler shows beside work: commits, and how full the disk was.
+fn Reel.sign(mut r: Reel) {
+    r.signs = Vec.filled(BARS, 0.0f64)
+    r.heights = []
+    r.sized = []
+    if r.beats.len() == 0 || r.lanes.len() == 0 { return }
+    for i in 0..r.beats.len() { if r.strand(i) == .Disk { r.sized.push(i.to_u32()) } }
+    if r.what is .Past(_) { return }
+    let times: Vec<i64> = Vec.filled(BARS, 0i64)
+    for i in r.low..(r.last() + 1) {
+        let k = r.bar_of(i, BARS)
+        times[k] = r.beats[i].at
+        let of = r.strand(i)
+        if of == .Repo { r.signs[k] += 1.0; continue }
+        for q in r.beats[i].first..r.beats[i].end {
+            let kind = r.touches[q.to_u64()].kind
+            if kind == COMMIT { r.signs[k] += 1.0 }
+        }
+    }
+    let many: f64 = 0.0
+    for x in r.signs { many = std.f64.max(many, x) }
+    // One commit is a dot, and where there are the most it's a line.
+    for x in mut r.signs { if x > 0.0 { x = 0.25 + 0.75 * std.f64.ln(1.0 + x) / std.f64.ln(1.0 + std.f64.max(many, 4.0)) } }
+    if r.level.len() == 0 { return }
+    // A short replay has fewer beats than bars.
+    let was = r.beats[r.low].at
+    for t in mut times { if t == 0 { t = was }; was = t }
+    let used: Vec<i64> = times.map({ t => r.used_at(t) ?? -1 })
+    let (least, most) = (i64.MAX, 0i64)
+    for u in used { if u >= 0 { least = std.num.min(least, u); most = std.num.max(most, u) } }
+    // A few megabytes more or less aren't a mountain.
+    let wide = std.num.max(most - least, 2_000_000_000).to_f64()
+    r.heights = used.map({ u => if u < 0 { -1.0 } else { (u - least).to_f64() / wide } })
+}
+
+/// Reads repositories side by side, and what's known about the disk.
+pub fn read_pasts(git: str, wants: Vec<Past_>) -> Vec<Past_> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    if wants.len() == 0 { return [] }
+    let next = std.sync.Atomic.new(0u64)
+    let done = std.tasks.run_workers<Vec<Past_>>(std.num.min(wants.len(), 6), { _lane =>
+        let out: Vec<Past_> = []
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= wants.len() { break }
+            let w = wants[i]
+            let p = Past_ { root: w.root.clone(), branch: w.branch.clone(), since: w.since, read: std.time.wall_ns() / 1_000_000_000 }
+            let args: Vec<str> = []
+            for a in HISTORY_ARGS { args.push(a.clone()) }
+            if w.since > 0 { args.push("--since=@${w.since}") }
+            if is_ref(w.branch) { args.push(w.branch.clone()) }
+            args.push("--")
+            if git_up_to(git, w.root, args, MOST_HISTORY) is .Some(raw) { p.history = History.read(raw) }
+            out.push(move p)
+        }
+        out
+    })
+    let all: Vec<Past_> = []
+    for lane in done { for p in lane { all.push(p.clone()) } }
+    all
+}
+
+/// What's played now, whatever way it was started.
+pub fn App.sources_now(s: App) -> Vec<Source> {
+    match s.reel.what {
+        .Nothing => []
+        .One(i) => if i < s.briefs.len() { [Source.Session(s.briefs[i].key)] } else { [] }
+        .Past(i) => if i < s.full.list.len() { [Source.Repo(s.full.list[i].path.clone())] } else { [] }
+        .All => [Source.Everyone]
+        .Picked => s.crew_members().map({ i => Source.Session(s.briefs[i].key) })
+        .Mix => s.mix.sources.clone()
+    }
+}
+
+/// The time that's shown. Sessions are about their own.
+priv fn App.time_now(s: App) -> When {
+    let r = s.reel
+    if r.what == .Mix { return s.mix.time }
+    if r.what is .Past(_) { return r.time }
+    if (r.what is .One(_) || r.what == .Picked) && r.beats.len() > 0 { return .Between(r.beats[0].at / 1000, r.beats[r.beats.len() - 1].at / 1000 + 1) }
+    .Always
+}
+
+/// What the panel offers: what's played, and what goes with it.
+priv fn App.mix_offer(s: App) -> Vec<Source> {
+    let out = s.sources_now()
+    let more: Vec<Source> = [.Disk]
+    let (roots, keys): (Vec<str>, Vec<u64>) = ([], [])
+    for a in out { match a { .Session(k) => keys.push(k), .Repo(p) => roots.push(p.clone()), _ => {} } }
+    let much: Vec<(str, u64)> = []
+    for b in s.briefs { if keys.contains(b.key) { for a in b.at { if much.find_index({ m => m.0 == a.0 }) is .Some(i) { much[i].1 += a.1 } else { much.push(a.clone()) } } } }
+    much.sort_by_key({ m => -m.1.to_i64() })
+    for i in 0..std.num.min(6u64, much.len()) { more.push(.Repo(much[i].0.clone())) }
+    let few: u64 = 0
+    if roots.len() > 0 { for b in s.briefs { if few < 6 && !b.inner && b.at.any({ a => roots.contains(a.0) }) { more.push(.Session(b.key)); few += 1 } } }
+    more.push(.Everyone); more.push(.Everywhere)
+    for m in more { if !out.contains(m) { out.push(m.clone()) } }
+    out
+}
+
+pub fn App.mix_open(mut s: App) {
+    s.mix.open = !s.mix.open
+    s.past_open = false; s.jump = false; s.mix.sift = ""
+    if s.mix.open { s.mix.offer = s.mix_offer() }
+}
+
+/// Adds something to what's played, or leaves it out, at the same moment as before.
+pub fn App.mix_with(mut s: App, one: Source, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys, DesktopSys } {
+    if s.reel.what == .Nothing || s.reel.beats.len() == 0 { return }
+    let all = with_source(s.sources_now(), one)
+    // Something has to play.
+    if all.len() == 0 { return }
+    if !s.mix.offer.contains(one) { s.mix.offer.push(one.clone()) }
+    s.mix.sift = ""
+    s.mix.at = s.reel.beats[s.reel.now()].at
+    s.mix.going = s.reel.playing || s.reel.then
+    s.play_mix(all, s.time_now(), live, study)
+}
+
+/// Plays all of `sources` in a time.
+pub fn App.play_mix(mut s: App, sources: Vec<Source>, time: When, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys, DesktopSys } {
+    s.jump = false; s.theme = false; s.filters_open = false; s.reader.open = false; s.past_open = false
+    // Of one alone there's more to tell.
+    if sources.len() == 1 && s.mix.at != 0 && (time == .Always || (time is .Between(_, _) && sources[0] is .Session(_))) {
+        let what: Told = match sources[0] {
+            .Session(k) => if s.briefs.find_index({ b => b.key == k }) is .Some(i) { .One(i) } else { .Nothing }
+            .Repo(p) => if s.full.list.find_index({ q => q.path == p }) is .Some(i) { .Past(i) } else { .Nothing }
+            .Everyone => .All
+            _ => .Nothing
+        }
+        if what != .Nothing { s.start_time = s.mix.at; s.mix.at = 0; s.tell(what, 0, live, study); return }
+    }
+    if s.branch != "" && s.reel.what is .Past(i) { s.mix.pasts.push(Past_ { root: s.full.list[i].path.clone(), branch: s.branch.clone(), read: -1 }) }
+    s.stop_watch(study)
+    s.mix.sources = sources.clone()
+    s.mix.time = time
+    let from = time.span(s.now_s).0
+    let wants: Vec<Past_> = []
+    for p in s.mix_repos(from, study) { if !s.mix.has(p, s.now_s) { wants.push(p.clone()) } }
+    let disk = sources.contains(.Disk) && s.now_s - s.mix.moves_at > FRESH_S
+    if wants.len() == 0 && !disk { s.build_mix(live, study); return }
+    s.awaited = .Mix
+    s.doing = "Reading history"
+    study.with { mut u => u.ask.push(.Pasts { wants: wants.clone(), disk }) }
+    EventSys.nudge()
+}
+
+priv fn Mix.has(x: Mix, p: Past_, now: i64) -> bool { x.pasts.any({ q => q.root == p.root && q.branch == p.branch && q.read >= 0 && now - q.read < FRESH_S && (q.since == 0 || (p.since != 0 && q.since <= p.since)) }) }
+
+/// The repositories that are played, and from when on.
+priv fn App.mix_repos(s: App, from: i64, study: Mutex<Study>) -> Vec<Past_> {
+    let out: Vec<Past_> = []
+    for a in s.mix.sources { if a is .Repo(p) { out.push(Past_ { root: p.clone(), branch: if s.mix.pasts.find_index({ q => q.root == p && q.branch != "" }) is .Some(i) { s.mix.pasts[i].branch.clone() } else { "" } }) } }
+    if !s.mix.sources.contains(.Everywhere) { return out }
+    // All of the past of all of them would be too much of it.
+    let since = std.num.max(from, s.now_s - YEAR_S)
+    let all: Vec<(str, i64)> = study.with { mut u =>
+        let some: Vec<(str, i64)> = []
+        for i in 0..std.num.min(u.roots.len(), u.git.len()) { if u.git[i].last() >= since { some.push((u.roots[i].clone(), u.git[i].last())) } }
+        some
+    }
+    all.sort_by_key({ a => -a.1 })
+    for a in all { if out.len() < MOST_REPOS && !out.any({ q => q.root == a.0 }) { out.push(Past_ { root: a.0.clone(), since }) } }
+    out
+}
+
+/// Takes what was read.
+pub fn App.take_pasts(mut s: App, move all: Vec<Past_>, move moves: Option<Vec<Moved>>, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys, DesktopSys } {
+    if moves is .Some(m) { s.mix.moves = m.clone(); s.mix.moves_at = s.now_s }
+    for p in all {
+        s.mix.pasts = s.mix.pasts.filter({ q => q.root != p.root || (q.branch != p.branch && q.read >= 0) })
+        s.mix.pasts.push(p.clone())
+    }
+    if s.awaited != .Mix { return }
+    s.awaited = .Nothing; s.doing = ""
+    s.build_mix(live, study)
+}
+
+/// Puts everything together, now that it's here.
+priv fn App.build_mix(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys, DesktopSys } {
+    let r = Reel { what: .Mix, title: s.mix_name() }
+    let (root, level) = live.with { mut l => (std.text.from_utf8_lossy(l.index.tree.root), l.growth.samples.clone()) }
+    let all = s.mix.sources.contains(.Everyone)
+    let (from, until) = s.mix.time.span(s.now_s)
+    if s.mix.time != .Always { r.from = from * 1000; if until < i64.MAX / 1000 { r.until = until * 1000 } }
+    study.with { mut u =>
+        let n = std.num.min(u.sessions.len(), u.briefs.len())
+        let seen: Vec<bool> = Vec.filled(n, false)
+        for i in 0..n {
+            let b = u.briefs[i]
+            if seen[i] || b.inner || !(all || s.mix.sources.contains(.Session(b.key))) { continue }
+            seen[i] = true
+            // One that still runs may have done more since it was looked at.
+            if b.began >= r.until || b.ended < r.from { continue }
+            let lane = r.add_session(u.sessions[i], NONE, root)
+            for k in b.kids { if k < n && !seen[k] { seen[k] = true; let _ = r.add_session(u.sessions[k], lane, root) } }
+        }
+    }
+    for p in s.mix_repos(s.mix.time.span(s.now_s).0, study) {
+        let .Some(i) = s.mix.pasts.find_index({ q => q.root == p.root && q.branch == p.branch && q.read >= 0 && (q.since == 0 || (p.since != 0 && q.since <= p.since)) }) else { continue }
+        r.add_history(s.mix.pasts[i].history, p.root, s.mix.pasts[i].since == 0)
+    }
+    if s.mix.sources.contains(.Disk) { r.add_moves(s.mix.moves, level) }
+    r.order()
+    r.find_chapters()
+    r.time = s.mix.time
+    if !r.narrow(from, until) { r.time = .Always }
+    s.start_time = s.mix.at; s.start_on = s.mix.going
+    s.mix.at = 0; s.mix.going = false
+    // Where space went is on the map of the disk.
+    if s.mix.sources.len() == 1 && s.mix.sources[0] == .Disk { s.turn_to(.Disk) }
+    s.start(move r, live)
+    s.reel.ask_chapters(study)
+}
+
+/// The name of a source, and a few words about it.
+pub fn App.source_words(s: App, a: Source) -> (str, str) {
+    match a {
+        .Session(k) => if s.briefs.find_index({ b => b.key == k }) is .Some(i) { (s.briefs[i].title.clone(), ago(s.briefs[i].ended / 1000, s.now_s)) } else { ("A session", "") }
+        .Repo(p) => (name_part(p), "commits")
+        .Disk => ("Disk growth", "")
+        .Everyone => ("All sessions", "")
+        .Everywhere => ("All repositories", "commits")
+    }
+}
+
+priv fn source_icon(a: Source) -> str { match a { .Session(_) => "live", .Everyone => "live", .Repo(_) => "commit", .Everywhere => "commit", .Disk => "disk" } }
+priv fn source_tint(a: Source) -> u32 { match a { .Session(_) => WROTE, .Everyone => WROTE, .Repo(_) => KEPT_, .Everywhere => KEPT_, .Disk => LEVEL } }
+
+/// What's played, in a few words.
+pub fn App.mix_name(s: App) -> str {
+    let all = s.mix.sources
+    if all.contains(.Everyone) && all.contains(.Everywhere) { return "Everything that happened" }
+    let out = ""
+    for i in 0..all.len() {
+        if i == 2 && all.len() > 3 { return "$out and ${all.len() - 2} more" }
+        let name = shorter(s.source_words(all[i]).0, 34)
+        out = if i == 0 { name } else if i + 1 == all.len() { "$out and ${if all[i] == .Disk { "disk growth" } else { name }}" } else { "$out, $name" }
+    }
+    out
+}
+
+/// Things to play that take more than one source.
+pub fn mix_goals() -> Vec<Goal> {
+    let about = "Sessions, commits and disk growth"
+    [
+        Goal { name: "Replay the last day", about: about.clone(), icon: "layers", go: .MixNow([Source.Everyone, Source.Everywhere, Source.Disk].to_vec(), .Days(1)) }
+        Goal { name: "Replay the last week", about, icon: "layers", go: .MixNow([Source.Everyone, Source.Everywhere, Source.Disk].to_vec(), .Days(7)) }
+        Goal { name: "How the disk filled up", about: "Where space went, over the last month", icon: "disk", go: .MixNow([Source.Disk].to_vec(), .Always) }
+    ].to_vec()
+}
+
+/// The panel's size only changes with what's searched for, so everything stays where it was clicked.
+pub const MIX_GAP: f32 = 6.0
+priv const MIX_W: f32 = 390.0
+priv const MIX_PAD: f32 = 13.0
+priv const MIX_HEAD: f32 = 14.0
+
+priv fn App.mix_list(s: App) -> Vec<Source> {
+    let want = words_in(s.mix.sift)
+    if want.len() == 0 { s.mix.offer.clone() } else { s.mix_found(want) }
+}
+
+priv fn App.mix_tall(s: App) -> f32 { std.f32.min(std.num.max(1u64, s.mix_list().len()).to_f32() * ENTRY_H, std.f32.max(80.0, s.h * 0.4)) }
+
+/// Where the panel is: right above the buttons it belongs to.
+pub fn App.mix_box(s: App) -> Quad {
+    let h = MIX_PAD * 2.0 + MIX_HEAD + 8.0 + s.mix_tall() + 8.0 + 26.0 + 8.0 + 22.0
+    Quad { a: s.ruler_at().0, b: s.h - 10.0 - RULER_H - 4.0 - 28.0 - 4.0 - MIX_GAP - h, c: std.f32.min(MIX_W, s.w - 24.0), d: h }
+}
+
+/// Whether a name on the map would show over the panel.
+pub fn App.is_covered(s: App, x: f32, y: f32, w: f32) -> bool {
+    if !s.mix.open { return false }
+    let q = s.mix_box()
+    x < q.a + q.c && x + w > q.a && y + 16.0 > q.b && y < q.b + q.d
+}
+
+pub fn is_inside(q: Quad, x: f32, y: f32) -> bool { x >= q.a && x < q.a + q.c && y >= q.b && y < q.b + q.d }
+
+/// The panel that says what's played together, and when.
+priv fn draw_mix(s: App, mut v: ui.View<Msg>) {
+    let on = s.sources_now()
+    let box = s.mix_box()
+    // Its glass, shadow and rim are part of the map.
+    let back = v.style(ui.Style { blocks_input: true, bg: .Some(pane(PANEL, 0.3)), radius: JUMP_ROUND, pad: ui.Insets.all(MIX_PAD), fade_enter: true, fade_exit: true })
+    v.col("panel", ui.Box { w: .Fixed(box.c), h: .Fixed(box.d), style: back, gap: 8.0 }) { mut v =>
+        v.row("t", ui.Box { h: .Fixed(MIX_HEAD) }) { mut v => caption(mut v, "t", "Play together") }
+        let list = s.mix_list()
+        let tall = s.mix_tall()
+        v.scroll("list", ui.Box { h: .Fixed(tall) }) { mut v => v.col("all", ui.Box {}) { mut v => if list.len() == 0 { caption(mut v, "none", "Nothing has that name") }; for i in 0..list.len() {
+            let a = list[i]
+            let lit = on.contains(a)
+            let (name, about) = s.source_words(a)
+            v.row_ix(i, ui.Box { h: .Fixed(ENTRY_H), align: .Center, gap: 9.0, style: v.style(ui.Style { hover_bg: .Some(pane(0xffffffu32, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+                v.on_click(.MixWith(a.clone()))
+                icon(mut v, "icon", source_icon(a), 12.0, if lit { source_tint(a) } else { MUTED })
+                v.text_box("name", name, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, if lit { TEXT } else { MUTED }))
+                if about != "" { caption(mut v, "about", about) }
+                v.row("on", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v => if lit { icon(mut v, "yes", "check", 11.0, TEXT) } }
+            }
+        } } }
+        small_field(mut v, "words", "Add a session or repository", s.mix.sift, { move q => .MixSift(q) })
+        let now = s.time_now()
+        let some: Vec<(str, bool, Msg)> = []
+        if s.mix_span() is .Some(w) { some.push(("Session time", now == w, .ShowWhen(w))) }
+        for d in [1i64, 7, 30, 365] { some.push((if d == 1 { "Day" } else if d == 7 { "Week" } else if d == 30 { "Month" } else { "Year" }, now == .Days(d), .ShowWhen(.Days(d)))) }
+        if !on.contains(.Everywhere) { some.push(("All time", now == .Always, .ShowWhen(.Always))) }
+        chips_in(mut v, "when", some, 1000.0)
+    }
+}
+
+/// Sessions and repositories with these words in their names.
+priv fn App.mix_found(s: App, want: Vec<str>) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for p in s.full.list { if out.len() < 6 { let low_ = lower(p.name); if !want.any({ w => !low_.contains(w) }) { out.push(.Repo(p.path.clone())) } } }
+    let few = out.len() + 8
+    for b in s.briefs { if out.len() < few && !b.inner { let low_ = lower(b.title); if !want.any({ w => !low_.contains(w) }) { out.push(.Session(b.key)) } } }
+    out
+}
+
+/// From when to when the sessions that are played worked.
+priv fn App.mix_span(s: App) -> Option<When> {
+    let (from, until) = (i64.MAX, 0i64)
+    let on = s.sources_now()
+    for b in s.briefs { if on.contains(.Session(b.key)) { from = std.num.min(from, b.began / 1000); until = std.num.max(until, b.ended / 1000 + 1) } }
+    if until == 0 { .None } else if s.time_now() is .Between(a, b) { .Some(.Between(a, b)) } else { .Some(.Between(from, until)) }
+}
+
+/// What a beat of the disk says: how much came or went, and where to.
+pub fn Moved.words(m: Moved) -> str {
+    if m.rows.len() == 0 { return "" }
+    let r = m.rows[0]
+    let name = if r.0 == "/" { if m.left == "" { "somewhere" } else { m.left.clone() } } else { place_name(r.0) }
+    "${growth_text(r.1)} $name${if m.rows.len() > 1 { ", ${m.rows.len() - 1} more" } else { "" }}"
+}
+
+/// The side panel for a moment of the disk.
+fn App.tell_moved(s: App, i: u64, mut p: Panel) {
+    let r = s.reel
+    let b = r.beats[i]
+    let m = r.moves[b.source]
+    p.title = if m.came == 0 { "Same size" } else { growth_text(m.came) }
+    p.path = when_text(b.at, s.zone_s)
+    if r.used_at(b.at) is .Some(u) { p.size = "${size_text(u)} used" }
+    p.facts = "In ${span_text(m.until - m.since)}"
+    p.heads.push((0, "Changed"))
+    let most = std.num.max(m.rows[0].1, -m.rows[0].1)
+    for q in m.rows {
+        p.rows.push(Row { name: if q.0 == "/" { m.left.clone() } else { place_name(q.0) }, value: growth_text(q.1), color: if q.1 > 0 { GREW } else { SHRANK }, share: share(std.num.max(q.1, -q.1), most) })
+        for w in m.whys { if w.0 == q.0 { p.rows.push(Row { name: w.1.clone(), value: "", color: MUTED }) } }
+    }
+    if m.left != "" && std.num.max(m.rest, -m.rest) > LEAST_MOVE { p.rows.push(Row { name: m.left.clone(), value: growth_text(m.rest), color: MUTED }); if m.why != "" { p.rows.push(Row { name: m.why.clone(), value: "", color: MUTED }) } }
+    s.tell_grown(i, mut p)
+}
+
+/// What grew and shrank most until now.
+fn App.tell_grown(s: App, i: u64, mut p: Panel) {
+    let all = s.reel.grown(i)
+    if all.len() == 0 { return }
+    p.heads.push((p.rows.len(), "Since ${past_time(s.reel.first_look(), s.zone_s)}"))
+    let most = std.num.max(all[0].1, -all[0].1)
+    for k in 0..std.num.min(8u64, all.len()) { p.rows.push(Row { name: place_name(s.reel.places[all[k].0]), value: growth_text(all[k].1), color: if all[k].1 > 0 { GREW } else { SHRANK }, share: share(std.num.max(all[k].1, -all[k].1), most) }) }
+}

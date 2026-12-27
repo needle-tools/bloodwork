@@ -9,6 +9,7 @@ priv fn words(mut v: ui.View<Msg>, pt: f32, face: u8, rgb: u32) -> ui.StyleId {
 
 priv fn draw_labels(s: App, mut v: ui.View<Msg>) {
     for l in s.labels {
+        if s.is_covered(l.x, l.y, l.w) { continue }
         let small = l.role == .Group
         let look = v.style(ui.Style { font: ui.Font.aligned(l.size - (if small { 0.5 } else { 0.0 }), ui.FACE_REGULAR, .Center), color: .Some(pane(if small { l.tint } else { 0xf1f6f6u32 }, l.alpha)) })
         v.col_ix(l.key, ui.Box { w: .Fixed(l.x + l.w), h: .Hug, pad: ui.Insets { left: l.x, top: l.y } }) { mut v =>
@@ -69,7 +70,8 @@ priv fn tool(mut v: ui.View<Msg>, key: str, name: str, label: str, on: bool, rgb
     v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), style: quiet(mut v, on), align: .Center, gap: 6.0 }) { mut v =>
         v.on_click(move msg)
         if name != "" { icon(mut v, "icon", name, 15.0, rgb) }
-        if label != "" { v.text("label", label, words(mut v, 11.5, ui.FACE_REGULAR, rgb)) }
+        // It never wraps, however little room there is.
+        if label != "" { v.text_box("label", label, .Fixed(v.measure_text(label, ui.Font.sized(11.5, ui.FACE_REGULAR)) + 1.0), .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, rgb)) }
     }
     // One that already says it all only has its shortcut to add.
     let (text, keys) = hint_of(key, on)
@@ -297,7 +299,7 @@ priv fn cluster_color(i: u64) -> u32 {
     all[i % 8]
 }
 
-priv const JUMP_ROUND: f32 = 12.0
+pub const JUMP_ROUND: f32 = 12.0
 
 /// How high the list of what was found is.
 priv fn App.found_h(s: App) -> f32 {
@@ -405,9 +407,13 @@ priv fn draw_panel(s: App, mut v: ui.View<Msg>) {
                         tool(mut v, "past", "clock", "History", past, TEXT, if past { .Untell } else { .Tell(.Past(i)) })
                         tool(mut v, "files", "file", "Files", files, TEXT, if files { .CloseReader } else { .Browse_(i) })
                     } }
+                    if s.mode == .Disk && s.selected == 0u32 {
+                        let story = s.reel.what == .Mix && s.mix.sources.contains(.Disk)
+                        tool(mut v, "story", "clock", "History", story, TEXT, if story { .Untell } else { .MixNow([Source.Disk].to_vec(), .Always) })
+                    }
                     if s.has_file() { tool(mut v, "view", "eye", "View", false, TEXT, .View) }
                     if s.has_file() && sort_for(s.file) == .Text { tool(mut v, "edit", "changed", if s.draft_of(s.panel.path) is .Some(_) { "Continue editing" } else { "Edit" }, s.edit.path != "", TEXT, if s.edit.path != "" { .EditClose } else { .EditHere(s.panel.path.clone()) }) }
-                    if from_top(s.panel.path) { tool(mut v, "reveal", "folder", if on_windows() { "Folder" } else { files_app() }, false, TEXT, .Reveal) }
+                    if from_top(s.panel.path) { tool(mut v, "reveal", "folder", if s.mode == .Projects && about is .Some(_) { "" } else if on_windows() { "Folder" } else { files_app() }, false, TEXT, .Reveal) }
                 }
                 v.scroll("rows", ui.Box.fill()) { mut v => draw_rows(s, mut v) }
             }
@@ -463,14 +469,14 @@ pub fn draw_app(s: App, mut v: ui.View<Msg>) {
             }
         }
         // What's below the search is out of the way as long as it's there.
-        let cover = v.style(ui.Style { opacity: (1.0 - s.sheeted).to_f32() })
-        v.stack("under", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v => if s.sheeted < 1.0 {
+        let cover = v.style(ui.Style { opacity: (1.0 - s.covered_).to_f32() })
+        v.stack("under", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v => if s.covered_ < 1.0 {
         if s.reel.what != .Nothing { if !s.reader.open { draw_reel(s, mut v) } } else if s.watch.on { if !s.reader.open { draw_watch(s, mut v) } } else if !s.map_only && !s.reader.open { draw_foot(s, mut v) }
         if !s.reader.open { draw_round_below(s, mut v) }
         if s.has_panel() { draw_panel(s, mut v) }
         if s.browse && !s.map_only { draw_browse(s, mut v) }
         } }
-        v.stack("top", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { opacity: (1.0 - 0.7 * s.sheeted).to_f32() }) }) { mut v => draw_tools(s, mut v) }
+        v.stack("top", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { opacity: (1.0 - 0.7 * s.covered_).to_f32() }) }) { mut v => draw_tools(s, mut v) }
         draw_card(s, mut v)
         draw_toast(s, mut v)
         if s.mode == .Projects && s.graph.tops.len() == 0 {
@@ -530,7 +536,7 @@ priv fn draw_keys(mut v: ui.View<Msg>) {
 /// Something the user clicked or chose, not the window looking after itself.
 priv fn is_press(m: Msg) -> bool {
     match m {
-        .Wake | .Refresh | .Fly | .Tip(_, _, _, _) | .TipOff | .LogAt(_) | .LogWheel(_, _) | .Close | .Resized { .. } | .Down { .. } | .Move { .. } | .Up { .. } | .Leave | .Wheel { .. } | .Settle | .Hush | .Seek(_) | .Query(_) | .Sift(_) | .SiftPast(_) | .Narrow(_) | .ScrollText { .. } | .ScrollFiles(_) => false
+        .Wake | .Refresh | .Fly | .Tip(_, _, _, _) | .TipOff | .LogAt(_) | .LogWheel(_, _) | .Close | .Resized { .. } | .Down { .. } | .Move { .. } | .Up { .. } | .Leave | .Wheel { .. } | .Settle | .Hush | .Seek(_) | .Query(_) | .Sift(_) | .SiftPast(_) | .MixSift(_) | .Narrow(_) | .ScrollText { .. } | .ScrollFiles(_) => false
         _ => true
     }
 }
@@ -619,6 +625,8 @@ pub fn run_app(args: Vec<str>) -> u8
     let closer: f64 = 100.0
     let pointer: [f32; 2] = [0.0; 2]
     let (log_at, log_up): (f64, f64) = (-1.0, 0.0)
+    let days: i64 = 0
+    let mixing = false
     let bench = false
     let chosen = false
     // For images: a project to isolate, a package to compare, a file to read, a search, a filter.
@@ -701,6 +709,8 @@ pub fn run_app(args: Vec<str>) -> u8
         if args[i] == "--packages" { s.packs = true; s.browse = true }
         if args[i] == "--list" { s.browse = true }
         if args[i] == "--filters" { s.filters_open = true }
+        if args[i] == "--days" && i + 1 < args.len() { days = (args[i + 1].parse_u64() ?? 0).to_i64() }
+        if args[i] == "--mixing" { mixing = true }
         if args[i] == "--map-only" { s.map_only = true }
         if args[i] == "--jump" { s.jump = true }
         if args[i] == "--bench" { bench = true }
@@ -762,7 +772,7 @@ pub fn run_app(args: Vec<str>) -> u8
         scope {
             let engine = fork { if frozen { run_shot(live, packed) } else { run_engine(live, path, path.replace("/index-", "/projects-"), model, told_from) } }
             let student = fork { if !frozen { run_study(study, model, path.replace("/index-", "/study-"), trust, home_dir) } }
-            let librarian = fork { run_leaves(study, model, "$dir/sessions.bin.words") }
+            let librarian = fork { run_leaves(study, model, "$dir/sessions.bin.words", "$dir/places.bin") }
             let historian = fork { if !frozen { run_sessions(study, model, homes, "$dir/sessions.bin") } }
             let scholar = fork { if !frozen { run_meanings(study, minds, helper) } }
             let typist = fork { run_pages(study) }
@@ -815,7 +825,16 @@ pub fn run_app(args: Vec<str>) -> u8
                 s.looked = 0
                 s.refresh(live, study)
                 let began = std.perf.now_ns()
-                if play == "all" { s.on(.Tell(.All), live, study, model) }
+                if play.starts_with("mix:") {
+                    // For images: mix:disk,all,repos,/a/repository,=words of a session
+                    let all: Vec<Source> = []
+                    for a in std.text.from_utf8_lossy(std.bytes.of_str(play)[4..play.len()]).split(",") {
+                        if a == "disk" { all.push(.Disk) } else if a == "all" { all.push(.Everyone) } else if a == "repos" { all.push(.Everywhere) } else if a.starts_with("/") { all.push(.Repo(a.clone())) }
+                        else { for b in s.briefs { if !b.inner && a.starts_with("=") && b.title.contains(std.text.from_utf8_lossy(std.bytes.of_str(a)[1..a.len()])) { all.push(.Session(b.key)); break } } }
+                    }
+                    s.on(.MixNow(all, if days > 0 { .Days(days) } else { .Always }), live, study, model)
+                }
+                else if play == "all" { s.on(.Tell(.All), live, study, model) }
                 else if (play.parse_u64() ?? NOWHERE) != NOWHERE { s.on(.Tell(.One(play.parse_u64() ?? 0)), live, study, model) }
                 else if s.briefs.any({ b => b.title.contains(play) }) { s.on(.Tell(.One(s.briefs.find_index({ b => b.title.contains(play) }) ?? 0)), live, study, model) }
                 else { for i in 0..s.full.list.len() { if s.full.list[i].path == play { s.on(.Tell(.Past(i)), live, study, model) } } }
@@ -832,6 +851,7 @@ pub fn run_app(args: Vec<str>) -> u8
                 std.sys.Stdio.eprintln("play: ${s.reel.beats.len()} beats after ${(std.perf.now_ns() - began) / 1000} us")
                 if s.reel.what is .One(_) { for _i in 0..500 { if s.reel.took.known { break }; std.time.sleep(std.time.millis(10)); s.looked = 0; s.refresh(live, study) } }
                 s.reel.cursor = s.reel.low.to_f64() + std.f64.floor(play_at * (std.num.max(2u64, s.reel.many()) - 1).to_f64()); s.reel.aim = s.reel.cursor; s.reel.playing = false
+                if mixing { s.on(.MixOpen, live, study, model) }
                 if since >= 0.0 { s.baseline = .Some((since * (s.reel.many() - 1).to_f64()).to_u64()) }
                 s.refresh(live, study)
                 if s.reel.what is .Past(_) { for _i in 0..200 { if s.churn_known { break }; std.time.sleep(std.time.millis(10)); s.refresh(live, study) } }

@@ -147,7 +147,7 @@ test "what a round changed stays lit, with how often" {
         Step { at: 3i64, line: 2, place: 1u32, kind: EDIT }, Step { at: 4i64, line: 3, place: 2u32, kind: READ },
         Step { at: 5i64, line: 4, place: 0u32, kind: PROMPT }, Step { at: 6i64, line: 5, place: 2u32, kind: EDIT },
     ]
-    r.add_session(s, 0u32, "/work")
+    let _ = r.add_session(s, NONE, "/work")
     r.order(); r.find_chapters()
     assert r.done_in_round(3) == [0u32, 2u32, 0u32].to_vec()
     assert r.done_in_round(5) == [0u32, 0u32, 1u32].to_vec()
@@ -167,7 +167,7 @@ priv fn forty_steps() -> Reel {
     let s = Session { file: "/t", id: "a" }
     s.places = ["/work", "/work/a.ts", "/work/b.ts"]
     for i in 0..40 { s.steps.push(Step { at: i.to_i64() * 1000 + 1, line: i, place: if i == 7 || i == 30 { 1u32 } else { 2u32 }, kind: if i == 7 || i == 30 || i == 31 { EDIT } else { READ } }) }
-    r.add_session(s, 0u32, "/work")
+    let _ = r.add_session(s, NONE, "/work")
     r.order()
     r
 }
@@ -179,9 +179,12 @@ test "bars show where things changed, not where there was much to read" {
 
 test "a file's changes are found one after the other, and around the end" {
     let r = forty_steps()
-    assert r.change_from(1, 0, false) == .Some(7u64) && r.change_from(1, 7, false) == .Some(30u64)
-    assert r.change_from(1, 30, false) == .Some(7u64) && r.change_from(1, 30, true) == .Some(7u64)
-    assert r.change_from(0, 3, false) is .None
+    let a = r.places.find_index({ p => p == "/work/a.ts" }) ?? NOWHERE
+    assert r.change_from(a, 0, false) == .Some(7u64) && r.change_from(a, 7, false) == .Some(30u64)
+    assert r.change_from(a, 30, false) == .Some(7u64) && r.change_from(a, 30, true) == .Some(7u64)
+    // One that was only read has none.
+    r.places.push("/work/c.ts")
+    assert r.change_from(r.places.len() - 1, 3, false) is .None
 }
 
 test "a cell with a change in it stays the colour of a change while others in it are read" {
@@ -231,7 +234,7 @@ test "a change is shown long enough to read it, and reads wait" {
     // The next change doesn't wait.
     r.cursor = 30.0; c.hold(r, 8.0)
     r.cursor = 31.0; c.hold(r, 8.0)
-    assert c.shown is .Some(q) && q.place == 2u32
+    assert c.shown is .Some(q) && r.places[q.place.to_u64()] == "/work/b.ts"
     // Going back shows what's there.
     r.cursor = 12.0; c.hold(r, 8.0)
     assert told_kind(c) == READ

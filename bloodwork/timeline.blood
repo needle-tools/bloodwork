@@ -14,50 +14,55 @@ priv fn draw_reel(s: App, mut v: ui.View<Msg>) {
     v.col("reel", ui.Box { w: .Fixed(left + wide), h: .Fill, justify: .End, style: around, gap: 4.0 }) { mut v =>
         if s.past_open && r.chapters.len() > 0 { v.row("rounds", ui.Box { pad: ui.Insets { bottom: 6.0 } }) { mut v => draw_chapters(s, mut v) } }
         if s.past_open && r.what is .Past(_) { v.row("part", ui.Box { justify: .End, pad: ui.Insets { bottom: 6.0 } }) { mut v => draw_past(s, mut v) } }
-        if r.chapters.len() > 0 && !s.past_open { draw_asked(s, mut v, wide) }
+        if s.mix.open { v.row("mix", ui.Box { pad: ui.Insets { bottom: MIX_GAP } }) { mut v => draw_mix(s, mut v) } }
+        if r.chapters.len() > 0 && !s.past_open && !s.mix.open { draw_asked(s, mut v, wide) }
         v.row("words", ui.Box { h: .Fixed(28.0), align: .Center, gap: 2.0 }) { mut v =>
             if r.chapters.len() > 0 { tool(mut v, "before", "before", "", false, TEXT, .GoRound(true)) }
             tool(mut v, "play", if r.playing { "pause" } else { "play" }, "", true, TEXT, .Play)
             if r.chapters.len() > 0 { tool(mut v, "after", "after", "", false, TEXT, .GoRound(false)); tool(mut v, "rounds", "rounds", "", s.past_open, TEXT, .PastOpen) }
             if r.live != 0 { tool(mut v, "live", "live", "Live", false, ON_AIR, .BackLive) }
+            tool(mut v, "mix", "layers", "", s.mix.open, TEXT, .MixOpen)
             let i = r.now()
             let b = r.beats[i]
             let c = s.chase.shown ?? r.touches[if b.end > b.first { b.first.to_u64() } else { 0 }]
-            let when = if r.live != 0 { clock_time(b.at, s.zone_s) } else { past_time(b.at) }
+            let when = if r.live != 0 { clock_time(b.at, s.zone_s) } else { when_text(b.at, s.zone_s) }
             let past = r.what is .Past(_)
+            // Only sessions read something without changing it.
+            let worked_ = r.lanes.any({ l => l.of == .Session })
             // The buttons and words come first, and the title and what's happening share what's left.
             let mono = ui.Font.sized(10.0, ui.FACE_MONO)
             let roomy = wide > 780.0
-            let rest = TOOL_W * (if r.chapters.len() > 0 { 6.0 } else { 3.0 }) + 100.0 + v.measure_text(when, mono) + v.measure_text("follow", mono)
+            let rest = TOOL_W * (if r.chapters.len() > 0 { 8.0 } else { 5.0 }) + 100.0 + v.measure_text(when, mono) + v.measure_text("follow", mono)
                 + (if r.live != 0 { TOOL_W + 30.0 } else { 0.0 }) + (if past { v.measure_text(r.part(), mono) + 14.0 } else { 0.0 })
-                + (if roomy { 78.0 + (if past { 0.0 } else { v.measure_text("readswrites", mono) + 28.0 }) } else { 0.0 })
-            let named = std.f32.min(v.measure_text(r.title, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 2.0, std.f32.max(60.0, std.f32.min(wide * 0.32, wide - rest)))
+                + (if roomy { 78.0 + (if !worked_ { 0.0 } else { v.measure_text("readswrites", mono) + 28.0 }) } else { 0.0 })
+            let named = std.f32.min(v.measure_text(r.title, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 2.0, std.f32.max(60.0, std.f32.min(wide * (if r.what == .Mix { 0.16 } else { 0.32 }), wide - rest)))
             v.text_box("title", r.title, .Fixed(named), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
             v.spacer("gap", .Fixed(10.0), .Fixed(1.0))
             // What's happening right now, with a dot in the colour it has on the map.
-            let doing = if r.what is .Past(_) { r.commits[b.source].title.clone() } else {
+            let of = r.strand(i)
+            let doing = if of == .Repo { "${if past { "" } else { "${r.lanes[b.lane.to_u64()].name}: " }}${r.commits[b.source].title}" } else if of == .Disk { r.moves[b.source].words() } else {
                 let raw = std.bytes.of_str(r.places[c.place.to_u64()])
                 "${kind_verb(c.kind)} ${std.text.from_utf8_lossy(raw[((std.bytes.rfind_byte(raw, '/') ?? 0) + 1)..raw.len()])}"
             }
             if wide - rest - named > 90.0 {
-                v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(ink(kind_tint(c.kind))), radius: 2.5 }) })
+                v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(ink(if of == .Repo && !past { KEPT_ } else { kind_tint(if of == .Disk { r.touches[b.first.to_u64()].kind } else { c.kind }) })), radius: 2.5 }) })
                 v.spacer("gap2", .Fixed(6.0), .Fixed(1.0))
                 v.text_box("doing", doing, .Fill, .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
                 v.spacer("apart", .Fixed(12.0), .Fixed(1.0))
             } else { v.spacer("push", .Fill, .Fixed(1.0)) }
-            caption(mut v, "when", when)
+            v.text_box("when", when, .Fixed(v.measure_text(when, mono) + 1.0), .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, MUTED))
             v.spacer("gap3", .Fixed(8.0), .Fixed(1.0))
             if r.what is .Past(_) { setting(mut v, "part", r.part(), s.past_open, .Hug, .PastOpen) }
             setting(mut v, "pace", "${count_text(r.pace.to_u64())}/s", false, .Fixed(56.0), .Pace)
             if roomy {
                 setting(mut v, "trail", if r.trail > 1.0e8 { "all of it" } else { "last ${count_text(r.trail.to_u64())}" }, false, .Fixed(76.0), .Trail)
-                if r.what is .Past(_) {} else {
+                if worked_ {
                     setting(mut v, "reads", "reads", r.reads, .Hug, .Reads)
                     setting(mut v, "writes", "writes", r.writes, .Hug, .Writes)
                 }
             }
             if wide > 520.0 { setting(mut v, "follow", "follow", r.follow, .Hug, .Follow) }
-            if r.what is .One(_) || r.what == .Picked { tool(mut v, "crew", "isolate", "", s.scope_ == .Crew && s.mode == .Projects, TEXT, .CrewFlip) }
+            if r.what is .One(_) || r.what == .Picked || (r.what == .Mix && s.crew.told.len() > 0) { tool(mut v, "crew", "isolate", "", s.scope_ == .Crew && s.mode == .Projects, TEXT, .CrewFlip) }
             tool(mut v, "why", "file", "", false, TEXT, .Evidence)
             tool(mut v, "close", "close", "", false, TEXT, .Untell)
         }

@@ -5,6 +5,9 @@ namespace bloodwork
 /// What a commit did to a file, beside the kinds of `Step`.
 pub const ADDED: u8 = 6
 pub const REMOVED: u8 = 7
+/// What takes more room on the disk than before, or less.
+pub const SWELLED: u8 = 8
+pub const FREED: u8 = 9
 
 @derive(Copy, Eq)
 pub enum Told {
@@ -16,10 +19,28 @@ pub enum Told {
     Picked
     /// The commits of a project of the full list.
     Past(u64)
+    /// What was put together: see `Mix`.
+    Mix
+}
+
+/// What a lane is about.
+@derive(Copy, Eq)
+pub enum Theme_ { Session, Repo, Disk }
+
+/// One of the stories in a reel.
+pub struct Voice {
+    pub of: Theme_ = .Session
+    pub name: str = ""
+    /// The transcript of a session, or the folder of a repository.
+    pub file: str = ""
+    /// The lane of the session that started this one, or its own.
+    pub up: u32 = 0
+    /// All of its past is here, so what isn't there yet at a time really wasn't.
+    pub whole: bool = false
 }
 
 @derive(Copy)
-pub struct Touch { pub place: u32, pub kind: u8 }
+pub struct Touch { pub place: u32, pub kind: u8, pub much: i64 = 0 }
 
 @derive(Copy)
 pub struct Beat {
@@ -29,7 +50,7 @@ pub struct Beat {
     pub lane: u32
     pub first: u32
     pub end: u32
-    /// Where to read more: the line in the transcript, or the commit's number.
+    /// Where to read more: the line in the transcript, or the place in `commits` or `moves`.
     pub source: u64
 }
 
@@ -42,9 +63,10 @@ pub struct Reel {
     pub places: Vec<str> = []
     pub spots: Vec<(u32, str)> = []
     place_at: Map<str, u32> = Map.new<str, u32>()
-    /// The transcript of each lane.
-    pub files: Vec<str> = []
-    pub names: Vec<str> = []
+    pub lanes: Vec<Voice> = []
+    /// Only what sessions did between these times is taken in, in milliseconds.
+    pub from: i64 = i64.MIN
+    pub until: i64 = i64.MAX
     /// The beat before each one in its lane, or `NONE`.
     back: Vec<u32> = []
     /// Where it is, in beats, and where it's going.
@@ -66,6 +88,14 @@ pub struct Reel {
     /// A file whose changes are marked on the ruler.
     pub picked: Option<u64> = .None
     pub commits: Vec<Commit> = []
+    /// What changed on the disk from look to look, and the beats that are about it.
+    pub moves: Vec<Moved> = []
+    sized: Vec<u32> = []
+    /// How full the disk was: seconds and bytes, oldest first. And how high that is per bar, or below 0.
+    pub level: Vec<Sample> = []
+    pub heights: Vec<f64> = []
+    /// How many commits each bar has, up to 1.
+    pub signs: Vec<f64> = []
     /// Of a session: what it took, once that's known.
     pub took: Took = Took {}
     /// Of a session: where its rounds begin.
@@ -92,9 +122,13 @@ pub struct Reel {
 /// Beats looked at for one frame. A longer trail skips some.
 pub const MOST_TRAIL: u64 = 700
 
+/// A place nobody has looked up yet.
+priv const UNSEEN: u32 = 0xfffffffe
+
+pub fn is_size(kind: u8) -> bool { kind == SWELLED || kind == FREED }
 pub fn is_write(kind: u8) -> bool { kind == EDIT || kind == COMMIT || kind == PUSH || kind == ADDED || kind == REMOVED }
 
-priv fn Reel.place_of(mut r: Reel, path: str) -> u32 {
+fn Reel.place_of(mut r: Reel, path: str) -> u32 {
     let known = r.place_at.get(path) ?? NONE
     if known != NONE { return known }
     let k = r.places.len().to_u32()
@@ -103,15 +137,35 @@ priv fn Reel.place_of(mut r: Reel, path: str) -> u32 {
     k
 }
 
-/// Adds what happened below `root` in a session. Everything done in one go is one beat.
-pub fn Reel.add_session(mut r: Reel, s: Session, lane: u32, root: str) {
-    let inside: Vec<u32> = []
+/// The files of a session and those it started, itself first.
+pub fn Reel.files(r: Reel) -> Vec<str> { r.lanes.map({ l => l.file.clone() }) }
+
+/// What the lane of a beat is about.
+pub fn Reel.strand(r: Reel, i: u64) -> Theme_ {
+    let l = r.beats[i].lane.to_u64()
+    if l < r.lanes.len() { r.lanes[l].of } else if r.what is .Past(_) { .Repo } else { .Session }
+}
+
+/// The lane of the session a beat belongs to, whoever did the work for it. `NONE` for anything else.
+pub fn Reel.top_of(r: Reel, i: u64) -> u32 {
+    if i >= r.beats.len() { return NONE }
+    let l = r.beats[i].lane.to_u64()
+    if l >= r.lanes.len() || r.lanes[l].of != .Session { NONE } else { r.lanes[l].up }
+}
+
+/// Adds what happened below `root` in a session, and gives its lane. `up` is the lane of the one that
+/// started it, or `NONE`. Everything done in one go is one beat.
+pub fn Reel.add_session(mut r: Reel, s: Session, up: u32, root: str) -> u32 {
+    let lane = r.lanes.len().to_u32()
+    // Only the places that are on the map take up room, and only when something happens there.
+    let inside: Vec<u32> = Vec.filled(s.places.len(), UNSEEN)
     let below = if root.ends_with("/") { root.clone() } else { "$root/" }
-    // Only the places that are on the map take up room.
-    for p in s.places { inside.push(if p == root || p.starts_with(below) { r.place_of(p) } else { NONE }) }
     let last: u64 = u64.MAX
     for t in s.steps {
-        let place = inside[t.place.to_u64()]
+        if t.at < r.from || t.at >= r.until { continue }
+        let k = t.place.to_u64()
+        if inside[k] == UNSEEN { let p = s.places[k].clone(); inside[k] = if p == root || p.starts_with(below) { r.place_of(p) } else { NONE } }
+        let place = inside[k]
         if place == NONE { continue }
         if t.line != last || r.beats.len() == 0 {
             r.beats.push(Beat { at: t.at, lane, first: r.touches.len().to_u32(), end: r.touches.len().to_u32(), source: t.line })
@@ -125,14 +179,21 @@ pub fn Reel.add_session(mut r: Reel, s: Session, lane: u32, root: str) {
         r.touches.push(Touch { place, kind: t.kind })
         r.beats[b].end += 1u32
     }
-    r.files.push(s.file.clone())
-    r.names.push(s.title.clone())
+    r.lanes.push(Voice { name: s.title.clone(), file: s.file.clone(), up: if up == NONE { lane } else { up } })
+    lane
 }
 
 /// Puts the beats of all lanes in the order they happened.
 pub fn Reel.order(mut r: Reel) {
+    // Clocks of other machines are off now and then, and git's order is the right one.
+    let high: Vec<i64> = Vec.filled(r.lanes.len() + 1, i64.MIN)
+    for b in mut r.beats {
+        let l = b.lane.to_u64()
+        if l >= r.lanes.len() { continue }
+        if r.lanes[l].of == .Repo { b.at = std.num.max(b.at, high[l]); high[l] = b.at }
+    }
     r.beats.sort_by_key({ b => b.at })
-    let last: Vec<u32> = Vec.filled(r.files.len() + 1, NONE)
+    let last: Vec<u32> = Vec.filled(r.lanes.len() + 1, NONE)
     r.back.clear()
     for i in 0..r.beats.len() { let l = r.beats[i].lane.to_u64(); r.back.push(last[l]); last[l] = i.to_u32() }
     r.place_at = Map.new<str, u32>()
@@ -152,7 +213,7 @@ pub fn Reel.counts(r: Reel, i: u64) -> bool {
     for k in b.first..b.end {
         let kind = r.touches[k.to_u64()].kind
         if r.only != 255u8 { if kind == r.only { return true }; continue }
-        if kind == PROMPT || kind == HANDOFF || (is_write(kind) && r.writes) || (kind == READ && r.reads) { return true }
+        if is_size(kind) || kind == PROMPT || kind == HANDOFF || (is_write(kind) && r.writes) || (kind == READ && r.reads) { return true }
     }
     false
 }
@@ -209,12 +270,13 @@ pub fn Reel.run(mut r: Reel, ms: f64) -> bool {
 pub fn Reel.now(r: Reel) -> u64 { if r.beats.len() == 0 { 0 } else { std.num.min(r.beats.len() - 1, (r.cursor + 0.02).to_u64()) } }
 
 /// Which of `n` equal parts a beat is in.
-priv fn Reel.bar_of(r: Reel, i: u64, n: u64) -> u64 { std.num.min(n - 1, (i - r.low) * n / r.many()) }
+fn Reel.bar_of(r: Reel, i: u64, n: u64) -> u64 { std.num.min(n - 1, (i - r.low) * n / r.many()) }
 
 /// Works out the bars for the part that's shown.
 pub fn Reel.rule(mut r: Reel) {
     r.bars = r.ruler(BARS)
     r.wrote = r.changes(BARS)
+    r.sign()
     r.beside = Vec.filled(BARS, 0u8)
     if r.beats.len() == 0 { return }
     for a in r.along { for h in a.hits {
@@ -230,9 +292,14 @@ priv const BARS: u64 = 160
 pub fn Reel.ruler(r: Reel, n: u64) -> Vec<f64> {
     let out: Vec<f64> = Vec.filled(n, 0.0f64)
     if r.beats.len() == 0 { return out }
+    let alone = !r.lanes.any({ l => l.of != .Disk })
     for i in r.low..(r.last() + 1) {
         let much: f64 = 0.0
-        for k in r.beats[i].first..r.beats[i].end { much += if is_write(r.touches[k.to_u64()].kind) { 1.0 } else { 0.35 } }
+        for k in r.beats[i].first..r.beats[i].end {
+            let t = r.touches[k.to_u64()]
+            // Sizes only count when there's nothing else: beside work, the level says it.
+            much += if is_size(t.kind) { if alone { std.f64.abs(t.much.to_f64()) / 1.0e9 } else { 0.0 } } else if is_write(t.kind) { 1.0 } else { 0.35 }
+        }
         out[r.bar_of(i, n)] += much
     }
     let most: f64 = 0.0
@@ -248,7 +315,7 @@ pub fn Reel.changes(r: Reel, n: u64) -> Vec<f64> {
     for i in r.low..(r.last() + 1) { for k in r.beats[i].first..r.beats[i].end { let q = r.touches[k.to_u64()].kind; if q == EDIT || q == ADDED || q == REMOVED { out[r.bar_of(i, n)] += 1.0 } } }
     let most: f64 = 0.0
     for x in out { most = std.f64.max(most, x) }
-    if most > 0.0 { for x in mut out { x = std.f64.pow(x / most, 0.7) } }
+    if most > 0.0 { for x in mut out { x = std.f64.pow(x / most, 0.5) } }
     out
 }
 
@@ -277,6 +344,7 @@ pub fn Reel.marks_of(r: Reel, place: u64, n: u64) -> Vec<bool> {
 }
 
 /// All commits of a branch, oldest first, with the files each one touched.
+@derive(Eq)
 pub struct History {
     pub commits: Vec<Commit> = []
     /// Where each commit's files start in `touched`, and where the last one's end.
@@ -327,15 +395,20 @@ pub fn History.read(raw: [u8]) -> History {
     h
 }
 
-pub fn Reel.add_history(mut r: Reel, h: History, root: str) {
-    for p in h.paths { r.places.push("$root/$p") }
+/// Adds the commits of the repository in `root`. `whole` is when none of them was left out.
+pub fn Reel.add_history(mut r: Reel, h: History, root: str, whole: bool) {
+    let lane = r.lanes.len().to_u32()
+    let (before, met) = (r.commits.len(), r.touches.len().to_u32())
+    let to: Vec<u32> = []
+    for p in h.paths { to.push(r.place_of("$root/$p")) }
     for i in 0..h.commits.len() {
         let c = h.commits[i]
-        r.beats.push(Beat { at: c.at * 1000, lane: 0u32, first: h.starts[i], end: h.starts[i + 1], source: i })
+        r.beats.push(Beat { at: c.at * 1000, lane, first: met + h.starts[i], end: met + h.starts[i + 1], source: before + i })
         r.commits.push(Commit { at: c.at, id: c.id.clone(), who: c.who.clone(), title: c.title.clone() })
-        r.back.push(if i == 0 { NONE } else { i.to_u32() - 1u32 })
+        r.back.push(if i == 0 { NONE } else { r.back.len().to_u32() - 1u32 })
     }
-    for t in h.touched { r.touches.push(Touch { place: t.0, kind: t.1 }) }
+    for t in h.touched { r.touches.push(Touch { place: to[t.0.to_u64()], kind: t.1 }) }
+    r.lanes.push(Voice { of: .Repo, name: name_part(root), file: root.clone(), up: lane, whole })
 }
 
 /// A file of a folder, whatever its place in a list.
@@ -372,9 +445,15 @@ pub fn Reel.settle(mut r: Reel, t: Tree) {
         r.spots.push(if kid != NONE { (kid, "") } else { (up, std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()])) })
     }
     r.born = Map.new<u64, u32>()
-    if r.what is .Past(_) {
+    if r.lanes.any({ l => l.whole }) {
+        // What a repository knows all about. Others may have touched it before it was committed.
+        let ours: Vec<bool> = Vec.filled(r.places.len(), false)
+        let tops: Vec<u32> = []
+        for l in r.lanes { if l.whole { tops.push(folder_of(t, mut known, l.file).0) } }
+        for b in r.beats { if r.lanes[b.lane.to_u64()].whole { for k in b.first..b.end { ours[r.touches[k.to_u64()].place.to_u64()] = true } } }
         for i in 0..r.beats.len() { for k in r.beats[i].first..r.beats[i].end {
             let place = r.touches[k.to_u64()].place.to_u64()
+            if !ours[place] { continue }
             let id = r.spots[place].0
             let file = r.spots[place].1.clone()
             if id == NONE { continue }
@@ -385,6 +464,8 @@ pub fn Reel.settle(mut r: Reel, t: Tree) {
                 // Whoever is here already has all folders above it here too.
                 if (r.born.get(key) ?? NONE) != NONE { break }
                 r.born.insert(key, i.to_u32())
+                // The folder a repository is in has more in it.
+                if tops.contains(at) { break }
                 at = t.dirs[at.to_u64()].up
             }
         } }

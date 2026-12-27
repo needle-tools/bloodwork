@@ -21,6 +21,8 @@
 - Bloodwork in the terminal, for you and your agents: find sessions, projects and files, see where the space went, which sessions changed a file, what a session left on the disk, and what can be made again. Every command has `--json`, and none changes anything. See the README.
 - See only the projects that some sessions worked in: pick one or several sessions in the list. It goes the other way too: pick a folder to get all sessions that worked in it. You can narrow them down to live ones or by age.
 - Replay sessions in Projects too, not only in Disk.
+- Replay how the disk filled up: with History in Disk mode or "How the disk filled up" in Jump to. The map shows how much each place grew or shrank so far, and the timeline how full the disk was.
+- Replay sessions, commits of any number of repositories and disk growth together, in the order they happened. Press the layers button in a replay to add something or leave it out; the replay stays at the same moment. "Replay the last day" and "Replay the last week" in Jump to have all of it.
 - Settings have their own window. Choose which disks and folders to measure, also several at once and external ones, and what the command line may do.
 - Hide folders from the map with rules, such as `**/node_modules` or a folder's path. Hidden folders still count, so totals and growth agree with the disk. The window says how much is hidden, and the settings how much each rule hides.
 - Connections that go the same way are bundled. Point at a tie to see what's in it.
