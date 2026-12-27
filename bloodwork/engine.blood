@@ -79,6 +79,14 @@ priv const LATENCY_MS: u64 = 500
 /// How long changes are collected before they're read, while nobody looks and while someone works beside it.
 priv const LULL_AWAY_MS: u64 = 4000
 priv const LULL_BESIDE_MS: u64 = 1500
+/// With someone looking, it's this many times as long as the last reading took. So a small change shows at
+/// once, and a folder with thousands of files that a build changes all the time isn't read all the time.
+priv const LULL_TIMES: u64 = 50
+
+/// How long to collect changes after reading some took `spent` microseconds.
+pub fn lull_ms(gaze: Gaze, spent: u64) -> u64 {
+    match gaze { .Away => LULL_AWAY_MS, .Beside => LULL_BESIDE_MS, .Here => std.num.min(spent * LULL_TIMES / 1000, LULL_BESIDE_MS) }
+}
 priv const SAVE_EVERY_MS: u64 = 3_600_000
 priv const RETRY_MS: u64 = 300_000
 priv const EVENT_BYTES: u64 = 4_194_304
@@ -230,6 +238,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
     let dir = std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(std.bytes.rfind_byte(std.bytes.of_str(path), '/') ?? 0)])
     let growth_at: str = ""
     let heard: u64 = 0
+    let spent: u64 = 0
     let sampled: i64 = 0
     loop {
         let clock = std.time.wall_ns() / 1_000_000_000
@@ -276,6 +285,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             (out, lanes, l.index.sieve.clone())
         }
         if jobs.len() > 0 && !orders.stop {
+            let began = std.perf.now_ns()
             let pieces = read_round(jobs, sieve, dev, lanes)
             // What was read while a disk went away says nothing about it.
             if many { let m = EventSys.mounts(); if m != mounted { mounted = m; live.with { mut l => let _ = l.roll_call() } } }
@@ -283,6 +293,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
                 let _ = l.index.settle(pieces)
                 l.version += 1
             }
+            spent += (std.perf.now_ns() - began) / 1000
             continue
         }
         if live.with({ mut l => l.phase == .Live && std.mem.take(mut l.seek) }) { check = true }
@@ -319,7 +330,8 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         }
         if n == 0 { let most = std.num.min(nap, (SAMPLE_S * 1000).to_u64()); EventSys.wait(most) }
         // Something writes all the time, often to the same folders. While nobody looks closely, a few seconds' worth is read at once.
-        let lull: u64 = live.with { mut l => if l.phase == .Scanning || l.orders.waiting() { 0 } else if l.away { LULL_AWAY_MS } else if l.beside && l.phase == .Live { LULL_BESIDE_MS } else { 0 } }
+        let lull: u64 = live.with { mut l => if l.phase == .Scanning || l.orders.waiting() || (l.phase != .Live && !l.away) { 0 } else { lull_ms(if l.away { .Away } else if l.beside { .Beside } else { .Here }, spent) } }
+        spent = 0
         if lull > 0 { rest(mut heard, lull) }
     }
 }
