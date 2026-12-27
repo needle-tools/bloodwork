@@ -42,6 +42,8 @@
 
 ### Fixed
 
+- Files that are only in a cloud, such as iCloud or Google Drive, are never downloaded.
+- When macOS keeps folders of the disk to itself, there's a button to give Bloodwork Full Disk Access. Until then macOS asks for folders one by one.
 - Projects with more than 60,000 files show all of them.
 - Changes are noticed when someone commits in a submodule.
 - Bloodwork no longer keeps asking git about repositories with Git LFS in which nothing changed. With two of them, that took a sixth of a processor core for as long as the window was visible.

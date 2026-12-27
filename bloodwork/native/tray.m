@@ -653,3 +653,13 @@ int64_t bloodwork_zone(void) { return NSTimeZone.localTimeZone.secondsFromGMT; }
 void bloodwork_trim(void) { malloc_zone_pressure_relief(NULL, 0); }
 
 #include "edit.inc"
+
+// Whether macOS lets this app read everything. Otherwise it asks for one folder after another, and whoever
+// reads one waits for the answer. Asking about this file is the one question that never shows a window.
+uint8_t bloodwork_may_read_all(void) {
+    @autoreleasepool {
+        const int fd = open([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/com.apple.TCC/TCC.db"].fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) close(fd);
+        return fd >= 0 || errno != EPERM;
+    }
+}

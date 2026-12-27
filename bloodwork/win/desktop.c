@@ -274,3 +274,5 @@ uint64_t bloodwork_version(uint8_t *out, uint64_t room) {
     }
     return 0;
 }
+
+uint8_t bloodwork_may_read_all(void) { return 1; }

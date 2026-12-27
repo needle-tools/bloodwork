@@ -167,6 +167,8 @@ Download the zip from the [latest release](https://github.com/needle-tools/blood
 
 It maps your home folder by default. Pick another folder or the whole disk in the settings.
 
+To measure your home folder or the whole disk, give Bloodwork Full Disk Access in System Settings > Privacy & Security. Otherwise macOS asks for folders one by one, and Bloodwork waits for each answer. Files that are only in a cloud, such as iCloud or Google Drive, aren't downloaded.
+
 Indexing and search run on your Mac. Your files only change when you edit and save them. The index and drafts are in `~/Library/Application Support/Bloodwork`.
 
 ## Performance

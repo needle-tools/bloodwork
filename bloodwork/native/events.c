@@ -549,3 +549,9 @@ uint64_t bloodwork_busiest(const uint8_t *disk, uint64_t len, uint64_t fresh, ui
     }
     return at;
 }
+
+// Files that are only in a cloud, such as those of Google Drive or iCloud, stay there. Opening one would
+// download it, and wait for that for as long as it takes. Now it fails, for programs started from here too.
+__attribute__((constructor)) static void leave_clouds_alone(void) {
+    setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF);
+}
