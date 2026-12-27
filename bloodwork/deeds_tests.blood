@@ -76,3 +76,66 @@ test "nicify's own words are used for what it knows, and the older ones for the 
     let u = nicify.tool("Bash", "{\"command\":\"kiln --hot loaves\"}", "")
     assert deed_as(u, "/home/ada/shop").act == .Run && deed_as(u, "/home/ada/shop").what.contains("kiln")
 }
+
+test "waiting and then looking is waiting" {
+    let all: Vec<(str, Act, str)> = [
+        ("sleep 45; tail -3 pot.log", .Wait, "Wait for 45s · Read logs pot.log last 3"),
+        ("until grep -q ready pot.log; do sleep 2; done; cat pot.log", .Wait, "Wait for \"ready\" in pot.log · Read pot.log"),
+        ("sleep 2; npm test", .Test, "Wait for 2s · Run npm tests"),
+    ]
+    let wrong: str = ""
+    for (line, act, what) in all { let got = command_told(line); if got.0 != act || got.1 != what { wrong = "$wrong$line: ${got.1}\n" } }
+    assert wrong == ""
+}
+
+test "what's thrown away on the side isn't what a command is for" {
+    assert command_told("node pour.mjs > /tmp/tea.txt; rm -f /tmp/tea.txt").0 == .Run
+    assert command_told("rm -f cups.png; node draw-cups.mjs").0 == .Run
+    assert command_told("grep -c tea /tmp/a.txt; rm /tmp/a.txt").0 == .Search
+    assert command_told("rm -rf /tmp/tea").0 == .Gone && command_told("rm old.md; ls").0 == .Gone
+    let u = nicify.tool("Bash", "{\"command\":\"node pour.mjs > /tmp/tea.txt; tail -3 /tmp/tea.txt; rm -f /tmp/tea.txt\"}", "")
+    assert deed_as(u, "/home/ada/shop").act == .Run
+    // In the folder that's worked in, it matters.
+    let v = nicify.tool("Bash", "{\"command\":\"echo tea > /tmp/shop/list.txt\"}", "")
+    let d = deed_as(v, "/tmp/shop")
+    assert d.act == .New && d.path == "/tmp/shop/list.txt"
+}
+
+test "the picture fits the words that the agent has for it" {
+    let all: Vec<(str, str, Act)> = [
+        ("Wait for the first pot", "until [ -s pot.log ]; do sleep 2; done; cat pot.log", .Wait),
+        ("Wait for the kettle", "cat kettle.log", .Wait),
+        ("Check the kettle after a short wait", "cat a.log; sleep 20; tail -2 a.log", .Wait),
+        ("Check the kettle", "sleep 20; tail -2 a.log", .Read),
+        ("Compare five ways of pouring", "node pour.mjs > /tmp/one.txt; diff /tmp/one.txt two.txt; rm -rf /tmp/one.txt out", .Run),
+        ("Compare the two lists", "sort a.txt > /tmp/a; diff /tmp/a b.txt; rm /tmp/a", .Read),
+        ("Find where cups are washed", "cat src/cups.ts", .Search),
+        ("Read the list of cups", "python3 -c 'print(open(\\\"cups.txt\\\").read())'", .Read),
+        ("Read the rules for cups", "git log --oneline -3; cat RULES.md", .Read),
+        ("Show recent changes", "git log --oneline -3; cat RULES.md", .Git),
+        ("Start the kiln", "kiln --hot & until curl -s http://localhost:8080/ready; do sleep 1; done", .Run),
+        ("Start the shop", "(\\\"/opt/Tea Shop\\\" &); until curl -s http://localhost:8080/ready; do sleep 1; done", .Run),
+        ("Remove the old cups", "rm -r old", .Gone),
+        ("Remove the unused flag", "sed -i '' 's/--old//' src/cups.ts", .Edit),
+        ("Fix the handle and run the tests", "sed -i '' 's/a/b/' src/cups.ts && bun test", .Edit),
+        ("Run the tests", "rm -f out.txt; bun test > out.txt", .Test),
+        ("Commit the cups", "git add -A && git commit -m cups && git push", .Commit),
+        ("Commit and push", "git commit -m cups && git push", .Push),
+        ("Boil the water", "rm -f water.log; kiln --hot", .Run),
+    ]
+    let wrong: str = ""
+    for (about, line, act) in all {
+        let d = deed_of(std.bytes.of_str("{\"command\":\"$line\",\"description\":\"$about\"}"), "Bash", 0, "/home/ada/shop")
+        if d.act != act || d.what != about { wrong = "$wrong$about: ${d.act.icon()}\n" }
+    }
+    assert wrong == ""
+}
+
+test "tools without a command have a fitting picture" {
+    let found = deed_of(std.bytes.of_str("{\"query\":\"select:Monitor\"}"), "ToolSearch", 0, "/w")
+    assert found.act == .Search && found.what == "Look up tool Monitor"
+    assert deed_of(std.bytes.of_str("{\"cell_id\":\"3\"}"), "wait", 0, "/w").act == .Wait
+    let watched = deed_of(std.bytes.of_str("{\"description\":\"The kettle boils\",\"command\":\"tail -f kettle.log\"}"), "Monitor", 0, "/w")
+    assert watched.act == .Wait && watched.what == "The kettle boils"
+    assert deed_of(std.bytes.of_str("{\"function\":\"() => document.title\"}"), "mcp__browser__evaluate_script", 0, "/w").what == "Run a script in the page"
+}

@@ -1,0 +1,126 @@
+/// What a button is for, on a slip of glass that glides from one to the next.
+namespace bloodwork
+
+pub const TIP_H: f32 = 26.0
+/// How long the pointer rests before the first one shows, and for how long the next ones come at once.
+priv const TIP_WAIT_MS: f64 = 380.0
+priv const TIP_WARM_MS: f64 = 700.0
+priv const TIP_PAD: f32 = 10.0
+priv const TIP_GAP: f32 = 9.0
+
+pub struct Tip {
+    /// The button under the pointer, or "", and whether it was pressed, so that it needs no words.
+    pub key: str = ""
+    pub quiet: bool = false
+    pub text: str = ""
+    pub keys: str = ""
+    /// What it said before, while that fades.
+    pub old: str = ""
+    pub old_keys: str = ""
+    pub swap: f64 = 1.0
+    /// Where the button is, where the slip should be, and where it is.
+    at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub want: Quad = Quad {}
+    pub is: Quad = Quad {}
+    placed: bool = false
+    pub on: f64 = 0.0
+    waited: f64 = 0.0
+    warm: f64 = 0.0
+}
+
+/// The name of a shortcut as the system writes it.
+pub fn key_name(key: str, cmd: bool) -> str { if !cmd { key.clone() } else if on_windows() { "Ctrl+$key" } else { "⌘$key" } }
+
+/// What a button does and its shortcut, by its key and whether it's on. Nothing for one that says it itself.
+pub fn hint_of(key: str, on: bool) -> (str, str) {
+    let (text, keys): (str, str) = match key {
+        "browse" => (if on { "Hide the list" } else { "Show the list" }, key_name("B", true))
+        "projects" => ("Projects", key_name("1", true))
+        "disk" => ("Disk", key_name("2", true))
+        "live" => (if on { "Stop following" } else { "Follow sessions" }, "L")
+        "find" => ("Search", key_name("K", true))
+        "filters" => ("Filters", "")
+        "theme" => ("Settings", key_name(",", true))
+        "picture" => ("Save a picture", key_name("S", true))
+        "only" => (if on { "Show the controls" } else { "Hide the controls" }, "")
+        "peek" => (if on { "Hide details" } else { "Show details" }, key_name("I", true))
+        "before" => ("Previous round", "[")
+        "after" => ("Next round", "]")
+        "rounds" => ("All rounds", "")
+        "all" => ("Follow all sessions", "")
+        "play" => (if on { "Pause" } else { "Play" }, "")
+        "crew" => (if on { "Show all projects" } else { "Only projects it worked in" }, "")
+        "recap" => (if on { "Its steps" } else { "What it did" }, "")
+        "why" => ("Open in the transcript", "")
+        "close" => ("Close", "Esc")
+        _ => ("", "")
+    }
+    (text, keys)
+}
+
+/// Where a slip `w` wide goes for a button: below it, or above when there's no room below, inside the window.
+pub fn tip_spot(at: ui.Rect, w: f32, wide: f32, high: f32) -> Quad {
+    let x = std.f32.max(8.0, std.f32.min(wide - w - 8.0, at.x + at.w / 2.0 - w / 2.0))
+    let y = if at.y + at.h + TIP_H + 10.0 > high { at.y - TIP_H - 4.0 } else { at.y + at.h + 4.0 }
+    Quad { a: x, b: y, c: w, d: TIP_H }
+}
+
+/// The pointer is on a button.
+pub fn Tip.over(mut t: Tip, key: str, text: str, keys: str, at: ui.Rect) {
+    let other = t.key != key || t.at.x != at.x || t.at.y != at.y
+    if other { t.quiet = false; if t.on == 0.0 { t.waited = if t.warm > 0.0 { TIP_WAIT_MS } else { 0.0 } } }
+    t.key = key.clone(); t.at = at
+    if t.text == text && t.keys == keys { return }
+    // Words that nobody sees don't have to fade.
+    if t.on > 0.0 { t.old = std.mem.replace(mut t.text, text.clone()); t.old_keys = std.mem.replace(mut t.keys, keys.clone()); t.swap = 0.0 }
+    else { t.text = text.clone(); t.keys = keys.clone(); t.old = ""; t.old_keys = ""; t.swap = 1.0 }
+}
+
+pub fn Tip.leave(mut t: Tip) { t.key = ""; t.quiet = false }
+
+/// Goes on by `ms`. `w` is how wide the words are. True while anything moves.
+pub fn Tip.step(mut t: Tip, w: f32, wide: f32, high: f32, ms: f64) -> bool {
+    let there = t.key != "" && !t.quiet
+    if there { t.waited += ms } else { t.waited = 0.0 }
+    let show = there && (t.on > 0.0 || t.waited >= TIP_WAIT_MS)
+    let was = t.on
+    t.on = glide(t.on, if show { 1.0 } else { 0.0 }, ms, if show { 55.0 } else { 70.0 })
+    if show { t.warm = TIP_WARM_MS } else { t.warm = std.f64.max(0.0, t.warm - ms) }
+    if there { t.want = tip_spot(t.at, w, wide, high) }
+    // From one row of buttons to another it doesn't cross the window.
+    if !t.placed || was == 0.0 || std.f32.abs(t.want.b - t.is.b) > 60.0 { t.is = t.want; t.placed = true }
+    else {
+        t.is.a = slid(t.is.a, t.want.a, ms); t.is.b = slid(t.is.b, t.want.b, ms); t.is.c = slid(t.is.c, t.want.c, ms); t.is.d = t.want.d
+    }
+    t.swap = glide(t.swap, 1.0, ms, 60.0)
+    (there && !show) || t.warm > 0.0 && !show || (t.on != 0.0 && t.on != 1.0) || t.swap != 1.0 || t.is.a != t.want.a || t.is.c != t.want.c || t.is.b != t.want.b
+}
+
+priv fn slid(is: f32, want: f32, ms: f64) -> f32 { let n = glide(is.to_f64(), want.to_f64(), ms, 62.0).to_f32(); if std.f32.abs(n - want) < 0.05 { want } else { n } }
+
+pub fn App.tip_on(mut s: App, ms: f64) needs { DesktopSys } {
+    if s.tip.key == "" && s.tip.on == 0.0 && s.tip.warm == 0.0 { return }
+    let w = DesktopSys.text_width(std.bytes.of_str(s.tip.text), 11.5, false) + 2.0 + TIP_PAD * 2.0
+    if s.tip.keys != "" { w += DesktopSys.text_width(std.bytes.of_str(s.tip.keys), 11.5, false) + 2.0 + TIP_GAP }
+    if s.tip.step(w, s.w, s.h, ms) { s.fading = true }
+}
+
+priv fn draw_tip(s: App, mut v: ui.View<Msg>) {
+    let t = s.tip
+    if t.on <= 0.0 { return }
+    v.col("tip", ui.Box { w: .Fixed(t.is.a + t.is.c), h: .Hug, pad: ui.Insets { left: t.is.a, top: t.is.b } }) { mut v =>
+        // Its glass is part of the map. The tint keeps it readable over a panel, which the map isn't above.
+        v.stack("slip", ui.Box { w: .Fixed(t.is.c), h: .Fixed(TIP_H), style: v.style(ui.Style { bg: .Some(pane(0x0b1114u32, 0.66 * t.on.to_f32())), radius: 7.0 }) }) { mut v =>
+            tip_words(mut v, "old", t, t.old, t.old_keys, 1.0 - t.swap)
+            tip_words(mut v, "new", t, t.text, t.keys, t.swap)
+        }
+    }
+}
+
+priv fn tip_words(mut v: ui.View<Msg>, key: str, t: Tip, text: str, keys: str, much: f64) {
+    if text == "" || much <= 0.0 { return }
+    v.row(key, ui.Box { w: .Fixed(t.is.c), h: .Fixed(TIP_H), align: .Center, justify: .Center, gap: TIP_GAP, style: v.style(ui.Style { opacity: (much * t.on).to_f32() }) }) { mut v =>
+        v.text("t", text, words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+        if keys != "" { v.text("keys", keys, words(mut v, 11.5, ui.FACE_REGULAR, MUTED)) }
+    }
+}

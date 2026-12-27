@@ -1,0 +1,281 @@
+/// Everything a session did, step by step, as a list to scroll through. Only the rows in sight are drawn.
+/// Around the pointer they get bigger, as in the Dock.
+namespace bloodwork
+
+/// A step, and whether the session did it itself or one of its helpers.
+pub struct Done_ { pub d: Deed, pub top: bool = true }
+
+/// The steps of one session, the oldest first.
+pub struct Log {
+    /// Whose they are.
+    pub of: u64 = 0
+    pub all: Vec<Done_> = []
+    at: Map<u64, u64> = Map.new<u64, u64>()
+    pub version: u64 = 0
+    /// What was done before anyone looked has been asked for.
+    pub asked: bool = false
+}
+
+/// A row: a step that's done, or what the person asked, by its place in the log or among the rounds.
+@derive(Copy, Eq)
+pub enum LogRow { Did(u64), Asked(u64) }
+
+priv fn same_deed(a: Deed, b: Deed) -> bool { a.ended == b.ended && a.what == b.what && a.note == b.note && a.plus == b.plus && a.minus == b.minus && a.bad == b.bad && a.path == b.path && a.act == b.act }
+
+/// Takes in steps, and what's new about those that are known. Gives how many were done meanwhile.
+pub fn Log.hear(mut l: Log, all: Vec<Deed>, top: bool) -> u64 {
+    let done: u64 = 0
+    let late = false
+    for d in all {
+        let k = l.at.get(d.id) ?? NOWHERE
+        if k != NOWHERE {
+            if same_deed(l.all[k].d, d) { continue }
+            if l.all[k].d.ended == 0 && d.ended != 0 { done += 1 }
+            l.all[k].d = d.clone()
+        } else {
+            if l.all.len() > 0 { if l.all[l.all.len() - 1].d.began > d.began { late = true } }
+            l.at.insert(d.id, l.all.len())
+            l.all.push(Done_ { d: d.clone(), top })
+            if d.ended != 0 { done += 1 }
+        }
+        l.version += 1
+    }
+    if late { l.sort() }
+    done
+}
+
+/// Takes in what was read from the whole transcript. What's known from watching is newer.
+pub fn Log.recall(mut l: Log, all: Vec<Done_>) {
+    for e in all {
+        if l.at.contains(e.d.id) { continue }
+        l.at.insert(e.d.id, l.all.len())
+        let old = e.clone()
+        // Whatever it says, it's over when nobody saw it at work.
+        if old.d.ended == 0 { old.d.ended = old.d.began + 1 }
+        l.all.push(move old)
+    }
+    l.version += 1
+    l.sort()
+}
+
+priv fn Log.sort(mut l: Log) {
+    l.all.sort_by_key({ e => e.d.began })
+    l.at = Map.new<u64, u64>()
+    for i in 0..l.all.len() { l.at.insert(l.all[i].d.id, i) }
+}
+
+/// Reads a whole transcript for all that was done in it, and those of its helpers.
+pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> Vec<Done_> needs { std.sys.Fs } {
+    let out: Vec<Done_> = []
+    for i in 0..(helpers.len() + 1) {
+        let f = if i == 0 { file.clone() } else { helpers[i - 1].clone() }
+        if is_packed(f) { continue }
+        try {
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f))?
+            let a = Tail { s: Session { file: f.clone() }, teller, keeps: true }
+            let _ = a.take(map.view_of())
+            try { map.close()? } catch { _ => {} }
+            for d in a.past { out.push(Done_ { d: d.clone(), top: i == 0 }) }
+            for d in a.deeds { out.push(Done_ { d: d.clone(), top: i == 0 }) }
+        } catch { std.sys.IoError { .. } => {} }
+    }
+    out
+}
+
+/// The rows: what's done, with what was asked where that was. What's still going on is shown apart.
+pub fn Log.rows(l: Log, asked: Vec<Chapter>) -> Vec<LogRow> {
+    let out: Vec<LogRow> = []
+    let k: u64 = 0
+    for i in 0..l.all.len() {
+        while k < asked.len() && asked[k].at <= l.all[i].d.began { if asked[k].text != "" { out.push(.Asked(k)) }; k += 1 }
+        if l.all[i].d.ended != 0 && l.all[i].d.what != "" { out.push(.Did(i)) }
+    }
+    while k < asked.len() { if asked[k].text != "" { out.push(.Asked(k)) }; k += 1 }
+    out
+}
+
+pub const LOG_ROW: f64 = 24.0
+/// How much bigger a row gets under the pointer, and how far around it that reaches.
+priv const SWELL: f64 = 0.4
+priv const SWELLS: f64 = 40.0
+
+/// Rises from -1 to 1 around 0.
+priv fn bent(x: f64) -> f64 { let e = std.f64.exp(2.0 * std.f64.max(-20.0, std.f64.min(20.0, x))); (e - 1.0) / (e + 1.0) }
+
+/// How a list bulges `off` points from the pointer: how far a row moves away from it, and how big it is. The row
+/// at the pointer stays where it is, so what one points at never runs away.
+pub fn swell(off: f64, much: f64) -> (f64, f64) {
+    let x = off / SWELLS
+    (SWELL * SWELLS * 0.8862 * bent(1.1284 * x) * much, 1.0 + SWELL * std.f64.exp(-x * x) * much)
+}
+
+/// How the list stands.
+pub struct Scroll {
+    /// How far it's scrolled up from its end, in points, and where that's going.
+    pub is: f64 = 0.0
+    pub aim: f64 = 0.0
+    /// Where the pointer is in it, from its top, or below 0, and how much it bulges there.
+    pub y: f64 = -1.0
+    at: f64 = 0.0
+    pub much: f64 = 0.0
+    pub rows: Vec<LogRow> = []
+    of: [u64; 3] = [0u64; 3]
+}
+
+pub fn Scroll.most(c: Scroll, high: f64) -> f64 { std.f64.max(0.0, c.rows.len().to_f64() * LOG_ROW - high * 0.75) }
+
+/// `more` rows came at the end. Whoever reads further up keeps what they read where it is.
+pub fn Scroll.grew(mut c: Scroll, more: u64) {
+    let by = more.to_f64() * LOG_ROW
+    if c.aim > LOG_ROW * 1.5 { c.is += by; c.aim += by } else { c.is = std.f64.min(c.is + by, LOG_ROW * 4.0) }
+}
+
+pub fn Scroll.wheel(mut c: Scroll, dy: f64, precise: bool, high: f64) {
+    c.aim = std.f64.max(0.0, std.f64.min(c.most(high), c.aim - (if precise { dy } else { dy * 3.0 })))
+}
+
+/// Goes on by `ms`. True while it moves.
+pub fn Scroll.step(mut c: Scroll, ms: f64, high: f64) -> bool {
+    c.aim = std.f64.min(c.aim, c.most(high))
+    c.is = glide(c.is, c.aim, ms, 65.0)
+    let much: f64 = if c.y >= 0.0 { 1.0 } else { 0.0 }
+    if c.y >= 0.0 { c.at = if c.much == 0.0 { c.y } else { glide(c.at, c.y, ms, 28.0) } }
+    c.much = glide(c.much, much, ms, 80.0)
+    c.is != c.aim || c.much != much || (c.y >= 0.0 && c.at != c.y)
+}
+
+/// Where the middle of a row is, from the top of a list `high` points high, and how big it is.
+pub fn Scroll.place(c: Scroll, i: u64, high: f64) -> (f64, f64) {
+    let y = high - SWELL * SWELLS * 0.9 - ((c.rows.len() - i).to_f64() - 0.5) * LOG_ROW + c.is
+    let (by, big) = swell(y - c.at, c.much)
+    (y + by, big)
+}
+
+/// The rows that can be seen: the first, and the one after the last.
+pub fn Scroll.seen(c: Scroll, high: f64) -> (u64, u64) {
+    let n = c.rows.len()
+    let low = std.f64.max(0.0, std.f64.floor((c.is - LOG_ROW * 2.0) / LOG_ROW)).to_u64()
+    let far = std.f64.ceil((c.is + high + LOG_ROW) / LOG_ROW).to_u64()
+    (if far >= n { 0 } else { n - far }, if low >= n { 0 } else { n - low })
+}
+
+/// The row the pointer is on.
+pub fn Scroll.row_under(c: Scroll, high: f64) -> Option<u64> {
+    if c.y < 0.0 { return .None }
+    let (a, b) = c.seen(high)
+    for i in a..b { let (y, big) = c.place(i, high); if std.f64.abs(y - c.y) <= LOG_ROW * big / 2.0 { return .Some(i) } }
+    .None
+}
+
+/// Keeps the steps of the session one looks at.
+pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys } {
+    let key = s.viewed()
+    if key == 0 { return }
+    if s.watch.log.of != key { s.watch.log = Log { of: key }; s.watch.scroll = Scroll {} }
+    let more: u64 = 0
+    for k in s.watch.tracks { if k.r.root == key { more += s.watch.log.hear(k.deeds, k.top()) } }
+    if more > 0 && s.watch.log.asked { s.watch.scroll.grew(more) }
+    let files = s.watch.line.files.clone()
+    if !s.watch.log.asked && files.len() > 0 && s.watch.line_of == key {
+        s.watch.log.asked = true
+        let teller: Teller = .Claude
+        for b in s.briefs { if b.key == key { teller = b.teller } }
+        study.with { mut u => u.ask.push(.Steps { file: files[0].clone(), helpers: files[1..files.len()].to_vec(), teller }); u.ask.push(.Took { file: files[0].clone(), helpers: files[1..files.len()].to_vec() }) }
+        EventSys.nudge()
+    }
+    let named: u64 = 0
+    for c in s.watch.line.chapters { if c.text != "" { named += 1 } }
+    let now: [u64; 3] = [s.watch.log.version, s.watch.line_told, s.watch.line.chapters.len() * 1000 + named]
+    if s.watch.scroll.of != now { s.watch.scroll.of = now; s.watch.scroll.rows = s.watch.log.rows(s.watch.line.chapters) }
+    if s.watch.scroll.step(ms, s.log_h().to_f64()) { s.fading = true }
+}
+
+/// How much room the steps have.
+pub fn App.log_h(s: App) -> f32 { std.f32.max(90.0, std.f32.min(430.0, s.h - TOP_H - s.watch_h() - 60.0 - s.watch.busy_h)) }
+
+/// How wide a step gets, and one that's pointed at.
+pub fn App.log_w(s: App) -> (f32, f32) {
+    let room = s.ruler_at().1
+    (std.f32.min(room, std.f32.max(340.0, std.f32.min(560.0, room * 0.42))), std.f32.min(room, 940.0))
+}
+
+priv fn quarter(x: f64) -> f32 { (std.f64.round(x * 4.0) / 4.0).to_f32() }
+
+priv fn draw_log(s: App, mut v: ui.View<Msg>) {
+    let c = s.watch.scroll
+    let high = s.log_h()
+    let (wide, most) = s.log_w()
+    let (from, to) = c.seen(high.to_f64())
+    let on = c.row_under(high.to_f64()) ?? NOWHERE
+    // The map is there again right beside the words.
+    let reach: f32 = 0.0
+    v.stack("log", ui.Box { w: .Fixed(most), h: .Fixed(high) }) { mut v => for i in from..to {
+        let (y, big) = c.place(i, high.to_f64())
+        let tall = (LOG_ROW * big).to_f32()
+        let top = y.to_f32() - tall / 2.0
+        if top < -tall * 0.5 || top + tall > high + 6.0 { continue }
+        // It gets faint towards the top, where the list goes on, and at the bottom once it's scrolled up.
+        let light = std.f64.min(1.0, std.f64.max(0.0, y) / (high.to_f64() * 0.42) + 0.06) * std.f64.min(1.0, std.f64.max(0.0, high.to_f64() + 4.0 - y) / 14.0)
+        let hot = std.f64.max(0.0, (big - 1.0) / SWELL)
+        let much = std.f64.max(light, hot * std.f64.min(1.0, std.f64.max(0.0, y) / 20.0)).to_f32()
+        let size = quarter(12.0 * (1.0 + (big - 1.0) * 0.8))
+        let font = ui.Font.sized(size, ui.FACE_REGULAR)
+        let small_ = quarter(10.5 * (1.0 + (big - 1.0) * 0.6))
+        let mono = ui.Font.sized(small_, ui.FACE_MONO)
+        let room = if i == on { most } else { wide }
+        let sign = (13.0 * big).to_f32()
+        match c.rows[i] {
+            .Asked(k) => {
+                if k >= s.watch.line.chapters.len() { continue }
+                let text = s.watch.line.chapters[k].text.clone()
+                let w = std.f32.min(room, v.measure_text(text, ui.Font.sized(size, ui.FACE_MEDIUM)) + sign + 33.0)
+                reach = std.f32.max(reach, w)
+                v.col_ix(0x10_0000_0000 + k, ui.Box { w: .Fixed(w), h: .Hug, pad: ui.Insets { top } }) { mut v =>
+                    v.row("row", ui.Box { w: .Fixed(w), h: .Fixed(tall), align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(pane(0x16242bu32, 0.62)), radius: tall / 2.0, opacity: much, pad: ui.Insets { left: 9.0, right: 12.0 } }) }) { mut v =>
+                        v.on_click(.GoBeat(s.watch.line.chapters[k].beat))
+                        v.row("sign", ui.Box { w: .Fixed(sign), h: .Fixed(sign), align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", "rounds", sign - 1.0, ON_AIR) }
+                        v.text_box("what", text, .Fill, .Fixed(size + 5.0), v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_MEDIUM), color: .Some(ink(0xffffffu32)) }))
+                    }
+                }
+            }
+            .Did(k) => {
+                let e = s.watch.log.all[k]
+                let d = e.d
+                let took = took_text(d.ended - d.began)
+                let extra: Vec<(str, u32)> = []
+                if d.plus > 0 { extra.push(("+${count_text(d.plus)}", GREW_LINES)) }
+                if d.minus > 0 { extra.push(("−${count_text(d.minus)}", GONE)) }
+                if d.note != "" { extra.push((if i == on { d.note.clone() } else { shorter(d.note, 28) }, if d.bad { GONE } else { MUTED })) }
+                if took != "" { extra.push((took, MUTED)) }
+                if i == on { extra.push((clock_time(d.began, s.zone_s), 0x6f7d81u32)) }
+                let rest: f32 = 8.0 + sign + 8.0 + 11.0 + (if e.top { 0.0 } else { 14.0 })
+                for x in extra { rest += v.measure_text(x.0, mono) + 10.0 }
+                let said = std.f32.min(std.f32.max(60.0, room - rest), v.measure_text(d.what, font) + 2.0)
+                reach = std.f32.max(reach, rest + said)
+                v.col_ix(d.id % 1_000_000_007, ui.Box { w: .Fixed(rest + said), h: .Hug, pad: ui.Insets { top } }) { mut v =>
+                    v.row("row", ui.Box { w: .Fixed(rest + said), h: .Fixed(tall), align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(pane(if i == on { 0x1a262cu32 } else { 0x0a1014u32 }, (0.42 + 0.5 * hot).to_f32())), radius: tall / 2.0, opacity: much, pad: ui.Insets { left: if e.top { 8.0 } else { 22.0 }, right: 8.0 } }) }) { mut v =>
+                        if d.path != "" && d.act != .Gone { v.on_click(.ShowFull(d.path.clone())) }
+                        v.row("sign", ui.Box { w: .Fixed(sign), h: .Fixed(sign), align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, sign, if d.bad { GONE } else { d.act.tint() }) }
+                        v.text_box("what", d.what, .Fixed(said), .Fixed(size + 5.0), v.style(ui.Style { font, color: .Some(ink(if i == on { 0xffffffu32 } else { TEXT })) }))
+                        for q in 0..extra.len() { v.row_ix(q, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", extra[q].0, v.style(ui.Style { font: mono, color: .Some(ink(extra[q].1)) })) } }
+                    }
+                }
+            }
+        }
+    }
+        // Back to the end from far up.
+        if c.aim > LOG_ROW * 3.0 { v.col("last", ui.Box { w: .Fixed(326.0), h: .Hug, pad: ui.Insets { left: 250.0, top: high - 26.0 } }) { mut v =>
+            v.row("chip", ui.Box { w: .Fixed(76.0), h: .Fixed(24.0), align: .Center, justify: .Center, gap: 5.0, style: v.style(ui.Style { bg: .Some(pane(0x22323au32, 0.96)), hover_bg: .Some(pane(0x2f444eu32, 1.0)), radius: 12.0, fade_enter: true }) }) { mut v =>
+                v.on_click(.LogWheel(1.0e9, true))
+                icon(mut v, "icon", "chevron-down", 9.0, TEXT)
+                v.text("t", "Latest", words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+            }
+        } }
+    }
+    v.on_input { move e => match e.kind {
+        .Move => .Send(.LogAt(if e.x < reach + 12.0 { e.y } else { -1.0 }))
+        .Leave => .Send(.LogAt(-1.0))
+        .Wheel { dx: _, dy, precise } => if e.x < reach + 12.0 { .Send(.LogWheel(dy, precise)) } else { .Pass }
+        _ => .Pass
+    } }
+}

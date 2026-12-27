@@ -128,6 +128,7 @@ fn say_known(mut out: Vec<Part>, name: str, v: Val) -> bool {
         return true
     }
     if among(name, "ls list list_dir") && path != "" { out.append_move(Did.Folder { targets: [path] }.say()); return true }
+    if name == "toolsearch" && v.said("query") != "" { put(mut out, tools_words(v.said("query"))); return true }
     let pattern = v.said_any("pattern query")
     if pattern != "" && (name.contains("grep") || name.contains("search") || name.contains("rg")) {
         let paths: Vec<str> = []
@@ -137,6 +138,17 @@ fn say_known(mut out: Vec<Part>, name: str, v: Val) -> bool {
     }
     if among(name, "webfetch web_fetch fetch") && v.said("url") != "" { put(mut out, "Fetch ${cut_url(v.said("url"))}"); return true }
     false
+}
+
+/// What an agent asks for when it looks for tools: some by name, or words.
+priv fn tools_words(query: str) -> str {
+    if !query.starts_with("select:") { return "Search tools for \"$query\"" }
+    let names: Vec<str> = []
+    for n in query[7..query.len()].clone().split(",") { let t = std.text.trim(n); if t != "" { names.push(if t.contains("__") { in_words(bare_name(t)) } else { t }) } }
+    let more = if names.len() > 3 { ", +${names.len() - 3} more" } else { "" }
+    let one = names.len() == 1
+    names.truncate(3)
+    "Look up ${if one { "tool" } else { "tools" }} ${std.text.join(names, ", ")}$more"
 }
 
 fn makes_images(name: str) -> bool { name.contains("image_generation") || name.contains("imagegeneration") }
@@ -186,6 +198,8 @@ priv fn say_edits(mut out: Vec<Part>, c: Call) -> bool {
 /// Tools for helpers, questions and plans.
 priv fn say_agent(mut out: Vec<Part>, name: str, v: Val) -> bool {
     let who = v.said_any("target to agent_id agent_name id")
+    // A long number says nothing about who it is.
+    if who.len() > 11 && !has_byte(who, 32) && std.bytes.of_str(who).filter({ c => is_num(c) }).len() > 3 { who = "" }
     let words = if among(name, "agent task spawn_agent") { with_more("Start helper", v.said_any("description task_name name subagent_type")) }
         else if among(name, "send_message sendmessage send_input") { with_more(if who == "" { "Message helper" } else { "Message $who" }, readable_message(v)) }
         else if name == "followup_task" { with_more(if who == "" { "Give helper another task" } else { "Give $who another task" }, readable_message(v)) }

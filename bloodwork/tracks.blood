@@ -79,6 +79,12 @@ pub struct Watch {
     at: u32 = NONE
     /// Per project on the map, whether someone's there.
     cast: Vec<bool> = []
+    /// Of the one that's looked at: all its steps, how that list stands, how much room the ones that go on
+    /// take below it, and what it did altogether.
+    pub log: Log = Log {}
+    pub scroll: Scroll = Scroll {}
+    busy_h: f32 = 0.0
+    pub recap: Recap = Recap {}
 }
 
 /// Places that are remembered, steps in the line below, and places it may be behind.
@@ -86,7 +92,7 @@ priv const TRAIL: u64 = 9
 priv const BEATS: u64 = 40
 priv const MOST_BEHIND: u64 = 5
 /// How long the view stays with one that's done.
-priv const DONE_MS: i64 = 20_000
+priv const DONE_MS: i64 = 60_000
 /// How long it takes from one place to the next, and stays there.
 priv const WAY_MS: f64 = 520.0
 priv const STAY_MS: f64 = 260.0
@@ -104,7 +110,13 @@ pub fn Watch.follows(w: Watch, root: u64) -> bool { w.only.len() == 0 || w.only.
 
 /// Takes in what's new. Sessions keep their colour for as long as they're here.
 pub fn Watch.take(mut w: Watch, all: Vec<Runner>) {
-    for k in mut w.tracks { k.here = w.only.contains(k.r.key) || all.any({ r => r.key == k.r.key }) }
+    // Whoever was at work while someone looked stays when it's done. Nothing goes away under one's eyes.
+    for k in mut w.tracks {
+        let gone = !all.any({ r => r.key == k.r.key })
+        k.here = !gone || k.top()
+        if gone { k.r.doing = .Finished; k.r.going = [] }
+    }
+    w.leave_most()
     // The same one gets the same colour again whenever nobody else has it. By key, so it doesn't matter
     // who was heard first.
     let fresh: Vec<u64> = []
@@ -147,6 +159,20 @@ pub fn Watch.take(mut w: Watch, all: Vec<Runner>) {
     } }
     w.told += 1
 }
+
+/// Those that have been done for the longest leave when there are too many.
+priv fn Watch.leave_most(mut w: Watch) {
+    let done: Vec<(i64, u64)> = []
+    for k in w.tracks { if k.top() && k.here && k.r.doing == .Finished && !w.only.contains(k.r.key) { done.push((k.r.since, k.r.key)) } }
+    if done.len() <= MOST_DONE { return }
+    done.sort_by_key({ d => d.0 })
+    done.truncate(done.len() - MOST_DONE)
+    for k in mut w.tracks { if done.any({ d => d.1 == k.r.key }) { k.here = false } }
+}
+
+priv const MOST_DONE: u64 = 8
+
+pub fn Watch.knows(w: Watch, key: u64) -> bool { w.tracks.any({ k => k.r.key == key && k.here }) }
 
 priv fn last_stays(all: Vec<Stay>, n: u64) -> Vec<Stay> { let out: Vec<Stay> = []; for i in (if all.len() > n { all.len() - n } else { 0 })..all.len() { out.push(all[i].clone()) }; out }
 
@@ -378,6 +404,9 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
         let at = s.one_at()
         if at != s.watch.at { s.watch.at = at; let _ = s.locate_at(t, at) }
     }
+    s.log_on(ms, study)
+    s.watch.busy_h = s.busy_high()
+    s.recap_on(t, version, ms)
     s.steer(t, ms)
 }
 
@@ -429,16 +458,21 @@ priv fn App.attention(mut s: App, t: Tree) -> Vec<Spot> {
 /// Takes the view along. It rests for as long as everyone is in sight.
 priv fn App.steer(mut s: App, t: Tree, ms: f64) {
     if !s.watch.on || !s.watch.view || s.flying || s.pressed || s.zoom_left != 0.0 { return }
-    let spots = s.attention(t)
-    if spots.len() == 0 { return }
+    let recaps = s.recaps()
+    let spots: Vec<Spot> = if recaps { [] } else { s.attention(t) }
+    let whole: Option<Camera> = if recaps { s.recap_view() } else { .None }
+    if spots.len() == 0 && whole is .None { return }
     let need = area_of(spots)
     let m = s.map()
     let z = m.cam.zoom
-    let seen = Area { x: m.cam.x + ((m.left + m.w - m.right) / 2.0 - m.cx()) / z, y: m.cam.y + ((m.top + m.h - m.bottom) / 2.0 - m.cy()) / z, w: m.free_w() / 2.0 / z, h: m.free_h() / 2.0 / z }
-    let to = m.around(need.x, need.y, need.w * 2.5, need.h * 2.5)
+    let beside = s.beside()
+    let seen = Area { x: m.cam.x + ((m.left + beside + m.w - m.right) / 2.0 - m.cx()) / z, y: m.cam.y + ((m.top + m.h - m.bottom) / 2.0 - m.cy()) / z, w: (m.free_w() - beside) / 2.0 / z, h: m.free_h() / 2.0 / z }
+    let to = m.around(need.x, need.y, need.w * 2.5 * m.free_w() / (m.free_w() - beside), need.h * 2.5)
     let home = m.home()
-    if to.zoom < home.zoom { to = home }
+    if to.zoom < home.zoom { to = home; to.zoom *= (m.free_w() - beside) / m.free_w() }
+    to.x -= beside / 2.0 / to.zoom
     let wait = patience(seen, need)
+    if whole is .Some(c) { to = c; wait = .Some(500.0) }
     // On the whole map there's nothing further out, and nothing closer when it's as close as it gets.
     if !s.watch.fresh && std.f64.abs(to.zoom / z - 1.0) < 0.02 && std.f64.hypot(to.x - m.cam.x, to.y - m.cam.y) * z < 8.0 { wait = .None }
     if !s.watch.fresh {
@@ -452,7 +486,7 @@ priv fn App.steer(mut s: App, t: Tree, ms: f64) {
     s.watch.view = true
     let deep = std.f64.abs(std.f64.ln(s.to.zoom / s.from.zoom))
     // Slower than when someone asks for it: nobody did.
-    s.flight_ns = (std.f64.min(1200.0 + deep * 330.0, 2400.0) * 1_000_000.0).to_u64()
+    s.flight_ns = ((if recaps { std.f64.min(2000.0 + deep * 400.0, 3200.0) } else { std.f64.min(1200.0 + deep * 330.0, 2400.0) }) * 1_000_000.0).to_u64()
     s.fading = true
 }
 
@@ -559,7 +593,9 @@ pub fn App.set_marks(mut s: App, ms: f64) {
     }
     w.set_pops(m)
     if moving { s.fading = true }
+    if w.recap.much > 0.0 { for g in mut w.tags { g.alpha *= (1.0 - w.recap.much).to_f32() } }
     s.watch = move w
+    s.recap_marks()
 }
 
 /// How much of a name on the map is left beside the words of the marks.
@@ -577,8 +613,10 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
     let at: Map<u64, u64> = Map.new<u64, u64>()
     for i in 0..m.cells.len() { at.insert(m.cells[i].key(), i) }
     out.heat = Vec.filled(m.cells.len(), 0.0f64)
+    let tint_ = LOOKED
     for k in w.tracks {
-        let much = k.there * k.lit * w.much
+        let much = k.there * k.lit * w.much * (1.0 - w.recap.much)
+        if k.top() && k.r.key == s.watch.log.of { tint_ = k.tint() }
         if much < 0.01 || k.been.len() == 0 { continue }
         let n = k.been.len()
         let calm = if k.r.doing == .Finished { 0.55 } else { 1.0 }
@@ -629,11 +667,12 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
         k.draw_run(mut out.wires, c, much, s.now_ms, m)
         if k.r.doing != .Finished { push_line(mut out.wires, c, c, if asks { 6.0 } else { 4.6 }, much, if asks { 0xffffffu32 } else { blend(tint, 0xffffffu32, 0.75, 1.0) }, m) }
     }
+    s.recap_scene(t, m, at, tint_, mut out)
     out
 }
 
 priv fn draw_marks(s: App, mut v: ui.View<Msg>) {
-    for g in if s.reel.what != .Nothing { s.chase.tags } else { s.watch.tags } {
+    for g in if s.reel.what != .Nothing { s.chase.tags } else if s.watch.recap.much > 0.5 { s.watch.recap.marks } else { s.watch.tags } {
         v.col_ix(0x6000_0000 + g.key, ui.Box { w: .Fixed(g.x + g.w), h: .Hug, pad: ui.Insets { left: g.x, top: g.y } }) { mut v =>
             v.row("tag", ui.Box { w: .Fixed(g.w), h: .Fixed(16.0), align: .Center, justify: .Center, gap: 4.0, style: v.style(ui.Style { bg: .Some(pane(0x0a1014u32, 0.62 * g.alpha)), radius: 8.0 }) }) { mut v => if g.icon != "" { v.row("sign", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: v.style(ui.Style { opacity: g.alpha }) }) { mut v => icon(mut v, "icon", g.icon, 11.0, g.tint) } }; v.text_box("t", g.text, .Fixed(if g.icon == "" { g.w } else { g.w - 22.0 }), .Fixed(13.0), v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_MONO, .Center), color: .Some(pane(g.tint, g.alpha)) })) }
         }
@@ -659,6 +698,8 @@ pub fn Watch.lanes(w: Watch, most: u64) -> Vec<u64> {
     all
 }
 
+/// The buttons at the right end.
+priv const SET_ROOM: f32 = 196.0
 priv const BEAT_H: f32 = 13.0
 
 /// The sessions that are followed, below the map: what each is about, what it does now, and its pulse.
@@ -667,12 +708,12 @@ priv fn draw_watch(s: App, mut v: ui.View<Msg>) {
     let around = v.style(ui.Style { fade_enter: true, fade_exit: true, pad: ui.Insets { left, bottom: 14.0 } })
     let many: u64 = 0
     for k in s.watch.tracks { if k.top() && k.here { many += 1 } }
-    let room = wide - 156.0
+    let room = wide - SET_ROOM
     let (fit, each) = lanes_in(room, many)
     let one = s.one_key()
     v.col("watch", ui.Box { w: .Fixed(left + wide), h: .Fill, justify: .End, style: around }) { mut v =>
         if s.past_open && s.has_line() { v.row("rounds", ui.Box { pad: ui.Insets { bottom: 6.0 } }) { mut v => draw_chapters(s, mut v) } }
-        else if one != 0 { draw_feed(s, mut v, one) } else if many == 1 { for k in s.watch.tracks { if k.top() && k.here { draw_feed(s, mut v, k.r.key) } } }
+        else if s.recaps() { draw_recap(s, mut v) } else if s.viewed() != 0 { draw_log(s, mut v); draw_busy(s, mut v, s.viewed()) }
         v.row("lanes", ui.Box { w: .Fixed(wide), h: .Fixed(58.0), align: .End }) { mut v =>
             if many == 0 { caption(mut v, "none", if s.watch.version == 0 { "Looking for sessions" } else { "No session is at work" }) }
             for i in s.watch.lanes(fit) {
@@ -705,7 +746,7 @@ priv fn draw_watch(s: App, mut v: ui.View<Msg>) {
                 }
             }
             v.spacer("push", .Fill, .Fixed(1.0))
-            v.col("set", ui.Box { w: .Fixed(156.0), h: .Fixed(58.0), align: .End, justify: .End }) { mut v =>
+            v.col("set", ui.Box { w: .Fixed(SET_ROOM), h: .Fixed(58.0), align: .End, justify: .End }) { mut v =>
                 if many > fit { caption(mut v, "more", "${many - fit} more") }
                 if s.has_line() { v.row("back", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center }) { mut v =>
                     tool(mut v, "before", "before", "", false, TEXT, .GoRound(true))
@@ -713,6 +754,7 @@ priv fn draw_watch(s: App, mut v: ui.View<Msg>) {
                     if many > 1 { tool(mut v, "all", "all", "", false, TEXT, .WatchThis(one)) }
                 } }
                 v.row("do", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center }) { mut v =>
+                    if s.viewed() != 0 { let on = s.recaps(); tool(mut v, "recap", "results", "", on, TEXT, .Recap) }
                     tool(mut v, "crew", "isolate", "", s.scope_ == .Crew && s.mode == .Projects, TEXT, .CrewFlip)
                     tool(mut v, "view", "live", if s.watch.view { "Following" } else { "Follow" }, s.watch.view, if s.watch.view { TEXT } else { MUTED }, .WatchView)
                     tool(mut v, "close", "close", "", false, TEXT, .Watch)

@@ -128,16 +128,45 @@ priv fn put_paths(mut out: Vec<Part>, targets: Vec<str>) {
     let lines: Vec<str> = []
     for t in targets { let (p, l) = path_and_lines(t); paths.push(p); lines.push(l) }
     let shown = short_paths(paths)
+    let (nameless, lost): (u64, u64) = (0, 0)
+    // One with a * is several.
+    for p in paths { if is_unknown(p) { lost += 1; nameless += if has_byte(without_unknown(p), '*') { 2 } else { 1 } } }
+    let (any, told) = (false, false)
     for i in 0..paths.len() {
-        if i > 0 { put(mut out, ", ") }
+        if is_unknown(paths[i]) {
+            if told { continue }
+            told = true
+            if lost == targets.len() { put_nameless(mut out, nameless); return }
+            put(mut out, "${if any { ", " } else { "" }}${if nameless == 1 { "a file" } else { "some files" }}")
+            any = true
+            continue
+        }
+        if any { put(mut out, ", ") }
+        any = true
         let whole = "${paths[i]}${lines[i]}"
         match place_of(paths[i]) {
             .File => out.push(.Path { text: "${shown[i]}${lines[i]}", path: paths[i].clone(), range: lines[i].clone() })
             .Stream => put(mut out, whole)
-            .Url | .Symbolic => out.push(.Link { text: whole, target: paths[i].clone() })
+            .Url => out.push(.Link { text: without_unknown(whole), target: paths[i].clone() })
+            .Symbolic => out.push(.Link { text: "${known_name(paths[i])}${lines[i]}", target: paths[i].clone() })
         }
     }
 }
+
+/// Words that say enough without a name after them.
+priv const SAY_ENOUGH: str = "folder folders directory directories path file files script image media link metadata space process processes patch archive"
+
+/// Says something for files that nobody knows the names of.
+priv fn put_nameless(mut out: Vec<Part>, n: u64) {
+    if out.len() > 0 { if out[out.len() - 1] is .Text(before) {
+        let words = std.text.trim_end(before)
+        let last = after_space(words)
+        if words != before && among(last, SAY_ENOUGH) { out[out.len() - 1] = .Text(words); return }
+        if last == "to" && words.ends_with("Go to") { put(mut out, "a folder"); return }
+    } }
+    put(mut out, if n == 1 { "a file" } else { "some files" })
+}
+priv fn after_space(s: str) -> str { let b: [u8] = s; if std.bytes.rfind_byte(b, 32) is .Some(at) { s[(at + 1)..b.len()].clone() } else { s.clone() } }
 
 priv fn put_path(mut out: Vec<Part>, target: str) { put_paths(mut out, [target.clone()]) }
 

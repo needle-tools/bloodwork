@@ -92,7 +92,7 @@ pub fn Tail.begin(mut a: Tail, move d: Deed) {
     a.turns += 1
     if d.id != 0 { if a.deeds.find_index({ x => x.id == d.id }) is .Some(_) { return } }
     a.deeds.push(move d)
-    if a.deeds.len() > MOST_DEEDS { let left: Vec<Deed> = []; for i in 1..a.deeds.len() { left.push(a.deeds[i].clone()) }; a.deeds = left }
+    if a.deeds.len() > MOST_DEEDS { if a.keeps { a.past.push(a.deeds[0].clone()) }; let left: Vec<Deed> = []; for i in 1..a.deeds.len() { left.push(a.deeds[i].clone()) }; a.deeds = left }
 }
 
 /// A tool is done.
@@ -135,6 +135,14 @@ fn Tail.keep(mut a: Tail, id: u64, move u: nicify.Use) {
 /// Everything is over, whatever was going on.
 pub fn Tail.end_all(mut a: Tail, at: i64) { for d in mut a.deeds { if d.ended == 0 { d.ended = std.num.max(at, d.began + 1); a.turns += 1 } } }
 
+/// Whether a file is only there for a while. One in the folder that's worked in never is.
+priv fn is_passing(path: str, cwd: str) -> bool {
+    if cwd != "" && path.starts_with("$cwd/") { return false }
+    for start in ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"] { if path.starts_with(start) { return true } }
+    path.contains("/scratchpad/") || path.contains("\\Temp\\") || path.contains("$$")
+}
+priv fn only_looks(a: Act) -> bool { a == .Read || a == .Search || a == .Git || a == .Wait }
+
 /// What a command does as an act, and how much it matters among others.
 priv fn act_of_did(d: nicify.Did) -> (Act, u64) {
     match d {
@@ -144,7 +152,7 @@ priv fn act_of_did(d: nicify.Did) -> (Act, u64) {
         .Cmake { .. } => (.Build, 80)
         .Package { action, .. } => if action == "install" { (.Install, 75) } else { (.Run, 45) }
         .Docker { action, .. } => if action.contains("build") { (.Build, 78) } else { (.Run, 45) }
-        .Files { work, .. } => match work { .Create => (.New, 22), .Delete => (.Gone, 60), .Copy => (.New, 40), .Move => (.Edit, 40) }
+        .Files { work, .. } => match work { .Create => (.New, 22), .Delete => (.Gone, if d is .Files { targets, .. } { if targets.len() > 0 && targets.all({ t => is_passing(t, "") }) { 5 } else { 41 } } else { 41 }), .Copy => (.New, 40), .Move => (.Edit, 40) }
         .Image { .. } => (.New, 45)
         .Database { .. } => (.Data, 65)
         .Fetch { .. } | .Browser { .. } | .Workflow { .. } | .Transfer { .. } | .Tunnel { .. } => (.Web, 50)
@@ -153,7 +161,7 @@ priv fn act_of_did(d: nicify.Did) -> (Act, u64) {
         .Script { .. } | .Stop { .. } | .Runtime { .. } | .Umask { .. } | .Batch { .. } | .Wsl { .. } => (.Run, 42)
         .Does { doing, .. } => match doing {
             .Build => (.Build, 80), .Install => (.Install, 75), .Change => (.Edit, 57), .Pack | .Copy => (.New, 40), .Compare | .Look => (.Read, 20), .Read => (.Read, 25)
-            .Stop => (.Run, 40), .Device => (.Run, 46), .Web | .Repo => (.Web, 55), .Script => (.Run, 42), .Run => (.Run, 24)
+            .Stop => (.Run, 40), .Device => (.Run, 46), .Web | .Repo => (.Web, 55), .Script => (.Run, 42), .Run => (.Run, 24), .Wait => (.Wait, 10)
         }
         _ => (.Read, 25)
     }
@@ -162,6 +170,8 @@ priv fn act_of_did(d: nicify.Did) -> (Act, u64) {
 priv fn most_telling(all: Vec<nicify.Did>) -> u64 {
     let (best, much): (u64, u64) = (NOWHERE, 0)
     for i in 0..all.len() { let n = act_of_did(all[i]).1; if n > much { best = i; much = n } }
+    // One that waits, and then only looks, is waiting.
+    if all.all({ d => only_looks(act_of_did(d).0) }) { return all.find_index({ d => act_of_did(d).0 == .Wait }) ?? best }
     best
 }
 
@@ -177,6 +187,46 @@ priv fn what_did(did: Vec<nicify.Did>, all: str) -> (Act, str) {
 /// What a line for the shell does.
 pub fn command_told(command: str) -> (Act, str) { let n = nicify.nicify(command); what_did(n.did, if n.whole { n.text } else { "" }) }
 
+/// What a tool that runs no command does, by the picture that goes with it.
+priv fn act_of_icon(u: nicify.Use) -> Act {
+    if u.text.starts_with("Start helper") || u.text.starts_with("Message ") { return .Helper }
+    match u.icon { "search" => .Search, "read" => .Read, "wait_for" => .Wait, "fetch" | "navigate_page" => .Web, "database" => .Data, "git" => .Git, _ => .Run }
+}
+
+/// What the main action is in the words that an agent has for a command. They come first; what's done says the rest.
+priv fn act_in_words(about: str, d: Deed, u: nicify.Use) -> Act {
+    let words: Vec<str> = []
+    for w in lower(about).split(" ") { let t = w.replace(",", "").replace(".", "").replace(":", ""); if t != "" { words.push(t) } }
+    if words.len() == 0 { return d.act }
+    let first = words[0].clone()
+    let clears = is_among(first, "delete remove clean clear drop erase discard prune uninstall")
+    let looks = is_among(first, "read show list view print see outline look inspect check review compare find locate search grep count identify verify confirm survey summarize dump trace examine get probe watch")
+    if is_among(first, "wait sleep poll await") { return .Wait }
+    if nicify.waits(u.command) && (looks || d.act == .Wait) && words.any({ w => is_among(w, "wait waiting polling") }) { return .Wait }
+    if is_among(first, "search grep find locate") || (first == "look" && words.contains("for")) { return .Search }
+    if is_among(first, "commit") && !words.contains("push") { return .Commit }
+    if first == "push" { return .Push }
+    if is_among(first, "install") { return .Install }
+    if is_among(first, "test retest") { return .Test }
+    if is_among(first, "build rebuild compile recompile") { return .Build }
+    if is_among(first, "download fetch") { return .Web }
+    if is_among(first, "fix edit update change replace rewrite rename correct adjust tighten") { return .Edit }
+    if clears { return if d.act == .Gone || u.did.any({ x => act_of_did(x).0 == .Gone }) { .Gone } else if d.act.changes() || first != "clean" { .Edit } else { d.act } }
+    // A lasting change that was seen stays one, but nothing is only thrown away, made on the way or waited for.
+    let lasts = d.path != "" && (d.act == .Edit || (d.act == .New && !looks))
+    if lasts { return d.act }
+    // Git, searches and little programs are only how it reads, unless the words are about commits.
+    if d.act == .Git && looks && !words.any({ w => is_among(w, OF_COMMITS) }) { return .Read }
+    if (d.act == .Run || d.act == .Search) && is_among(first, "read show list view print see outline look") { return .Read }
+    if d.act != .Gone && d.act != .Wait && !(looks && d.act.changes()) { return d.act }
+    let (best, much): (Act, u64) = (if looks { .Read } else if d.act == .Wait { .Run } else { d.act }, 0)
+    for x in u.did { let (act, n) = act_of_did(x); if n > much && !act.changes() && act != .Wait { best = act; much = n } }
+    best
+}
+/// Words that say that it's about what git keeps.
+priv const OF_COMMITS: str = "git commit commits branch branches diff diffs status change changes changed history log remote remotes stash stashes worktree worktrees tag tags merge reflog staged repo repository"
+priv fn is_among(word: str, all: str) -> bool { all.split(" ").contains(word) }
+
 /// What the use of a tool is as a deed. 
 fn deed_as(u: nicify.Use, cwd: str) -> Deed {
     let d = Deed { act: .Run, what: shorter(first_line(u.text), 80) }
@@ -186,7 +236,14 @@ fn deed_as(u: nicify.Use, cwd: str) -> Deed {
         d.what = what
         d.mark = bare_words(u.command, MARK_LEN)
     }
-    let files = nicify.edits_of(u.calls)
+    else { d.act = act_of_icon(u) }
+    let all = nicify.edits_of(u.calls)
+    let files = all.filter({ f => !is_passing(full_path(f.path, cwd), cwd) })
+    // Files that are only there for a while matter when nothing else is done.
+    if files.len() == 0 && (u.command == "" || d.act.changes()) { files = all }
+    // What else a command does says more than what it clears away.
+    let clears = d.act != .Gone && u.did.any({ x => x is .Files { work: .Delete, .. } })
+    if clears { files.retain({ f => f.change != .Deleted }) }
     if files.len() > 0 && (d.act == .Run || d.act == .Read || d.act == .Search || d.act.changes()) {
         let f = files[0]
         d.act = match f.change { .Deleted => .Gone, .Added => .New, .Written => .New, .Edited => .Edit }
@@ -218,11 +275,14 @@ priv fn went(u: nicify.Use, result: str) -> (str, bool) {
     (std.text.join(all.filter({ b => !b.label.starts_with("exit ") }).map({ b => b.label.clone() }), " "), bad)
 }
 
-fn use_of(line: [u8], tool: str, input: u64, space: str) -> nicify.Use {
+fn use_of(line: [u8], tool: str, input: u64, space: str) -> nicify.Use { let kept = Map.new<str, str>(); used_after(line, tool, input, space, mut kept) }
+
+/// The same after other scripts, which may have kept helpers.
+fn used_after(line: [u8], tool: str, input: u64, space: str, mut kept: Map<str, str>) -> nicify.Use {
     let end = std.num.min(line.len(), value_end(line, input))
     if input >= end { return nicify.tool(tool, "", space) }
     // A script is a string itself.
-    nicify.tool(tool, if line[input] == '"' { text_at(line, input, MOST_RESULT) } else { std.text.from_utf8_lossy(line[input..end]) }, space)
+    nicify.tool_after(tool, if line[input] == '"' { text_at(line, input, MOST_RESULT) } else { std.text.from_utf8_lossy(line[input..end]) }, space, mut kept)
 }
 
 /// A tool of an agent as a deed, by whichever names it goes.
@@ -246,11 +306,17 @@ priv fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed {
     if name == "bash" || name == "shell" || name == "exec_command" || name == "shell_command" {
         let command = string_in(line, input, b"command", 20_000)
         if command == "" { command = string_in(line, input, b"cmd", 20_000) }
-        let d = deed_as(use_of(line, tool, input, ""), cwd)
+        let u = use_of(line, tool, input, "")
+        let d = deed_as(u, cwd)
         let about = string_in(line, input, b"description", 200)
-        if about != "" { d.what = shorter(about, 80) }
+        if about != "" { d.act = act_in_words(about, d, u); d.what = shorter(about, 80) }
         return d
     }
+    if name == "monitor" {
+        let about = string_in(line, input, b"description", 200)
+        if about != "" { return Deed { act: .Wait, what: shorter(about, 80) } }
+    }
+    if name.ends_with("evaluate_script") { return Deed { act: .Run, what: "Run a script in the page" } }
     let d = deed_as(use_of(line, tool, input, ""), cwd)
     if d.what != "" && !d.what.starts_with("{") { return d }
     // Tools that others add have long names, whose last part says what they do.

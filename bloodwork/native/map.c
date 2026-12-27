@@ -38,7 +38,7 @@ static struct {
     WGPUTextureFormat format;
     WGPUQueue queue;
     WGPUBuffer frame, below, glass;   // the picture's settings, and those of what's out of focus
-    float panes[16];            // how much of the picture from before is left, the panels, and the card at the pointer
+    float panes[28];            // how much of the picture from before is left, the panels, and slips of glass
     float away;                 // how far everything is out of focus
     bool hold;                  // keep the picture that's there for the next ones to fade over
     uint64_t held;              // when that was, or 0
@@ -649,9 +649,10 @@ void bloodwork_map_skin(const Quad *kernels, uint64_t kernel_count, const Tile *
 }
 
 // The panels: how wide the left one is, how much of it is there, and the same for the right one. Then
-// the card: where it is and its size, and how much of it is there and how round its corners are.
+// the card: where it is and its size, and how much of it is there and how round its corners are. Then
+// where a sheet and a tooltip are, and the same two numbers for each of them.
 void bloodwork_map_glass(const Quad *panels, uint64_t count) {
-    if (count) memcpy(M.panes + 4, panels, (count < 3 ? count : 3) * sizeof *panels);
+    if (count) memcpy(M.panes + 4, panels, (count < 6 ? count : 6) * sizeof *panels);
     M.dirty = true;
 }
 
@@ -682,7 +683,7 @@ uint8_t *bloodwork_map_pixels(uint32_t *width, uint32_t *height, float *scale) {
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.size = (uint64_t)row * M.h; bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
     WGPUBuffer buffer = wgpuDeviceCreateBuffer(M.device, &bd);
-    const float none[16] = { 0 };
+    const float none[28] = { 0 };
     wgpuQueueWriteBuffer(M.queue, M.glass, 0, none, sizeof none);
     // The colours come out as display values here, whatever the window's format is.
     const float plain = 0;

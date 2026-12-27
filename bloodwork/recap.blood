@@ -1,0 +1,432 @@
+/// What a session did, all at once: every place it touched on the map, with what grew and what shrank
+/// there, lines from where it worked most to everywhere else, and its tools and time beside it.
+namespace bloodwork
+
+/// Some places that are one on the map, such as the files of a project.
+pub struct Touched_ {
+    pub folder: u32
+    pub file: str = ""
+    /// Where one of its files is, for whoever wants to go there.
+    pub path: str = ""
+    pub name: str = ""
+    pub plus: u64 = 0
+    pub minus: u64 = 0
+    pub edits: u64 = 0
+    pub reads: u64 = 0
+    pub files: u64 = 0
+    pub spot: Spot = Spot {}
+    pub known: bool = false
+}
+
+/// What it did to a file.
+pub struct Mended { pub path: str, pub act: Act = .Edit, pub plus: u64 = 0, pub minus: u64 = 0, pub edits: u64 = 0, pub reads: u64 = 0 }
+
+/// One kind of tool: how often, for how long, and how often it went wrong.
+@derive(Copy, Eq)
+pub struct Tooled { pub act: Act, pub count: u64 = 0, pub ms: i64 = 0, pub bad: u64 = 0 }
+
+/// The steps of a session, added up.
+pub struct Sum {
+    pub files: Vec<Mended> = []
+    pub tools: Vec<Tooled> = []
+    /// The steps that took the longest, by their place in the log.
+    pub slow: Vec<u64> = []
+    pub plus: u64 = 0
+    pub minus: u64 = 0
+    pub changed: u64 = 0
+    pub began: i64 = 0
+    pub ended: i64 = 0
+}
+
+priv const SLOW: u64 = 4
+
+pub fn Log.sum(l: Log) -> Sum {
+    let out = Sum {}
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..l.all.len() {
+        let d = l.all[i].d
+        if d.what == "" { continue }
+        if out.began == 0 || d.began < out.began { out.began = d.began }
+        out.ended = std.num.max(out.ended, std.num.max(d.began, d.ended))
+        let k = out.tools.find_index({ t => t.act == d.act }) ?? NOWHERE
+        if k == NOWHERE { k = out.tools.len(); out.tools.push(Tooled { act: d.act }) }
+        out.tools[k].count += 1
+        if d.ended > d.began { out.tools[k].ms += d.ended - d.began }
+        if d.bad { out.tools[k].bad += 1 }
+        if d.path == "" || d.bad || !(d.act.changes() || d.act == .Read) { continue }
+        let f = at.get(d.path) ?? NOWHERE
+        if f == NOWHERE { f = out.files.len(); at.insert(d.path.clone(), f); out.files.push(Mended { path: d.path.clone(), act: d.act }) }
+        if !d.act.changes() { out.files[f].reads += 1; continue }
+        out.files[f].plus += d.plus; out.files[f].minus += d.minus; out.files[f].edits += 1
+        // What was new stays new, however often it was changed after that.
+        if out.files[f].act != .New || d.act == .Gone { out.files[f].act = d.act }
+        out.plus += d.plus; out.minus += d.minus
+    }
+    for f in out.files { if f.edits > 0 { out.changed += 1 } }
+    out.files.sort_by_key({ f => -((f.plus + f.minus) * 1000 + f.edits * 10 + f.reads).to_i64() - (if f.edits > 0 { 1_000_000_000_000 } else { 0 }) })
+    out.tools.sort_by_key({ t => -t.count.to_i64() })
+    let slow: Vec<u64> = []
+    for i in 0..l.all.len() { if l.all[i].d.ended - l.all[i].d.began >= 5000 && !l.all[i].d.act.changes() { slow.push(i) } }
+    slow.sort_by_key({ i => l.all[i].d.began - l.all[i].d.ended })
+    slow.truncate(SLOW)
+    out.slow = slow
+    out
+}
+
+pub struct Recap {
+    /// Whether someone asked for it or for the steps. Otherwise it comes once the session is done.
+    pub choice: Option<bool> = .None
+    pub much: f64 = 0.0
+    pub sum: Sum = Sum {}
+    pub stops: Vec<Touched_> = []
+    of: [u64; 3] = [0u64; 3]
+    ropes: Harness = Harness {}
+    /// How far the lines have grown.
+    strung: f64 = 0.0
+    marks: Vec<Tag_> = []
+    pub took: Took = Took {}
+}
+
+/// The session one looks at: the only one to follow, or the only one that's there.
+pub fn App.viewed(s: App) -> u64 {
+    if !s.watch.on { return 0 }
+    if s.watch.only.len() > 0 { return if s.watch.only.len() == 1 { s.watch.only[0] } else { 0 } }
+    let one: u64 = 0
+    for k in s.watch.tracks { if k.top() && k.here { if one != 0 { return 0 }; one = k.r.key } }
+    one
+}
+
+/// Whether the session one looks at is done.
+pub fn App.is_done(s: App) -> bool {
+    let key = s.viewed()
+    if key == 0 { return false }
+    for k in s.watch.tracks { if k.r.key == key { return k.r.doing == .Finished } }
+    false
+}
+
+/// Whether what it did is shown, and not its steps.
+pub fn App.recaps(s: App) -> bool { s.viewed() != 0 && s.reel.what == .Nothing && (s.watch.recap.choice ?? s.is_done()) }
+
+/// Finds the places on the map, and lays lines to them.
+pub fn App.recap_on(mut s: App, t: Tree, version: u64, ms: f64) {
+    let on = s.recaps()
+    let want: f64 = if on { 1.0 } else { 0.0 }
+    let was = s.watch.recap.much
+    s.watch.recap.much = glide(was, want, ms, 260.0)
+    if s.watch.recap.much != want { s.fading = true }
+    if s.watch.recap.much == 0.0 { s.watch.recap.strung = 0.0; return }
+    if on && was == 0.0 { s.watch.fresh = true; s.watch.told += 1 }
+    let now: [u64; 3] = [s.watch.log.of, s.watch.log.version, version * 4 + (if s.mode == .Disk { 1u64 } else { 0u64 }) + (if s.crew.on { 2u64 } else { 0u64 })]
+    if s.watch.recap.of != now {
+        let grown = s.watch.recap.of[0] == now[0] && s.watch.recap.of[1] == now[1]
+        s.watch.recap.of = now
+        if !grown { s.watch.recap.sum = s.watch.log.sum() }
+        s.find_stops(t, version)
+    }
+    let ends: Vec<Ends> = []
+    let stops = std.mem.take(mut s.watch.recap.stops)
+    for i in 0..stops.len() {
+        let there = if s.mode == .Disk { s.disk.where_is(t, stops[i].folder, stops[i].file) } else { s.graph.where_is(t, stops[i].folder, stops[i].file) }
+        if there is .None && stops[i].file != "" { there = if s.mode == .Disk { s.disk.where_is(t, stops[i].folder, "") } else { s.graph.where_is(t, stops[i].folder, "") } }
+        let .Some(p) = there else { stops[i].known = false; continue }
+        if !stops[i].known || std.f64.hypot(p.x - stops[i].spot.x, p.y - stops[i].spot.y) + std.f64.abs(p.r - stops[i].spot.r) < p.r * 0.01 { stops[i].spot = p; stops[i].known = true }
+        else { stops[i].spot = between(stops[i].spot, p, 1.0 - std.f64.exp(-ms / 150.0)); s.fading = true }
+    }
+    // The first one is where most was done, and the others hang on it.
+    if stops.len() > 1 { if stops[0].known { for i in 1..stops.len() {
+        let (a, b) = (stops[0].spot, stops[i].spot)
+        if !stops[i].known || std.f64.hypot(b.x - a.x, b.y - a.y) <= a.r + b.r { continue }
+        ends.push(Ends { key: i, a, b, joins: true, stays: false })
+    } } }
+    let px = 1.0 / s.map().cam.zoom
+    let r = std.mem.replace(mut s.watch.recap.ropes, Harness {})
+    let hub = if stops.len() > 0 { stops[0].spot } else { Spot {} }
+    if r.stale(hub, ends, px) {
+        let one = std.f64.max(1.0e-12, hub.r / 48.0)
+        let at = Pt { x: hub.x, y: hub.y }
+        let lines: Vec<Lead> = []
+        for e in ends {
+            let to = Pt { x: e.b.x, y: e.b.y }
+            let angle = std.f64.atan2(to.y - at.y, to.x - at.x)
+            let gap = std.f64.max(0.0, far_from(to, at) - hub.r - e.b.r)
+            let (a, b) = (along(at, angle, hub.r), along(at, angle, hub.r + gap))
+            let bow = std.f64.min(100.0 * one, gap * 0.12) * (if e.key % 2 == 0 { 1.0 } else { -1.0 })
+            lines.push(Lead { key: e.key, p: [a, along(a, angle, gap / 3.0), along(a, angle, gap / 1.5), b], bow: along(Pt {}, angle + PI / 2.0, bow), to, r: e.b.r, angle: angle + PI, out: true })
+        }
+        let wide = if r.px == 0.0 || r.outgrown(px) { px } else { r.px }
+        r.lay(lines, zip_up(Hub { at, r: hub.r, unit: one, flipped: true }, lines, wide), wide, one * 2.0)
+        r.hub = hub
+        r.ends = move ends
+    }
+    if r.step(ms, .None, 0) { s.fading = true }
+    s.watch.recap.ropes = move r
+    s.watch.recap.stops = move stops
+    if s.watch.recap.strung < 1.0 && s.watch.recap.much > 0.5 { s.watch.recap.strung = std.f64.min(1.0, s.watch.recap.strung + ms / 1100.0); s.fading = true }
+}
+
+priv const MOST_STOPS: u64 = 48
+
+/// Files of the same project are one place, unless it's all in one project. Then it's the files.
+priv fn App.find_stops(mut s: App, t: Tree, version: u64) {
+    let roots: Map<str, (u32, bool)> = Map.new<str, (u32, bool)>()
+    let found: Vec<(u64, u32, str)> = []
+    for i in 0..std.num.min(3000u64, s.watch.recap.sum.files.len()) {
+        let raw = std.bytes.of_str(s.watch.recap.sum.files[i].path)
+        let cut = std.bytes.rfind_byte(raw, '/') ?? 0
+        let (up, sure) = folder_of(t, mut roots, std.text.from_utf8_lossy(raw[0..cut]))
+        if !sure || up == NONE { continue }
+        if s.mode == .Projects && s.whole_of(s.home_of(t, up)) is .None { continue }
+        found.push((i, up, std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()])))
+    }
+    let homes: Vec<u32> = []
+    for f in found { let h = s.home_of(t, f.1); if !homes.contains(h) { homes.push(h) } }
+    let single = homes.len() == 1
+    let out: Vec<Touched_> = []
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for f in found {
+        let m = s.watch.recap.sum.files[f.0]
+        let folder = if single { f.1 } else { s.home_of(t, f.1) }
+        let key = if single { f.0 | (1u64 << 40) } else { folder.to_u64() }
+        let k = at.get(key) ?? NOWHERE
+        if k == NOWHERE {
+            k = out.len()
+            at.insert(key, k)
+            out.push(Touched_ { folder, file: if single { f.2.clone() } else { "" }, path: m.path.clone(), name: if single { f.2.clone() } else { std.text.from_utf8_lossy(t.name(folder)) } })
+        }
+        out[k].plus += m.plus; out[k].minus += m.minus; out[k].edits += m.edits; out[k].reads += m.reads; out[k].files += 1
+    }
+    out.sort_by_key({ p => -((p.plus + p.minus + p.edits * 4) * 1000 + p.reads).to_i64() })
+    out.truncate(MOST_STOPS)
+    for p in out { if s.mode == .Disk { s.disk.prepare(t, p.folder, version) } else { s.graph.prepare(t, p.folder, version) } }
+    // Where they were on screen, they stay.
+    for p in mut out { for q in s.watch.recap.stops { if q.folder == p.folder && q.file == p.file { p.spot = q.spot; p.known = q.known } } }
+    s.watch.recap.stops = move out
+}
+
+/// How much of the map's room the list takes.
+pub fn App.beside(s: App) -> f64 {
+    if s.viewed() == 0 || s.map().free_w() < 900.0 { 0.0 } else if s.recaps() { RECAP_W.to_f64() + 30.0 } else { 280.0 }
+}
+
+/// The view that holds everything it touched, beside the list.
+pub fn App.recap_view(s: App) -> Option<Camera> {
+    let spots: Vec<Spot> = []
+    for p in s.watch.recap.stops { if p.known { let q = p.spot; q.r *= 1.25; spots.push(q) } }
+    if spots.len() == 0 { return .None }
+    let m = s.map()
+    let a = area_of(spots)
+    let beside = s.beside()
+    let home = m.home()
+    let zoom = std.f64.max(home.zoom * 0.4, std.f64.min((m.free_w() - beside) / (a.w * 2.0), (m.free_h() - 60.0) / (a.h * 2.0)) * 0.9)
+    // One small file isn't worth going that close for.
+    let least = if s.watch.recap.stops[0].file != "" { spots[0].r * 9.0 } else { spots[0].r * 2.6 }
+    zoom = std.f64.min(zoom, std.f64.min(m.free_w() - beside, m.free_h()) / least)
+    let to = m.around(a.x, a.y, a.w * 2.0, a.h * 2.0)
+    // `around` puts the middle in the middle of what's free, whatever the zoom is.
+    let off = (to.x - a.x) * to.zoom
+    let low = (to.y - a.y) * to.zoom
+    .Some(Camera { x: a.x + (off - beside / 2.0) / zoom, y: a.y + low / zoom, zoom })
+}
+
+/// Lines, and a ring at each place: how much of it is green or red is how much came and went.
+pub fn App.recap_scene(s: App, t: Tree, m: DiskMap, at: Map<u64, u64>, tint: u32, mut out: Scene_) {
+    let c = s.watch.recap
+    let much = c.much * s.watch.much
+    if much < 0.01 { return }
+    let whose: Vec<u64> = []
+    let k = m.cam.zoom
+    for q in c.ropes.all {
+        if q.key >= c.stops.len() { continue }
+        let r = q.now()
+        for j in 0..10 { r.p[j] = spotted(m, r.p[j]) }
+        r.bow = Pt { x: r.bow.x * k, y: r.bow.y * k }
+        r.len *= k
+        let p = c.stops[q.key]
+        let wrote = p.edits > 0
+        let far: u32 = if !wrote { LOOKED } else if p.plus >= p.minus { GREW_LINES } else { GONE }
+        let full: f64 = if wrote { 1.5 + std.f64.min(1.6, std.f64.ln(1.0 + (p.plus + p.minus).to_f64()) * 0.22) } else { 1.0 }
+        let strong: f64 = if wrote { 0.9 } else { 0.42 }
+        let (width, light) = fitted(full, r.pitch, 0.0)
+        push_run(mut out.wires, mut whose, q.key, r, r.tie == 0 && q.left == 0.0, smooth(c.strung), Wire {
+            x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: 0.0, y3: 0.0, width: width.to_f32()
+            alpha: (strong * light * much).to_f32(), from: tint, to: far, glow: if wrote { 0.34 } else { 0.1 }
+        }, m)
+    }
+    for b in c.ropes.bands {
+        if b.low == NOWHERE || b.high == NOWHERE { continue }
+        let q = c.ropes.all[b.low]
+        let part = smooth((smooth(c.strung) - (if b.second { q.run.split } else { q.run.join })) * 12.0)
+        push_band(mut out.wires, spotted(m, b.a), spotted(m, b.b), tint, b.on * part * much, 0.0, (-1.0, 0.0, 0.0), m)
+    }
+    for i in 0..c.stops.len() {
+        let p = c.stops[i]
+        if !p.known { continue }
+        let here = seen_at(m, p.spot)
+        // Each comes as its line gets there.
+        let come = if i == 0 { much } else { much * smooth((c.strung - 0.55) / 0.45) }
+        if come < 0.01 { continue }
+        let d = stand_of(t, m, at, p.folder, p.file)
+        for q in 0..d.n {
+            let n = d.cells[q]
+            // What it only read is lit from below, what it changed glows.
+            let now = come * d.parts[q] * hush(m.cells[n].key() >> 32 == NONE.to_u64(), m.cells[n].r) * (if p.edits > 0 { 0.62 } else { -0.3 })
+            if std.f64.abs(now) > std.f64.abs(out.heat[n]) { out.heat[n] = now }
+        }
+        let r = stop_ring(p, m)
+        if p.edits == 0 { push_arc(mut out.wires, here, r, 0.0, TAU, 1.0, come * 0.45, LOOKED, m); continue }
+        push_arc(mut out.wires, here, r, 0.0, TAU, 5.0, come * 0.5, 0x071013u32, m)
+        let all = (p.plus + p.minus).to_f64()
+        if all == 0.0 { push_arc(mut out.wires, here, r, 0.0, TAU, 2.4, come, WROTE, m); continue }
+        let green = p.plus.to_f64() / all
+        // Both parts start at the top, green to the right and red to the left, with a gap between them.
+        let gap = if green > 0.0 && green < 1.0 { std.f64.min(0.09, 3.0 / r) } else { 0.0 }
+        if green > 0.0 { push_arc(mut out.wires, here, r, -PI / 2.0 + gap, std.f64.max(0.05, TAU * green * come - gap * 2.0), 3.0, come, GREW_LINES, m) }
+        if green < 1.0 { push_arc(mut out.wires, here, r, -PI / 2.0 - gap - std.f64.max(0.05, TAU * (1.0 - green) * come - gap * 2.0), std.f64.max(0.05, TAU * (1.0 - green) * come - gap * 2.0), 3.0, come, GONE, m) }
+    }
+}
+
+/// How big the ring of a place is on screen: bigger the more changed there, and never bigger than what it's about.
+priv fn stop_ring(p: Touched_, m: DiskMap) -> f64 {
+    let r = 7.0 + 4.2 * std.f64.ln(1.0 + (p.plus + p.minus).to_f64())
+    if p.file == "" { std.f64.max(12.0, std.f64.min(p.spot.r * m.cam.zoom * 0.94, 4000.0)) } else { std.f64.min(r, 40.0) }
+}
+
+/// What to say at each place: how many lines came and went.
+pub fn App.recap_marks(mut s: App) {
+    let c = s.watch.recap
+    let m = s.map()
+    let out: Vec<Tag_> = []
+    let taken: Vec<(f64, f64, f64)> = []
+    if c.much > 0.0 { for i in 0..c.stops.len() {
+        let p = c.stops[i]
+        if !p.known || p.edits == 0 { continue }
+        let text = "${if p.plus > 0 { "+${count_text(p.plus)}" } else { "" }}${if p.plus > 0 && p.minus > 0 { " " } else { "" }}${if p.minus > 0 { "−${count_text(p.minus)}" } else { "" }}"
+        if text == "" { text = if p.edits == 1 { "1 change" } else { "${count_text(p.edits)} changes" } }
+        if p.file != "" { text = "${p.name} $text" }
+        let wide = text.char_count().to_f64() * 6.1 + 14.0
+        let here = seen_at(m, p.spot)
+        let (x, y) = (here.x - wide / 2.0, here.y + stop_ring(p, m) + (if s.mode == .Disk { 4.0 } else { 7.0 }))
+        if x < m.left || x + wide > m.w - m.right || y < m.top || y > m.h - m.bottom || taken.any({ o => x < o.0 + o.2 && o.0 < x + wide && std.f64.abs(y - o.1) < 17.0 }) { continue }
+        taken.push((x, y, wide))
+        out.push(Tag_ { x: x.to_f32(), y: y.to_f32(), w: wide.to_f32(), icon: "", text, tint: if p.plus >= p.minus { GREW_LINES } else { GONE }, alpha: (c.much * smooth((c.strung - 0.5) * 2.0)).to_f32(), key: 0x100_0000 + i })
+    } }
+    s.watch.recap.marks = move out
+}
+
+pub const RECAP_W: f32 = 440.0
+
+/// A bar with a green and a red part, as long as `share` of `wide`.
+priv fn draw_split(mut v: ui.View<Msg>, plus: u64, minus: u64, most: u64, wide: f32, tall: f32) {
+    let all = std.num.max(1, most).to_f32()
+    v.row("split", ui.Box { w: .Fixed(wide), h: .Fixed(tall), gap: 1.0, align: .Center }) { mut v =>
+        if plus > 0 { v.rect("plus", ui.Box { w: .Fixed(std.f32.max(2.0, (wide - 1.0) * plus.to_f32() / all)), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pane(GREW_LINES, 0.9)), radius: tall / 2.0 }) }) }
+        if minus > 0 { v.rect("minus", ui.Box { w: .Fixed(std.f32.max(2.0, (wide - 1.0) * minus.to_f32() / all)), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pane(GONE, 0.9)), radius: tall / 2.0 }) }) }
+    }
+}
+
+pub fn Act.name(a: Act, many: u64) -> str {
+    let one = many == 1
+    match a {
+        .Read => if one { "file read" } else { "files read" }
+        .Search => if one { "search" } else { "searches" }
+        .Edit => if one { "edit" } else { "edits" }
+        .New => if one { "new file" } else { "new files" }
+        .Gone => if one { "file deleted" } else { "files deleted" }
+        .Run => if one { "command" } else { "commands" }
+        .Test => if one { "test run" } else { "test runs" }
+        .Build => if one { "build" } else { "builds" }
+        .Install => if one { "install" } else { "installs" }
+        .Commit => if one { "commit" } else { "commits" }
+        .Push => if one { "push" } else { "pushes" }
+        .Git => "Git"
+        .Web => "on the web"
+        .Data => "data"
+        .Wait => "waiting"
+        .Helper => if one { "helper" } else { "helpers" }
+    }
+}
+
+priv fn draw_recap(s: App, mut v: ui.View<Msg>) {
+    let c = s.watch.recap
+    let wide = std.f32.min(RECAP_W, s.ruler_at().1)
+    let high = std.f32.max(120.0, std.f32.min(560.0, s.h - TOP_H - s.watch_h() - 36.0))
+    let inner = wide - 28.0
+    v.col("recap", ui.Box { w: .Fixed(wide), h: .Fixed(high), justify: .End, style: v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 10.0, pad: ui.Insets { bottom: 10.0 } }) }) { mut v =>
+      v.col("box", ui.Box { w: .Fixed(wide), h: .Hug, style: v.style(ui.Style { bg: .Some(pane(0x0a1013u32, 0.8)), radius: 14.0, blocks_input: true, pad: ui.Insets.all(14.0) }), gap: 12.0 }) { mut v =>
+        let time = if c.took.known && c.took.worked >= 1000 { c.took.worked } else { c.sum.ended - c.sum.began }
+        v.row("head", ui.Box { w: .Fixed(inner), h: .Fixed(18.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("t", if s.is_done() { "Done" } else { "So far" }, words(mut v, 14.0, ui.FACE_MEDIUM, 0xffffffu32))
+            v.text_box("time", if time >= 1000 { "${took_text(time)} of work" } else { "" }, .Fill, .Fixed(15.0), words(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+            let cost = cost_text(c.took.cost)
+            if cost != "" { caption(mut v, "cost", "$cost at list prices") }
+        }
+        if c.sum.changed > 0 { v.col("lines", ui.Box { w: .Fixed(inner), h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("n", ui.Box { w: .Fixed(inner), h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+                if c.sum.plus > 0 { v.text("plus", "+${count_text(c.sum.plus)}", words(mut v, 20.0, ui.FACE_REGULAR, GREW_LINES)) }
+                if c.sum.minus > 0 { v.text("minus", "−${count_text(c.sum.minus)}", words(mut v, 20.0, ui.FACE_REGULAR, GONE)) }
+                v.text("in", if c.sum.changed == 1 { "in 1 file" } else { "in ${count_text(c.sum.changed)} files" }, words(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+            }
+            draw_split(mut v, c.sum.plus, c.sum.minus, c.sum.plus + c.sum.minus, inner, 4.0)
+        } }
+        v.scroll("more", ui.Box { w: .Fixed(inner), h: .Fixed(s.recap_room(high - 160.0)) }) { mut v => v.col("all", ui.Box { w: .Fixed(inner), gap: 12.0 }) { mut v =>
+            v.col("tools", ui.Box { w: .Fixed(inner), h: .Hug, gap: 4.0 }) { mut v => for r in 0..((c.sum.tools.len() + 1) / 2) { v.row_ix(r, ui.Box { w: .Fixed(inner), h: .Fixed(20.0) }) { mut v => for i in (r * 2)..std.num.min(r * 2 + 2, c.sum.tools.len()) {
+                let t = c.sum.tools[i]
+                v.row_ix(i, ui.Box { w: .Fixed(inner / 2.0), h: .Fixed(20.0), align: .Center, gap: 8.0 }) { mut v =>
+                    icon(mut v, "icon", t.act.icon(), 14.0, t.act.tint())
+                    v.text("n", count_text(t.count), words(mut v, 12.5, ui.FACE_MEDIUM, TEXT))
+                    v.text("t", t.act.name(t.count), words(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+                    if t.bad > 0 { v.text("bad", "${count_text(t.bad)} failed", words(mut v, 11.0, ui.FACE_REGULAR, GONE)) }
+                    else if t.ms >= 10_000 { caption(mut v, "ms", took_text(t.ms)) }
+                }
+            } } } }
+            if c.sum.changed > 0 { v.col("files", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v =>
+                let most = c.sum.files[0].plus + c.sum.files[0].minus
+                for i in 0..std.num.min(c.sum.changed, MOST_NAMED) {
+                    let f = c.sum.files[i]
+                    let at = if s.project_at(f.path) is .Some(p) { s.full.list[p].name.clone() } else { "" }
+                    v.row_ix(i, ui.Box { w: .Fixed(inner), h: .Fixed(LINE_H_), align: .Center, gap: 8.0, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(pane(0xffffffu32, 0.07)), pad: ui.Insets.xy(4.0, 0.0) }) }) { mut v =>
+                        if f.act != .Gone { v.on_click(.ShowFull(f.path.clone())) }
+                        icon(mut v, "icon", f.act.icon(), 13.0, f.act.tint())
+                        v.text_box("name", name_part(f.path), .Fill, .Fixed(15.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+                        v.text_box("at", at, .Fixed(80.0), .Fixed(14.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(ink(MUTED)) }))
+                        v.row("bar", ui.Box { w: .Fixed(76.0), h: .Fixed(4.0) }) { mut v => draw_split(mut v, f.plus, f.minus, most, 76.0, 4.0) }
+                        v.text_box("n", "${if f.plus > 0 { "+${count_text(f.plus)}" } else { "" }}${if f.minus > 0 { " −${count_text(f.minus)}" } else { "" }}", .Fixed(82.0), .Fixed(14.0), v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_MONO, .Right), color: .Some(ink(if f.plus >= f.minus { GREW_LINES } else { GONE })) }))
+                    }
+                }
+                if c.sum.changed > MOST_NAMED { v.row("more", ui.Box { h: .Fixed(LINE_H_), align: .Center, pad: ui.Insets.xy(25.0, 0.0) }) { mut v => v.text("t", "${count_text(c.sum.changed - MOST_NAMED)} more", words(mut v, 11.5, ui.FACE_REGULAR, MUTED)) } }
+            } }
+            if c.sum.slow.len() > 0 { v.col("slow", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(LINE_H_), align: .Center }) { mut v => v.text("t", "Took longest", words(mut v, 11.5, ui.FACE_REGULAR, MUTED)) }
+                for i in 0..c.sum.slow.len() { if c.sum.slow[i] < s.watch.log.all.len() {
+                    let d = s.watch.log.all[c.sum.slow[i]].d
+                    v.row_ix(i, ui.Box { w: .Fixed(inner), h: .Fixed(LINE_H_), align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                        icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() })
+                        v.text_box("what", d.what, .Fill, .Fixed(15.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+                        caption(mut v, "took", took_text(d.ended - d.began))
+                    }
+                } }
+            } }
+        } }
+      }
+    }
+}
+
+priv const MOST_NAMED: u64 = 40
+priv const LINE_H_: f32 = 22.0
+
+/// The same when there isn't room for all: down to the end of a row, so none is cut.
+priv fn App.recap_room(s: App, most: f32) -> f32 {
+    let all = s.recap_tall()
+    if all <= most { return all }
+    let tools = ((s.watch.recap.sum.tools.len() + 1) / 2).to_f32() * 24.0 + 8.0
+    if most < tools + LINE_H_ { return most }
+    tools + std.f32.floor((most - tools) / LINE_H_) * LINE_H_
+}
+
+/// How high the part that scrolls is.
+priv fn App.recap_tall(s: App) -> f32 {
+    let c = s.watch.recap.sum
+    let tools = ((c.tools.len() + 1) / 2).to_f32() * 24.0
+    let files = if c.changed == 0 { 0.0 } else { 12.0 + std.num.min(c.changed, MOST_NAMED + 1).to_f32() * LINE_H_ }
+    tools + files + (if c.slow.len() == 0 { 0.0 } else { 12.0 + (c.slow.len() + 1).to_f32() * LINE_H_ })
+}

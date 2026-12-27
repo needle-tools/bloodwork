@@ -71,11 +71,19 @@ priv fn tool(mut v: ui.View<Msg>, key: str, name: str, label: str, on: bool, rgb
         if name != "" { icon(mut v, "icon", name, 15.0, rgb) }
         if label != "" { v.text("label", label, words(mut v, 11.5, ui.FACE_REGULAR, rgb)) }
     }
+    // One that already says it all only has its shortcut to add.
+    let (text, keys) = hint_of(key, on)
+    if text != "" && (label == "" || text == label) { hinted(mut v, key, text, keys) }
+}
+
+/// Says what the thing just drawn is for when the pointer rests there.
+priv fn hinted(mut v: ui.View<Msg>, key: str, text: str, keys: str) {
+    v.on_input { move e => match e.kind { .Move => .Send(.Tip(key.clone(), text.clone(), keys.clone(), e.rect)), .Leave => .Send(.TipOff), _ => .Pass } }
 }
 
 /// Something that opens over the map: it fades in from a little below, and out again.
 priv fn sheet(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(pane(PANEL, 0.93)), radius: 8.0, pad: ui.Insets.all(pad), shadow_blur: 30.0, shadow_dy: 8.0, blocks_input: true, fade_enter: true, fade_exit: true, enter_dy: 5.0 })
+    v.style(ui.Style { bg: .Some(pane(PANEL, 0.97)), radius: 8.0, pad: ui.Insets.all(pad), shadow_blur: 30.0, shadow_dy: 8.0, blocks_input: true, fade_enter: true, fade_exit: true, enter_dy: 5.0 })
 }
 
 /// How wide a button with only an icon is.
@@ -125,6 +133,7 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
             if s.map_only {
                 v.spacer("push", .Fill, .Fixed(1.0))
                 v.row("only", ui.Box { w: .Fixed(TOOL_W), h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { opacity: 0.25, hover_opacity: .Some(1.0), pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v => v.on_click(.MapOnly); icon(mut v, "icon", "restore", 15.0, TEXT) }
+                { let (text, keys) = hint_of("only", true); hinted(mut v, "only", text, keys) }
                 v.spacer("peek", .Fixed(TOOL_W), .Fixed(1.0))
                 return
             }
@@ -161,8 +170,8 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
             v.spacer("push", .Fill, .Fixed(1.0))
             let disk = s.mode == .Disk
             if !disk && s.filters.count() > 0 { caption(mut v, "kept", "${count_text(s.kept)} shown"); v.spacer("gap0", .Fixed(8.0), .Fixed(1.0)) }
-            tool(mut v, "projects", "", "Projects", !disk, TEXT, .Show(.Projects))
-            tool(mut v, "disk", "", "Disk", disk, TEXT, .Show(.Disk))
+            tool(mut v, "projects", "overview", "Projects", !disk, TEXT, .Show(.Projects))
+            tool(mut v, "disk", "disk", "Disk", disk, TEXT, .Show(.Disk))
             v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
             tool(mut v, "live", "live", "", s.watch.on, if s.watch.on { KEPT_ } else { TEXT }, .Watch)
             tool(mut v, "find", "search", "", s.jump, TEXT, .OpenJump)
@@ -288,25 +297,42 @@ priv fn cluster_color(i: u64) -> u32 {
     all[i % 8]
 }
 
+priv const JUMP_ROUND: f32 = 12.0
+
+/// How high the list of what was found is.
+priv fn App.found_h(s: App) -> f32 {
+    let all = s.found.len().to_f32() * 31.0
+    for f in s.found { if f.head != "" { all += 22.0 } }
+    std.f32.max(0.0, std.f32.min(all, s.h * 0.8 - 140.0))
+}
+
+/// Where the search is in the window.
+pub fn App.jump_box(s: App) -> Quad {
+    let w = std.f32.min(640.0, s.w - 40.0)
+    let rows = chip_rows(filter_chips(s.query), w - 16.0).len().to_f32()
+    let h = 16.0 + 40.0 + 2.0 + rows * 22.0 + (rows - 1.0) * 5.0 + 2.0 + s.found_h() + (if s.found.len() == 0 { 38.0 } else { 0.0 })
+    Quad { a: (s.w - w) / 2.0, b: std.f32.max(60.0, s.h * 0.1), c: w, d: h }
+}
+
 /// Search over everything, on top of the window.
 priv fn draw_jump(s: App, mut v: ui.View<Msg>) {
-    let veil = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, fade_exit: true, pad: ui.Insets { top: std.f32.max(60.0, s.h * 0.1) } })
+    let box = s.jump_box()
+    let veil = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, fade_exit: true, pad: ui.Insets { top: box.b } })
     v.stack("jump-to", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
         v.on_click(.CloseJump)
         v.rect("away", ui.Box { w: .Fill, h: .Fill })
         v.col("middle", ui.Box { w: .Fill, align: .Center }) { mut v =>
-            let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pane(PANEL, 0.62)), radius: 10.0, pad: ui.Insets.all(8.0), shadow_blur: 40.0, shadow_dy: 14.0, enter_dy: 6.0, fade_enter: true, fade_exit: true })
-            v.col("box", ui.Box { w: .Fixed(std.f32.min(640.0, s.w - 40.0)), style: back, gap: 2.0 }) { mut v =>
-                let field = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(ink(TEXT)), bg: .Some(pane(0xffffffu32, 0.0)), border: .Some(pane(0xffffffu32, 0.0)), pad: ui.Insets.xy(10.0, 8.0) })
+            let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pane(PANEL, 0.3)), radius: JUMP_ROUND, pad: ui.Insets.all(8.0), fade_enter: true, fade_exit: true })
+            // Its glass, shadow and rim are part of the map.
+            v.col("box", ui.Box { w: .Fixed(box.c), h: .Fixed(box.d), style: back, gap: 2.0 }) { mut v =>
+                let field = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(if s.query == "" { HINT } else { ink(TEXT) }), caret_ink: .Some(ink(TEXT)), bg: .Some(pane(0xffffffu32, 0.0)), border: .Some(pane(0xffffffu32, 0.0)), pad: ui.Insets.xy(10.0, 8.0) })
                 v.field("query", "Find projects, any file on the disk, packages, or a session by what you remember of it", s.query, .{ h: .Fixed(40.0), style: field }, { move q => .Query(q) })
                 v.on_key(.Down, ui.Mods {}, .Step(1i32))
                 v.on_key(.Up, ui.Mods {}, .Step(-1i32))
                 v.on_key(.Enter, ui.Mods {}, .PickChosen)
                 v.on_key(.Escape, ui.Mods {}, .CloseJump)
-                chips_in(mut v, "filters", filter_chips(s.query), std.f32.min(640.0, s.w - 40.0) - 16.0)
-                let heads: f32 = 0.0
-                for f in s.found { if f.head != "" { heads += 22.0 } }
-                v.scroll("found", ui.Box { h: .Fixed(std.f32.min(s.found.len().to_f32() * 31.0 + heads, s.h * 0.8 - 140.0)) }) { mut v => v.col("all", ui.Box {}) { mut v => for i in 0..s.found.len() {
+                chips_in(mut v, "filters", filter_chips(s.query), box.c - 16.0)
+                v.scroll("found", ui.Box { h: .Fixed(s.found_h()) }) { mut v => v.col("all", ui.Box {}) { mut v => for i in 0..s.found.len() {
                     let f = s.found[i]
                     if f.head != "" { v.row_at("head", i, ui.Box { h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", f.head, words(mut v, 10.0, ui.FACE_MONO, MUTED)) } }
                     let look = v.style(ui.Style { bg: if i == s.chosen { .Some(ink(RAISED)) } else { .None }, hover_bg: .Some(ink(RAISED)), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
@@ -436,11 +462,15 @@ pub fn draw_app(s: App, mut v: ui.View<Msg>) {
                 _ => .Pass
             }
         }
+        // What's below the search is out of the way as long as it's there.
+        let cover = v.style(ui.Style { opacity: (1.0 - s.sheeted).to_f32() })
+        v.stack("under", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v => if s.sheeted < 1.0 {
         if s.reel.what != .Nothing { if !s.reader.open { draw_reel(s, mut v) } } else if s.watch.on { if !s.reader.open { draw_watch(s, mut v) } } else if !s.map_only && !s.reader.open { draw_foot(s, mut v) }
         if !s.reader.open { draw_round_below(s, mut v) }
         if s.has_panel() { draw_panel(s, mut v) }
         if s.browse && !s.map_only { draw_browse(s, mut v) }
-        draw_tools(s, mut v)
+        } }
+        v.stack("top", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { opacity: (1.0 - 0.7 * s.sheeted).to_f32() }) }) { mut v => draw_tools(s, mut v) }
         draw_card(s, mut v)
         draw_toast(s, mut v)
         if s.mode == .Projects && s.graph.tops.len() == 0 {
@@ -451,6 +481,7 @@ pub fn draw_app(s: App, mut v: ui.View<Msg>) {
         if s.reader.open { draw_reader(s, mut v) }
         if s.edit.path != "" { draw_edit(s, mut v) }
         if s.jump { draw_jump(s, mut v) }
+        draw_tip(s, mut v)
     }
     v.key(.Escape, ui.Mods {}, .Out)
     v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenJump)
@@ -499,7 +530,7 @@ priv fn draw_keys(mut v: ui.View<Msg>) {
 /// Something the user clicked or chose, not the window looking after itself.
 priv fn is_press(m: Msg) -> bool {
     match m {
-        .Wake | .Refresh | .Fly | .Close | .Resized { .. } | .Down { .. } | .Move { .. } | .Up { .. } | .Leave | .Wheel { .. } | .Settle | .Hush | .Seek(_) | .Query(_) | .Sift(_) | .SiftPast(_) | .Narrow(_) | .ScrollText { .. } | .ScrollFiles(_) => false
+        .Wake | .Refresh | .Fly | .Tip(_, _, _, _) | .TipOff | .LogAt(_) | .LogWheel(_, _) | .Close | .Resized { .. } | .Down { .. } | .Move { .. } | .Up { .. } | .Leave | .Wheel { .. } | .Settle | .Hush | .Seek(_) | .Query(_) | .Sift(_) | .SiftPast(_) | .Narrow(_) | .ScrollText { .. } | .ScrollFiles(_) => false
         _ => true
     }
 }
@@ -587,6 +618,7 @@ pub fn run_app(args: Vec<str>) -> u8
     // How much closer or farther than usual an image is, in percent.
     let closer: f64 = 100.0
     let pointer: [f32; 2] = [0.0; 2]
+    let (log_at, log_up): (f64, f64) = (-1.0, 0.0)
     let bench = false
     let chosen = false
     // For images: a project to isolate, a package to compare, a file to read, a search, a filter.
@@ -663,6 +695,9 @@ pub fn run_app(args: Vec<str>) -> u8
         if args[i] == "--follow" && i + 1 < args.len() { follow = args[i + 1].clone() }
         if args[i] == "--round" && i + 1 < args.len() { s.start_round = args[i + 1].parse_u64() ?? 0 }
         if args[i] == "--terminal" { s.terminal = true }
+        if args[i] == "--log" && i + 2 < args.len() { log_at = (args[i + 1].parse_u64() ?? 0).to_f64(); log_up = (args[i + 2].parse_u64() ?? 0).to_f64() }
+        // For images: the words of a button, as if the pointer had rested on it.
+        if args[i] == "--tip" && i + 1 < args.len() { let (text, keys) = hint_of(args[i + 1], false); s.tip.over(args[i + 1], text, keys, ui.Rect { x: s.w - 126.0, y: TOP_H - 28.0, w: TOOL_W, h: 28.0 }) }
         if args[i] == "--packages" { s.packs = true; s.browse = true }
         if args[i] == "--list" { s.browse = true }
         if args[i] == "--filters" { s.filters_open = true }
@@ -842,6 +877,9 @@ pub fn run_app(args: Vec<str>) -> u8
                 for _i in 0..500 { if s.sought.query != "" { break }; std.time.sleep(std.time.millis(10)); s.refresh(live, study) }
                 if light { s.on(.LightUp, live, study, model); for _i in 0..500 { if s.glow_by != "" { break }; std.time.sleep(std.time.millis(10)); s.refresh(live, study) } }
             }
+            // For images: where the pointer is in the list of steps, and how far that's scrolled.
+            if log_at >= 0.0 { s.watch.scroll.y = log_at; s.watch.scroll.wheel(-log_up, true, s.log_h().to_f64()) }
+            if s.headless && follow != "" { s.frame_ms = 16.0; for _i in 0..90 { s.refresh(live, study) }; s.frame_ms = 0.0 }
             // For measuring from outside.
             if hold > 0 { std.time.sleep(std.time.millis(hold * 1000)) }
             if save_shot != "" { std.sys.Stdio.eprintln("snapshot saved: ${export_shot(save_shot, live, s, study)}") }
@@ -858,6 +896,7 @@ pub fn run_app(args: Vec<str>) -> u8
                     let moves = msg is .Walk(_) || msg == .Focus
                     let words_ = msg is .Query(_)
                     let (before, pressed) = (st.ear(), is_press(msg))
+                    if pressed { st.tip.quiet = true }
                     st.on(msg, live, study, model)
                     st.answer(before, pressed)
                     // The keys go to the map again, not to the button that was clicked last.

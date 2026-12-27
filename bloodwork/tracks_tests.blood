@@ -16,8 +16,9 @@ test "a session keeps its colour, and a new one gets one that's free" {
     assert w.tracks[0].tint() != b && b != w.tracks[2].tint() && w.tracks[0].tint() != w.tracks[2].tint()
     w.take([made("b", .Reading, []), made("c", .Thinking, [])])
     assert w.tracks[1].tint() == b
-    assert !w.tracks[0].here
-    w.tracks = w.tracks.filter({ k => k.here })
+    // It's done, and stays until there are too many. Then its colour is free.
+    assert w.tracks[0].here && w.tracks[0].r.doing == .Finished
+    w.tracks = w.tracks.filter({ k => k.r.title != "a" })
     w.take([made("b", .Reading, []), made("c", .Thinking, []), made("d", .Thinking, [])])
     // It would have the same one again.
     let again = Watch { on: true }
@@ -116,7 +117,18 @@ test "one that's picked is followed alone, and it stays after it's over" {
     w.take([move a, made("b", .Reading, [])])
     assert w.follows(key) && !w.follows(w.tracks[1].r.key)
     w.take([])
-    assert w.tracks[0].here && !w.tracks[1].here
+    assert w.tracks[0].here && w.tracks[0].r.doing == .Finished
+}
+
+test "sessions that are done stay, but the oldest of them leave when there are many" {
+    let w = Watch { on: true }
+    let all: Vec<Runner> = []
+    for i in 0..14 { let r = made("s$i", .Reading, []); r.since = i.to_i64(); all.push(move r) }
+    w.take(all)
+    w.take([made("new", .Reading, [])])
+    let here: Vec<str> = []
+    for k in w.tracks { if k.here { here.push(k.r.title.clone()) } }
+    assert here.len() == 9 && here.contains("new") && here.contains("s13") && !here.contains("s0")
 }
 
 test "projects where nobody is lose light only while someone follows" {

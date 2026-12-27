@@ -162,53 +162,73 @@ pub fn took_text(ms: i64) -> str {
     if s < 1 { "" } else if s < 60 { "$s s" } else if s < 3600 { "${s / 60} min${if s % 60 > 0 && s < 600 { " ${s % 60} s" } else { "" }}" } else { "${s / 3600} h ${s / 60 % 60} min" }
 }
 
-pub const FEED: u64 = 6
-/// The last tools of a session and of those that help it, the latest last: which track, and which of its deeds.
-pub fn Watch.feed(w: Watch, root: u64) -> Vec<(u64, u64)> {
-    let all: Vec<(u64, u64)> = []
-    for i in 0..w.tracks.len() { if w.tracks[i].r.root == root && w.tracks[i].here { for j in 0..w.tracks[i].deeds.len() { all.push((i, j)) } } }
-    // What still goes on stays at the end.
-    all.sort_by_key({ a => let d = w.tracks[a.0].deeds[a.1]; if d.ended == 0 { d.began + 1_000_000_000_000_000 } else { d.began } })
-    let out: Vec<(u64, u64)> = []
-    for i in (if all.len() > FEED { all.len() - FEED } else { 0 })..all.len() { out.push(all[i]) }
-    out
+/// The steps that go on, for a session and those that help it, and the commands beside them.
+pub fn Watch.busy(w: Watch, root: u64) -> (Vec<(u64, u64)>, Vec<Going>) {
+    let open: Vec<(u64, u64)> = []
+    let runs: Vec<Going> = []
+    for i in 0..w.tracks.len() { if w.tracks[i].r.root == root && w.tracks[i].here {
+        for j in 0..w.tracks[i].deeds.len() { if w.tracks[i].deeds[j].ended == 0 && w.tracks[i].deeds[j].what != "" { open.push((i, j)) } }
+        for g in w.tracks[i].r.going { runs.push(g.clone()) }
+    } }
+    open.sort_by_key({ a => w.tracks[a.0].deeds[a.1].began })
+    let last: Vec<(u64, u64)> = []
+    for i in (if open.len() > MOST_BUSY { open.len() - MOST_BUSY } else { 0 })..open.len() { last.push(open[i]) }
+    (last, runs)
 }
 
-priv const FEED_W: f32 = 380.0
+priv const MOST_BUSY: u64 = 4
+priv const MOST_BESIDE: u64 = 3
+priv const BUSY_H: f32 = 30.0
 
-/// The tools of the session that's followed, right above its name.
-priv fn draw_feed(s: App, mut v: ui.View<Msg>, root: u64) {
-    let list = s.watch.feed(root)
+/// About how much room these take.
+pub fn App.busy_high(s: App) -> f32 {
+    let key = s.viewed()
+    if key == 0 { return 0.0 }
+    let (open, runs) = s.watch.busy(key)
+    let all = open.len().to_f32() * (BUSY_H + 3.0)
+    let beside: u64 = 0
+    for g in runs { if g.beside { beside += 1; if beside <= MOST_BESIDE { all += 27.0 } } else { all += 50.0 + std.num.min(g.lines.len(), 7).to_f32() * TERM_LINE + std.num.min(g.workers.len(), 3).to_f32() * 19.0 } }
+    if s.terminal && runs.len() > 0 { all += 160.0 }
+    all + 14.0
+}
+
+/// What goes on now, below what's done: bigger, and with what it prints.
+priv fn draw_busy(s: App, mut v: ui.View<Msg>, root: u64) {
+    let (open, runs) = s.watch.busy(root)
     let now = s.now_ms
-    let runs: Vec<Going> = []
-    for k in s.watch.tracks { if k.r.root == root && k.here { for g in k.r.going { runs.push(g.clone()) } } }
-    let listed: Vec<u64> = []
-    for a in list { listed.push(s.watch.tracks[a.0].deeds[a.1].id) }
-    // The one that's waited for gets the room, the others say how far they are.
+    let (wide, _) = s.log_w()
     let main = if runs.len() > 0 { runs[runs.len() - 1].pid } else { 0 }
     for g in runs { if !g.beside { main = g.pid } }
-    v.col("feed", ui.Box { w: .Fixed(std.f32.max(FEED_W, TERM_W)), h: .Hug, gap: 3.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
-      let shown: u64 = 0
-      for g in runs { if (g.deed == 0 || !listed.contains(g.deed)) && shown < 3 { shown += 1; draw_going(s, mut v, g, true, g.pid == main) } }
-      for i in 0..list.len() {
-        let k = s.watch.tracks[list[i].0]
-        let d = k.deeds[list[i].1]
-        let goes = d.ended == 0
-        let old = (list.len() - 1 - i).to_f32()
-        let look = v.style(ui.Style { bg: .Some(pane(0x0a1014u32, if goes { 0.78 } else { 0.6 })), radius: 11.0, opacity: if goes { 1.0 } else { std.f32.max(0.35, 1.0 - old * 0.12) }, fade_enter: true, enter_dy: 8.0, pad: ui.Insets { left: if k.top() { 8.0 } else { 22.0 }, right: 9.0 } })
-        v.row_ix(d.id % 1_000_000_007, ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, gap: 8.0, style: look }) { mut v =>
-            let beat = if goes { 0.55 + 0.45 * std.f64.abs(std.f64.sin(k.spin * 3.0)) } else { 1.0 }
-            v.row("sign", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: beat.to_f32() }) }) { mut v => icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) }
-            let took = took_text((if goes { now } else { d.ended }) - d.began)
-            let more = (d.note.char_count() + took.char_count()).to_f32() * 6.8 + (if d.plus > 0 { 38.0 } else { 0.0 }) + (if d.minus > 0 { 38.0 } else { 0.0 })
-            v.text_box("what", d.what, .Fixed(std.f32.min(std.f32.max(120.0, std.f32.min(250.0, FEED_W - 76.0 - more)), v.measure_text(d.what, ui.Font.sized(11.5, ui.FACE_REGULAR)) + 2.0)), .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, if goes { 0xffffffu32 } else { TEXT }))
-            if d.plus > 0 { let t = "+${count_text(d.plus)}"; v.text_box("plus", t, .Fixed(t.char_count().to_f32() * 6.3 + 2.0), .Fixed(14.0), words(mut v, 10.5, ui.FACE_MONO, GREW_LINES)) }
-            if d.minus > 0 { let t = "−${count_text(d.minus)}"; v.text_box("minus", t, .Fixed(t.char_count().to_f32() * 6.3 + 2.0), .Fixed(14.0), words(mut v, 10.5, ui.FACE_MONO, GONE)) }
-            if d.note != "" { v.text_box("note", d.note, .Fixed(d.note.char_count().to_f32() * 6.6 + 2.0), .Fixed(14.0), words(mut v, 10.5, ui.FACE_MONO, if d.bad { GONE } else { MUTED })) }
-            if took != "" { caption(mut v, "took", took) }
+    v.col("busy", ui.Box { w: .Fixed(TERM_W), h: .Hug, gap: 3.0, pad: ui.Insets { top: 4.0, bottom: 10.0 } }) { mut v =>
+        let n: u64 = 0
+        for g in runs { if g.beside && n < MOST_BESIDE {
+            n += 1
+            // The one that's looked at closer, or a line for it.
+            if s.terminal && g.pid == main { draw_going(s, mut v, g, true, true); continue }
+            let said = if g.said() != "" { g.said() } else if g.lines.len() > 0 { g.lines[g.lines.len() - 1].clone() } else { "" }
+            v.row_ix(0x7000_0000 + g.pid.to_u64(), ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(pane(0x0a1014u32, 0.66)), hover_bg: .Some(pane(0x1a262cu32, 0.92)), radius: 12.0, fade_enter: true, pad: ui.Insets { left: 8.0, right: 11.0 } }) }) { mut v =>
+                v.on_click(.Terminal)
+                icon(mut v, "icon", "clock", 13.0, MUTED)
+                let what = if g.what == "" { "A command" } else { g.what.clone() }
+                v.text_box("what", what, .Fixed(std.f32.min(wide * 0.6, v.measure_text(what, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 2.0)), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+                caption(mut v, "for", took_text(now - g.began))
+                if said != "" { v.text_box("said", said, .Fixed(std.f32.min(wide * 0.4, said.char_count().to_f32() * 6.2 + 2.0)), .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, if g.failed > 0 { GONE } else { 0x6f7d81u32 })) }
+            }
+        } }
+        for g in runs { if !g.beside && !open.any({ a => s.watch.tracks[a.0].deeds[a.1].id == g.deed && g.deed != 0 }) { draw_going(s, mut v, g, true, g.pid == main) } }
+        for a in open {
+            let k = s.watch.tracks[a.0]
+            let d = k.deeds[a.1]
+            let beat = 0.6 + 0.4 * std.f64.abs(std.f64.sin(k.spin * 3.0))
+            v.row_ix(d.id % 1_000_000_007, ui.Box { w: .Hug, h: .Fixed(BUSY_H), align: .Center, gap: 9.0, style: v.style(ui.Style { bg: .Some(pane(0x0d161bu32, 0.86)), radius: 15.0, fade_enter: true, enter_dy: 8.0, pad: ui.Insets { left: if k.top() { 8.0 } else { 22.0 }, right: 13.0 } }) }) { mut v =>
+                v.row("sign", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: beat.to_f32() }) }) { mut v => icon(mut v, "icon", d.act.icon(), 17.0, d.act.tint()) }
+                v.text_box("what", d.what, .Fixed(std.f32.min(TERM_W - 150.0, v.measure_text(d.what, ui.Font.sized(14.5, ui.FACE_REGULAR)) + 2.0)), .Fixed(19.0), words(mut v, 14.5, ui.FACE_REGULAR, 0xffffffu32))
+                let took = took_text(now - d.began)
+                if took != "" { v.text("took", took, words(mut v, 12.0, ui.FACE_MONO, MUTED)) }
+            }
+            for g in runs { if !g.beside && g.deed == d.id && d.id != 0 { draw_going(s, mut v, g, false, g.pid == main) } }
         }
-        for g in runs { if g.deed == d.id && d.id != 0 { draw_going(s, mut v, g, false, g.pid == main) } }
-    } }
+    }
 }
 
 priv const TERM_W: f32 = 760.0
@@ -240,7 +260,7 @@ pub fn line_tint(line: str) -> u32 {
 
 /// A command while it runs: how far it is, the end of what it prints, and the programs that work for it.
 priv fn draw_going(s: App, mut v: ui.View<Msg>, g: Going, named: bool, main: bool) {
-    let wide: f32 = if s.terminal && main { TERM_W } else { 470.0 }
+    let wide: f32 = if s.terminal && main { TERM_W } else { 520.0 }
     let most: u64 = if !main { 1 } else if s.terminal { std.num.max(8u64, (std.f32.max(0.0, s.h - 420.0) / TERM_LINE).to_u64()) } else { 7 }
     let look = v.style(ui.Style { bg: .Some(pane(0x070b0eu32, if s.terminal && main { 0.93 } else { 0.8 })), hover_bg: .Some(pane(0x0c1216u32, 0.95)), radius: 11.0, fade_enter: true, enter_dy: 8.0, pad: ui.Insets { left: 30.0, right: 12.0, top: 7.0, bottom: 8.0 } })
     v.col_ix(0x7000_0000 + g.pid.to_u64(), ui.Box { w: .Fixed(wide), h: .Hug, gap: 5.0, style: look }) { mut v =>

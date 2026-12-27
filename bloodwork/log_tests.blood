@@ -1,0 +1,128 @@
+namespace bloodwork
+
+priv fn step_at(id: u64, at: i64, ms: i64) -> Deed { Deed { id, act: .Run, what: "step $id", began: at, ended: if ms == 0 { 0 } else { at + ms } } }
+
+priv fn edit_of(id: u64, act: Act, path: str, plus: u64, minus: u64) -> Deed { Deed { id, act, what: "x", path: path.clone(), plus, minus, began: id.to_i64() * 1000, ended: id.to_i64() * 1000 + 10 } }
+
+test "steps are kept once each, however often they're told, and in the order they began" {
+    let l = Log { of: 1 }
+    assert l.hear([step_at(3, 300, 0)], true) == 0
+    assert l.hear([step_at(3, 300, 50), step_at(4, 400, 10)], true) == 2
+    let was = l.version
+    assert l.hear([step_at(3, 300, 50), step_at(4, 400, 10)], true) == 0 && l.version == was
+    // What was before comes later, and a helper's steps are among them.
+    l.recall([Done_ { d: step_at(1, 100, 10) }, Done_ { d: step_at(2, 200, 0), top: false }, Done_ { d: step_at(3, 300, 0) }])
+    assert l.all.map({ e => e.d.id }) == [1, 2, 3, 4]
+    assert !l.all[1].top && l.all[1].d.ended != 0 && l.all[2].d.ended == 350
+    let _ = l.hear([step_at(4, 400, 90)], true)
+    assert l.all[3].d.ended == 490
+}
+
+test "what was asked stands before what was done for it" {
+    let l = Log { of: 1 }
+    let _ = l.hear([step_at(1, 100, 10), step_at(2, 200, 10), step_at(3, 300, 0)], true)
+    let rows = l.rows([Chapter { beat: 0, at: 50, line: 0, text: "First" }, Chapter { beat: 1, at: 150, line: 0, text: "Second" }, Chapter { beat: 2, at: 500, line: 0 }])
+    assert rows == [LogRow.Asked(0), LogRow.Did(0), LogRow.Asked(1), LogRow.Did(1)]
+}
+
+test "a list bulges around the pointer, but not at it, and rows keep their order" {
+    let (by, big) = swell(0.0, 1.0)
+    assert by == 0.0 && big > 1.3
+    assert swell(300.0, 1.0).1 < 1.01 && swell(80.0, 0.0).0 == 0.0
+    let last = -1000.0
+    for i in 0..60 { let off = (i.to_f64() - 30.0) * LOG_ROW; let at = off + swell(off, 1.0).0; assert at > last + LOG_ROW * 0.9; last = at }
+    // Neighbours touch: each is as far away as both are high.
+    for i in 0..5 {
+        let off = i.to_f64() * LOG_ROW
+        let (a, b) = (swell(off, 1.0), swell(off + LOG_ROW, 1.0))
+        let far = LOG_ROW + b.0 - a.0
+        assert std.f64.abs(far - LOG_ROW * (a.1 + b.1) / 2.0) < 1.6
+    }
+}
+
+test "only the rows in sight are drawn, whatever the list has" {
+    let c = Scroll {}
+    for i in 0..50_000 { c.rows.push(.Did(i)) }
+    let (a, b) = c.seen(400.0)
+    assert b == 50_000 && b - a < 24
+    c.wheel(-600_000.0, true, 400.0)
+    for _i in 0..200 { let _ = c.step(16.0, 400.0) }
+    let (x, y) = c.seen(400.0)
+    assert x < y && y < 30_000 && y - x < 26
+    // It ends at both ends.
+    c.wheel(-9.0e9, true, 400.0)
+    assert c.aim == c.most(400.0)
+    c.wheel(9.0e9, true, 400.0)
+    assert c.aim == 0.0
+}
+
+test "whoever reads further up isn't moved by what comes at the end" {
+    let c = Scroll {}
+    for i in 0..500 { c.rows.push(.Did(i)) }
+    c.wheel(-2000.0, true, 400.0)
+    for _i in 0..200 { let _ = c.step(16.0, 400.0) }
+    let was = c.place(400, 400.0).0
+    c.grew(3)
+    for i in 0..3 { c.rows.push(.Did(500 + i)) }
+    let _ = c.step(16.0, 400.0)
+    assert std.f64.abs(c.place(400, 400.0).0 - was) < 0.01
+    // At the end it slides up to make room.
+    let e = Scroll {}
+    for i in 0..500 { e.rows.push(.Did(i)) }
+    e.grew(1); e.rows.push(.Did(500))
+    assert e.is == LOG_ROW && e.aim == 0.0
+}
+
+test "a session is added up: files once each, new ones stay new, and failures are counted" {
+    let l = Log { of: 1 }
+    let all: Vec<Deed> = []
+    all.push(edit_of(1, .Read, "/g/shop/a.ts", 0, 0))
+    all.push(edit_of(2, .New, "/g/shop/b.ts", 40, 0))
+    all.push(edit_of(3, .Edit, "/g/shop/b.ts", 5, 10))
+    all.push(edit_of(4, .Edit, "/g/shop/a.ts", 1, 90))
+    all.push(Deed { id: 5, act: .Test, what: "tests", began: 5000, ended: 65_000, bad: true })
+    all.push(Deed { id: 6, act: .Test, what: "tests", began: 70_000, ended: 90_000 })
+    let _ = l.hear(all, true)
+    let s = l.sum()
+    assert s.plus == 46 && s.minus == 100 && s.changed == 2 && s.files.len() == 2
+    assert s.files[0].path == "/g/shop/a.ts" && s.files[0].reads == 1 && s.files[1].act == .New && s.files[1].edits == 2
+    let t = s.tools.find_index({ t => t.act == .Test }) ?? 0
+    assert s.tools[t].count == 2 && s.tools[t].bad == 1 && s.tools[t].ms == 80_000
+    assert s.slow == [4, 5] && s.ended - s.began == 89_000
+}
+
+test "a session that ends stays, and is what one looks at until there's another" {
+    let w = Watch { on: true }
+    let r = Runner { key: 7, root: 7, title: "Pots", doing: .Running, since: 1000 }
+    w.take([r.clone()])
+    w.take([])
+    assert w.knows(7) && w.tracks[0].r.doing == .Finished
+    let s = App { watch: move w }
+    assert s.viewed() == 7 && s.is_done() && s.recaps()
+    s.watch.recap.choice = .Some(false)
+    assert !s.recaps()
+    s.watch.take([Runner { key: 9, root: 9, title: "Labels", doing: .Reading, since: 2000 }])
+    assert s.watch.knows(7) && s.watch.knows(9) && s.viewed() == 0
+}
+
+test "a whole session is read, not only what it did last, with its helpers apart" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-log", |given: str| {
+        let dir = given
+        let write = [("main", 90u64), ("helper", 3u64)]
+        for w in write {
+            let lines: Vec<str> = []
+            for i in 0..w.1 {
+                let id = "${w.0}$i"
+                lines.push(claude_line("assistant", i % 60, uses(id, "Read", "{\"file_path\":\"/work/app/$i.ts\"}"), ""))
+                lines.push(claude_line("user", i % 60, answers(id), ""))
+            }
+            try { std.sys.Fs.write("$dir/${w.0}.jsonl", told_lines(lines))? } catch { std.sys.IoError { .. } => assert false }
+        }
+        let all = read_log("$dir/main.jsonl", ["$dir/helper.jsonl", "$dir/gone.jsonl"], .Claude)
+        let (top, sub): (u64, u64) = (0, 0)
+        for e in all { if e.top { top += 1 } else { sub += 1 } }
+        assert top == 90 && sub == 3 && all[0].d.path == "/work/app/0.ts"
+        })?
+    }
+}

@@ -22,7 +22,8 @@ pub struct Nice {
     pub unknown: Vec<str> = []
 }
 
-pub fn nicify(command: str) -> Nice {
+pub fn nicify(written: str) -> Nice {
+    let command = with_values(written)
     let r = inside_line(command)
     let n = Nice { layers: layers_of(command), launcher: r.launcher.clone(), host: r.host.clone() }
     n.env.append_move(std.mem.take(mut r.env))
@@ -49,6 +50,7 @@ priv fn prepares(line: str) -> Option<Did> {
         let name = after_slash(word_at(words, 0))
         if name == "ls" || name == "dir" { return does(.Read, "List files", paths_in(words, 1, LS_TAKES)) }
         if name == "sleep" && words.len() == 2 { return .Some(.Wait { seconds: words[1].clone() }) }
+        if name == "mktemp" { return does(.Copy, if has_word(words, "-d") { "Make a temporary folder" } else { "Make a temporary file" }, []) }
         if name == "pwd" { last = does(.Look, "Check current folder", []) }
         else if name == "date" { last = does(.Look, "Check time", []) }
         else if name == "cd" && words.len() > 1 && last.is_none() { last = does(.Look, "Go to", [words[1].clone()]) }
@@ -133,13 +135,23 @@ priv fn take_over(mut n: Nice, move later: Nice) {
 priv fn only(mut n: Nice, d: Did) -> bool { n.parts = d.say(); n.did.push(d.clone()); true }
 
 priv fn understand_each(mut n: Nice, parts: Vec<str>, folder: str) -> bool {
-    let kept = [p.clone() for p in parts if !sets_up(p)]
+    // Loops that only wait are said as that.
+    let waits: Vec<Did> = []
+    let kept: Vec<str> = []
+    let at: u64 = 0
+    while at < parts.len() {
+        if waiting_loop(parts, at) is .Some(w) { waits.push(w.0.clone()); kept.push(WAITS.clone()); at = w.1 + 1; continue }
+        if !sets_up(parts[at]) { kept.push(parts[at].clone()) }
+        at += 1
+    }
     // Waiting and looking for a program say something only when there's nothing else.
     let more = kept.any({ p => !only_checks(p) })
     let lines: Vec<str> = []
-    for p in kept { if !(more && only_checks(p)) { add_lines(mut n, mut lines, p, 0) } }
+    for p in kept { if p == WAITS { lines.push(WAITS.clone()) } else if !(more && only_checks(p)) { add_lines(mut n, mut lines, p, 0) } }
     let found: Vec<Option<Did>> = []
+    let nth: u64 = 0
     for l in lines {
+        if l == WAITS { found.push(.Some(waits[nth].clone())); nth += 1; continue }
         let d: Option<Did> = if l.contains("|") { piped_did(l) } else { .None }
         if d.is_none() { d = did_by(l) }
         found.push(if d is .Some(x) { if folder != "" { .Some(in_folder(x, folder)) } else { .Some(x.clone()) } } else { .None })
@@ -172,7 +184,7 @@ priv fn understand_each(mut n: Nice, parts: Vec<str>, folder: str) -> bool {
         n.did.append_move(move all)
         if n.did.all({ d => is_program(d) }) { return false }
         let any = false
-        for i in 0..n.did.len() { if any { put(mut n.parts, " · ") }; say_did(mut n.parts, n.did[i]); any = true }
+        for i in 0..n.did.len() { if i > 0 && n.did[i] == n.did[i - 1] { continue }; if any { put(mut n.parts, " · ") }; say_did(mut n.parts, n.did[i]); any = true }
         return false
     }
     if known == 0 { return false }
@@ -181,6 +193,53 @@ priv fn understand_each(mut n: Nice, parts: Vec<str>, folder: str) -> bool {
     say_all(mut n.parts, n.did)
     true
 }
+
+/// Stands for a loop that waits, among the lines of a command.
+priv const WAITS: str = "\u{1}waits"
+
+/// A loop that only looks and sleeps until something is there: what it waits for, and which part ends it.
+priv fn waiting_loop(parts: Vec<str>, at: u64) -> Option<(Did, u64)> {
+    let head = std.text.trim(parts[at])
+    let counts = head.starts_with("for ")
+    if !counts && !head.starts_with("until ") && !head.starts_with("while ") { return .None }
+    let (sleeps, stops): (bool, bool) = (false, !counts)
+    let told: Option<Did> = .None
+    for i in at..std.num.min(parts.len(), at + 16) {
+        let c = if i == at && counts { continue } else { without_start(parts[i]) }
+        let words = words_of(c)
+        let name = word_at(words, 0)
+        if i > at && among(name, "for while until") { return .None }
+        if name == "done" { return if sleeps && stops { .Some((told ?? .Does { doing: .Wait, words: "Wait until it's ready", targets: [] }, i)) } else { .None } }
+        if name == "sleep" { sleeps = true; continue }
+        if among(name, "break exit") { stops = true; continue }
+        if among(name, ": true echo printf date fi } do then") { continue }
+        let d = waited_by(c, words, name)
+        if d.is_none() { return .None }
+        if told.is_none() { told = d }
+    }
+    .None
+}
+
+/// What's waited for by asking this again and again.
+priv fn waited_by(command: str, words: Vec<str>, name: str) -> Option<Did> {
+    if among(name, "[ [[ test") {
+        let k = words.find_index({ w => among(w, "-f -s -e -d -r -S") }) ?? words.len()
+        if k + 1 < words.len() { return does(.Wait, "Wait for", [words[k + 1].clone()]) }
+        if substituted(command) is .Some(inner) { return waited_by(inner, words_of(inner), after_slash(word_at(words_of(inner), 0))) }
+        return does(.Wait, "Wait until it's ready", [])
+    }
+    if setting(name).is_some() { return if substituted(command) is .Some(inner) { waited_by(inner, words_of(inner), after_slash(word_at(words_of(inner), 0))) } else { .None } }
+    if among(name, "pgrep ps") || (name == "kill" && word_at(words, 1) == "-0") { return does(.Wait, "Wait for a program", []) }
+    if name == "curl" { if fetch_did(own_words(command, false)) is .Some(d) { if d is .Fetch { url, .. } { return .Some(.WaitFor { url: url.clone() }) } } }
+    let search = if is_search(name) { std.text.trim(command) } else if among(name, "tail cat") && pipes_of(command).len() > 1 { pipes_of(command)[1].clone() } else { "" }
+    if search != "" { if search_line(search) is .Some(d) { if d is .Search { pattern, paths, .. } {
+        return does(.Wait, "Wait for ${asked_text(pattern)}${if paths.len() > 0 { " in" } else { "" }}", paths)
+    } } }
+    if among(name, "ls tail cat head wc") { does(.Wait, "Wait until it's ready", []) } else { .None }
+}
+
+/// Whether a line sleeps or waits somewhere, whatever else it does.
+pub fn waits(line: str) -> bool { commands_of(line).any({ c => among(after_slash(word_at(words_of(without_start(c)), 0)), "sleep wait") }) }
 
 priv fn is_program(d: Did) -> bool { if d is .Does { doing: .Run, .. } { true } else { false } }
 
@@ -233,7 +292,15 @@ priv fn say_all(mut out: Vec<Part>, all: Vec<Did>) {
     }
     if reads { say_did(mut out, .Read { targets: files, first_bytes: 0 }); return }
     if asks { say_did(mut out, .Size { targets: sizes }); return }
-    for i in 0..all.len() { if i > 0 { put(mut out, " · ") }; say_did(mut out, all[i]) }
+    // The same thing again right after says nothing new.
+    let last: Vec<Part> = []
+    for d in all {
+        let now = d.say()
+        if now == last { continue }
+        if last.len() > 0 { put(mut out, " · ") }
+        say_did(mut out, d)
+        last = now
+    }
 }
 
 /// A folder that's listed isn't also read.

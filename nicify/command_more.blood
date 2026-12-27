@@ -3,19 +3,19 @@ namespace nicify
 
 /// What a program is for, when no other kind of `Did` says it.
 @derive(Eq)
-pub enum Doing { Build, Install, Change, Pack, Compare, Stop, Device, Look, Read, Web, Repo, Copy, Script, Run }
+pub enum Doing { Build, Install, Change, Pack, Compare, Stop, Device, Look, Read, Web, Repo, Copy, Script, Run, Wait }
 
 priv fn does(move doing: Doing, words: str, targets: Vec<str>) -> Option<Did> { .Some(.Does { doing, words: words.clone(), targets: targets.clone() }) }
 
 priv fn doing_kind(d: Doing) -> str {
     match d {
         .Build => "build", .Install => "install", .Change => "change", .Pack => "archive", .Compare => "compare", .Stop => "process-end", .Device => "device", .Look => "system-info"
-        .Read => "read", .Web => "web", .Repo => "repository", .Copy => "filesystem", .Script => "inline-script", .Run => "program"
+        .Read => "read", .Web => "web", .Repo => "repository", .Copy => "filesystem", .Script => "inline-script", .Run => "program", .Wait => "wait"
     }
 }
 
 /// Words of the shell that say nothing about what's done.
-priv const SILENT: str = "for case select done fi } esac ;; exit return break continue unset trap wait local read declare typeset readonly shift export alias unalias ulimit setopt unsetopt shopt [ [[ (( test : in jobs disown pushd popd date true false nvm fnm asdf function hash eval cd set . source pwd basename dirname seq realpath tput clear stty"
+priv const SILENT: str = "for case select done fi } esac ;; exit return break continue unset trap wait local read declare typeset readonly shift export alias unalias ulimit setopt unsetopt shopt [ [[ (( test : in jobs disown pushd popd date true false nvm fnm asdf function hash eval cd set . source pwd basename dirname seq realpath tput clear stty mktemp"
 
 /// What's left of a command without the loop, the condition or the program that it's behind. It's empty when nothing is.
 priv fn bared(command: str) -> str {
@@ -138,6 +138,7 @@ priv fn program_did(words: [str]) -> Option<Did> {
     if among(name, FILTERS) || !has_letters(name) || has_byte(name, '=') || has_byte(name, '"') || has_byte(name, '(') { return .None }
     let next = word_at(words, 1)
     let verb = next != "" && next.len() < 20 && !has_byte(next, '$') && std.bytes.of_str(next).all({ c => is_letter(c) || c == '-' }) && !next.starts_with("-")
+    if has_unknown(name) { return does(.Run, if is_unknown(name) { "Run a program" } else { "Run ${without_unknown(name)}" }, []) }
     does(.Run, if verb { "Run $name $next" } else { "Run $name" }, [])
 }
 
@@ -265,7 +266,7 @@ priv fn tool_did(words: [str]) -> Option<Did> {
         "tmux" | "screen" | "rex" => { let verbs = subjects(words, "-L -S -f -t -x -y -s -n -c"); does(.Run, with_word("Terminal: $name", word_at(verbs, 0)), []) }
         "podman" | "kubectl" | "helm" | "docker" | "docker-compose" => does(if first == "build" { .Build } else { .Run }, with_word("Run $name", first), [])
         "mongosh" | "redis-cli" | "duckdb" | "clickhouse" | "pg_dump" | "pg_restore" | "createdb" | "dropdb" => .Some(.Database { engine: capital(name), database: "", query: "" })
-        "mktemp" | "mkfifo" | "truncate" => .Some(.Files { work: .Create, target: .Path, targets: on })
+        "mkfifo" | "truncate" => .Some(.Files { work: .Create, target: .Path, targets: on })
         "shasum" | "md5" | "md5sum" | "sha256sum" | "cksum" | "b2sum" => .Some(.Look { probe: .Checksum, targets: on })
         "command" => does(.Look, "Find command", on)
         _ => .None

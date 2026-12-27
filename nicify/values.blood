@@ -1,0 +1,322 @@
+/// Names that a line gives a value to, such as D=/tmp/tea, put in where the line uses them later.
+namespace nicify
+
+/// A longer value is a text, and says nothing about what a command works on.
+priv const LONGEST_VALUE: u64 = 300
+priv const DEEPEST_FILL: u64 = 6
+/// Words that something else comes after: another command, or what a loop goes over.
+priv const OPENS: str = "for while until if case select {"
+/// Commands that hardly ever fail, so what comes after && still counts later.
+priv const SAFE: str = "cd mkdir export set shopt pushd true : touch echo"
+
+/// What's known while going through a line.
+priv struct Filler {
+    names: Map<str, str> = Map.new<str, str>()
+    /// Where the line gives a value to a name, whether that counts or not.
+    given: Vec<(u64, str)> = []
+    /// Texts that are typed into commands. They stay as they are.
+    texts: Vec<(u64, u64)> = []
+    closes: bool = true
+}
+
+/// Where a command is in its line, and whether what it sets is still there afterwards.
+priv struct Standing {
+    /// A command begins here.
+    start: bool = true
+    /// How many loops, conditions and { it's in.
+    nest: u64 = 0
+    /// In a pipe or after ||, where nobody knows if it's set.
+    lost: bool = false
+    /// Everything before it with && surely worked.
+    sure: bool = true
+    safe: bool = true
+    /// After `export` and the like.
+    declares: bool = false
+    /// Values of this command. They only count when nothing is run with them.
+    pending: Vec<(str, str)> = []
+    /// Names that count until the && are over.
+    chain: Vec<str> = []
+}
+
+/// A line with the values that it gives to names itself. What isn't sure stays a name.
+fn with_values(line: str) -> str {
+    let b: [u8] = line
+    if !has_byte(line, '$') || !has_byte(line, '=') { return line.clone() }
+    let f = Filler { given: given_at(b), texts: typed_in(b) }
+    if f.given.len() == 0 { return line.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    f.fill(b, 0, b.len(), true, mut out, 0)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Where names get a value: NAME=, for NAME, read NAME. A place too many does no harm.
+priv fn given_at(b: [u8]) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let i: u64 = 0
+    // After read or unset, every word up to the end of the command is a name.
+    let (one, all) = (false, false)
+    while i < b.len() {
+        if b[i] == 10 || b[i] == ';' || b[i] == '|' || b[i] == '&' { all = false; one = false }
+        let end = past_name(b, i)
+        if end == i { i += 1; while i < b.len() && is_num(b[i - 1]) && is_wordy(b[i]) { i += 1 }; continue }
+        let word = std.text.from_utf8_lossy(b[i..end])
+        let sets = end < b.len() && (b[end] == '=' || (b[end] == '+' && end + 1 < b.len() && b[end + 1] == '='))
+        if sets || one || all { out.push((i, word.clone())) }
+        one = !sets && among(word, "for select")
+        if among(word, "read unset mapfile readarray getopts") { all = true }
+        i = end
+    }
+    out
+}
+
+/// Forgets the names that get a value after `at`. In a loop or a function that can come before what's written first.
+priv fn Filler.forget(mut f: Filler, at: u64) { for g in f.given { if g.0 >= at { let _ = f.names.remove(g.1) } } }
+
+/// Writes what's between two places, with values for names. It starts where a command can begin, or in a word.
+priv fn Filler.fill(mut f: Filler, b: [u8], from: u64, to: u64, start: bool, mut out: std.bytes.Bytes, depth: u64) {
+    let s = Standing { start }
+    let (quote, i, t): (u8, u64, u64) = (0, from, 0)
+    while i < to {
+        while t < f.texts.len() && f.texts[t].0 < i { t += 1 }
+        if t < f.texts.len() && f.texts[t].0 == i {
+            let end = std.num.min(to, f.texts[t].1)
+            f.ends(mut s)
+            out.push_bytes(b[i..end]); i = end
+            continue
+        }
+        let c = b[i]
+        let next: u8 = if i + 1 < to { b[i + 1] } else { 0 }
+        if c == '\\' { s.start = false; let end = std.num.min(to, i + 2); out.push_bytes(b[i..end]); i = end; continue }
+        if c == '$' { s.runs(mut f); i = f.dollar(b, i, to, quote != 0, mut out, depth); continue }
+        if c == 34 { s.runs(mut f); quote = if quote == 0 { 34 } else { 0 }; out.push_byte(c); i += 1; continue }
+        if c == '`' || (c == 39 && quote == 0) {
+            s.runs(mut f)
+            let end = std.num.min(to, std.bytes.find_byte(b, i + 1, to, c) + 1)
+            out.push_bytes(b[i..end]); i = end
+            continue
+        }
+        if quote != 0 { out.push_byte(c); i += 1; continue }
+        if c == '#' && (i == from || is_ws(b[i - 1]) || b[i - 1] == ';') && start {
+            let end = std.bytes.find_byte(b, i, to, 10)
+            out.push_bytes(b[i..end]); i = end
+            continue
+        }
+        if c == 10 || c == ';' { f.ends(mut s) }
+        else if c == '&' && next == '&' {
+            f.keep(mut s)
+            if !s.safe { s.sure = false }
+            s.begin()
+            out.push_str("&&"); i += 2
+            continue
+        } else if c == '|' {
+            if next != '|' { s.pending.clear() }
+            f.keep(mut s)
+            s.lost = true
+            s.begin()
+            if next == '|' { out.push_byte(c); i += 1 }
+        } else if c == '&' && next != '>' && !(i > from && (b[i - 1] == '>' || b[i - 1] == '<')) { s.pending.clear(); f.ends(mut s) }
+        else if c == '(' {
+            // NAME() is for later, when its names can have other values.
+            if next == ')' && i > from && is_wordy(b[i - 1]) { f.forget(i); out.push_str("()"); i += 2; s.begin(); continue }
+            if f.inner(b, i, to, mut out, depth) is .Some(end) { i = end; s.start = false; continue }
+        } else if c == ')' { s.begin() }
+        else if s.start && !is_ws(c) && c != '<' && c != '>' { i = f.first(b, i, to, mut s, mut out, depth); continue }
+        out.push_byte(c); i += 1
+    }
+    f.keep(mut s)
+}
+
+priv fn Standing.begin(mut s: Standing) { s.start = true; s.safe = true; s.declares = false }
+
+/// The word that's here is a command. Values in front of it are only for that.
+priv fn Standing.runs(mut s: Standing, mut f: Filler) { if s.start { if s.declares { f.keep(mut s) } else { s.pending.clear() }; s.start = false; s.safe = false } }
+
+/// A command is over: what it sets counts from here on, if it's sure.
+priv fn Filler.keep(mut f: Filler, mut s: Standing) {
+    for (name, value) in std.mem.take(mut s.pending) {
+        if value == "" || s.nest > 0 || s.lost || f.names.len() > 200 { let _ = f.names.remove(name); continue }
+        if !s.sure { s.chain.push(name.clone()) }
+        f.names.insert(name.clone(), value.clone())
+    }
+}
+
+/// Commands that belong together with && are over.
+priv fn Filler.ends(mut f: Filler, mut s: Standing) {
+    f.keep(mut s)
+    for name in std.mem.take(mut s.chain) { let _ = f.names.remove(name) }
+    s.sure = true; s.lost = false
+    s.begin()
+}
+
+/// ( … ), where names can change without anyone outside seeing it. Gives where it ends, if it does.
+priv fn Filler.inner(mut f: Filler, b: [u8], open: u64, to: u64, mut out: std.bytes.Bytes, depth: u64) -> Option<u64> {
+    if !f.closes { return .None }
+    let .Some(end) = past_inner(b[0..to], open) else { f.closes = false; return .None }
+    if depth >= DEEPEST_FILL { out.push_bytes(b[open..end]); return .Some(end) }
+    let before = f.names.clone()
+    out.push_byte('(')
+    f.fill(b, open + 1, end - 1, true, mut out, depth + 1)
+    out.push_byte(')')
+    f.names = before
+    .Some(end)
+}
+
+/// Writes what a $ stands for, or the $ and its name when that isn't known. Gives where it goes on.
+priv fn Filler.dollar(mut f: Filler, b: [u8], at: u64, to: u64, quoted: bool, mut out: std.bytes.Bytes, depth: u64) -> u64 {
+    let next: u8 = if at + 1 < to { b[at + 1] } else { 0 }
+    if next == '(' {
+        out.push_byte('$')
+        return f.inner(b, at + 1, to, mut out, depth) ?? (at + 1)
+    }
+    let braced = next == '{'
+    let from = if braced { at + 2 } else { at + 1 }
+    let end = std.num.min(to, past_name(b, from))
+    let past = if braced { end + 1 } else { end }
+    if end > from && (!braced || (end < to && b[end] == '}')) {
+        let name = std.text.from_utf8_lossy(b[from..end])
+        let value = f.names.lookup(name) ?? ""
+        if value != "" { if put_in(value, quoted) is .Some(text) { out.push_str(text); return past } }
+        out.push_bytes(b[at..past])
+        return past
+    }
+    out.push_bytes(b[at..std.num.min(to, from)])
+    std.num.min(to, from)
+}
+
+/// A value as it's written in a line, so that it's read as the same words again.
+priv fn put_in(value: str, quoted: bool) -> Option<str> {
+    let b: [u8] = value
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    // Without quotes several words stay several, but a path is one.
+    let path = b[0] == '/' || b[0] == '~' || b[0] == '.'
+    if !quoted && b.any({ c => c == '(' || c == ')' || c == '{' || c == '}' || c == '#' }) { return .None }
+    for c in b {
+        if c == '\\' || c == 34 || (!quoted && (c == 39 || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || (path && is_ws(c)))) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// The first word of a command, or a value in front of it. Gives where it goes on.
+priv fn Filler.first(mut f: Filler, b: [u8], at: u64, to: u64, mut s: Standing, mut out: std.bytes.Bytes, depth: u64) -> u64 {
+    let n = past_name(b, at)
+    if n > at && n < to && s.pending.len() < 100 && (b[n] == '=' || (b[n] == '+' && n + 1 < to && b[n + 1] == '=')) {
+        let name = std.text.from_utf8_lossy(b[at..n])
+        let from = if b[n] == '=' { n + 1 } else { n + 2 }
+        let end = if from < to && b[from] == '(' { past_inner(b[0..to], from) ?? to } else { word_end(b, from, to) }
+        out.push_bytes(b[at..from])
+        let had = out.len()
+        // A list has several values.
+        if b[n] != '=' || (from < to && b[from] == '(') { out.push_bytes(b[from..end]); s.pending.push((name, "")); return end }
+        // It can use the ones right before it.
+        let before = f.names.clone()
+        for (k, v) in s.pending { if v == "" { let _ = f.names.remove(k) } else { f.names.insert(k.clone(), v.clone()) } }
+        f.fill(b, from, end, false, mut out, depth + 1)
+        f.names = before
+        s.pending.push((name, plain_value_in(std.text.from_utf8_lossy(out.view_of()[had..out.len()]))))
+        return end
+    }
+    let end = at
+    while end < to && !is_ws(b[end]) && std.bytes.find_byte(b";&|()<>\"'$`\\", 0, 12, b[end]) == 12 { end += 1 }
+    if end == at { out.push_byte(b[at]); s.runs(mut f); return at + 1 }
+    let word = std.text.from_utf8_lossy(b[at..end])
+    out.push_str(word)
+    // 2>/dev/null after a value.
+    if all_digits(word) && end < to && (b[end] == '<' || b[end] == '>') { return end }
+    if among(word, OPENS) {
+        if s.nest == 0 { f.forget(at) }
+        s.nest += 1
+        s.start = !among(word, "for case select")
+    } else if word == "function" { f.forget(at); s.nest += 1; s.start = false }
+    else if among(word, "done fi esac }") { if s.nest > 0 { s.nest -= 1 }; s.start = false; s.safe = false }
+    else if among(word, "do then else elif ! time") {}
+    else if among(word, "export local readonly declare typeset") { s.declares = true }
+    else if s.declares && word.starts_with("-") {}
+    else {
+        s.runs(mut f)
+        s.safe = among(word, SAFE)
+        if among(word, "read unset mapfile readarray getopts") {
+            let stop = end
+            while stop < to && b[stop] != 10 && b[stop] != ';' && b[stop] != '|' && b[stop] != '&' { stop += 1 }
+            for w in std.text.from_utf8_lossy(b[end..stop]).split(" ") { let _ = f.names.remove(w) }
+        }
+    }
+    end
+}
+
+/// Where the word that starts here ends.
+priv fn word_end(b: [u8], from: u64, to: u64) -> u64 {
+    let (quote, i): (u8, u64) = (0, from)
+    while i < to {
+        let c = b[i]
+        if c == '\\' && quote != 39 { i += 2; continue }
+        if quote != 39 && c == '$' && i + 1 < to && b[i + 1] == '(' { let .Some(end) = past_inner(b[0..to], i + 1) else { return to }; i = end; continue }
+        if quote != 0 { if c == quote { quote = 0 } } else if c == 39 || c == 34 || c == '`' { quote = c } else if is_ws(c) || c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == ')' { return i }
+        i += 1
+    }
+    to
+}
+
+/// The value that's written like this, or "" when it's not known or no single word.
+priv fn plain_value_in(written: str) -> str {
+    let words = words_of(written)
+    if words.len() != 1 { return "" }
+    let w = words[0].clone()
+    if w.len() > LONGEST_VALUE || has_byte(w, '$') || has_byte(w, '`') || has_byte(w, 10) { "" } else { w }
+}
+
+// What's said for a name whose value isn't known.
+
+/// Where the $NAME, ${…}, $(…) or `…` that's here ends, or `at` when none is.
+priv fn past_unknown(b: [u8], at: u64) -> u64 {
+    if b[at] == '`' { return std.num.min(b.len(), std.bytes.find_byte(b, at + 1, b.len(), '`') + 1) }
+    if b[at] != '$' || at + 1 >= b.len() { return at }
+    let next = b[at + 1]
+    if next == '(' { return past_inner(b, at + 1) ?? b.len() }
+    if next == '{' { return std.num.min(b.len(), std.bytes.find_byte(b, at + 2, b.len(), '}') + 1) }
+    if is_num(next) || next == '@' || next == '*' || next == '#' { return at + 2 }
+    past_name(b, at + 1)
+}
+
+fn has_unknown(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() { if (b[i] == '$' || b[i] == '`') && past_unknown(b, i) > i { return true } }
+    false
+}
+
+/// A word with … for each part that nobody knows.
+fn without_unknown(word: str) -> str {
+    if !has_unknown(word) { return word.clone() }
+    let b: [u8] = word
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let end = past_unknown(b, i)
+        if end == i { out.push_byte(b[i]); i += 1; continue }
+        out.push_str("…")
+        i = end
+    }
+    std.text.from_utf8_lossy(out).replace("……", "…")
+}
+
+/// The part of a path that says which file it is, as in "notes.md" for $D/notes.md and "tea-*.md" for $D/tea-$n.md. It's empty when that's not known.
+fn known_name(path: str) -> str {
+    let text = without_unknown(path)
+    let name = last_names(text, 1)
+    if has_letters(name.replace("…", "")) { return if needs_folder(name) && !last_names(text, 2).contains("…") { last_names(text, 2) } else { name.replace("…", "*") } }
+    // The folder says a bit, too.
+    let two = last_names(text, 2)
+    let folder = two[0..(two.len() - std.num.min(two.len(), name.len()))].clone()
+    if name_count(text) > 1 && has_letters(folder) && !folder.contains("…") { two.replace("…", "*") } else { "" }
+}
+
+/// Whether a word is only a name that nobody knows the value of.
+fn is_unknown(word: str) -> bool { has_unknown(word) && known_name(word) == "" }
+
+/// A word that a program is given, short and without names of the shell.
+fn short_word(word: str) -> str {
+    let b: [u8] = word
+    if !has_unknown(word) { return if b.len() > 1 && (b[0] == '/' || word.starts_with("~/")) && !has_byte(word, 32) { short_path(word) } else { cut_line(word, 48) } }
+    if b[0] != '-' && !has_scheme(b) && has_byte(word, '/') { let n = known_name(word); return if n == "" { "…" } else { n } }
+    cut_line(without_unknown(word), 48)
+}

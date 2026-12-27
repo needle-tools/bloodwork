@@ -16,6 +16,14 @@ pub enum Msg {
     Move { x: f32, y: f32 }
     Up { x: f32, y: f32 }
     Leave
+    /// The pointer is on a button: its key, what it does, its shortcut and where it is. Or it left.
+    Tip(str, str, str, ui.Rect)
+    TipOff
+    /// The pointer is that far down the list of steps, or below 0 when it left. The list scrolls.
+    LogAt(f32)
+    LogWheel(f32, bool)
+    /// What the session did altogether, or its steps.
+    Recap
     Wheel { x: f32, y: f32, dx: f32, dy: f32, zoom: bool }
     Show(Mode)
     GoTo(u32)
@@ -494,6 +502,7 @@ pub struct App {
     last_focus: u64 = 0
     /// How dark the picture gets behind the two panels.
     shade_l: f64 = 0.0
+    shade_w: f32 = 0.0
     /// Where the card was last, and how much of its glass is there.
     lens: Quad = Quad {}
     lensed: f64 = 0.0
@@ -514,6 +523,10 @@ pub struct App {
     /// Until when the picture from before fades out over the new one.
     mix_until: u64 = 0
     card: Card = Card {}
+    tip: Tip = Tip {}
+    /// How much of the search is there, and where it is.
+    sheeted: f64 = 0.0
+    sheet: Quad = Quad {}
     /// The first map grows in, from the middle outwards.
     welcomed: bool = false
     welcome: bool = false
@@ -1299,6 +1312,13 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.paint(l.index.tree, s.map())
     // Letters stay in the plane that's in focus.
     for l in mut s.labels { l.alpha *= (1.0 - l.sunk) * leaves(if s.reel.what != .Nothing { s.chase.tags } else { s.watch.tags }, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
+    // Nor are they behind the steps of a session, or what it did.
+    if s.viewed() != 0 && s.reel.what == .Nothing {
+        let (left, _) = s.ruler_at()
+        let high = if s.recaps() { std.f32.min(560.0, s.h - TOP_H - s.watch_h()) } else { s.log_h() + s.watch.busy_h }
+        let list = Quad { a: left, b: s.h - s.watch_h() - high, c: if s.recaps() { RECAP_W } else { 250.0 }, d: high }
+        for l in mut s.labels { l.alpha *= beside_card(list, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
+    }
     // Nor do they run into what's written below.
     if s.reel.what != .Nothing { let low = (s.h.to_f64() - s.map().bottom).to_f32(); for l in mut s.labels { l.alpha *= std.f32.max(0.0, std.f32.min(1.0, (low - l.y) / 26.0)) } }
     s.card = s.card_for(l.index.tree)
@@ -1402,7 +1422,12 @@ priv fn App.set_down(s: App, move c: Card) -> Card needs { DesktopSys } {
 
 /// The picture gets darker and softer towards an open panel.
 priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
-    let l: f64 = if s.browse && !s.map_only { 1.0 } else { 0.0 }
+    let list = s.browse && !s.map_only
+    // Behind the steps of a session it's only half as dark, and the picture can still be read.
+    let l: f64 = if list { 1.0 } else if s.viewed() != 0 && s.reel.what == .Nothing { 0.62 } else { 0.0 }
+    let wide = if list { BROWSE_W } else { 330.0 }
+    s.shade_w = if s.shade_l == 0.0 { wide } else { glide(s.shade_w.to_f64(), wide.to_f64(), ms, 80.0).to_f32() }
+    if s.shade_w != wide { s.fading = true }
     let r: f64 = if s.has_panel() { 1.0 } else { 0.0 }
     s.shade_l = glide(s.shade_l, l, ms, 80.0)
     s.shade_r = glide(s.shade_r, r, ms, 80.0)
@@ -1411,6 +1436,11 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
     let captions: f64 = if s.map_only { 0.0 } else { 1.0 }
     s.away = glide(s.away, away, ms, 95.0)
     s.captions = glide(s.captions, captions, ms, 95.0)
+    let sheeted: f64 = if s.jump { 1.0 } else { 0.0 }
+    s.sheeted = glide(s.sheeted, sheeted, ms, 60.0)
+    if s.jump { s.sheet = s.jump_box() }
+    if s.sheeted != sheeted { s.fading = true }
+    s.tip_on(ms)
     let told: f64 = if s.reel.what != .Nothing && s.reel.chapters.len() > 0 { 1.0 } else { 0.0 }
     s.asked_ = glide(s.asked_, told, ms, 95.0)
     if s.asked_ != told { s.fading = true }
@@ -1419,7 +1449,8 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
     // For the first picture the lamp comes up and somebody turns the focus until it's sharp.
     let turned = if s.welcome { s.turn } else { 1.0 }
     DesktopSys.set_lamp((1.0 - smooth(turned / 0.3)).to_f32(), (2.7 - 2.15 * smooth(turned * 1.05)).to_f32(), s.welcome)
-    DesktopSys.set_glass([Quad { a: BROWSE_W, b: s.shade_l.to_f32(), c: PANEL_W, d: s.shade_r.to_f32() }, s.lens, Quad { a: s.lensed.to_f32(), b: 9.0, c: s.glare().to_f32() }])
+    DesktopSys.set_glass([Quad { a: s.shade_w, b: s.shade_l.to_f32(), c: PANEL_W, d: s.shade_r.to_f32() }, s.lens, Quad { a: s.lensed.to_f32(), b: 9.0, c: s.glare().to_f32() },
+        s.sheet, s.tip.is, Quad { a: s.sheeted.to_f32(), b: JUMP_ROUND, c: s.tip.on.to_f32(), d: 7.0 }])
 }
 
 /// Details show for something that's selected, or when asked for.
@@ -2044,6 +2075,11 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.moved <= 4.0 && !s.flying && s.hover == NONE { if s.wire is .Some(k) { s.tied = .Some(s.ends_of(k)); s.selected = 0u32; s.listed += 1; s.make_room(); return } }
             if s.moved <= 4.0 && !s.flying { if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 }; s.tied = .None; s.shut = .None; s.trail.clear(); s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected }
         }
+        .Tip(key, text, keys, at) => { s.tip.over(key, text, keys, at); s.fading = true; return }
+        .LogAt(y) => { s.watch.scroll.y = y.to_f64(); s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
+        .LogWheel(dy, precise) => { s.watch.scroll.wheel(dy.to_f64(), precise, s.log_h().to_f64()); s.fading = true; return }
+        .Recap => { let on = s.recaps(); s.watch.recap.choice = .Some(!on); s.watch.view = true; s.watch.fresh = true }
+        .TipOff => { s.tip.leave(); s.fading = true; return }
         .Leave => { s.over_ruler = -1.0; s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }
         .Wheel { x, y, dx, dy, zoom } => {
             if !s.on_map(x, y) { return }

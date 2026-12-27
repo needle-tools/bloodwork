@@ -1,0 +1,64 @@
+namespace nicify
+
+/// The first line that isn't filled in as it should be, or nothing.
+priv fn filled_wrong(cases: [(str, str)]) -> str {
+    for c in cases { let got = with_values(c.0); if got != c.1 { return "${c.0}\ngives  $got\nwanted ${c.1}" } }
+    ""
+}
+
+test "a name that the line gave a value is put in" {
+    let cases: Vec<(str, str)> = [
+        ("D=/tmp/tea; cat $$D/a.txt", "D=/tmp/tea; cat /tmp/tea/a.txt"),
+        ("D=/tmp/tea\ncat \"$$D/a.txt\" $${D}/b.txt", "D=/tmp/tea\ncat \"/tmp/tea/a.txt\" /tmp/tea/b.txt"),
+        ("export D=/tmp/tea && cat $$D/a.txt", "export D=/tmp/tea && cat /tmp/tea/a.txt"),
+        ("D=/tmp/tea; E=$$D/cups; ls $$E", "D=/tmp/tea; E=/tmp/tea/cups; ls /tmp/tea/cups"),
+        ("D=/tmp E=$$D/cups; ls $$E", "D=/tmp E=/tmp/cups; ls /tmp/cups"),
+        ("D='/tmp/tea cups'; ls $$D \"$$D\"", "D='/tmp/tea cups'; ls /tmp/tea\\ cups \"/tmp/tea cups\""),
+        ("D=/a; ls $$D; D=/b; ls $$D", "D=/a; ls /a; D=/b; ls /b"),
+        ("D=/a; for i in 1 2; do ls $$D/$$i; done", "D=/a; for i in 1 2; do ls /a/$$i; done"),
+        ("D=/a; (cd x; ls $$D); echo \"$$(ls $$D)\"", "D=/a; (cd x; ls /a); echo \"$$(ls /a)\""),
+        ("cd /w && D=/a && ls $$D; ls $$D", "cd /w && D=/a && ls /a; ls /a"),
+        ("ALL='-a -b'; tea $$ALL", "ALL='-a -b'; tea -a -b"),
+    ]
+    let bad = filled_wrong(cases)
+    assert bad == ""
+}
+
+test "a name whose value isn't sure stays" {
+    let bad = ""
+    for line in [
+        "ls $$D/a.txt; D=/tmp",
+        "D=$$(mktemp -d); ls $$D", "D=`pwd`; ls $$D", "D=/a; D=$$(mktemp -d); ls $$D", "D=/a; D=$$OTHER/b; ls $$D",
+        "D=/a ls $$D", "D=/a; ls '$$D' \\$$D",
+        "for i in 1 2; do D=/a; done; ls $$D", "D=/a; for i in 1 2; do ls $$D; D=/b; done",
+        "for D in a b; do ls $$D; done", "D=/a; for D in a b; do ls $$D; done; ls $$D",
+        "if true; then D=/a; else D=/b; fi; ls $$D", "D=/a; if tea; then D=/b; fi; ls $$D",
+        "(D=/a); ls $$D", "D=/a | tea; ls $$D", "D=/a & ls $$D", "tea || D=/a; ls $$D", "[ -f x ] && D=/a; ls $$D",
+        "tea() { ls $$D; }; D=/a; tea", "D=/a; tea() { ls $$D; }; D=/b; tea", "D=/a; read D < x; ls $$D", "D=/a; unset D; ls $$D",
+        "D=(a b); ls $$D", "D=/a; D+=b; ls $$D", "D=/a; ls $${D%/*} $${D:-x}", "D=; ls $$D/x",
+        "D=/a; cat <<E\n$$D\nE", "ls # D=/a\nls $$D",
+    ] { let got = with_values(line); if got != line { bad = "$bad$line\ngives $got\n" } }
+    assert bad == ""
+}
+
+test "names in a shell or on another computer are its own" {
+    assert nicify("bash -c 'D=/tmp/tea; cat $$D/a.txt'").text == "Read a.txt"
+    assert nicify("ssh tea-host 'D=/srv/tea; tail -n 5 $$D/pot.log'").did == [Did.Logs { targets: ["/srv/tea/pot.log"], last: 5, columns: 0 }]
+}
+
+test "files that are changed by a name have their whole path" {
+    let cases: Vec<(str, FileEdit)> = [
+        ("D=/tmp/tea; sed -i '' 's/a/b/' $$D/notes.md", FileEdit { path: "/tmp/tea/notes.md" }),
+        ("export D=/tmp/tea; E=$$D/cups; unlink \"$$E/old.md\"", FileEdit { path: "/tmp/tea/cups/old.md", change: .Deleted }),
+        ("bash -c 'D=/tmp/tea; echo x > $${D}/new.md'", FileEdit { path: "/tmp/tea/new.md", change: .Written }),
+    ]
+    for (line, want) in cases { assert edits("Bash", "{\"command\":${quoted(line)}}", "") == [want.clone()] }
+}
+
+test "odd lines with names come to an end" {
+    for piece in ["D=/a; ls $$D; ", "$$(D=/a; $$D ", "D=$$D/a ", "D=/a; ($$D); ", "tea() { D=/a; }; ", "for D in $$D; do ", "D=\"$$(", "$${D", "D=$$D$$D; ", "&& D=/a || $$D "] {
+        let line = "D=/a; $$D "
+        while line.len() < 20000 { line.push(piece) }
+        assert with_values(line).len() > 0
+    }
+}

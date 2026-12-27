@@ -134,7 +134,7 @@ test "files that are made, moved and changed" {
         ("cp --target-directory dest source.txt", "Copy source.txt -> dest"),
         ("mkdir --mode 755 build", "Create folder build"),
         ("magick /tmp/a.png -crop 900x650+575+135 -resize 420x303 /tmp/b.png", "Convert image a.png -> b.png"),
-        ("set -euo pipefail; mkdir -p .git/info; exclude=.git/info/exclude; touch \"$$exclude\"", "Create folder info · Create file $$exclude"),
+        ("set -euo pipefail; mkdir -p .git/info; exclude=.git/info/exclude; touch \"$$exclude\"", "Create folder info · Create file exclude"),
     ]
     let bad = wrong(cases)
     assert bad == ""
@@ -271,7 +271,7 @@ test "a loop is what it does, and how often" {
     let cases: Vec<(str, str)> = [
         ("for i in 1 2 3; do git status; done", "Check git status · 3 runs"),
         ("for i in $$(seq 2 6); do git status; done", "Check git status · 5 runs"),
-        ("for u in a b; do curl -s https://example.com/$$u; done; git status", "Fetch example.com/$$u · Check git status"),
+        ("for u in a b; do curl -s https://example.com/$$u; done; git status", "Fetch example.com/… · Check git status"),
     ]
     let bad = wrong(cases)
     assert bad == ""
@@ -352,7 +352,7 @@ test "a long line of the same thing is read in little time" {
 
 test "commands inside of loops, conditions and other programs are understood" {
     let cases: Vec<(str, str)> = [
-        ("git status; for f in a.ts b.ts; do cat $$f; echo; done; ls -la src", "Check git status · Read $$f · Read src"),
+        ("git status; for f in a.ts b.ts; do cat $$f; echo; done; ls -la src", "Check git status · Read a file · Read src"),
         ("cd shop; if [ -f a.txt ]; then cat a.txt; else touch a.txt; fi", "Read a.txt · Create file a.txt"),
         ("git status; timeout 60 npm test 2>&1 | tail -4", "Check git status · Run npm tests"),
         ("nohup npm run dev > dev.log 2>&1 & sleep 1; git status", "npm run dev · Check git status"),
@@ -410,4 +410,68 @@ test "braces stand for several words" {
     assert words_of("ls {a,b}{1,2}") == ["ls", "a1", "a2", "b1", "b2"]
     assert words_of("ls {a,b c") == ["ls", "{a,b", "c"]
     assert nicify("du -sh shop/{flour,oven}").text == "Check size of flour, oven"
+}
+
+test "a name that the line gives a value is said as what it stands for" {
+    let cases: Vec<(str, str)> = [
+        ("D=/tmp/tea; python3 $$D/check-cups.py", "Run Python script check-cups.py"),
+        ("export D=/tmp/tea; sed -i '' 's/a/b/' \"$${D}/notes.md\"", "Change notes.md"),
+        ("D=/tmp; E=$$D/tea; cat $$E/one.txt $$E/two.txt", "Read one.txt, two.txt"),
+        ("B=/opt/bin/blood; A=tea; $$B check $$A", "Check tea"),
+        ("L=/tmp/pot.log; grep -n boil $$L; tail -5 $$L", "Search pot.log for \"boil\" · Read logs pot.log last 5"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "a name that nobody knows the value of isn't shown" {
+    let cases: Vec<(str, str)> = [
+        ("D=$$(mktemp -d); cat $$D/notes.md", "Read notes.md"),
+        ("mktemp -d", "Make a temporary folder"),
+        ("blood check $$A --all-errors", "Check code"),
+        ("eslint $$A", "Check code"),
+        ("cat $$A", "Read a file"),
+        ("cat a.txt $$A $$B", "Read a.txt, some files"),
+        ("cat pots-$$n.txt", "Read pots-*.txt"),
+        ("mkdir -p $$A", "Create folder"),
+        ("ls -l $$A/", "Read a file"),
+        ("node $$S/pour.mjs --to $$OUT $$N --hot", "Run JavaScript script pour.mjs --to … --hot"),
+        ("node pour.mjs $$S/tea.png --size=$$N", "Run JavaScript script pour.mjs tea.png --size=…"),
+        ("cp $$A $$B", "Copy a file"),
+        ("cp $$A/tea.txt $$B/", "Copy tea.txt"),
+        ("curl -s $$URL", "Fetch a page"),
+        ("grep -n \"$$w\" tea.txt", "Search tea.txt for a text"),
+        ("find $$D -name '*.md'", "Find *.md in a folder"),
+        ("$$TOOL --hot", ""),
+        ("git show $$c:tea.txt; git show $$c", "Show tea.txt from a commit · Show a commit"),
+        ("cat \"$$(ls -t *.log | head -1)\"", "Read a file"),
+        ("cat \"$$(git rev-parse --show-toplevel)/docs/tea.md\"", "Read tea.md"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+}
+
+test "a loop that looks and sleeps is waiting" {
+    let cases: Vec<(str, str)> = [
+        ("until grep -q 'tea is ready' pot.log; do sleep 5; done; tail -3 pot.log", "Wait for \"tea is ready\" in pot.log · Read logs pot.log last 3"),
+        ("for i in $$(seq 1 40); do grep -q done $$O && break; sleep 1; done; cat a.txt", "Wait for \"done\" · Read a.txt"),
+        ("cd /w; until [ -f out/tea.txt ]; do sleep 1; done; cat out/tea.txt", "Wait for tea.txt · Read tea.txt"),
+        ("while pgrep -f kettle > /dev/null; do sleep 2; done", "Wait for a program"),
+        ("for i in 1 2 3; do n=$$(grep -c done pot.log); [ \"$$n\" -ge 2 ] && break; sleep 5; done; ls -l a", "Wait for \"done\" in pot.log · Read a"),
+    ]
+    let bad = wrong(cases)
+    assert bad == ""
+    // One that does something each time isn't.
+    assert nicify("for i in 1 2; do npm test; sleep 5; done; git status").text == "Run npm tests · Check git status"
+    assert waits("cat a.txt; sleep 5; cat a.txt") && !waits("echo sleep; cat sleep.txt")
+}
+
+test "a text with quotes of its own gets no more" {
+    let bad = wrong([("grep -n '\"done\"' tea.json", "Search tea.json for \"done\""), ("grep -n '[\"`]tea' a.ts", "Search a.ts for \"[\"`]tea\""), ("sed -i '' 's/a/b/' a.ts; cat b.ts; cat b.ts; git status", "Change a.ts · Read b.ts · Check git status")])
+    assert bad == ""
+}
+
+test "code of awk isn't said" {
+    let bad = wrong([("awk '{print $$2}' tea.txt", "Process text in tea.txt with awk"), ("ps aux | awk '{print $$2}'", "Process text with awk")])
+    assert bad == ""
 }

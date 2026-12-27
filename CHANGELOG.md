@@ -7,8 +7,9 @@
 - Search every file on the disk as you type, by name, kind, size, date and place: press ⌘K and write `kind:3d >100MB`, `.mp4 changed:7d` or `castle in:shop -backup`. The buttons below the field do the same. "Show these on the map" lights up the folders they're in.
 - `bloodwork files` does the same in the terminal.
 - Follow agent sessions while they work, all of them or the ones you pick: with L, the button at the top, the Sessions list or Jump to. You see where each one is, what it's doing, and when it's waiting for you. Moving the map stops the view from going along, and F or Follow takes it back.
-- See which tools they use: the last ones are listed with how long they took and how many lines they changed, lines that were added or removed fly out of the file, and a ring turns while a command runs.
+- See which tools they use: every step is listed with how long it took and how many lines it changed. Scroll back to the first one, point at a step to enlarge it, and click it to open the file or go to that moment. What runs now is bigger. On the map, lines that were added or removed fly out of the file, and a ring turns while a command runs.
 - See what a command prints while it runs, when you follow one session: its last lines, how many tests passed and failed and which ones, how far it is, and the programs at work with their CPU and memory. Click it for more lines. Commands in the background are listed, too. What's printed can be read live for Claude Code on macOS. For other agents you see the programs and the logs they write.
+- When a session you follow is done, the map stays with it and shows what it did: which projects it worked in, where code grew or shrank, the tools it used, its longest steps, and time and cost. A button shows the same while it works.
 - See what a session took: how long it worked and waited for you, its tokens, what they cost at list prices, and how full its context is. Subagents are included. It's next to the replay, and in `bloodwork session`.
 - See what was done for each question: next to the replay are the files, commands, searches, tests, time and cost of the round you're in, and what fills the context, such as tool results or answers.
 - Click a live session, in the list or on the map, to follow only that one. The timeline below it goes back to its first question: drag it, or pick a round, and it plays from there. Live takes you back to now. `[` and `]` go from round to round.
@@ -35,10 +36,11 @@
 - Starting takes much less work: git is only asked about projects in which something changed since the last time, and about submodules.
 - Files that are seen as a whole no longer show patterns that aren't there.
 - Edit files of up to 16 MB, instead of 1 MB. When a file can't be edited, it says why.
-- Buttons have icons.
+- Buttons have icons, and say what they do and their key when you point at them.
+- Panels over the map blur it more, and what was written behind them is gone while they're open.
 - Older Codex sessions, which Codex compresses, are included.
 - What agents do is said in words more often, for commands, scripts and the tools of MCP servers, and test runs show how many passed and failed.
-- Files that agents change in the terminal are recognized more often, also when a command sets variables or commits right away.
+- Files that agents change in the terminal are recognized more often, also when a command sets variables or commits right away. Commands show the files they're about, not the names of variables.
 - Keys and tokens are hidden in what Bloodwork shows of a session.
 - Sessions are listed by the title their agent gave them, or by yours, instead of their first question. All of them are read once more for that after the update.
 

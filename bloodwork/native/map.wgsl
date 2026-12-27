@@ -15,7 +15,8 @@ struct Mark { at: vec2f, size: f32, alpha: f32, icon: u32, tint: u32, wide: f32,
 struct Tile { low: vec2f, high: vec2f, mid: vec2f, span: vec2f, first: u32, count: u32, tint: u32, pad: u32 }
 // How much of the picture from before is left, how far all of it is out of focus, and whether there are
 // captions at the top and bottom. Then the width of each panel and how much of it is there.
-struct Glass { mix_: vec4f, side: vec4f, card: vec4f, card_: vec4f }
+// Then slips of glass: where one is and its size, how much of it is there and how round its corners are.
+struct Glass { mix_: vec4f, side: vec4f, card: vec4f, card_: vec4f, sheet: vec4f, tip: vec4f, both: vec4f }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> cells: array<Cell>;
 @group(0) @binding(2) var<storage, read> wires: array<Wire>;
@@ -347,6 +348,21 @@ fn defocused(at: vec2f, r: f32) -> vec3f {
   }
   return c / sum; }
 
+// The same from the softer copy, which has no grain however wide the disc is.
+fn milky(at: vec2f, r: f32) -> vec3f {
+  let size = vec2f(textureDimensions(scene)); let reach = r * frame.scale;
+  var c = vec3f(0.0); var sum = 0.0;
+  for (var k = 0; k < 40; k++) {
+    let t = sqrt((f32(k) + 0.5) / 40.0); let a = f32(k) * 2.39996323; let w = 1.0 - 0.6 * t; sum += w;
+    c += textureSampleLevel(soft_, flat_, (at + vec2f(cos(a), sin(a)) * t * reach) / size, 0.0).rgb * w;
+  }
+  return c / sum; }
+
+// How far a point is from the edge of a slip with round corners, below 0 inside of it.
+fn off_slip(p: vec2f, slip: vec4f, round: f32) -> f32 {
+  let half_ = slip.zw * 0.5; let from_ = abs(p - slip.xy - half_) - half_ + round;
+  return length(max(from_, vec2f(0.0))) + min(max(from_.x, from_.y), 0.0) - round; }
+
 // The finished picture, darkening towards the edge of the eyepiece.
 @fragment fn show_f(@builtin(position) at: vec4f) -> @location(0) vec4f {
   let spread = textureSampleLevel(soft_, flat_, at.xy / vec2f(textureDimensions(scene)), 0.0).rgb;
@@ -361,10 +377,14 @@ fn defocused(at: vec2f, r: f32) -> vec3f {
   let tall = 84.0 * max(glass.mix_.w - 1.0, 0.0);
   let ends = max(chrome * max(0.62 * (1.0 - steps(26.0, 96.0, p.y)), 0.52 * (1.0 - steps(14.0, 58.0, below))), 0.86 * min(glass.mix_.w, 1.0) * (1.0 - steps(62.0 + tall * 0.7, 128.0 + tall, below)));
   let away = max(max(side, ends), glass.mix_.y);
-  if (away > 0.002) { raw = mix(raw, defocused(at.xy, away * away * 26.0 + away * 4.0), steps(0.0, 0.16, away)); }
+  let sheet_edge = off_slip(p, glass.sheet, glass.both.y); let tip_edge = off_slip(p, glass.tip, glass.both.w);
+  let sheet = glass.both.x * (1.0 - smoothstep(-0.6, 0.6, sheet_edge)); let tip = glass.both.z * (1.0 - smoothstep(-0.6, 0.6, tip_edge));
+  // One blur, a stronger one where a sheet lies on top.
+  if (away > 0.002 && sheet < 0.998) { raw = mix(raw, defocused(at.xy, away * away * 26.0 + away * 4.0), steps(0.0, 0.16, away)); }
+  if (sheet > 0.002) { raw = mix(raw, milky(at.xy, 46.0), sheet); }
+  if (tip > 0.002) { raw = mix(raw, defocused(at.xy, 15.0), tip); }
   // The card at the pointer is a cover slip: what's below it is out of focus.
-  let half_ = glass.card.zw * 0.5; let from_ = abs(p - glass.card.xy - half_) - half_ + glass.card_.y;
-  let edge = length(max(from_, vec2f(0.0))) + min(max(from_.x, from_.y), 0.0) - glass.card_.y;
+  let edge = off_slip(p, glass.card, glass.card_.y);
   let slip = glass.card_.x * (1.0 - smoothstep(-0.6, 0.6, edge));
   if (slip > 0.002) { raw = mix(raw, defocused(at.xy, 17.0), slip); }
   // Bright spots spill a little light, as they do in a real eyepiece.
@@ -378,6 +398,14 @@ fn defocused(at: vec2f, r: f32) -> vec3f {
     c = mix(c, vec3f(0.024, 0.036, 0.046), 0.46 * slip);
     // Light catches its rim, most of it at the top.
     c += vec3f(0.62, 0.78, 0.84) * slip * smoothstep(-1.3, -0.3, edge) * mix(0.30, 0.10, clamp((p.y - glass.card.y) / glass.card.w, 0.0, 1.0));
+  }
+  for (var k = 0; k < 2; k++) {
+    let slab = select(glass.tip, glass.sheet, k == 0); let much = select(tip, sheet, k == 0);
+    let off = select(tip_edge, sheet_edge, k == 0); let there = select(glass.both.z, glass.both.x, k == 0);
+    if (there < 0.002) { continue; }
+    c *= 1.0 - select(0.30, 0.42, k == 0) * there * (1.0 - much) * exp(-max(off, 0.0) / select(7.0, 26.0, k == 0));
+    c = mix(c, vec3f(0.030, 0.043, 0.054), select(0.30, 0.52, k == 0) * much);
+    c += vec3f(0.62, 0.78, 0.84) * much * smoothstep(-1.3, -0.3, off) * mix(0.26, 0.07, clamp((p.y - slab.y) / slab.w, 0.0, 1.0));
   }
   if (frame.shut > 0.0) {
     // The iris opens from the middle, out of focus itself, while the lamp warms up.
