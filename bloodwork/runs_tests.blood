@@ -59,10 +59,12 @@ test "a command is watched from its first line until it's gone" {
             let open: Vec<Tail> = [Tail { s: Session { file: "/a.jsonl", id: "s-1" }, deeds: [ran(1, command, 0)] }]
             scope {
                 let shell = fork { let c = std.sys.command("/bin/zsh"); for a in ["-c", "sleep 0.3; exec > $out; eval '${command.replace("'", "'\"'\"'")}'"] { std.sys.arg(mut c, a) }; try { let _ = std.sys.run_bytes(c, 1000)? } catch { std.sys.IoError { .. } => {} } }
+                let early: Vec<Tail> = [Tail { s: Session { file: "/a.jsonl", id: "s-1" } }]
                 let f = Floor {}
                 let (half, whole): (bool, bool) = (false, false)
                 for i in 1..300 {
-                    f.look(open, i * 500_000_000)
+                    // The session only says what it's for a bit after it started.
+                    f.look(if i < 8 { early } else { open }, i * 500_000_000)
                     for g in f.of("/a.jsonl") {
                         if g.passed == 1 && g.all == 3 && g.deed == 1 && !g.beside && g.lines.len() == 2 { half = true }
                         if g.workers.len() > 0 && g.workers[0].what.starts_with("sleep") { whole = true }

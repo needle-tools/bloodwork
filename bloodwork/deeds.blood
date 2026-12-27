@@ -36,6 +36,42 @@ pub struct Deed {
     pub how: str = ""
     /// What came back: the start and the end of it, when there's much.
     pub out: str = ""
+    /// The picture that came back: the file with its session, and from where to where it is in there.
+    pub seen_in: str = ""
+    pub seen: [u64; 2] = [0; 2]
+}
+
+/// Where a picture is in what a tool gave back, written in letters.
+pub fn picture_in(line: [u8], at: u64, end: u64) -> Option<(u64, u64)> {
+    for name in ["\"data\":\"", ";base64,"] {
+        let around = std.bytes.of_str(name)
+        let k = std.bytes.find(line, at, end, around)
+        if k >= end { continue }
+        let from = k + around.len()
+        let to = std.bytes.find_byte(line, from, end, '"')
+        // PNG, JPEG, GIF and WebP.
+        for sign in ["iVBOR", "/9j/", "R0lGOD", "UklGR"] { if to < end && to - from > 40 && std.bytes.starts_with(line[from..to], std.bytes.of_str(sign)) { return .Some((from, to)) } }
+    }
+    .None
+}
+
+/// Reads letters that stand for bytes, six bits each.
+pub fn from_letters(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 4 * 3 + 3)
+    let (bits, n): (u32, u32) = (0, 0)
+    for c in raw {
+        let v: u32 = if c >= 'A' && c <= 'Z' { (c - 65).to_u32() } else if c >= 'a' && c <= 'z' { (c - 71).to_u32() } else if c >= '0' && c <= '9' { (c + 4).to_u32() } else if c == '+' { 62 } else if c == '/' { 63 } else { continue }
+        bits = ((bits & 0xFFFFu32) << 6u32) | v
+        n += 6
+        if n >= 8u32 { n -= 8; out.push(((bits >> n) & 0xFFu32).to_u8()) }
+    }
+    out
+}
+
+/// Keeps where the picture is that a tool gave back.
+fn Tail.saw(mut a: Tail, id: u64, line: [u8], at: u64) {
+    let .Some(p) = picture_in(line, at, std.num.min(line.len(), value_end(line, at))) else { return }
+    for d in mut a.deeds { if d.id == id { d.seen_in = a.s.file.clone(); d.seen = [a.line_at + p.0, a.line_at + p.1]; a.turns += 1 } }
 }
 
 priv const OUT_HEAD: u64 = 1200

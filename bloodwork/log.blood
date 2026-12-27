@@ -157,7 +157,8 @@ pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> Vec<Done_> need
 pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, LexSys, DesktopSys } {
     let key = s.viewed()
     if key == 0 { return }
-    if s.watch.log.of != key { s.watch.log = Log { of: key }; s.watch.scroll = Scroll {}; s.fly = Flyout {} }
+    let fresh = s.watch.log.of != key
+    if fresh { s.watch.log = Log { of: key }; s.watch.scroll = Scroll {}; s.fly = Flyout {} }
     for k in s.watch.tracks { if k.r.root == key { let _ = s.watch.log.hear(k.deeds, k.top()) } }
     let files = s.watch.line.files()
     if !s.watch.log.asked && files.len() > 0 && s.watch.line_of == key {
@@ -180,13 +181,19 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
         for i in rows { ids.push(s.watch.log.all[i].d.id) }
         s.watch.scroll.take(move turns, move rows, move ids, high)
     }
+    // The block of what goes on now is as high as that takes, and the steps before it make room.
+    let foot = std.f64.min(high * 0.8, live_high(s.live_rows(high)))
+    if fresh { s.watch.scroll.foot = foot } else { s.watch.scroll.foot = glide(s.watch.scroll.foot, foot, ms, 60.0) }
+    if s.watch.scroll.foot != foot || s.live_rows(high).any({ r => r.beats }) { s.fading = true }
     if s.watch.scroll.step(ms, high) { s.fading = true }
     if s.watch.scroll.aim_lens(ms, high) { s.fading = true }
     s.fly_on(ms, high)
 }
 
 /// How much room the steps have.
-pub fn App.log_h(s: App) -> f32 { std.f32.max(90.0, std.f32.min(560.0, s.h - TOP_H - s.watch_h() - 40.0 - s.watch.busy_h)) }
+pub fn App.log_h(s: App) -> f32 { std.f32.max(90.0, std.f32.min(640.0, s.h - TOP_H - s.watch_h() - 40.0 - LOG_LOW)) }
+/// Between the list and the sessions below it.
+pub const LOG_LOW: f32 = 10.0
 
 /// How wide the list is, and all of it with the overview.
 pub fn App.log_w(s: App) -> f32 {
@@ -232,6 +239,7 @@ priv fn draw_log(s: App, mut v: ui.View<Msg>) {
     v.stack("steps", ui.Box { w: .Fixed(all), h: .Fixed(high), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
         v.row("log", ui.Box { w: .Fixed(side + wide), h: .Fixed(high), style: v.style(ui.Style { snap_children: true }) }) { mut v => draw_log_row(s, mut v, side, wide, high) }
         if side > 0.0 { draw_overview_hold(s, mut v, high.to_f64()) }
+        draw_live(s, mut v, side, wide, high.to_f64())
         draw_fly(s, mut v, high)
         draw_fly_hold(s, mut v)
     }
@@ -239,7 +247,8 @@ priv fn draw_log(s: App, mut v: ui.View<Msg>) {
 
 priv fn draw_log_row(s: App, mut v: ui.View<Msg>, side: f32, wide: f32, high: f32) {
     if side > 0.0 { draw_overview(s, mut v, high); draw_window(s, mut v, high) }
-    v.stack("list", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v => draw_turns(s, mut v, wide, high) }
+    let low = std.f32.max(1.0, high - s.watch.scroll.foot.to_f32())
+    v.stack("list", ui.Box { w: .Fixed(wide), h: .Fixed(low), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v => draw_turns(s, mut v, wide, high) }
     v.on_input { move e => match e.kind {
         // Rows don't take clicks themselves, or they'd keep the pointer's movement to themselves, too.
         .Move => .Send(.LogAt(e.y, e.rect.y))
@@ -287,7 +296,7 @@ priv fn draw_turns(s: App, mut v: ui.View<Msg>, wide: f32, high: f32) {
     }
     if pin is .Some(p) { draw_question(s, mut v, p.0, p.1, wide, true) }
     // Back to the end from far up.
-    if c.aim > LOG_ROW * 3.0 { set_at(mut v, 0x30_0000_0000, wide - 32.0, tall - 32.0, 24.0, 24.0) { mut v =>
+    if c.aim > LOG_ROW * 3.0 { set_at(mut v, 0x30_0000_0000, wide - 32.0, tall - c.foot - 32.0, 24.0, 24.0) { mut v =>
         v.row("chip", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, gap: 5.0, style: v.style(ui.Style { bg: .Some(pane(0x22323au32, 0.96)), hover_bg: .Some(pane(0x2f444eu32, 1.0)), radius: 12.0, fade_enter: true }) }) { mut v =>
             v.on_click(.LogWheel(1.0e9, false))
             icon(mut v, "icon", "chevron-down", 9.0, TEXT)
@@ -395,10 +404,11 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
                 let y = b.y + 0.5 + thick / 2.0
                 if b.turn > 0 { if day_of(t.began, s.zone_s) != day_of(c.turns[b.turn - 1].began, s.zone_s) { g.line(ui.canvas.Pt { x: TOOLS_X.to_f32(), y: b.y.to_f32() }, ui.canvas.Pt { x: MAP_W - 6.0, y: b.y.to_f32() }, ui.canvas.StrokeStyle { width: 0.75, ink: pane(0xffffffu32, 0.34) }) } }
                 let (top, end) = (t.top + at, t.top + t.tall() + at)
-                let seen = end > 0.0 && top < high.to_f64()
+                let low = high.to_f64() - c.foot
+                let seen = end > 0.0 && top < low
                 // Which part of it the list shows.
                 if seen {
-                    let (p, q) = (std.f64.max(0.0, -top / t.tall()), std.f64.min(1.0, (high.to_f64() - top) / t.tall()))
+                    let (p, q) = (std.f64.max(0.0, -top / t.tall()), std.f64.min(1.0, (low - top) / t.tall()))
                     g.line(ui.canvas.Pt { x: 2.0, y: (b.y + p * (b.h - 1.0)).to_f32() }, ui.canvas.Pt { x: 2.0, y: (b.y + std.f64.max(p * (b.h - 1.0) + 1.5, q * (b.h - 1.0))).to_f32() }, ui.canvas.StrokeStyle { width: 2.0, ink: pane(0xffffffu32, 0.9) })
                 }
                 let much: f32 = if seen { 1.0 } else { 0.62 + 0.38 * std.f64.min(1.0, (b.h - b.bar) / LENS).to_f32() }
@@ -449,7 +459,7 @@ priv fn draw_window(s: App, mut v: ui.View<Msg>, high: f32) {
     let much = if s.fly.from_map { 1.0 - smooth(s.fly.much).to_f32() } else { 1.0 }
     v.canvas("window", ui.Size { w: MAP_GAP, h: high }) { mut g, _t => if c.window(high.to_f64()) is .Some(w) { if much > 0.0 {
         let at = c.start(high.to_f64())
-        let (top, end) = (std.f64.max(0.5, at), std.f64.min(high.to_f64() - 0.5, at + c.all()))
+        let (top, end) = (std.f64.max(0.5, at), std.f64.min(high.to_f64() - c.foot - 0.5, at + c.all()))
         draw_neck_sides(mut g, MAP_GAP, (w.0.to_f32(), w.1.to_f32()), (top.to_f32(), end.to_f32()), pane(0xdcecf2u32, 0.06 * much), ui.canvas.StrokeStyle { width: 1.0, ink: pane(0xdcecf2u32, 0.22 * much) })
     } } }
 }

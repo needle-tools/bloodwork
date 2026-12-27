@@ -72,3 +72,25 @@ test "opencode's database becomes files that are read like the others" {
         })?
     }
 }
+
+test "the copy of an opencode session has the end of a long output, why something failed, and what's printed so far" {
+    provide { UnpackSys, std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-opencode-out", |given: str| {
+            let dir = tidy_path(given)
+            let db = "$dir/opencode.db"
+            let homes = Homes { claude: "$dir/none", codex: "$dir/none", opencode: db.clone(), copies: "$dir/copies", reader: db_reader() }
+            let long_ = "first ${"x".repeat(30_000)} last"
+            sql(db, "create table session(id text,parent_id text,title text,directory text,time_updated int); create table message(id text,session_id text,data text); create table part(id text,message_id text,session_id text,time_created int,time_updated int,data text); insert into session values('ses_a',null,'Bread','/home/ada/shop',5); insert into message values('m1','ses_a','{\"role\":\"assistant\"}'); insert into part values('p1','m1','ses_a',1000,1000,'{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"make\"},\"output\":\"$long_\",\"metadata\":{\"exit\":2},\"time\":{\"start\":1000,\"end\":4000}}}'),('p2','m1','ses_a',5000,5000,'{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"error\",\"input\":{\"command\":\"rake\"},\"error\":\"Not allowed\",\"time\":{\"start\":5000,\"end\":5100}}}'),('p3','m1','ses_a',6000,6000,'{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"tup\"},\"metadata\":{\"output\":\"half way\"},\"time\":{\"start\":6000}}}');")
+            let seen: i64 = 0
+            copy_opencode(homes, mut seen)
+            let m = map_file("$dir/copies/ses_a.jsonl")
+            let a = Tail { s: Session { file: "$dir/copies/ses_a.jsonl" }, teller: .OpenCode }
+            let _ = a.take(m.view_of())
+            unmap(move m)
+            assert a.deeds.len() == 3
+            assert a.deeds[0].out.starts_with("first x") && a.deeds[0].out.ends_with("x last") && a.deeds[0].bad && a.deeds[0].ended - a.deeds[0].began == 3000
+            assert a.deeds[1].out == "Not allowed" && a.deeds[1].bad
+            assert a.deeds[2].out == "half way" && a.deeds[2].ended == 0
+        })?
+    }
+}

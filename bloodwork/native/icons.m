@@ -194,17 +194,14 @@ typedef struct { uint8_t *data; uint32_t w, h; } Shot;
 
 // Reads a picture, or what the system shows for a file, to at most `MOST` points a side. Gives a handle
 // for the map and the picture's own size, or 0. Slow, so not for the ui's thread.
-uint64_t bloodwork_picture_read(const uint8_t *path, uint64_t len, bool any, float *size, uint64_t room) {
+static uint64_t shot_of(NSString *name, NSData *data_, bool any, float *size) {
     enum { MOST = 2048 };
-    if (room < 2) return 0;
     @autoreleasepool {
-        NSString *name = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
-        if (!name) return 0;
-        NSURL *url = [NSURL fileURLWithPath:name];
+        NSURL *url = name ? [NSURL fileURLWithPath:name] : nil;
         CGImageRef image = NULL;
         NSImage *drawing = nil;
         CGFloat w = 0, h = 0;
-        const bool svg = [name.pathExtension.lowercaseString isEqualToString:@"svg"];
+        const bool svg = name && [name.pathExtension.lowercaseString isEqualToString:@"svg"];
         if (svg) {
             drawing = [[NSImage alloc] initWithContentsOfURL:url];
             w = drawing.size.width; h = drawing.size.height;
@@ -220,7 +217,7 @@ uint64_t bloodwork_picture_read(const uint8_t *path, uint64_t len, bool any, flo
             if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0) { [QLThumbnailGenerator.sharedGenerator cancelRequest:ask]; return 0; }
             image = got;
         } else {
-            CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+            CGImageSourceRef source = data_ ? CGImageSourceCreateWithData((__bridge CFDataRef)data_, NULL) : CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
             if (!source) return 0;
             NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
             w = [about[(__bridge NSString *)kCGImagePropertyPixelWidth] doubleValue]; h = [about[(__bridge NSString *)kCGImagePropertyPixelHeight] doubleValue];
@@ -253,4 +250,18 @@ uint64_t bloodwork_picture_read(const uint8_t *path, uint64_t len, bool any, flo
         size[0] = (float)w; size[1] = (float)h;
         return (uint64_t)(uintptr_t)p;
     }
+}
+
+uint64_t bloodwork_picture_read(const uint8_t *path, uint64_t len, bool any, float *size, uint64_t room) {
+    if (room < 2) return 0;
+    @autoreleasepool {
+        NSString *name = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+        return name ? shot_of(name, nil, any, size) : 0;
+    }
+}
+
+// The same for a picture that isn't in a file of its own.
+uint64_t bloodwork_picture_of(const uint8_t *bytes, uint64_t len, float *size, uint64_t room) {
+    if (room < 2 || !len) return 0;
+    @autoreleasepool { return shot_of(nil, [NSData dataWithBytes:bytes length:len], false, size); }
 }

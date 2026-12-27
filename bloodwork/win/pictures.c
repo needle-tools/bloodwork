@@ -207,10 +207,9 @@ static Shot *drawing(const wchar_t *path, float *size, int most) {
 
 // Reads a picture, or what Explorer shows for a file, to at most `MOST` points a side. Gives a handle
 // for the map and the picture's own size, or 0. Slow, so not for the ui's thread.
-uint64_t bloodwork_picture_read(const uint8_t *raw, uint64_t len, bool any, float *size, uint64_t room) {
+static uint64_t shot_of(wchar_t *path, const uint8_t *bytes, uint64_t len, bool any, float *size) {
     enum { MOST = 2048 };
-    wchar_t *path = win_shown(raw, len);
-    if (room < 2 || !path) { free(path); return 0; }
+    IWICStream *held = NULL;
     Shot *p = NULL;
     const bool com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
     IWICImagingFactory *all = NULL;
@@ -224,7 +223,7 @@ uint64_t bloodwork_picture_read(const uint8_t *raw, uint64_t len, bool any, floa
     IWICBitmapSource *from = NULL;
     UINT w = 0, h = 0;
     WICBitmapTransformOptions turn = WICBitmapTransformRotate0;
-    if (ends_in(path, L".svg")) { p = drawing(path, size, MOST); goto done; }
+    if (path && ends_in(path, L".svg")) { p = drawing(path, size, MOST); goto done; }
     if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&all))) goto done;
     if (any) {
         IShellItemImageFactory *item = NULL;
@@ -239,7 +238,8 @@ uint64_t bloodwork_picture_read(const uint8_t *raw, uint64_t len, bool any, floa
         }
         from = (IWICBitmapSource *)shown;
     } else {
-        if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(all, path, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &file)) || FAILED(IWICBitmapDecoder_GetFrame(file, 0, &frame))) goto done;
+        if (!path && (FAILED(IWICImagingFactory_CreateStream(all, &held)) || FAILED(IWICStream_InitializeFromMemory(held, (BYTE *)bytes, (DWORD)len)))) goto done;
+        if (FAILED(path ? IWICImagingFactory_CreateDecoderFromFilename(all, path, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &file) : IWICImagingFactory_CreateDecoderFromStream(all, (IStream *)held, NULL, WICDecodeMetadataCacheOnDemand, &file)) || FAILED(IWICBitmapDecoder_GetFrame(file, 0, &frame))) goto done;
         from = (IWICBitmapSource *)frame;
         // How the camera was held.
         PROPVARIANT v;
@@ -266,8 +266,19 @@ uint64_t bloodwork_picture_read(const uint8_t *raw, uint64_t len, bool any, floa
         size[0] = (float)(over ? h : w); size[1] = (float)(over ? w : h);
     } else free(data);
 done:
-    DROP(turned); DROP(plain); DROP(scaled); DROP(shown); DROP(about); DROP(frame); DROP(file); DROP(all);
+    DROP(turned); DROP(plain); DROP(scaled); DROP(shown); DROP(about); DROP(frame); DROP(file); DROP(held); DROP(all);
     if (com) CoUninitialize();
     free(path);
     return (uint64_t)(uintptr_t)p;
+}
+
+uint64_t bloodwork_picture_read(const uint8_t *raw, uint64_t len, bool any, float *size, uint64_t room) {
+    wchar_t *path = win_shown(raw, len);
+    if (room < 2 || !path) { free(path); return 0; }
+    return shot_of(path, NULL, 0, any, size);
+}
+
+// The same for a picture that isn't in a file of its own.
+uint64_t bloodwork_picture_of(const uint8_t *bytes, uint64_t len, float *size, uint64_t room) {
+    return room < 2 || !len || len > UINT32_MAX ? 0 : shot_of(NULL, bytes, len, false, size);
 }

@@ -437,7 +437,9 @@ test "a picture is seen whole on the card and not bigger than it is, a text as f
 }
 
 test "scrolling over a file moves the file, and below it the output" {
-    let f = Flyout { page: FlyPage { file_h: 100.0, file_all: 500.0, out: Vec.filled(60, "x"), out_rows: wrap_code(Vec.filled(60, "x"), 10) } }
+    let out = Reader {}
+    out.take("output.txt", std.bytes.of_str(std.text.join(Vec.filled(60, "x"), "\n")))
+    let f = Flyout { page: FlyPage { file_h: 100.0, file_all: 500.0, out: move out, out_rows: wrap_code(Vec.filled(60, "x"), 10) } }
     f.wheel(50.0, 60.0, 400.0)
     assert f.file_down == 50.0 && f.out_down == 0.0
     f.wheel(9000.0, 60.0, 400.0)
@@ -461,4 +463,39 @@ test "a script in quotes is found by its option, a plain text isn't" {
     let found = quoted_scripts(raw, kinds)
     assert found.len() == 1
     assert std.text.from_utf8_lossy(raw[found[0].0..found[0].1]) == "\na=1\n"
+}
+
+test "a picture that came back is found in its line and read again" {
+    let line = std.bytes.of_str("{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ\"}}]}")
+    let .Some(p) = picture_in(line, 0, line.len()) else { assert false; return }
+    let raw = from_letters(line[p.0..p.1])
+    assert raw.len() == 33
+    assert raw[0..8].to_vec() == [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let url = std.bytes.of_str("{\"image_url\":\"data:image/jpeg;base64,/9j/${std.text.join(Vec.filled(20, "AAAA"), "")}\"}")
+    let .Some(q) = picture_in(url, 0, url.len()) else { assert false; return }
+    assert url[q.0] == '/' && url[q.1] == '"'
+    let other = std.bytes.of_str("{\"data\":\"just some words that are long enough to look like one, but aren't\"}")
+    assert picture_in(other, 0, other.len()).is_none()
+    assert std.text.from_utf8_lossy(from_letters(std.bytes.of_str("aGk="))) == "hi"
+}
+
+test "the end of the list makes room for what goes on now" {
+    let c = Scroll {}
+    let high: f64 = 400.0
+    let free = c.start(high)
+    c.foot = 100.0
+    assert c.start(high) == free - 100.0
+    assert live_high([]) == 0.0
+    assert live_high([LiveRow { h: 22.0, text: "a" }, LiveRow { h: 14.0, text: "b" }]) == 48.0
+}
+
+test "output says in one colour how a line went" {
+    let r = Reader {}
+    r.take("output.txt", std.bytes.of_str("let x = 1\n(fail) adds two numbers"))
+    r.colour_as(Vec.filled(r.whole().len(), 0u8))
+    r.tint_lines()
+    let bad = r.inks_of(1)
+    assert bad.len() == 1 && bad[0].tint == line_tint("(fail) adds two numbers")
+    assert bad[0].to.to_u64() == r.lines[1].len()
+    assert r.inks_of(0).len() > 0
 }

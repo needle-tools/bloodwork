@@ -26,7 +26,7 @@ pub struct FlyPage {
     /// Its colours are guessed, because the model wasn't there yet.
     pub plain: bool = false
     /// What the command printed.
-    pub out: Vec<str> = []
+    pub out: Reader = Reader {}
     pub out_rows: Vec<CodeRow> = []
     pub asked: bool = false
     /// When the step ended, until the file was read and it's known whether that changed since.
@@ -34,6 +34,9 @@ pub struct FlyPage {
     pub wide: f32 = 0.0
     /// The file it's about, how high what's seen of it is, and how high all of it is.
     pub file: str = ""
+    /// Or the picture that came back, in the session.
+    pub seen_in: str = ""
+    pub seen: [u64; 2] = [0; 2]
     pub file_h: f64 = 0.0
     pub file_all: f64 = 0.0
 }
@@ -195,6 +198,31 @@ priv fn FlyPage.take_code(mut p: FlyPage, how: str, per: u64) needs { LexSys } {
     p.rows = wrap_code(p.code.lines, per)
 }
 
+/// What a command printed, in the colours of code. What says how it went keeps a colour for that.
+priv fn FlyPage.take_out(mut p: FlyPage, out: str) needs { LexSys } {
+    let raw = std.bytes.of_str(std.text.join(plain_lines(out), "\n"))
+    p.out.take("output.txt", raw)
+    p.colour_out()
+}
+priv fn FlyPage.colour_out(mut p: FlyPage) needs { LexSys } {
+    if p.out.lines.len() == 0 { return }
+    let kinds = kinds_of(p.out.whole())
+    if kinds.len() == 0 { p.plain = true; kinds = Vec.filled(p.out.whole().len(), PLAIN) }
+    p.out.colour_as(kinds)
+    p.out.tint_lines()
+}
+
+/// Gives lines that say how something went one colour each.
+pub fn Reader.tint_lines(mut r: Reader) {
+    let (inks, starts): (Vec<Ink>, Vec<u32>) = ([], [0u32])
+    for i in 0..r.lines.len() {
+        let tint = line_tint(r.lines[i])
+        if tint != OUT_TINT { inks.push(Ink { from: 0, to: r.lines[i].len().to_u32(), tint }) } else { for k in r.inks_of(i) { inks.push(k) } }
+        starts.push(inks.len().to_u32())
+    }
+    r.inks = inks; r.starts = starts
+}
+
 /// Where texts are that are typed into a command: the line that opens each, and the one with only its name.
 pub fn typed_texts(lines: Vec<str>) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
@@ -334,7 +362,7 @@ priv fn App.fly_row(s: App, of: FlyOf, from_map: bool, high: f64) -> Option<(f64
             if c.pinned(high) is .Some(p) { if p.0 == k { y = p.1 } }
             .Some((y, y + c.turns[k].head()))
         }
-        .Step(id) => { for i in 0..c.rows.len() { if s.watch.log.all[c.rows[i]].d.id == id { let y = c.rest_of(.Did(i)).0 + at; return if y < -LOG_ROW || y > high { .None } else { .Some((y, y + LOG_ROW)) } } }; .None }
+        .Step(id) => { for i in 0..c.rows.len() { if s.watch.log.all[c.rows[i]].d.id == id { let y = c.rest_of(.Did(i)).0 + at; return if y < -LOG_ROW || y > high - c.foot { .None } else { .Some((y, y + LOG_ROW)) } } }; .None }
     }
 }
 
@@ -353,7 +381,11 @@ pub fn App.fly_on(mut s: App, ms: f64, high: f64) needs { LexSys, DesktopSys } {
         let page = s.fly_page(a)
         s.fly.show(FlyAsk { of: a.of, from_map: a.from_map, top: place.0, end: place.1 }, move page, high)
     } }
-    if s.fly.page.plain && LexSys.lexer_ready() == 1 { s.fly.page.plain = !s.fly.page.code.colour_parts() }
+    if s.fly.page.plain && LexSys.lexer_ready() == 1 {
+        s.fly.page.plain = false
+        if s.fly.page.rows.len() > 0 { let _ = s.fly.page.code.colour_parts() }
+        s.fly.page.colour_out()
+    }
     s.fit_file(high)
     let row: Option<(f64, f64)> = if s.fly.of is .Some(of) { s.fly_row(of, s.fly.from_map, high) } else { .None }
     if s.fly.step(ms, row, high) { s.fading = true }
@@ -390,14 +422,17 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { LexSys, DesktopSys } 
                 p.wide = std.f32.min(620.0, std.f32.max(p.wide, longest.to_f32() * letter + (FLY_PAD + FLY_INSET) * 2.0 + 4.0))
             }
             if d.out != "" {
-                p.out = plain_lines(without_keys(d.out))
-                p.out_rows = wrap_code(p.out, ((std.f32.min(room, 620.0) - (FLY_PAD + FLY_INSET) * 2.0) / letter).to_u64())
+                p.take_out(without_keys(d.out))
+                p.out_rows = wrap_code(p.out.lines, ((std.f32.min(room, 620.0) - (FLY_PAD + FLY_INSET) * 2.0) / letter).to_u64())
                 let longest: u64 = 0
                 for r in p.out_rows { longest = std.num.max(longest, r.deep + r.to - r.from) }
                 p.wide = std.f32.min(620.0, std.f32.max(p.wide, longest.to_f32() * letter + (FLY_PAD + FLY_INSET) * 2.0 + 4.0))
             }
             // What a command made is worth a look when it's something to look at.
-            if d.path != "" && d.act != .Gone && (p.rows.len() == 0 || sort_for(d.path) != .Text) {
+            if d.seen_in != "" {
+                p.file = "${d.seen_in}#${d.seen[0]}"; p.seen_in = d.seen_in.clone(); p.seen = d.seen
+                p.wide = std.f32.max(p.wide, 460.0)
+            } else if d.path != "" && d.act != .Gone && (p.rows.len() == 0 || sort_for(d.path) != .Text) {
                 p.file = d.path.clone(); p.ended = d.ended
                 p.wide = std.f32.max(p.wide, if sort_for(d.path) == .Text { 620.0 } else { 460.0 })
             }
@@ -458,7 +493,8 @@ pub fn App.ask_card(mut s: App, version: u64, study: Mutex<Study>) needs { Deskt
     if s.flown.asked == version + 1 { return }
     s.flown.asked = version + 1
     let stamp = s.flown.stamp
-    study.with { mut u => u.pages.push(PageAsk { path: path.clone(), stamp, card: true }) }
+    let (seen_in, seen) = (s.fly.page.seen_in.clone(), s.fly.page.seen)
+    study.with { mut u => u.pages.push(PageAsk { path: path.clone(), stamp, card: true, seen_in: seen_in.clone(), seen }) }
     EventSys.rouse()
 }
 
@@ -653,7 +689,7 @@ priv fn draw_code_box(mut v: ui.View<Msg>, p: FlyPage, is_out: bool, down: f64, 
             let at = FLY_INSET.to_f64() + i.to_f64() * FLY_CODE - down
             if at > tall.to_f64() { break }
             let deep = if is_out { p.out_rows[i].deep } else { p.rows[i].deep }
-            set_at(mut v, 1000 + i, FLY_INSET + deep.to_f32() * step, at, wide - FLY_INSET * 2.0, FLY_CODE) { mut v => if is_out { draw_out_row(mut v, p, i, wide) } else { draw_code_row(mut v, p, i, step) } }
+            set_at(mut v, 1000 + i, FLY_INSET + deep.to_f32() * step, at, wide - FLY_INSET * 2.0, FLY_CODE) { mut v => draw_code_row(mut v, if is_out { p.out } else { p.code }, if is_out { p.out_rows[i] } else { p.rows[i] }, step) }
         }
         // How much there is, when that's more than fits.
         let all = n.to_f64() * FLY_CODE + FLY_INSET.to_f64() * 2.0
@@ -664,12 +700,6 @@ priv fn draw_code_box(mut v: ui.View<Msg>, p: FlyPage, is_out: bool, down: f64, 
     }
 }
 
-priv fn draw_out_row(mut v: ui.View<Msg>, p: FlyPage, i: u64, wide: f32) {
-    let r = p.out_rows[i]
-    let line = p.out[r.line]
-    v.text_box("t", std.text.from_utf8_lossy(std.bytes.of_str(line)[r.from..r.to]), .Fixed(wide - FLY_INSET), .Fixed(15.0), words(mut v, 11.0, ui.FACE_MONO, line_tint(line)))
-}
-
 /// The lines of what was printed, with spaces for tabs.
 pub fn plain_lines(text: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -677,12 +707,11 @@ pub fn plain_lines(text: str) -> Vec<str> {
     out
 }
 
-priv fn draw_code_row(mut v: ui.View<Msg>, p: FlyPage, i: u64, step: f32) {
-    let r = p.rows[i]
-    let raw = std.bytes.of_str(p.code.lines[r.line])
+priv fn draw_code_row(mut v: ui.View<Msg>, code: Reader, r: CodeRow, step: f32) {
+    let raw = std.bytes.of_str(code.lines[r.line])
     v.row("line", ui.Box { h: .Fixed(FLY_CODE.to_f32()), align: .Center }) { mut v =>
         let k: u64 = 0
-        for n in p.code.inks_of(r.line) {
+        for n in code.inks_of(r.line) {
             let (from, to) = (std.num.max(r.from, n.from.to_u64()), std.num.min(r.to, n.to.to_u64()))
             if from >= to { continue }
             let part = std.text.from_utf8_lossy(raw[from..to])

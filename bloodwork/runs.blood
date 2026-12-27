@@ -191,6 +191,8 @@ priv fn Floor.find(mut f: Floor, open: Vec<Tail>, tick: u64) needs { ProcSys } {
         if f.runs.find_index({ r => r.pid == p.pid }) is .Some(i) {
             // It was seen before it had opened what it prints to.
             if f.runs[i].out == "" && session_in(s.out) != "" { f.runs[i].out = s.out.clone() }
+            // And maybe before the session said what it's for.
+            if f.runs[i].g.deed == 0 && whose_is(s.words, session_in(s.out), open) is .Some((k, id)) { f.runs[i].owner = open[k].s.file.clone(); f.runs[i].g.deed = id; f.told += 1 }
             continue
         }
         // The first one is the command, those below it are parts of it.
@@ -208,10 +210,18 @@ priv fn Floor.find(mut f: Floor, open: Vec<Tail>, tick: u64) needs { ProcSys } {
     f.told += if f.runs.len() > 0 { 1 } else { 0 }
 }
 
+/// The last lines of what a command printed, for the window.
+pub fn told_so_far(out: str) -> Vec<str> {
+    let all = plain_lines(out)
+    all[(if all.len() > TOLD_LINES { all.len() - TOLD_LINES } else { 0 })..all.len()].to_vec()
+}
+
 /// What works for the command now, and which tool it is.
 priv fn Command_.meet(mut r: Command_, all: Vec<Proc>, open: Vec<Tail>, mut known: Map<i32, str>, tick: u64) needs { ProcSys } {
     let owner = r.owner.clone()
-    if open.find_index({ a => a.s.file == owner }) is .Some(i) { for d in open[i].deeds { if d.id == r.g.deed && d.id != 0 { r.g.act = d.act; r.g.what = d.what.clone(); r.g.beside = d.ended != 0 } } }
+    if open.find_index({ a => a.s.file == owner }) is .Some(i) { for d in open[i].deeds { if d.id == r.g.deed && d.id != 0 { r.g.act = d.act; r.g.what = d.what.clone(); r.g.beside = d.ended != 0
+        // opencode writes down what its command printed so far.
+        if r.out == "" && r.flow.told == 0 && d.out != "" { r.g.lines = told_so_far(d.out) } } } }
     if r.g.deed == 0 { r.g.beside = true }
     let (workers, helps): (Vec<Worker>, Vec<Worker>) = ([], [])
     let log = ""
@@ -272,7 +282,7 @@ priv fn Command_.read_on(mut r: Command_) -> bool needs { std.sys.Fs } {
 }
 
 priv fn size_of(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 } }
-priv fn read_piece(path: str, at: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } {
+fn read_piece(path: str, at: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } {
     try {
         let f = std.sys.Fs.open(path, .ReadNonBlock)?
         let into = std.bytes.Bytes.new()

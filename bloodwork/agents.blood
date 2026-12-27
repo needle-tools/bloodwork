@@ -107,7 +107,7 @@ pub fn Session.open_line(mut s: Session, line: [u8], from: u64) {
         s.spoke(mine, at, from, string_in(line, 0, b"text", LONGEST_SAID))
         return
     }
-    let bad = if field(line, 0, b"status") is .Some(v) { says(line, v, b"error") } else { false }
+    let bad = open_failed(line)
     let outcome = if bad { FAILED } else { DONE }
     let tool = string_in(line, 0, b"tool", 60)
     let child = string_in(line, 0, b"child", 200)
@@ -170,6 +170,28 @@ priv fn plain_id(id: str) -> bool {
     id.len() > 0 && id.len() < 100
 }
 
+/// Which form the copies have. Older ones are made again.
+priv const COPY_FORM: u64 = 2
+/// What a tool gave back, why it failed, or what it has printed so far. Of a long one it's the start and the end, which
+/// says how it went.
+priv const OPEN_OUTPUT: str = "(select case when length(o)>20000 then substr(o,1,8000)||char(10)||'…'||char(10)||substr(o,-12000) else o end from (select coalesce(json_extract(p.data,'$$.state.output'),json_extract(p.data,'$$.state.error'),json_extract(p.data,'$$.state.metadata.output')) as o))"
+
+/// When the session changed that this is a copy of.
+pub fn copied_from(file: str) -> i64 needs { std.sys.Fs } {
+    let m = map_file(file)
+    let raw = m.view_of()
+    let end = std.bytes.find_byte(raw, 0, raw.len(), 10)
+    let at = if raw.len() == 0 { 0i64 } else if field(raw[0..end], 0, b"stamp") is .Some(k) { whole_at(raw[0..end], k) } else { 0i64 }
+    unmap(move m)
+    at
+}
+
+/// Whether a tool of opencode failed: it says so, or its command ended with something else than 0.
+fn open_failed(line: [u8]) -> bool {
+    if field(line, 0, b"status") is .Some(v) { if says(line, v, b"error") { return true } }
+    if field(line, 0, b"exit") is .Some(v) { line[v] != '0' && line[v] != 'n' } else { false }
+}
+
 /// opencode keeps its sessions in a database. Each gets a file of lines like the other agents', without
 /// what isn't needed, and it's written anew when the session has changed. `seen` is what the database
 /// looked like last time.
@@ -190,10 +212,10 @@ pub fn copy_opencode(homes: Homes, mut seen: i64) needs { std.sys.Fs, std.sys.Pr
         there.insert("$id.jsonl", true)
         let m = map_file(path)
         let head = m.view_of()
-        let same = std.bytes.starts_with(head, std.bytes.of_str("{\"type\":\"session\",\"stamp\":$stamp,"))
+        let same = std.bytes.starts_with(head, std.bytes.of_str("{\"type\":\"session\",\"v\":$COPY_FORM,\"stamp\":$stamp,"))
         unmap(move m)
         if same { continue }
-        let .Some(lines) = ask_db(homes.reader, homes.opencode, "select json_object('type','session','stamp',$stamp,'id',id,'parent',coalesce(parent_id,''),'title',title,'cwd',directory) from session where id='$id'; select json_object('type',json_extract(p.data,'$.type'),'role',json_extract(m.data,'$.role'),'at',p.time_created,'text',json_extract(p.data,'$.text'),'tool',json_extract(p.data,'$.tool'),'status',json_extract(p.data,'$.state.status'),'child',json_extract(p.data,'$.state.metadata.sessionId'),'input',json_extract(p.data,'$.state.input'),'output',substr(json_extract(p.data,'$.state.output'),1,20000)) from part p join message m on m.id=p.message_id where p.session_id='$id' and (json_extract(p.data,'$.type')='text' or json_extract(p.data,'$.state.status') in ('running','completed','error')) and coalesce(json_extract(p.data,'$.synthetic'),0)=0 order by p.time_created,p.id;") else { fine = false; continue }
+        let .Some(lines) = ask_db(homes.reader, homes.opencode, "select json_object('type','session','v',$COPY_FORM,'stamp',$stamp,'id',id,'parent',coalesce(parent_id,''),'title',title,'cwd',directory) from session where id='$id'; select json_object('type',json_extract(p.data,'$.type'),'role',json_extract(m.data,'$.role'),'at',p.time_created,'text',json_extract(p.data,'$.text'),'tool',json_extract(p.data,'$.tool'),'status',json_extract(p.data,'$.state.status'),'child',json_extract(p.data,'$.state.metadata.sessionId'),'input',json_extract(p.data,'$.state.input'),'began',json_extract(p.data,'$.state.time.start'),'ended',json_extract(p.data,'$.state.time.end'),'exit',json_extract(p.data,'$.state.metadata.exit'),'output',$OPEN_OUTPUT) from part p join message m on m.id=p.message_id where p.session_id='$id' and (json_extract(p.data,'$.type')='text' or json_extract(p.data,'$.state.status') in ('running','completed','error')) and coalesce(json_extract(p.data,'$.synthetic'),0)=0 order by p.time_created,p.id;") else { fine = false; continue }
         if Saver.open(path) is .Some(f) { f.b.push_bytes(lines); f.pass(); if !f.finish() { fine = false } } else { fine = false }
     }
     // What was deleted there shouldn't stay here.

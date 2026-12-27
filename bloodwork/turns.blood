@@ -167,6 +167,8 @@ pub enum LogRow { Did(u64), Asked(u64) }
 pub struct Scroll {
     /// How far it's scrolled up from its end, in points, and where that's going.
     pub is: f64 = 0.0
+    /// How much of its end is covered by what goes on now.
+    pub foot: f64 = 0.0
     pub aim: f64 = 0.0
     /// Where the pointer is in it, from its top, or below 0, and for how long it hasn't been scrolled.
     pub y: f64 = -1.0
@@ -188,13 +190,14 @@ pub struct Scroll {
 
 /// Below the last block.
 priv const LIST_END: f64 = 14.0
+fn Scroll.below(c: Scroll) -> f64 { LIST_END + c.foot }
 /// For how long after scrolling no card comes.
 pub const CALM_MS: f64 = 140.0
 
 pub fn Scroll.all(c: Scroll) -> f64 { let n = c.turns.len(); if n == 0 { 0.0 } else { c.turns[n - 1].top + c.turns[n - 1].tall() } }
-pub fn Scroll.most(c: Scroll, high: f64) -> f64 { std.f64.max(0.0, c.all() + LIST_END - high) }
+pub fn Scroll.most(c: Scroll, high: f64) -> f64 { std.f64.max(0.0, c.all() + c.below() - high) }
 /// Where the list's start is, from the top of what's seen of it. Whole pixels, so all rows move alike.
-pub fn Scroll.start(c: Scroll, high: f64) -> f64 { std.f64.round((high - LIST_END - c.all() + c.is) * 2.0) / 2.0 }
+pub fn Scroll.start(c: Scroll, high: f64) -> f64 { std.f64.round((high - c.below() - c.all() + c.is) * 2.0) / 2.0 }
 
 /// Goes with the fingers, or glides for a wheel that clicks.
 pub fn Scroll.wheel(mut c: Scroll, dy: f64, precise: bool, high: f64) {
@@ -266,7 +269,7 @@ pub fn Scroll.pinned(c: Scroll, high: f64) -> Option<(u64, f64)> {
 
 /// The row the pointer is on.
 pub fn Scroll.row_under(c: Scroll, high: f64) -> Option<LogRow> {
-    if c.y < 0.0 || c.y > high || c.turns.len() == 0 { return .None }
+    if c.y < 0.0 || c.y > high - c.foot || c.turns.len() == 0 { return .None }
     if c.pinned(high) is .Some(p) { if c.y < p.1 + TURN_HEAD { return .Some(.Asked(p.0)) } }
     let y = c.y - c.start(high)
     if y < 0.0 { return .None }
@@ -359,9 +362,9 @@ pub fn Scroll.window(c: Scroll, high: f64) -> Option<(f64, f64)> {
     for b in c.overview(high) {
         let t = c.turns[b.turn]
         let top = t.top + at
-        if top + t.tall() <= 0.0 || top >= high { continue }
+        if top + t.tall() <= 0.0 || top >= high - c.foot { continue }
         let from = b.y + std.f64.max(0.0, -top / t.tall()) * b.h
-        let to = b.y + std.f64.min(1.0, (high - top) / t.tall()) * b.h
+        let to = b.y + std.f64.min(1.0, (high - c.foot - top) / t.tall()) * b.h
         out = .Some((if out is .Some(o) { o.0 } else { std.f64.max(0.0, from) }, std.f64.min(high, std.f64.max(to, from + 2.0))))
     }
     out
@@ -386,7 +389,7 @@ pub fn Scroll.aim_lens(mut c: Scroll, ms: f64, high: f64) -> bool {
     let (at, up) = c.bands(high)
     let all = at[at.len() - 1]
     // From the first turn at its start to the last one at its end.
-    let k: u64 = if c.over < 0.0 { c.turn_at(-c.start(high) + (high - LIST_END) * c.looked(high)) } else { 0 }
+    let k: u64 = if c.over < 0.0 { c.turn_at(-c.start(high) + (high - c.below()) * c.looked(high)) } else { 0 }
     if c.over >= 0.0 { let p = point_of(all, up, c.over); while k + 1 < c.turns.len() && at[k + 1] <= p { k += 1 } }
     // Its middle, so all of a turn is in the lens wherever in it one points, and the lens glides to the next one.
     let want = (at[k] + at[k + 1]) / 2.0
@@ -408,5 +411,5 @@ pub fn Scroll.over_at(mut c: Scroll, y: f64, high: f64) {
 /// Goes to a turn, `part` of the way into it.
 pub fn Scroll.go_turn(mut c: Scroll, k: u64, part: f64, high: f64) {
     let t = c.turns[k]
-    c.aim = std.f64.max(0.0, std.f64.min(c.most(high), c.all() + LIST_END - high - t.top - part * std.f64.max(0.0, t.tall() - high * 0.5)))
+    c.aim = std.f64.max(0.0, std.f64.min(c.most(high), c.all() + c.below() - high - t.top - part * std.f64.max(0.0, t.tall() - high * 0.5)))
 }

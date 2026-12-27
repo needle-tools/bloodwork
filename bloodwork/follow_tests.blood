@@ -222,3 +222,15 @@ test "a quick step that's queued behind a command doesn't wait for a person" {
     let _ = a.take(std.bytes.of_str(all))
     assert a.tools.len() == 1 && a.state(later) != .Asking && a.state(later + 60_000) == .Asking
 }
+
+test "a command of opencode keeps what it printed, how it ended and how long it took" {
+    let a = Tail { s: Session { file: "/o.jsonl" }, teller: .OpenCode }
+    let head = "{\"type\":\"session\",\"v\":2,\"stamp\":1,\"id\":\"ses_1\",\"parent\":\"\",\"title\":\"Quick\",\"cwd\":\"/work/app\"}"
+    let ran = "{\"type\":\"tool\",\"role\":\"assistant\",\"at\":1767225602000,\"tool\":\"bash\",\"status\":\"completed\",\"input\":{\"command\":\"bun test\"},\"began\":1767225602100,\"ended\":1767225605600,\"exit\":1,\"output\":\" 3 pass\\n 2 fail\\n\"}"
+    let runs = "{\"type\":\"tool\",\"role\":\"assistant\",\"at\":1767225606000,\"tool\":\"bash\",\"status\":\"running\",\"input\":{\"command\":\"make all\"},\"began\":1767225606000,\"ended\":null,\"exit\":null,\"output\":\"step 1\\nstep 2\"}"
+    let _ = a.take(told_lines([head, ran, runs]))
+    assert a.deeds.len() == 2
+    let d = a.deeds[0]
+    assert d.bad && d.note == "✕2 ✓3" && d.out.contains("2 fail") && d.ended - d.began == 3500
+    assert a.deeds[1].ended == 0 && !a.deeds[1].bad && told_so_far(a.deeds[1].out) == ["step 1", "step 2"]
+}

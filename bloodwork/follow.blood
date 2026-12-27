@@ -19,6 +19,8 @@ pub struct Tail {
     pub since: i64 = 0
     pub heard: i64 = 0
     tools: Vec<Pending> = []
+    /// Where the line that's read starts in its file.
+    line_at: u64 = 0
     /// Whose transcript it is, and how it was when it was last read.
     pub teller: Teller = .Claude
     /// What it said last, when nothing else tells that its turn is over: that's so when it says no more.
@@ -172,6 +174,7 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
             if change_told(line) is .Some(c) { for d in mut a.deeds { if d.id == mark { d.act = c.0; d.plus = c.1; d.minus = c.2 } } }
             a.end(mark, at, if field(line, v, b"is_error") is .Some(e) { line[e] == 't' } else { false })
             if a.uses.any({ u => u.0 == mark }) { a.tell(mark, result_in(line, v)) }
+            a.saw(mark, line, v)
             // What it did last stays readable while it thinks about the answer.
             if a.tools.len() > 0 { let p = a.tools[a.tools.len() - 1].clone(); a.now(p.doing, p.what, p.at) } else if a.doing != .Finished { a.doing = .Thinking; a.since = at }
             a.heard = std.num.max(a.heard, at)
@@ -278,7 +281,7 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
         if name.starts_with("request_user_input") { a.now(.Asking, "", at) } else { a.doing = .Running; a.heard = std.num.max(a.heard, at) }
         return
     }
-    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if field(line, p, b"call_id") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, false); a.tell(mark, texts_in(line, p, b"output")) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
+    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if field(line, p, b"call_id") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, false); a.tell(mark, texts_in(line, p, b"output")); a.saw(mark, line, p) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
     if !says(line, t, b"item_completed") { return }
     let .Some(i) = field(line, p, b"item") else { return }
     let .Some(k) = field(line, i, b"type") else { return }
@@ -363,7 +366,7 @@ priv fn Tail.hear_pi(mut a: Tail, line: [u8]) {
     if says(line, role, b"user") { a.end_all(at); a.now(.Thinking, "", at); return }
     if says(line, role, b"toolResult") {
         let bad = if field(line, m, b"isError") is .Some(e) { line[e] == 't' } else { false }
-        if field(line, m, b"toolCallId") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, bad); a.gives(mark, result_in(line, m)) }
+        if field(line, m, b"toolCallId") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, bad); a.gives(mark, result_in(line, m)); a.saw(mark, line, m) }
         a.doing = .Thinking; a.since = at; a.heard = std.num.max(a.heard, at); return }
     if !says(line, role, b"assistant") { return }
     let said: str = ""
@@ -397,9 +400,17 @@ priv fn Tail.hear_open(mut a: Tail, line: [u8]) {
     let w = small_words(line, string_in(line, 0, b"tool", 60), i)
     let going = if field(line, 0, b"status") is .Some(v) { says(line, v, b"running") || says(line, v, b"pending") } else { false }
     a.now(w.0, w.1, at)
-    let d = deed_of(line, string_in(line, 0, b"tool", 60), i, a.s.cwd)
-    d.id = mark_of(std.bytes.of_str("${string_in(line, 0, b"id", 100)} $at ${d.what}")); d.began = at; d.ended = if going { 0 } else { at + 1 }
-    d.bad = if field(line, 0, b"status") is .Some(v) { says(line, v, b"error") } else { false }
+    let tool = string_in(line, 0, b"tool", 60)
+    let u = use_of(line, tool, i, "")
+    let d = deed_with(line, tool, i, a.s.cwd, u)
+    d.id = mark_of(std.bytes.of_str("$at ${d.what}"))
+    d.began = if field(line, 0, b"began") is .Some(t) { if line[t] == 'n' { at } else { whole_at(line, t) } } else { at }
+    let ended = if field(line, 0, b"ended") is .Some(t) { if line[t] == 'n' { 0 } else { whole_at(line, t) } } else { 0i64 }
+    d.ended = if going { 0 } else { std.num.max(d.began + 1, ended) }
+    let result = string_in(line, 0, b"output", MOST_RESULT)
+    let (note, failed) = if going { ("", false) } else { went(u, result) }
+    d.note = note; d.bad = failed || open_failed(line)
+    if d.how != "" || d.bad { d.out = printed(result) }
     a.begin(move d)
     // What it did last stays readable while it thinks about the answer.
     if !going { a.doing = .Thinking }
@@ -433,6 +444,7 @@ pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
         let end = std.bytes.find_byte(raw, at, a.s.done, 10)
         let line = raw[at..end]
         if line.len() > 2 && line[0] == '{' {
+            a.line_at = at
             match teller { .Claude => a.hear_claude(line), .Codex => a.hear_codex(line), .Pi => a.hear_pi(line), .OpenCode => a.hear_open(line) }
             // Codex says which files a command read, which is better to know than the command.
             while n < a.s.steps.len() && a.s.steps[n].line < end {
@@ -621,6 +633,8 @@ pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { ProcSys, std.sys.Fs,
         if looked_all == 0 || tick - looked_all > ALL_NS { found = find_transcripts(homes) ?? []; looked_all = std.perf.now_ns(); looked_new = looked_all }
         else if tick - looked_new > NEW_NS { let files: Vec<str> = []; for r in open { files.push(r.s.file.clone()) }; found = new_transcripts(homes, files, mut seen); looked_new = std.perf.now_ns() }
         for f in found {
+            // The copies of opencode's sessions can be newer than what's in them.
+            if f.teller == .OpenCode && now - copied_from(f.file) > LONG_MS / 2 { continue }
             if is_packed(f.file) || f.size == 0 || now - f.changed / 1_000_000 > LONG_MS / 2 || (passed.get(f.file) ?? 0) == f.changed || open.any({ r => r.s.file == f.file }) { continue }
             open.push(Tail { s: Session { file: f.file.clone() }, teller: f.teller })
         }

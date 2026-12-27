@@ -178,61 +178,136 @@ pub fn Watch.busy(w: Watch, root: u64) -> (Vec<(u64, u64)>, Vec<Going>) {
 
 priv const MOST_BUSY: u64 = 4
 priv const MOST_BESIDE: u64 = 3
-priv const BUSY_H: f32 = 30.0
 
-/// About how much room these take.
-pub fn App.busy_high(s: App) -> f32 {
-    let key = s.viewed()
-    if key == 0 { return 0.0 }
-    let (open, runs) = s.watch.busy(key)
-    let all = open.len().to_f32() * (BUSY_H + 3.0)
-    let beside: u64 = 0
-    for g in runs { if g.beside { beside += 1; if beside <= MOST_BESIDE { all += 27.0 } } else { all += 50.0 + std.num.min(g.lines.len(), 7).to_f32() * TERM_LINE + std.num.min(g.workers.len(), 3).to_f32() * 19.0 } }
-    if s.terminal && runs.len() > 0 { all += 160.0 }
-    all + 14.0
+/// A line of what goes on now: a step, or something about the command that runs for it.
+pub struct LiveRow {
+    pub h: f64
+    pub icon: str = ""
+    pub tint: u32 = MUTED
+    pub text: str
+    pub ink: u32 = TEXT
+    pub mono: bool = false
+    pub side: str = ""
+    pub left: f32 = 0.0
+    /// How far it is, how busy a program is, and whether its sign beats.
+    pub part: Option<f64> = .None
+    pub load: Option<f64> = .None
+    pub beats: bool = false
 }
 
-/// What goes on now, below what's done: bigger, and with what it prints.
-priv fn draw_busy(s: App, mut v: ui.View<Msg>, root: u64) {
-    let (open, runs) = s.watch.busy(root)
-    let now = s.now_ms
-    let wide = s.log_w()
+/// What goes on now, from top to bottom, in at most `high` points.
+pub fn App.live_rows(s: App, high: f64) -> Vec<LiveRow> {
+    let out: Vec<LiveRow> = []
+    let key = s.viewed()
+    if key == 0 { return out }
+    let (open, runs) = s.watch.busy(key)
     let main = if runs.len() > 0 { runs[runs.len() - 1].pid } else { 0 }
     for g in runs { if !g.beside { main = g.pid } }
-    v.col("busy", ui.Box { w: .Fixed(TERM_W), h: .Hug, gap: 3.0, pad: ui.Insets { top: 4.0, bottom: 10.0 } }) { mut v =>
-        let n: u64 = 0
-        for g in runs { if g.beside && n < MOST_BESIDE {
-            n += 1
-            // The one that's looked at closer, or a line for it.
-            if s.terminal && g.pid == main { draw_going(s, mut v, g, true, true); continue }
-            let said = if g.said() != "" { g.said() } else if g.lines.len() > 0 { g.lines[g.lines.len() - 1].clone() } else { "" }
-            v.row_ix(0x7000_0000 + g.pid.to_u64(), ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(pane(0x0a1014u32, 0.66)), hover_bg: .Some(pane(0x1a262cu32, 0.92)), radius: 12.0, fade_enter: true, pad: ui.Insets { left: 8.0, right: 11.0 } }) }) { mut v =>
-                v.on_click(.Terminal)
-                icon(mut v, "icon", "clock", 13.0, MUTED)
-                let what = if g.what == "" { "A command" } else { g.what.clone() }
-                v.text_box("what", what, .Fixed(std.f32.min(wide * 0.6, v.measure_text(what, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 2.0)), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
-                caption(mut v, "for", took_text(now - g.began))
-                if said != "" { v.text_box("said", said, .Fixed(std.f32.min(wide * 0.4, said.char_count().to_f32() * 6.2 + 2.0)), .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, if g.failed > 0 { GONE } else { 0x6f7d81u32 })) }
-            }
-        } }
-        for g in runs { if !g.beside && !open.any({ a => s.watch.tracks[a.0].deeds[a.1].id == g.deed && g.deed != 0 }) { draw_going(s, mut v, g, true, g.pid == main) } }
-        for a in open {
-            let k = s.watch.tracks[a.0]
-            let d = k.deeds[a.1]
-            let beat = 0.6 + 0.4 * std.f64.abs(std.f64.sin(k.spin * 3.0))
-            v.row_ix(d.id % 1_000_000_007, ui.Box { w: .Hug, h: .Fixed(BUSY_H), align: .Center, gap: 9.0, style: v.style(ui.Style { bg: .Some(pane(0x0d161bu32, 0.86)), radius: 15.0, fade_enter: true, enter_dy: 8.0, pad: ui.Insets { left: if k.top() { 8.0 } else { 22.0 }, right: 13.0 } }) }) { mut v =>
-                v.row("sign", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: beat.to_f32() }) }) { mut v => icon(mut v, "icon", d.act.icon(), 17.0, d.act.tint()) }
-                v.text_box("what", d.what, .Fixed(std.f32.min(TERM_W - 150.0, v.measure_text(d.what, ui.Font.sized(14.5, ui.FACE_REGULAR)) + 2.0)), .Fixed(19.0), words(mut v, 14.5, ui.FACE_REGULAR, 0xffffffu32))
-                let took = took_text(now - d.began)
-                if took != "" { v.text("took", took, words(mut v, 12.0, ui.FACE_MONO, MUTED)) }
-            }
-            for g in runs { if !g.beside && g.deed == d.id && d.id != 0 { draw_going(s, mut v, g, false, g.pid == main) } }
+    let n: u64 = 0
+    for g in runs { if g.beside && n < MOST_BESIDE {
+        n += 1
+        out.push(LiveRow { h: LOG_ROW, icon: "clock", text: if g.what == "" { "A command" } else { g.what.clone() }, side: brief_took(s.now_ms - g.began) })
+        add_going(mut out, g, s.terminal && g.pid == main, high, 0.0)
+    } }
+    for g in runs { if !g.beside && !open.any({ a => s.watch.tracks[a.0].deeds[a.1].id == g.deed && g.deed != 0 }) {
+        out.push(LiveRow { h: LOG_ROW, icon: g.act.icon(), tint: g.act.tint(), text: if g.what == "" { "A command" } else { g.what.clone() }, side: brief_took(s.now_ms - g.began), beats: true })
+        add_going(mut out, g, g.pid == main, if s.terminal { high } else { 0.0 }, 0.0)
+    } }
+    for a in open {
+        let k = s.watch.tracks[a.0]
+        let d = k.deeds[a.1]
+        let left: f32 = if k.top() { 0.0 } else { INSET }
+        out.push(LiveRow { h: LOG_ROW, icon: d.act.icon(), tint: d.act.tint(), text: d.what.clone(), side: brief_took(s.now_ms - d.began), left, beats: true })
+        for g in runs { if !g.beside && g.deed == d.id && d.id != 0 { add_going(mut out, g, g.pid == main, if s.terminal { high } else { 0.0 }, left) } }
+    }
+    out
+}
+
+/// Adds what's known of a command: how far it is, the end of what it prints, and the programs that work for it.
+priv fn add_going(mut out: Vec<LiveRow>, g: Going, main: bool, high: f64, left: f32) {
+    if g.said() != "" { out.push(LiveRow { h: 16.0, text: if g.now != "" { "${g.said()}  ${g.now}" } else { g.said() }, ink: if g.failed > 0 { GONE } else { GREW_LINES }, mono: true, part: g.part(), left }) }
+    for i in 0..std.num.min(g.bad.len(), if main { 3u64 } else { 0 }) { out.push(LiveRow { h: TERM_LINE, text: g.bad[i].clone(), ink: GONE, mono: true, left }) }
+    let most: u64 = if !main { 1 } else if high > 0.0 { std.num.max(8u64, (std.f64.max(0.0, high * 0.72 - 130.0) / TERM_LINE).to_u64()) } else { 7 }
+    let n = g.lines.len()
+    for i in (if n > most { n - most } else { 0 })..n { if g.lines[i] != "" { out.push(LiveRow { h: TERM_LINE, text: g.lines[i].clone(), ink: line_tint(g.lines[i]), mono: true, left }) } }
+    // Those that only wait aren't worth a line.
+    if main { let k: u64 = 0; for w in g.workers { if k < (if high > 0.0 { 6u64 } else { 3 }) && (w.cores >= 0.05 || w.memory >= 30_000_000) {
+        k += 1
+        out.push(LiveRow { h: 16.0, text: w.what.clone(), ink: 0x8d9a9e, mono: true, side: "${(w.cores * 100.0).to_u64()}%  ${size_text(w.memory.to_i64())}", load: .Some(w.cores), left })
+    } } }
+    if g.log != "" { out.push(LiveRow { h: 16.0, text: "from ${name_part(g.log)}", ink: MUTED, mono: true, left }) }
+}
+
+priv const LIVE_PAD: f64 = 6.0
+/// How high their block is.
+pub fn live_high(rows: Vec<LiveRow>) -> f64 { if rows.len() == 0 { return 0.0 }; let all = LIVE_PAD * 2.0; for r in rows { all += r.h }; all }
+
+/// What goes on now, as a block at the end of the list. It stays there while the steps before it go by behind it.
+priv fn draw_live(s: App, mut v: ui.View<Msg>, side: f32, wide: f32, high: f64) {
+    let foot = s.watch.scroll.foot
+    if foot <= 1.0 { return }
+    let rows = s.live_rows(high)
+    let top = high - foot
+    // What's behind it fades out before it gets there.
+    let much = std.f64.min(1.0, s.watch.scroll.is / 24.0).to_f32()
+    if much > 0.0 { for i in 0..10 { set_at(mut v, 0x50 + i, side, top - 40.0 + i.to_f64() * 4.0, wide, 4.0) { mut v =>
+        v.rect("fade", ui.Box { w: .Fixed(wide), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(pane(0x0b1318u32, much * neck_at((i + 1).to_f32() / 10.0) * 0.96)) }) })
+    } } }
+    let w = if s.terminal { std.f32.max(wide, std.f32.min(TERM_W, s.ruler_at().1 - side)) } else { wide }
+    set_at(mut v, 0x5f, side, top, w, foot) { mut v => draw_live_block(s, mut v, rows, w, foot) }
+}
+
+priv fn draw_live_block(s: App, mut v: ui.View<Msg>, rows: Vec<LiveRow>, w: f32, foot: f64) {
+    let look = v.style(ui.Style { bg: .Some(pane(0x0d171du32, 0.98)), border: .Some(pane(0xffffffu32, 0.075)), border_w: 1.0, radius: 9.0, snap_children: true, clip_children: true })
+    v.stack("live", ui.Box { w: .Fixed(w), h: .Fixed(foot.to_f32()), style: look }) { mut v =>
+        let y = LIVE_PAD
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let at = y
+            y += r.h
+            set_at(mut v, i, 0.0, at, w, r.h) { mut v => draw_live_row(s, mut v, r, w) }
         }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, .. } => .Send(.Terminal)
+        .Wheel { dx: _, dy, precise } => .Send(.LogWheel(dy, precise))
+        _ => .Pass
+    } }
+}
+
+priv fn draw_live_row(s: App, mut v: ui.View<Msg>, r: LiveRow, w: f32) {
+    let h = r.h.to_f32()
+    let side: f32 = if r.side == "" { 12.0 } else { r.side.char_count().to_f32() * MONO_LETTER + 24.0 }
+    let from = WORDS_X + r.left + (if r.part.is_some() { 72.0 } else if r.load.is_some() { 32.0 } else { 0.0 })
+    let room = std.f32.max(20.0, w - from - side)
+    v.stack("live-row", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+        if r.icon != "" { set_at(mut v, 0, SIGN_X + r.left, 4.5, 13.0, 13.0) { mut v => live_sign(s, mut v, r) } }
+        if r.part is .Some(p) { draw_part(mut v, 1, WORDS_X + r.left, 6.0, 60.0, p, r.ink) }
+        if r.load is .Some(p) { draw_part(mut v, 1, WORDS_X + r.left, 6.5, 24.0, p, 0xff9d88) }
+        // The same letters as in the steps above, and those of a terminal for what's printed.
+        if r.mono { set_at(mut v, 2, from, (r.h - 14.0) / 2.0, room, 14.0) { mut v => v.text_box("t", r.text, .Fixed(room), .Fixed(14.0), words(mut v, 10.5, ui.FACE_MONO, r.ink)) } }
+        else { set_at(mut v, 2, from, 3.0, room, 16.0) { mut v => v.text_box("t", r.text, .Fixed(room), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, r.ink)) } }
+        if r.side != "" { set_at(mut v, 3, w - side, 0.0, side - 10.0, r.h) { mut v => live_side(mut v, r.side, side - 10.0, h) } }
     }
 }
 
+priv fn live_sign(s: App, mut v: ui.View<Msg>, r: LiveRow) {
+    let beat = if r.beats { (0.6 + 0.4 * std.f64.abs(std.f64.sin(s.now_ms.to_f64() / 420.0))).to_f32() } else { 1.0 }
+    v.row("sign", ui.Box { w: .Fixed(13.0), h: .Fixed(13.0), style: v.style(ui.Style { opacity: beat }) }) { mut v => icon(mut v, "icon", r.icon, 13.0, r.tint) }
+}
+priv fn live_side(mut v: ui.View<Msg>, text: str, w: f32, h: f32) {
+    let look = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(ink(0x7d8b90u32)) })
+    v.row("side", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .End }) { mut v => v.text("t", text, look) }
+}
+
+priv fn draw_part(mut v: ui.View<Msg>, ix: u64, x: f32, y: f64, w: f32, part: f64, tint: u32) {
+    set_at(mut v, ix * 10, x, y, w, 3.0) { mut v => v.rect("r", ui.Box { w: .Fixed(w), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.12)), radius: 1.5 }) }) }
+    let done = std.f32.max(1.5, w * std.f64.min(1.0, part).to_f32())
+    set_at(mut v, ix * 10 + 1, x, y, done, 3.0) { mut v => v.rect("r", ui.Box { w: .Fixed(done), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(pane(tint, 0.95)), radius: 1.5 }) }) }
+}
+
 priv const TERM_W: f32 = 760.0
-priv const TERM_LINE: f32 = 14.0
+priv const TERM_LINE: f64 = 14.0
 
 /// The command that the agent waits for, or the last one beside it.
 pub fn Track.going_now(k: Track) -> Option<Going> {
@@ -255,53 +330,7 @@ pub fn line_tint(line: str) -> u32 {
     if t.starts_with("error") || t.starts_with("fatal") || t.contains(" error: ") || t.contains(": error") || t.starts_with("(fail)") || t.ends_with("... failed") || t.starts_with("--- fail") || t.starts_with("✕") || t.starts_with("✘") || t.starts_with("✗") || t.contains(" failed ") { return GONE }
     if t.starts_with("(pass)") || t.ends_with("... ok") || t.starts_with("--- pass") || t.starts_with("✓") || t.starts_with("✔") { return 0x86b87au32 }
     if t.starts_with("warning") || t.contains(" warning: ") { return NEEDS_YOU }
-    0xb4c0c4u32
+    OUT_TINT
 }
+pub const OUT_TINT: u32 = 0xb4c0c4
 
-/// A command while it runs: how far it is, the end of what it prints, and the programs that work for it.
-priv fn draw_going(s: App, mut v: ui.View<Msg>, g: Going, named: bool, main: bool) {
-    if !named && g.said() == "" && g.lines.len() == 0 && g.workers.len() == 0 { return }
-    let wide: f32 = if s.terminal && main { TERM_W } else { 520.0 }
-    let most: u64 = if !main { 1 } else if s.terminal { std.num.max(8u64, (std.f32.max(0.0, s.h - 420.0) / TERM_LINE).to_u64()) } else { 7 }
-    let look = v.style(ui.Style { bg: .Some(pane(0x070b0eu32, if s.terminal && main { 0.93 } else { 0.8 })), hover_bg: .Some(pane(0x0c1216u32, 0.95)), radius: 11.0, fade_enter: true, enter_dy: 8.0, pad: ui.Insets { left: 30.0, right: 12.0, top: 7.0, bottom: 8.0 } })
-    v.col_ix(0x7000_0000 + g.pid.to_u64(), ui.Box { w: .Fixed(wide), h: .Hug, gap: 5.0, style: look }) { mut v =>
-        v.on_click(.Terminal)
-        let inner = wide - 42.0
-        if named { v.row("name", ui.Box { w: .Fixed(inner), h: .Fixed(16.0), align: .Center, gap: 8.0 }) { mut v =>
-            icon(mut v, "icon", g.act.icon(), 13.0, g.act.tint())
-            v.text_box("what", if g.what == "" { "A command" } else { g.what.clone() }, .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
-            caption(mut v, "beside", if g.beside { "in the background ${took_text(s.now_ms - g.began)}" } else { took_text(s.now_ms - g.began) })
-        } }
-        let said = g.said()
-        if said != "" { v.row("far", ui.Box { w: .Fixed(inner), h: .Fixed(14.0), align: .Center, gap: 10.0 }) { mut v =>
-            if g.part() is .Some(part) {
-                let tint = if g.failed > 0 { GONE } else { GREW_LINES }
-                v.row("bar", ui.Box { w: .Fixed(180.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.12)), radius: 2.0 }) }) { mut v =>
-                    v.col("done", ui.Box { w: .Fixed(std.f32.max(2.0, 180.0 * part.to_f32())), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(pane(tint, 0.95)), radius: 2.0 }) }) { mut _v => }
-                }
-            }
-            v.text("said", said, words(mut v, 10.5, ui.FACE_MONO, if g.failed > 0 { GONE } else { GREW_LINES }))
-            if g.now != "" { v.text_box("now", g.now, .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, MUTED)) }
-        } }
-        for i in 0..std.num.min(g.bad.len(), if main { 3u64 } else { 0 }) { v.row_ix(500 + i, ui.Box { w: .Fixed(inner), h: .Fixed(14.0), align: .Center, gap: 6.0 }) { mut v =>
-            icon(mut v, "icon", "failed", 11.0, GONE)
-            v.text_box("t", g.bad[i], .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, GONE))
-        } }
-        let n = g.lines.len()
-        if n > 0 { v.col("lines", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v => for i in (if n > most { n - most } else { 0 })..n {
-            // By its place, so a line that moves up doesn't fade over the next one.
-            v.row_ix(i + most - n + TOLD_LINES, ui.Box { w: .Fixed(inner), h: .Fixed(TERM_LINE), align: .Center }) { mut v => if g.lines[i] != "" { v.text_box("t", g.lines[i], .Fixed(inner), .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, line_tint(g.lines[i]))) } }
-        } } }
-        if main { for i in 0..std.num.min(g.workers.len(), if s.terminal { 6u64 } else { 3u64 }) {
-            let w = g.workers[i]
-            v.row_ix(600 + i, ui.Box { w: .Fixed(inner), h: .Fixed(14.0), align: .Center, gap: 8.0 }) { mut v =>
-                v.row("load", ui.Box { w: .Fixed(24.0), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.1)), radius: 1.5 }) }) { mut v =>
-                    v.col("busy", ui.Box { w: .Fixed(24.0 * std.f64.min(1.0, w.cores).to_f32()), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(pane(0xff9d88u32, 0.95)), radius: 1.5 }) }) { mut _v => }
-                }
-                v.text_box("what", w.what, .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, 0x8d9a9eu32))
-                caption(mut v, "much", "${(w.cores * 100.0).to_u64()}% CPU  ${size_text(w.memory.to_i64())}")
-            }
-        } }
-        if g.log != "" { caption(mut v, "log", "from ${name_part(g.log)}") }
-    }
-}
