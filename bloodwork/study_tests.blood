@@ -40,8 +40,27 @@ test "git isn't asked while nobody looks, and about everything that changed once
     // In a window beside the one that's used, it's enough now and then.
     s.gaze = .Beside
     s.touch(0)
-    assert s.due(96_000_000_000).len() == 0
-    assert s.due(120_000_000_000) == [0u64]
+    assert s.due(120_000_000_000).len() == 0
+    assert s.due(160_000_000_000) == [0u64]
+}
+
+test "a rest ends when it's over, and early when it rings, also when that was before it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, EventSys } {
+        let heard = EventSys.rings()
+        let t = std.time.Timer.start()
+        rest(mut heard, 200)
+        assert t.elapsed_ms() < 5000
+        EventSys.ring()
+        t = std.time.Timer.start()
+        rest(mut heard, 60_000)
+        assert t.elapsed_ms() < 10_000 && heard == EventSys.rings()
+        scope {
+            let other = fork { std.time.sleep(std.time.millis(30)); EventSys.ring() }
+            rest(mut heard, 60_000)
+            std.tasks.Task.join_ok(move other)
+        }
+        assert t.elapsed_ms() < 20_000
+    }
 }
 
 test "a window that's closed or behind others counts as unseen, one beside the app in use doesn't" {

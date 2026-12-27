@@ -150,17 +150,19 @@ priv fn lessons_due(all: Vec<Session>, words: str, have: Map<(u64, u64), (u64, u
 }
 
 /// Keeps what's known about the sessions up to date, once there's a model for it, and gets that when it's wanted.
-pub fn run_meanings(study: Mutex<Study>, dir: str, program: str) needs { UnpackSys, DesktopSys, std.sys.Fs, std.sys.Clock } {
+pub fn run_meanings(study: Mutex<Study>, dir: str, program: str) needs { EventSys, UnpackSys, DesktopSys, std.sys.Fs, std.sys.Clock } {
     let model = model_in(dir)
     let file = meanings_in(dir)
     let loading: i64 = 0
     // When each transcript had last changed when it was learned from.
     let known: Map<u64, i64> = Map.new<u64, i64>()
+    let heard: u64 = 0
     let last: u64 = 0
     let ready = UnpackSys.meaning_at(std.bytes.of_str("$program\n$model")) == 1
     study.with { mut s => s.mind.state = if ready { .Ready } else { .Missing } }
     loop {
-        std.time.sleep(std.time.millis(400))
+        let pause: u64 = if loading != 0 { 400 } else { 5000 }
+        rest(mut heard, pause)
         let (stop, get, drop_, gaze, told) = study.with { mut s => let o = (s.stop, s.mind.get, s.mind.drop, s.gaze, s.sessions.len() > 0); s.mind.get = false; s.mind.drop = false; o }
         if stop || drop_ {
             if loading != 0 { let _ = UnpackSys.fetched(loading, 1); loading = 0 }

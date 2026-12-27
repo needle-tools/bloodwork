@@ -234,7 +234,26 @@ void bloodwork_events_wait(uint64_t ms) {
     poll(&p, g.fds[0] < 0 ? 0 : 1, ms > 3600000 ? 3600000 : (int)ms);
 }
 
+// Counts how often someone who rests should look up early: see `rest`.
+static _Atomic uint64_t g_rings;
+void bloodwork_ring(void) { g_rings++; }
+uint64_t bloodwork_rings(void) { return g_rings; }
+
+// Whether macOS said in the last half minute that memory runs out. It moves memory to the disk then,
+// sometimes gigabytes within seconds.
+static _Atomic uint64_t g_tight;
+uint8_t bloodwork_tight(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_event_handler(s, ^{ g_tight = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); bloodwork_ring(); });
+        dispatch_resume(s);
+    });
+    return g_tight && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g_tight < 30000000000ull;
+}
+
 void bloodwork_events_poke(void) {
+    bloodwork_ring();
     if (g.fds[1] >= 0) { ssize_t ignored = write(g.fds[1], "p", 1); (void)ignored; }
 }
 
@@ -268,6 +287,7 @@ void bloodwork_linger(void) {
     pthread_mutex_unlock(&g_linger);
 }
 void bloodwork_stir(void) {
+    bloodwork_ring();
     pthread_mutex_lock(&g_linger);
     g_stir = true;
     pthread_cond_signal(&g_stirred);

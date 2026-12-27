@@ -301,7 +301,13 @@ void bloodwork_events_wait(uint64_t ms) {
     ReleaseSRWLockExclusive(&g.mu);
 }
 
+static volatile LONG64 g_rings;
+void bloodwork_ring(void) { InterlockedIncrement64(&g_rings); }
+uint64_t bloodwork_rings(void) { return (uint64_t)InterlockedCompareExchange64(&g_rings, 0, 0); }
+uint8_t bloodwork_tight(void) { return 0; }
+
 void bloodwork_events_poke(void) {
+    bloodwork_ring();
     AcquireSRWLockExclusive(&g.mu);
     g.poked = true;
     ReleaseSRWLockExclusive(&g.mu);

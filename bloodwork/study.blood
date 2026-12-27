@@ -78,7 +78,8 @@ priv const READ_BYTES: u64 = 1600
 /// Files read per project: documents first, then what's closest to its root.
 priv const READ_FILES: u64 = 240
 priv const ASK_EVERY_NS: u64 = 3_000_000_000
-priv const PAUSE_MS: i64 = 400
+/// How often work that nobody asked for is looked for.
+pub fn pause_ms(g: Gaze) -> u64 { match g { .Here => 400, .Beside => 1000, .Away => 5000 } }
 priv const FRESHEN_NS: u64 = 60_000_000_000
 /// How often files are read again that were read before.
 priv const REREAD_NS: u64 = 600_000_000_000
@@ -155,7 +156,7 @@ pub fn Study.touch(mut s: Study, i: u64) {
 /// Takes the projects it's time to ask about. One that keeps changing, as in a build, waits its turn.
 pub fn Study.due(mut s: Study, now: u64) -> Vec<u64> {
     let out: Vec<u64> = []
-    let rest: u64 = match s.gaze { .Here => ASK_EVERY_NS, .Beside => 5 * ASK_EVERY_NS, .Away => return out }
+    let rest: u64 = match s.gaze { .Here => ASK_EVERY_NS, .Beside => 20 * ASK_EVERY_NS, .Away => return out }
     let later: Vec<u64> = []
     for i in s.again { if s.asked[i] == 0 || now - s.asked[i] > std.num.max(rest, s.took[i] * ASK_SHARE) << s.calm[i] { s.asked[i] = now; s.standing[i] = s.standing[i].asked(); out.push(i) } else { later.push(i) } }
     s.again = move later
@@ -251,6 +252,7 @@ pub fn run_study(study: Mutex<Study>, model: Model, keep: str, trust: Trust, hom
     let setup = git_setup(git, home)
     trust.apply(mut old, setup)
     let place = Trust { log_a: trust.log_a, log_b: trust.log_b, setup }
+    let heard: u64 = 0
     let (saved, freshened, reread) = (std.perf.now_ns(), std.perf.now_ns(), std.perf.now_ns())
     loop {
         let before: Vec<Known> = if study.with({ mut s => s.round != listed }) { std.mem.replace(mut old, []) } else { [] }
@@ -298,7 +300,8 @@ pub fn run_study(study: Mutex<Study>, model: Model, keep: str, trust: Trust, hom
             if due.len() > 0 { work(.Read, due, all, round, git, study, model); DesktopSys.send('c') }
         }
         if now - saved > SAVE_NS { saved = now; save_known(study, keep, place, git, home) }
-        std.time.sleep(std.time.millis(PAUSE_MS))
+        let pause_ = pause_ms(study.with { mut s => s.gaze })
+        rest(mut heard, pause_)
     }
 }
 

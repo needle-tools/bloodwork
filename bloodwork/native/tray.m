@@ -51,6 +51,7 @@ uint64_t bloodwork_ui_read(uint8_t *out, uint64_t len) {
     return n > 0 ? (uint64_t)n : 0;
 }
 
+void bloodwork_ring(void);
 #include "growth.inc"
 
 static atomic_bool g_opened;
@@ -70,7 +71,7 @@ static bool settings_open(void) { for (NSWindow *w in NSApp.windows) if (w.visib
 // A session's file, or a folder.
 - (void)pickNamed:(NSMenuItem *)item { g_session = item.representedObject; bloodwork_ui_send((uint8_t)item.tag); }
 // The times in it are as old as the last time it was filled.
-- (void)menuWillOpen:(NSMenu *)menu { (void)menu; atomic_store(&g_opened, true); g_over = -1; g_pin = 0; fill_movers(); fill_recent(); }
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; atomic_store(&g_opened, true); bloodwork_ring(); g_over = -1; g_pin = 0; fill_movers(); fill_recent(); }
 // Activating the app usually opens the map. Settings asked for in the menu bar come without it.
 - (void)pickSettings:(NSMenuItem *)item {
     (void)item;

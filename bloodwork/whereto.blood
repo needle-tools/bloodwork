@@ -25,8 +25,8 @@ pub fn doings_of(lines: str) -> Vec<Culprit> {
 /// What can be told about the disk at once, without looking at any folder.
 pub struct Glimpse { pub at: i64 = 0, pub used: i64 = 0, pub free: i64 = 0, pub swap: i64 = 0, pub doings: Vec<Culprit> = [] }
 
-/// Free space, asked every other second. A spike can be over in less than a minute, and what caused it
-/// is only there to be seen while it lasts.
+/// Free space, asked every ten seconds, and every other second while it falls. A spike can be over in
+/// less than a minute, and what caused it is only there to be seen while it lasts.
 pub struct Pulse {
     /// Free at the last look, and the least since. Below 0 until it's known.
     base: i64 = -1
@@ -34,7 +34,14 @@ pub struct Pulse {
     /// How it was when least was free since the last look.
     pub peak: Option<Glimpse> = .None
     done: bool = false
+    /// Free when it was last asked, and how long until it's asked again.
+    last: i64 = -1
+    pub pace: u64 = EASY_MS
 }
+priv const EASY_MS: u64 = 10_000
+priv const HASTY_MS: u64 = 2000
+/// It falls when this much is gone since it was asked last.
+priv const FALLS: i64 = 100_000_000
 /// This much at once is a spike.
 priv const SPIKE: i64 = 1_000_000_000
 
@@ -46,6 +53,12 @@ pub fn Pulse.beat(mut p: Pulse, free: i64) -> bool {
     if free > p.base - SPIKE || (p.low < p.base && free > p.low - SPIKE / 2) { return false }
     p.low = free
     true
+}
+
+/// Notes what's free now, for when to ask again. `tight` is when memory runs out, which soon fills the disk.
+pub fn Pulse.note(mut p: Pulse, free: i64, tight: bool) {
+    p.pace = if tight || (p.last >= 0 && free < p.last - FALLS) { HASTY_MS } else { EASY_MS }
+    p.last = free
 }
 
 /// Whether so much came or went since the last look that it's time for another.
@@ -564,30 +577,30 @@ priv fn glimpse_now(live: Mutex<Live>, root: str, fresh: bool) -> Option<Glimpse
 priv fn feel(live: Mutex<Live>, pulse: Mutex<Pulse>, root: str) -> bool needs { DiskSys, EventSys, DesktopSys, std.sys.Clock } {
     let free = EventSys.free_now(std.bytes.of_str(root))
     if free < 0 { return false }
+    let tight = EventSys.tight() == 1
+    pulse.with { mut p => p.note(free, tight) }
     if pulse.with({ mut p => p.beat(free) }) { let g = glimpse_now(live, root, false); pulse.with { mut p => p.peak = g.clone() } }
     pulse.with { mut p => p.jumped(free) }
 }
-priv const FEEL_EVERY: u64 = 5
 
 /// Looks around until told to stop, and keeps what it found at `keep`.
 pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, keep: str) needs { FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let old: Vec<u8> = try { std.sys.Fs.read(keep)? } catch { std.sys.IoError { .. } => [] }
     let known = Places.unpack(old)
     let told = false
+    let heard: u64 = 0
     let beside = Nearby {}
     let pulse = Mutex.new(Pulse {})
     let root = live.with { mut l => l.main_path() }
-    let beats: u64 = 0
     loop {
         if study.with({ mut s => s.stop }) { break }
         let (ready, used) = live.with { mut l => (l.phase == .Live, l.growth.used()) }
         let now = std.time.wall_ns() / 1_000_000_000
-        beats += 1
-        let jumped = ready && beats % FEEL_EVERY == 0 && feel(live, pulse, root)
+        let jumped = ready && feel(live, pulse, root)
         let look = ready && used > 0 && (known.due(now, used) || (jumped && known.may_hurry(now)))
         if look {
             let slow = known.slow_due(now)
-            let .Some(g) = glimpse_now(live, root, true) else { std.time.sleep(std.time.millis(400)); continue }
+            let .Some(g) = glimpse_now(live, root, true) else { rest(mut heard, HASTY_MS); continue }
             let before = pulse.with { mut p => let was = std.mem.replace(mut p.peak, .None); p.start(g.free); p.done = false; was }
             let found: Option<Found_> = .None
             // Looking takes a while when memory runs out, and that's when most happens.
@@ -623,7 +636,8 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
             DesktopSys.send('m')
         }
         beside.hear(false)
-        std.time.sleep(std.time.millis(400))
+        let pause: u64 = if ready { pulse.with { mut p => p.pace } } else { 1000 }
+        rest(mut heard, pause)
     }
     let _ = Mutex.into_inner(move pulse)
 }

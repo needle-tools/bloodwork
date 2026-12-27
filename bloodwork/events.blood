@@ -28,6 +28,11 @@ pub shareable extern service EventSys {
     fn linger() = "bloodwork_linger";
     fn stir() = "bloodwork_stir";
     /// The same for whoever looks for files while someone types.
+    /// Makes everyone who rests look up: someone does something, or looks again.
+    fn ring() = "bloodwork_ring";
+    fn rings() -> u64 = "bloodwork_rings";
+    /// Whether memory runs out.
+    fn tight() -> u8 = "bloodwork_tight";
     fn await_words() = "bloodwork_await";
     fn beckon() = "bloodwork_beckon";
     fn log_id(path: [u8], mut out: [u8]) -> u64 = "bloodwork_events_log_id";
@@ -104,4 +109,18 @@ pub fn Index.hear(mut ix: Index, raw: [u8]) -> Heard {
         if ix.can_read(id) { ix.queue(id, (flags & DEEP_FLAGS) != 0u32) }
     }
     out
+}
+
+/// Rests for about so long, or until it rings. `heard` is how often it had rung before, so a ring while
+/// someone works isn't lost. All who rest look up at the same moments, once a second at most, so the
+/// processor is woken once for all of them.
+pub fn rest(mut heard: u64, ms: u64) needs { EventSys, std.sys.Clock } {
+    let step = std.num.min(ms, 1000)
+    let now = std.perf.now_ns() / 1_000_000
+    let until = (now + ms) / step * step
+    while EventSys.rings() == heard && now < until {
+        std.time.sleep(std.time.millis((step - now % step).to_i64()))
+        now = std.perf.now_ns() / 1_000_000
+    }
+    heard = EventSys.rings()
 }
