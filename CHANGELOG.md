@@ -29,6 +29,7 @@
 - Replays are easier to follow: the view moves steadily while you drag the timeline, trails are longer, and what changed stays lit for a while.
 - Point at the diagram in the menu to see what changed at that time: the list below shows which places grew or shrank. Click to keep it there. The diagram has times and free space at its sides, and is easier to read.
 - When a gigabyte or more comes at once, the menu says what it was within seconds: the program whose memory was moved to the disk, or the file that's being written and by whom. What was gone before Bloodwork could look is called that.
+- Less work in the background: folders that a build changes all the time are read less often, git is asked less while you work in another app, and with the window closed Bloodwork takes well under 1% of a processor core.
 - The menu knows within minutes what filled the disk, instead of after up to three hours. Places outside of the scanned folder, such as caches and temporary files, are read once, and then only where something changed.
 - Starting takes much less work: git is only asked about projects in which something changed since the last time, and about submodules.
 - Files that are seen as a whole no longer show patterns that aren't there.
