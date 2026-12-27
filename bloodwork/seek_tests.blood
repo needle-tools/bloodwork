@@ -4,9 +4,9 @@ priv fn put_file(path: str, bytes: u64) needs { std.sys.Fs } {
     let raw: Vec<u8> = Vec.filled(bytes, 65u8)
     try { std.sys.Fs.write_atomic(path, raw)? } catch { std.sys.IoError { .. } => assert false }
 }
-/// Makes a folder and all above it.
-priv fn new_dir(path: str) needs { std.sys.Fs } {
-    let at = ""
+/// Makes a folder below `dir`, and all between them.
+priv fn new_dir(dir: str, path: str) needs { std.sys.Fs } {
+    let at = dir.clone()
     for part in path.split("/") {
         if part == "" { continue }
         at = "$at/$part"
@@ -16,7 +16,7 @@ priv fn new_dir(path: str) needs { std.sys.Fs } {
 }
 
 priv fn a_disk(dir: str) needs { std.sys.Fs } {
-    for d in ["shop/assets/Castle", "shop/src/map", "shop/node_modules/castle-kit", "old/castle", "empty"] { new_dir("$dir/$d") }
+    for d in ["shop/assets/Castle", "shop/src/map", "shop/node_modules/castle-kit", "old/castle", "empty"] { new_dir(dir, d) }
     for (f, n) in [
         ("shop/assets/Castle/tower.glb", 90_000u64), ("shop/assets/Castle/Gate.FBX", 40_000), ("shop/assets/castle-wall.glb", 10), ("shop/assets/readme.md", 20),
         ("shop/src/map/route.ts", 300), ("shop/src/router.ts", 30), ("shop/src/index.ts", 30), ("shop/node_modules/castle-kit/index.js", 50), ("shop/node_modules/castle-kit/castle.glb", 70_000),
@@ -91,8 +91,8 @@ test "a word can be in the name or in any folder above it, and names come first"
 
 test "files follow the disk, and are the same after saving, tidying and loading" {
     provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |dir: str| {
-        new_dir("$dir/data")
-        new_dir("$dir/disk")
+        new_dir(dir, "data")
+        new_dir(dir, "disk")
         let disk = "$dir/disk"
         a_disk(disk)
         let index = "$dir/data/index-1.bin"
@@ -109,7 +109,7 @@ test "files follow the disk, and are the same after saving, tidying and loading"
                 if ix.tree.locate(std.bytes.of_str(at)).1 { ix.queue(ix.tree.locate(std.bytes.of_str(at)).0, false) }
             }
             if turn == 4 { try { std.sys.Fs.rename("$disk/old/castle", "$dir/data/castle")? } catch { std.sys.IoError { .. } => assert false } }
-            if turn == 6 { new_dir("$disk/old/later/deep"); put_file("$disk/old/later/deep/tower.obj", 77) }
+            if turn == 6 { new_dir(disk, "old/later/deep"); put_file("$disk/old/later/deep/tower.obj", 77) }
             ix.drain()
             let truth = files_known(index_of(disk).tree)
             assert files_known(ix.tree) == truth
@@ -141,7 +141,7 @@ test "files follow the disk, and are the same after saving, tidying and loading"
 
 test "damaged files are left alone" {
     provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |dir: str| {
-        new_dir("$dir/disk")
+        new_dir(dir, "disk")
         a_disk("$dir/disk")
         let index = "$dir/index-1.bin"
         let ix = index_of("$dir/disk")
