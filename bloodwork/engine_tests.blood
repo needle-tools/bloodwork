@@ -50,3 +50,53 @@ test "growth counts from the emptiest the folder has been" {
     assert l.renew(100)
     assert l.index.tree.dirs[0].base == is && l.place.based == 100 && l.dirty
 }
+
+test "changes macOS couldn't deliver come from its log, and until then a snapshot counts only up to there" {
+    let l = live_with(.Live)
+    l.place.event = 50
+    let raw = std.bytes.Bytes.new()
+    event(mut raw, 45, 3u32, "/r")
+    event(mut raw, 60, 0u32, "/r/a")
+    let to = l.take_events(raw.view_of(), 50, 100)
+    assert l.index.again.len() == 0 && l.place.event == 45 && l.phase == .Live
+    l.index.shallow.clear()
+    l.settled(to, 0)
+    assert l.place.event == 45 && l.gap.ask(u64.MAX) == 45
+    let rest = std.bytes.Bytes.new()
+    event(mut rest, 61, 0x10u32, "/r")
+    l.settled(l.take_events(rest.view_of(), to, 100), 0)
+    assert l.place.event == 61
+    // The kernel's own losses aren't in the log.
+    let gone = std.bytes.Bytes.new()
+    event(mut gone, 70, 5u32, "/")
+    let _ = l.take_events(gone.view_of(), 61, 100)
+    assert l.index.again == [0u32]
+}
+
+priv fn set_mode(path: str, mode: str) needs { std.sys.Process } {
+    let c = std.sys.command("/bin/chmod")
+    std.sys.arg(mut c, mode)
+    std.sys.arg(mut c, path)
+    std.sys.timeout(mut c, 5_000_000_000)
+    let _ = try { std.sys.run_bytes(c, 1000)?.stdout.len() } catch { _ => 0 }
+}
+
+test "a folder that couldn't be read is tried again at the next start" {
+    if on_windows() { return }
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { std.r#test.with_temp_dir("bloodwork-shut", |dir: str| {
+        std.sys.Fs.make_dir_all("$dir/shut/in")?
+        std.sys.Fs.write("$dir/shut/in/x", Vec.filled(200_000, 7u8))?
+        let root = std.bytes.of_str(dir)
+        set_mode("$dir/shut", "000")
+        let .Some(l) = Live.open(root, [], 5) else { assert false; return }
+        l.index.drain()
+        l.settled(l.place.event, 5)
+        assert l.index.tree.blocked == 1 && l.index.tree.dirs[0].total < 200_000
+        let raw = l.index.tree.save(l.place).view_of().to_vec()
+        set_mode("$dir/shut", "755")
+        let .Some(next) = Live.open(root, raw, 6) else { assert false; return }
+        assert next.phase == .CatchingUp
+        next.index.drain()
+        assert next.index.tree.blocked == 0 && next.index.tree.dirs[0].total >= 200_000
+    })? }
+}

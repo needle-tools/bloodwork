@@ -268,6 +268,11 @@ void bloodwork_events_stop_lane(uint64_t lane) {
     l->thread = NULL;
 }
 
+uint64_t bloodwork_events_resume_lane(uint64_t lane, const uint8_t *path, size_t len, uint64_t since, uint64_t latency_ms) {
+    bloodwork_events_stop_lane(lane);
+    return bloodwork_events_start_lane(lane, path, len, since, latency_ms);
+}
+
 void bloodwork_events_stop(void) {
     for (uint64_t i = 0; i < LANES; i++) bloodwork_events_stop_lane(i);
     AcquireSRWLockExclusive(&g.mu);

@@ -64,6 +64,7 @@ pub struct Live {
     pub save_now: bool = false
     /// Every event from before this run has arrived.
     replayed: bool = false
+    gap: Gap = Gap {}
     /// The chosen places when there are several, in the order of their lanes.
     pub seats: Vec<Seat> = []
     main: u64 = 0
@@ -105,7 +106,9 @@ pub fn Live.open(root: [u8], saved: [u8], now_s: i64) -> Option<Live> needs { Di
     let (log_a, log_b) = log_id(root)
     if Tree.load(saved) is .Some((tree, place)) {
         if std.bytes.eq(tree.root, root) && place.log_a == log_a && place.log_b == log_b && place.event != 0 {
-            return .Some(Live { index: Index { tree, dev: empty.dev }, place, phase: .CatchingUp })
+            let ix = Index { tree, dev: empty.dev }
+            ix.knock()
+            return .Some(Live { index: move ix, place, phase: .CatchingUp })
         }
     }
     // Take the position before reading, so nothing that changes during the scan is missed.
@@ -120,6 +123,7 @@ pub fn Live.start_scan(mut l: Live, event: u64) {
     l.expect = l.index.tree.live
     l.index.listed = 0
     l.place.event = event
+    l.gap = Gap {}
     l.phase = .Scanning
     l.version += 1
 }
@@ -128,7 +132,13 @@ pub fn Live.start_scan(mut l: Live, event: u64) {
 pub fn Live.take_events(mut l: Live, raw: [u8], heard_to: u64, now_event: u64) -> u64 {
     let heard = l.index.hear(raw)
     if heard.reset { l.start_scan(now_event); return now_event }
-    if heard.caught_up { l.replayed = true }
+    match l.gap.hear(heard, l.place.event, std.perf.now_ns() / 1_000_000) {
+        .Nothing => {}
+        .All => l.replayed = true
+        .GaveUp => { l.replayed = true; l.index.ask_again(0u32) }
+    }
+    // Until it's been heard, a snapshot counts up to there only.
+    if l.gap.open() && l.gap.from < l.place.event { l.place.event = l.gap.from; l.dirty = true }
     if heard.last > heard_to { heard.last } else { heard_to }
 }
 
@@ -146,7 +156,7 @@ pub fn Live.settled(mut l: Live, heard_to: u64, now_s: i64) {
         l.version += 1
     }
     if l.phase == .CatchingUp && l.replayed { l.phase = .Live; l.version += 1 }
-    if heard_to > l.place.event { l.place.event = heard_to; l.dirty = true }
+    if !l.gap.open() && heard_to > l.place.event { l.place.event = heard_to; l.dirty = true }
 }
 
 /// Wakes the window, once until it looks.
@@ -264,7 +274,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             show_projects(live, move all, root_, size)
         }
         let n = EventSys.take(mut raw.slice_mut(0, EVENT_BYTES))
-        if n == EVENTS_LOST { live.with { mut l => l.scan_again() } }
+        if n == EVENTS_LOST { live.with { mut l => if on_windows() { l.scan_again() } else { l.miss_all() } } }
         else if n > 0 {
             let (lost, waits) = live.with { mut l => (l.index.again.len(), l.naming) }
             heard_to = live.with { mut l => if many { l.hear_seats(raw.view_of()[0..n]); heard_to } else { l.take_events(raw.view_of()[0..n], heard_to, EventSys.now_at(root)) } }
@@ -272,6 +282,8 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             let now_lost: Vec<str> = live.with { mut l => if l.index.again.len() > lost && !waits { let all: Vec<str> = []; for id in l.index.again { all.push(path_str(l.index.tree, id)) }; all } else { [] } }
             if now_lost.len() > 0 { std.sys.Stdio.eprintln("The system lost track of changes, so this is read again: ${std.text.join(now_lost, ", ")}") }
         }
+
+        if live.with({ mut l => l.hear_again(std.perf.now_ns() / 1_000_000) }) { std.sys.Stdio.eprintln("The system couldn't deliver all changes, so they're taken from its log") }
 
         // A disk came or went.
         if many { let m = EventSys.mounts(); if m != mounted { mounted = m; live.with { mut l => let _ = l.roll_call() } } }
@@ -340,6 +352,8 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             // An order given since the last look had its wake-up emptied out with the events.
             if l.orders.waiting() || (check && l.phase == .Live) { 0 } else if l.index.again.len() == 0 { SAVE_EVERY_MS } else if l.index.again_from > now { l.index.again_from - now + 1 } else { 1 }
         }
+        let ask = live.with { mut l => l.gap_rest(std.perf.now_ns() / 1_000_000) }
+        if ask < nap { nap = ask }
         if n == 0 { let most = std.num.min(nap, (SAMPLE_S * 1000).to_u64()); EventSys.wait(most) }
         // Something writes all the time, often to the same folders. While nobody looks closely, a few seconds' worth is read at once.
         let lull: u64 = live.with { mut l => if l.phase == .Scanning || l.orders.waiting() || (l.phase != .Live && !l.away) { 0 } else { lull_ms(if l.away { .Away } else if l.beside { .Beside } else { .Here }, spent) } }

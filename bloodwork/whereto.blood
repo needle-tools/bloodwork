@@ -475,6 +475,7 @@ priv fn hidden_ones(home: str) -> Vec<str> needs { std.sys.Fs } {
 pub struct Nearby { pub places: Vec<Near> = [], pub watched: bool = false, pub dir: str = "",
     /// Everything from before this run has been heard.
     pub replayed: bool = true
+    gap: Gap = Gap {}
     /// Places that had to be read as a whole, since `took` was last told.
     anew: Vec<str> = [] }
 /// `whole` is whether all of it was read once. Until then its size says nothing.
@@ -490,7 +491,9 @@ priv fn load_near(dir: str, path: str) -> Option<(Near, u64)> needs { DiskSys, E
     let (a, b) = log_id(std.bytes.of_str(path))
     if !std.bytes.eq(tree.root, std.bytes.of_str(path)) || place.log_a != a || place.log_b != b || place.event == 0 { return .None }
     let .Some(new) = Index.open(std.bytes.of_str(path)) else { return .None }
-    .Some((Near { path: path.clone(), ix: Index { tree, dev: new.dev, shy: true, hasty: true }, whole: true, done: place.event, kept: place.event }, place.event))
+    let ix = Index { tree, dev: new.dev, shy: true, hasty: true }
+    ix.knock()
+    .Some((Near { path: path.clone(), ix: move ix, whole: true, done: place.event, kept: place.event }, place.event))
 }
 priv fn kept_path(dir: str, path: str) -> str { "$dir/beside-${path_hash(path)}.bin" }
 
@@ -530,15 +533,30 @@ pub fn Nearby.hear(mut b: Nearby, all: bool) needs { EventSys } {
     let raw = std.bytes.Bytes.zeroed(HEAR_BYTES)
     loop {
         let n = EventSys.take_beside(mut raw.slice_mut(0, HEAR_BYTES), if all { 1 } else { 0 })
-        if n == 0 { return }
+        if n == 0 { break }
+        let news = Heard {}
+        let done = b.places.fold(u64.MAX, { least, q => std.num.min(least, q.done) })
+        if n == EVENTS_LOST && !on_windows() { news.missed = std.num.max(EventSys.beside_at(b""), 1) }
         // What was lost may have been the word that it's all been told.
-        if n == EVENTS_LOST { b.replayed = true }
+        else if n == EVENTS_LOST { b.replayed = true }
         for i in 0..b.places.len() {
-            if n == EVENTS_LOST { b.places[i].ix.ask_again(0u32); continue }
+            if n == EVENTS_LOST { if on_windows() { b.places[i].ix.ask_again(0u32) }; continue }
             let heard = b.places[i].ix.hear(raw.view_of()[0..n])
             if heard.reset { b.places[i].ix.ask_again(0u32) }
-            if heard.caught_up { b.replayed = true }
+            // It's one stream, so all of them heard the same.
+            news = heard
         }
+        match b.gap.hear(news, done, std.perf.now_ns() / 1_000_000) {
+            .Nothing => {}
+            .All => b.replayed = true
+            .GaveUp => { b.replayed = true; for q in mut b.places { q.ix.ask_again(0u32) } }
+        }
+        if b.gap.open() { b.replayed = false }
+    }
+    let from = b.gap.ask(std.perf.now_ns() / 1_000_000)
+    if from != 0 {
+        EventSys.beside_from(b"", from)
+        b.watched = EventSys.watch_beside(std.bytes.of_str(std.text.join(b.places.map({ q => q.path.clone() }), "\n"))) == 1
     }
 }
 priv const HEAR_BYTES: u64 = 262_144
@@ -748,9 +766,18 @@ pub fn is_left_over(name: str, now_ns: i64) -> bool {
     at > 0 && now_ns - at > 3_600_000_000_000
 }
 
-priv fn clean_up(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+/// The files on the map have such an ending too. The note beside them says which ones it's about.
+priv fn noted(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    if !name.starts_with("files-") { return false }
+    let raw = std.bytes.of_str(name)
+    let dot = std.bytes.rfind_byte(raw, '.') ?? 0
+    let note: Vec<u8> = try { std.sys.Fs.read("$dir/${std.text.from_utf8_lossy(raw[0..dot])}")? } catch { std.sys.IoError { .. } => return true }
+    shelf_of(note) == (std.text.from_utf8_lossy(raw[(dot + 1)..raw.len()]).parse_u64() ?? 0)
+}
+
+pub fn clean_up(dir: str) needs { std.sys.Fs, std.sys.Clock } {
     let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
-    for e in all { if e.kind == .File && is_left_over(e.name, std.time.wall_ns()) { try { std.sys.Fs.remove("$dir/${e.name}")? } catch { std.sys.IoError { .. } => {} } } }
+    for e in all { if e.kind == .File && is_left_over(e.name, std.time.wall_ns()) && !noted(dir, e.name) { try { std.sys.Fs.remove("$dir/${e.name}")? } catch { std.sys.IoError { .. } => {} } } }
 }
 
 /// Looks around until told to stop, and keeps what it found at `keep`.

@@ -96,6 +96,24 @@ void bloodwork_events_stop_lane(uint64_t lane) {
     dispatch_sync(g.queue, ^{});
 }
 
+// The same place again from an earlier event. What it had still to tell comes again with that, and
+// its word that everything was told isn't true any more.
+uint64_t bloodwork_events_resume_lane(uint64_t lane, const uint8_t *path, size_t len, uint64_t since, uint64_t latency_ms) {
+    bloodwork_events_stop_lane(lane);
+    pthread_mutex_lock(&g.mu);
+    size_t kept = 0;
+    for (size_t at = 0; at + 16u <= g.len;) {
+        uint32_t flags, n;
+        memcpy(&flags, g.buf + at + 8, 4);
+        memcpy(&n, g.buf + at + 12, 4);
+        if (flags >> 24 != lane) { memmove(g.buf + kept, g.buf + at, 16u + n); kept += 16u + n; }
+        at += 16u + n;
+    }
+    g.len = kept;
+    pthread_mutex_unlock(&g.mu);
+    return bloodwork_events_start_lane(lane, path, len, since, latency_ms);
+}
+
 void bloodwork_events_stop(void) {
     if (!g.queue) return;
     for (uint64_t i = 0; i < LANES; i++) bloodwork_events_stop_lane(i);
@@ -182,7 +200,14 @@ uint64_t bloodwork_beside_at(const uint8_t *path, size_t len) { (void)path; (voi
 uint64_t bloodwork_beside_watch(const uint8_t *lines, size_t len) {
     const bool first = !b.stream;
     FSEventStreamEventId since = close_beside();
-    if (first) {
+    if (!first && b.from) {
+        // It's all told again, and the old word that it's done isn't true any more.
+        pthread_mutex_lock(&b.mu);
+        b.len = 0;
+        b.lost = false;
+        pthread_mutex_unlock(&b.mu);
+    }
+    if (first || b.from) {
         b.at = b.from ? b.from : FSEventsGetCurrentEventId();
         if (b.from) since = b.from;
         b.from = 0;

@@ -536,3 +536,47 @@ test "a place that's written another way on Windows still hears of its changes" 
         })?
     } }
 }
+
+test "the names of files that the map uses aren't cleaned up" {
+    provide { std.sys.Host, FileSys } { std.r#test.with_temp_dir("bloodwork-clean", |dir: str| {
+        let note = std.bytes.Bytes.new()
+        for x in [0x3230_4554_4F4E_4246u64, 7u64, 1_700_000_000_000_000_001u64, 0u64] { note.push_u64_le(x) }
+        std.sys.Fs.write("$dir/files-5.bin", note.view_of().to_vec())?
+        for name in ["files-5.bin.1700000000000000001", "files-5.bin.1700000000000000002", "files-6.bin.1700000000000000001", "index-5.bin.1700000000000000001"] { std.sys.Fs.write("$dir/$name", b"x")? }
+        clean_up(dir)
+        let left = std.sys.Fs.list(dir)?.map({ e => e.name.clone() })
+        left.sort()
+        // Without a note nobody can tell, so that one stays.
+        assert left == ["files-5.bin", "files-5.bin.1700000000000000001", "files-6.bin.1700000000000000001"]
+    })? }
+}
+
+test "places beside the map hear again what macOS couldn't deliver, without reading all of it" {
+    if on_windows() { return }
+    provide { FileSys, DiskSys, EventSys, std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-late", |given: str| {
+            let dir = whole_path(given)
+            for d in ["a", "b", "c"] { std.sys.Fs.make_dir_all("$dir/tmp/$d")? }
+            let near = Nearby {}
+            near.keep(["$dir/tmp"])
+            near.hear(true)
+            let study = Mutex.new(Study {})
+            let _ = near.catch_up("$dir/tmp", 5000, study)
+            near.note_done()
+            let read = near.places[0].ix.listed
+            write_file("$dir/tmp/b/new", 300_000)
+            // As if the word of that had been lost.
+            near.hear(true)
+            near.places[0].ix.shallow.clear()
+            let id = near.places[0].ix.tree.child(near.places[0].ix.tree.locate(std.bytes.of_str("$dir/tmp")).0, "b")
+            near.places[0].ix.tree.dirs[id.to_u64()].flags = 0u8
+            let _ = near.gap.hear(Heard { missed: near.places[0].done }, near.places[0].done, 0)
+            near.replayed = false
+            for _i in 0..100 { near.hear(true); if near.replayed { break }; std.time.sleep(std.time.millis(50)) }
+            assert near.replayed && near.places[0].ix.again.len() == 0
+            let _ = near.catch_up("$dir/tmp", 5000, study)
+            assert near.places[0].ix.tree.dirs[0].total >= 300_000 && near.places[0].ix.listed - read < 4
+            let _ = Mutex.into_inner(move study)
+        })?
+    }
+}

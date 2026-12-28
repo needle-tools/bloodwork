@@ -6,6 +6,8 @@ pub shareable extern service EventSys {
     /// The same for one of several places. What it hears says which.
     fn start_lane(lane: u64, path: [u8], since: u64, latency_ms: u64) -> u64 = "bloodwork_events_start_lane";
     fn stop_lane(lane: u64) = "bloodwork_events_stop_lane";
+    /// Hears about a place again from an earlier event, and forgets what it still had to tell.
+    fn resume_lane(lane: u64, path: [u8], since: u64, latency_ms: u64) -> u64 = "bloodwork_events_resume_lane";
     /// `now` for the disk of a path. On a Mac all disks count together.
     fn now_at(path: [u8]) -> u64 = "bloodwork_events_now_at";
     /// Another number when a disk came or went, which also wakes `wait`.
@@ -18,7 +20,7 @@ pub shareable extern service EventSys {
     fn take(mut out: [u8]) -> u64 = "bloodwork_events_take";
     /// The same for the places beside the folder of the map, one per line. 0 when that can't be had.
     fn watch_beside(lines: [u8]) -> u64 = "bloodwork_beside_watch";
-    /// Said before that: what's known about a place goes up to event `since`.
+    /// Said before that: what's known about a place goes up to event `since`. On a Mac it's heard again from there.
     fn beside_from(path: [u8], since: u64) = "bloodwork_beside_from";
     /// Up to which event it's been told what changed in a place. Every drive of Windows counts its own.
     fn beside_at(path: [u8]) -> u64 = "bloodwork_beside_at";
@@ -57,6 +59,10 @@ pub shareable extern service EventSys {
 }
 
 pub const EVENTS_LOST: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// UserDropped without KernelDropped: the changes are in the log, they just didn't get here.
+priv const KEPT_FLAG: u32 = 0x2u32
+priv const GONE_FLAG: u32 = 0x4u32
+pub fn only_late(flags: u32) -> bool { (flags & KEPT_FLAG) != 0u32 && (flags & GONE_FLAG) == 0u32 }
 // MustScanSubDirs | UserDropped | KernelDropped
 priv const DEEP_FLAGS: u32 = 0x7u32
 // EventIdsWrapped | RootChanged
@@ -75,6 +81,8 @@ pub struct Heard {
     pub caught_up: bool = false
     /// The log can't be trusted: read everything again.
     pub reset: bool = false
+    /// From this event on, some weren't delivered but are in the log. 0 when none are missing.
+    pub missed: u64 = 0
 }
 
 /// The path as the index knows it. The data volume also shows up under its own mount point.
@@ -107,6 +115,7 @@ pub fn Index.hear(mut ix: Index, raw: [u8]) -> Heard {
         if (flags & HISTORY_DONE) != 0u32 { out.caught_up = true; continue }
         if (flags & RESET_FLAGS) != 0u32 { out.reset = true; continue }
         if (flags & SO_FAR) != 0u32 { continue }
+        if only_late(flags) { if out.missed == 0 || out.last < out.missed { out.missed = out.last }; continue }
         let (from, to) = plain_path(path)
         let (id, _exact) = if from == to { (0u32, true) } else { ix.tree.locate(path[from..to]) }
         if id == NONE {
