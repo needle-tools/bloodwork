@@ -475,15 +475,13 @@ priv fn hidden_ones(home: str) -> Vec<str> needs { std.sys.Fs } {
 pub struct Nearby { pub places: Vec<Near> = [], pub watched: bool = false, pub dir: str = "",
     /// Everything from before this run has been heard.
     pub replayed: bool = true
-    /// The last event that was heard, and the last one whose folders were all read.
-    heard_to: u64 = 0
-    done_to: u64 = 0
-    /// What was kept last.
-    kept_to: u64 = 0
     /// Places that had to be read as a whole, since `took` was last told.
     anew: Vec<str> = [] }
 /// `whole` is whether all of it was read once. Until then its size says nothing.
-pub struct Near { pub path: str, pub ix: Index, pub whole: bool = false }
+pub struct Near { pub path: str, pub ix: Index, pub whole: bool = false,
+    /// Up to which event all its folders were read, and what that was when it was kept last.
+    done: u64 = 0
+    kept: u64 = 0 }
 
 /// A place as it was kept, and up to which event that's right.
 priv fn load_near(dir: str, path: str) -> Option<(Near, u64)> needs { DiskSys, EventSys, std.sys.Fs } {
@@ -492,7 +490,7 @@ priv fn load_near(dir: str, path: str) -> Option<(Near, u64)> needs { DiskSys, E
     let (a, b) = log_id(std.bytes.of_str(path))
     if !std.bytes.eq(tree.root, std.bytes.of_str(path)) || place.log_a != a || place.log_b != b || place.event == 0 { return .None }
     let .Some(new) = Index.open(std.bytes.of_str(path)) else { return .None }
-    .Some((Near { path: path.clone(), ix: Index { tree, dev: new.dev, shy: true, hasty: true }, whole: true }, place.event))
+    .Some((Near { path: path.clone(), ix: Index { tree, dev: new.dev, shy: true, hasty: true }, whole: true, done: place.event, kept: place.event }, place.event))
 }
 priv fn kept_path(dir: str, path: str) -> str { "$dir/beside-${path_hash(path)}.bin" }
 
@@ -504,17 +502,16 @@ pub fn Nearby.keep(mut b: Nearby, paths: Vec<str>) needs { DiskSys, EventSys, st
     while old.len() > 0 { let q = old.pop() ?? { break }; if paths.contains(q.path) { left.push(move q) } }
     // They come out from the back.
     left.reverse()
-    let now = EventSys.now()
     // Once it's listening, what was kept from before is too old.
-    let since: u64 = 0
-    if !b.watched && b.dir != "" { for path in paths { if load_near(b.dir, path) is .Some(got) { let (q, at) = move got; since = if since == 0 { at } else { std.num.min(since, at) }; left.push(move q) } } }
+    let known = false
+    if !b.watched && b.dir != "" { for path in paths { if load_near(b.dir, path) is .Some(got) { let (q, at) = move got; EventSys.beside_from(std.bytes.of_str(path), at); known = true; left.push(move q) } } }
     // First it's listened for changes, then read, so none is missed in between.
     let lines = ""
     for path in paths { lines = if lines == "" { path.clone() } else { "$lines\n$path" } }
     let was = b.watched
-    b.watched = EventSys.watch_beside(std.bytes.of_str(lines), since) == 1
-    if !b.watched && since != 0 { left.clear() }
-    if !was { b.heard_to = if since != 0 { since } else { now }; b.replayed = !b.watched || since == 0 }
+    b.watched = EventSys.watch_beside(std.bytes.of_str(lines)) == 1
+    if !b.watched && known { left.clear() }
+    if !was { b.replayed = !b.watched || !known }
     for path in paths {
         if left.any({ q => q.path == path }) { continue }
         let .Some(ix) = Index.open(std.bytes.of_str(path)) else { continue }
@@ -541,26 +538,28 @@ pub fn Nearby.hear(mut b: Nearby, all: bool) needs { EventSys } {
             let heard = b.places[i].ix.hear(raw.view_of()[0..n])
             if heard.reset { b.places[i].ix.ask_again(0u32) }
             if heard.caught_up { b.replayed = true }
-            b.heard_to = std.num.max(b.heard_to, heard.last)
         }
     }
 }
 priv const HEAR_BYTES: u64 = 262_144
 
 /// Notes that everything heard was read, if it was.
-pub fn Nearby.note_done(mut b: Nearby) { if b.replayed && b.places.all({ q => q.whole && !q.ix.busy() && q.ix.again.len() == 0 }) { b.done_to = b.heard_to } }
+pub fn Nearby.note_done(mut b: Nearby) needs { EventSys } {
+    if !b.replayed || !b.places.all({ q => q.whole && !q.ix.busy() && q.ix.again.len() == 0 }) { return }
+    for q in mut b.places { q.done = EventSys.beside_at(std.bytes.of_str(q.path)) }
+}
 
 /// Keeps the places for the next start, if anything is new. Reading them all again takes minutes.
 pub fn Nearby.save(mut b: Nearby) needs { EventSys, std.sys.Fs } {
-    if b.dir == "" || !b.watched || b.done_to == b.kept_to || b.behind() { return }
+    if b.dir == "" || !b.watched || b.places.all({ q => q.done == q.kept }) || b.behind() { return }
     let names: Vec<str> = []
     for q in b.places {
         let file = kept_path(b.dir, q.path)
         let (log_a, log_b) = log_id(std.bytes.of_str(q.path))
-        if !q.ix.tree.save_to(Place { event: b.done_to, log_a, log_b }, file) { return }
+        if !q.ix.tree.save_to(Place { event: q.done, log_a, log_b }, file) { return }
         names.push(file)
     }
-    b.kept_to = b.done_to
+    for q in mut b.places { q.kept = q.done }
     // Places that are gone, or in the map now.
     let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(b.dir)? } catch { std.sys.IoError { .. } => [] }
     for e in all { if e.name.starts_with("beside-") && e.name.ends_with(".bin") && !names.contains("${b.dir}/${e.name}") { try { std.sys.Fs.remove("${b.dir}/${e.name}")? } catch { std.sys.IoError { .. } => {} } } }
@@ -831,7 +830,7 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
             beside.anew.clear()
         }
         // The first time right after everything was read, then once an hour.
-        if beside.kept_to == 0 || now - kept_at >= LOOK_S { let was = beside.kept_to; beside.save(); if beside.kept_to != was { kept_at = now } }
+        if now - kept_at >= LOOK_S || beside.places.any({ q => q.kept == 0 && q.done != 0 }) { beside.save(); kept_at = now }
         let pause: u64 = if ready { pulse.with { mut p => p.pace } } else { 1000 }
         rest(mut heard, pause)
     }

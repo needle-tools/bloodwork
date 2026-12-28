@@ -134,7 +134,7 @@ uint64_t bloodwork_events_take(uint8_t *out, size_t cap) {
 
 // A second stream, for the places beside the folder of the map. Whoever asks for its events does so
 // now and then, so nothing is woken up for them. Same records as above.
-static struct { pthread_mutex_t mu; FSEventStreamRef stream; dispatch_queue_t queue; uint8_t *buf; size_t len, cap; bool lost; } b = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static struct { pthread_mutex_t mu; FSEventStreamRef stream; dispatch_queue_t queue; uint8_t *buf; size_t len, cap; bool lost; uint64_t from, at; } b = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 static void on_beside(ConstFSEventStreamRef s, void *ctx, size_t count, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
     (void)s; (void)ctx;
@@ -172,11 +172,21 @@ static FSEventStreamEventId close_beside(void) {
     return last ? last : kFSEventStreamEventIdSinceNow;
 }
 
+void bloodwork_beside_from(const uint8_t *path, size_t len, uint64_t since) {
+    (void)path; (void)len;
+    if (!b.from || since < b.from) b.from = since;
+}
+uint64_t bloodwork_beside_at(const uint8_t *path, size_t len) { (void)path; (void)len; return b.at; }
+
 // Watches these folders, one per line, and no others from now on. What was heard so far stays.
-uint64_t bloodwork_beside_watch(const uint8_t *lines, size_t len, uint64_t from) {
+uint64_t bloodwork_beside_watch(const uint8_t *lines, size_t len) {
     const bool first = !b.stream;
     FSEventStreamEventId since = close_beside();
-    if (first && from) since = from;
+    if (first) {
+        b.at = b.from ? b.from : FSEventsGetCurrentEventId();
+        if (b.from) since = b.from;
+        b.from = 0;
+    }
     CFStringRef said = len ? CFStringCreateWithBytes(NULL, lines, (CFIndex)len, kCFStringEncodingUTF8, false) : NULL;
     if (!said) return 0;
     CFArrayRef all = CFStringCreateArrayBySeparatingStrings(NULL, said, CFSTR("\n"));
@@ -204,6 +214,9 @@ uint64_t bloodwork_beside_take(uint8_t *out, size_t cap, uint64_t all) {
         uint32_t len;
         memcpy(&len, b.buf + n + 12, 4);
         if (n + 16u + len > cap) break;
+        uint64_t id;
+        memcpy(&id, b.buf + n, 8);
+        if (id > b.at && id != kFSEventStreamEventIdSinceNow) b.at = id;
         n += 16u + len;
     }
     if (n) { memcpy(out, b.buf, n); memmove(b.buf, b.buf + n, b.len - n); b.len -= n; }
@@ -211,7 +224,6 @@ uint64_t bloodwork_beside_take(uint8_t *out, size_t cap, uint64_t all) {
     return lost ? UINT64_MAX : n;
 }
 
-uint64_t bloodwork_events_now(void) { return FSEventsGetCurrentEventId(); }
 uint64_t bloodwork_events_now_at(const uint8_t *path, size_t len) { (void)path; (void)len; return FSEventsGetCurrentEventId(); }
 
 // The id of the volume's event log, 16 bytes. Saved positions only mean something in the same log.

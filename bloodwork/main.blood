@@ -215,20 +215,24 @@ priv fn menu_command(out: str, used: i64, daily: i64, days: i64, saved: str, loo
     if DesktopSys.preview(std.bytes.of_str(out)) == 1 { 0u8 } else { 1u8 }
 }
 
-/// `bloodwork places INDEX [all]` looks at the places outside of a saved index that tend to grow, and says how
-/// long that takes and how big they are.
-priv fn places_command(saved: str, slow: bool) -> u8 needs { DesktopSys, FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+/// `bloodwork places INDEX [all] [DIR]` looks at the places outside of a saved index that tend to grow, and says how
+/// long that takes and how big they are. With DIR they're kept there, for the next time.
+priv fn places_command(saved: str, slow: bool, dir: str) -> u8 needs { DesktopSys, FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let raw: Vec<u8> = try { std.sys.Fs.read(saved)? } catch { std.sys.IoError { .. } => [] }
     let .Some((tree, place)) = Tree.load(raw) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
     let live = Mutex.new(Live { index: Index { tree, dev: 0u32 }, place, phase: .Live })
     let study = Mutex.new(Study {})
     let timer = std.time.Timer.start()
-    let beside = Nearby {}
+    let beside = Nearby { dir: dir.clone() }
     let _ = look_around(live, home_path(), temp_path(), slow, true, mut beside, study)
     let first = timer.elapsed_ms()
+    let folders: u64 = 0
+    let read: u64 = 0
+    for q in beside.places { folders += q.ix.tree.live; read += q.ix.listed }
     // The next one reads only what changed since.
     timer = std.time.Timer.start()
     let looked = look_around(live, home_path(), temp_path(), slow, true, mut beside, study)
+    beside.save()
     let _ = Mutex.into_inner(move study)
     let _ = Mutex.into_inner(move live)
     let .Some(found) = looked else { return 1u8 }
@@ -236,7 +240,7 @@ priv fn places_command(saved: str, slow: bool) -> u8 needs { DesktopSys, FileSys
     let list = found.sizes.clone()
     list.sort_by_key({ f => -f.1 })
     for i in 0..std.num.min(list.len(), 25) { std.sys.Stdio.eprintln("${size_text(list[i].1)}  ${list[i].0}") }
-    std.sys.Stdio.eprintln("${list.len()} places in $first ms, and in $took ms the next time")
+    std.sys.Stdio.eprintln("${list.len()} places in $first ms, and in $took ms the next time. $read of $folders folders were read, changes are ${if beside.watched { "" } else { "not " }}followed")
     0u8
 }
 
@@ -345,7 +349,7 @@ pub fn main() -> u8 {
         if args.len() == 3 && args[0] == "learn" { return learn_command(args[1], args[2].parse_u64() ?? 60) }
         if args.len() == 2 && args[0] == "steps" { return steps_command(args[1]) }
         if args.len() == 3 && args[0] == "said" { return said_command(args[1], args[2]) }
-        if (args.len() == 2 || args.len() == 3) && args[0] == "places" { return places_command(args[1], args.len() == 3) }
+        if args.len() >= 2 && args.len() <= 4 && args[0] == "places" { return places_command(args[1], args.len() >= 3, if args.len() == 4 { args[3].clone() } else { "" }) }
         if args.len() == 3 && args[0] == "ties" { return ties_command(args[1], args[2]) }
         if args.len() == 3 && args[0] == "lex" { return lex_command(args[1], args[2]) }
         if (args.len() == 5 || args.len() == 7) && args[0] == "menu" { return menu_command(args[1], (args[2].parse_u64() ?? 0).to_i64(), (args[3].parse_u64() ?? 0).to_i64(), (args[4].parse_u64() ?? 1).to_i64(), if args.len() == 7 { args[5] } else { "" }, if args.len() == 7 { args[6] } else { "" }) }
