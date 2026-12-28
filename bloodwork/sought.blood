@@ -136,13 +136,52 @@ pub fn App.show_sought(mut s: App) {
 }
 
 /// Takes what the seeker found.
-pub fn App.take_sought(mut s: App, study: Mutex<Study>) {
+pub fn App.take_sought(mut s: App, study: Mutex<Study>) needs { std.sys.Clock } {
     let .Some(got) = study.with({ mut u => std.mem.replace(mut u.sought, .None) }) else { return }
     if got.sifter is .Some(_) { s.sift(got.sifter.clone()); s.listed += 1; return }
     s.sought = got.clone()
     s.listed += 1
-    if s.jump && std.text.trim(s.query) == s.sought.query { s.show_sought() }
+    if !s.jump || std.text.trim(s.query) != s.sought.query { return }
+    let was = s.unhold()
+    s.show_sought()
+    if was is .Some(w) { s.stay_with(w) }
 }
+
+/// How long the list waits for sessions, and for files, before it shows what's there. In nanoseconds.
+pub const SAID_WAIT: u64 = 450_000_000
+pub const FILES_WAIT: u64 = 700_000_000
+
+/// Whether there's more to come for these words that's worth waiting for. Files, sessions and names come one after
+/// the other, and each would push the others around.
+priv fn App.awaits(s: App, now: u64) -> bool {
+    let q = std.text.trim(s.query)
+    if q == "" || now >= s.held_at + FILES_WAIT { return false }
+    if s.sought.query != q { return true }
+    // Sessions only come first for a sentence. Otherwise they are at the end, where they push nothing around.
+    words_in(q).len() > 2 && s.said_for != q && now < s.held_at + SAID_WAIT && Wish.read(q, s.now_s, s.home).filters == 0
+}
+
+/// Keeps showing `was` while there's more to come.
+pub fn App.stay_with(mut s: App, was: Vec<Goal>) needs { std.sys.Clock } {
+    if !s.awaits(std.perf.now_ns()) { return }
+    s.next = .Some(s.swap_found(was))
+}
+
+/// Shows another list, with the same one chosen if it's in there, and gives the one from before.
+priv fn App.swap_found(mut s: App, new: Vec<Goal>) -> Vec<Goal> {
+    let at: Option<Msg> = if s.chosen > 0 && s.chosen < s.found.len() { .Some(s.found[s.chosen].go.clone()) } else { .None }
+    s.chosen = if at is .Some(go) { new.find_index({ g => g.go == go }) ?? 0 } else { 0 }
+    std.mem.replace(mut s.found, new.clone())
+}
+
+/// Puts the new list in place, and gives the one that was shown until now.
+pub fn App.unhold(mut s: App) -> Option<Vec<Goal>> {
+    let .Some(n) = std.mem.replace(mut s.next, .None) else { return .None }
+    .Some(s.swap_found(n))
+}
+
+/// When the list stops waiting, or 0.
+pub fn App.settles_at(s: App) -> u64 { if s.next is .None { 0 } else { s.held_at + (if s.sought.query == std.text.trim(s.query) { SAID_WAIT } else { FILES_WAIT }) } }
 
 /// Shows only what a filter leaves, or everything again.
 pub fn App.sift(mut s: App, move by: Option<Sifter>) {

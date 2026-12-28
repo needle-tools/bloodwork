@@ -110,6 +110,8 @@ pub enum Msg {
     OpenJump
     CloseJump
     Query(str)
+    /// Whatever was found by now is shown.
+    Settled
     /// Shows a file or folder on the map, wherever it is.
     ShowFull(str)
     GoThere(u32)
@@ -598,6 +600,13 @@ pub struct App {
     pub settings: Settings = Settings {}
     /// The settings to write to disk, at this time. 0 when there's nothing new.
     save_at: u64 = 0
+    /// What was found for the words as they are now, while the list still shows what was found for the ones before, and since when.
+    next: Option<Vec<Goal>> = .None
+    held_at: u64 = 0
+    /// The words the sessions in the list were found for.
+    said_for: str = ""
+    /// Enter was pressed before the new list was there.
+    entered: bool = false
     pub save: bool = false
     /// The size setting the projects are laid out with, and the one asked for.
     sized: f64 = 1.0
@@ -1791,7 +1800,16 @@ pub fn App.offer(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64) {
 }
 
 /// Fills in what Jump to can go to: by name first, then what's about the same thing.
-pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks.Tasks, EventSys } {
+pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks.Tasks, EventSys, std.sys.Clock } {
+    let was = s.found.clone()
+    let new = s.next is .None
+    s.next = .None
+    s.entered = false
+    s.gather(study, model)
+    if new { s.held_at = std.perf.now_ns() }
+    s.stay_with(was)
+}
+priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks.Tasks, EventSys } {
     let orders: Vec<Goal> = []
     let here = s.whole_of(s.selected)
     if here is .Some(i) {
@@ -2137,6 +2155,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 else { if raw[i] == 'q' { s.stop_edit() }; s.menu(raw[i], live) }
             }
             s.attend(live, study)
+            if s.entered && s.next is .None { s.pick(0, live, study, model); return }
             if s.due == 0 || s.looked == 0 { s.due = s.looked + (match s.gaze() { .Here => REFRESH_NS, .Beside => BESIDE_NS, .Away => HIDDEN_NS }) }
             return
         }
@@ -2332,7 +2351,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.sized != s.settings.size { s.asked = false }
         }
         .OpenJump => { s.jump = true; s.theme = false; s.query = ""; s.chosen = 0; s.seek(study, model) }
-        .CloseJump => s.jump = false
+        .CloseJump => { s.jump = false; s.next = .None; s.entered = false }
+        .Settled => { if s.next is .Some(_) { let _was = s.unhold() }; if s.entered { s.pick(0, live, study, model); return } }
         .Query(q) => { s.query = q.clone(); s.chosen = 0; s.seek(study, model) }
         .ShowFull(path) => { s.turn_to(.Disk); s.show_there(path, 0, live, study) }
         .GoThere(id) => { s.jump = false; s.reader.open = false; s.turn_to(.Disk); s.listed += 1; live.with { mut l => s.go(l.index.tree, id, l.version) } }
@@ -2344,6 +2364,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if n > 0 { s.chosen = (s.chosen + n + (if by > 0i32 { 1 } else { n - 1 })) % n }
         }
         .Pick(i) => { s.pick(i, live, study, model); return }
+        .PickChosen if s.next is .Some(_) && s.chosen == 0 => s.entered = true
         .PickChosen => { s.pick(s.chosen, live, study, model); return }
         .Cluster(i) => {
             s.jump = false; s.turn_to(.Projects); s.selected = 0u32; s.cluster = .Some(i); s.listed += 1
@@ -2539,7 +2560,7 @@ priv fn App.read_beside(mut s: App, full: str) needs { LexSys, std.sys.Fs } {
 pub fn App.pick(mut s: App, i: u64, live: Mutex<Live>, study: Mutex<Study>, model: Model) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if i >= s.found.len() { return }
     let go = s.found[i].go.clone()
-    s.jump = false
+    s.jump = false; s.next = .None; s.entered = false
     // Projects only have a place in the projects view.
     if go is .GoTo(_) { s.turn_to(.Projects) }
     s.on(go, live, study, model)

@@ -71,3 +71,54 @@ test "with a filter the map only has what fits, in every folder" {
         }
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
+
+priv fn a_find(name: str, head: str) -> Goal { Goal { name: name.clone(), about: "", icon: "", go: .Query(name.clone()), head: head.clone() } }
+priv fn finds_of(s: App) -> Vec<str> { s.found.map({ g => g.name.clone() }) }
+
+test "the list stays as it is until what comes first for the new words is there" {
+    provide { std.sys.Host } {
+        let study = Mutex.new(Study {})
+        let s = App { jump: true, query: "bread", found: [a_find("old", "Projects")], held_at: std.perf.now_ns() }
+        // What seeking does with the names it found at once.
+        s.stay_with([a_find("before", "Projects")])
+        assert finds_of(s) == ["before"] && s.settles_at() > 0
+        study.with { mut u => u.sought = .Some(Sought { query: "bre", files: [a_find("bre.txt", "")], count: 1 }) }
+        s.take_sought(study)
+        assert finds_of(s) == ["before"]
+        study.with { mut u => u.sought = .Some(Sought { query: "bread", files: [a_find("bread.txt", "")], count: 1 }) }
+        s.take_sought(study)
+        // Sessions are added at the end, so nothing waits for them.
+        assert finds_of(s) == ["bread.txt", "old"] && s.next is .None && s.settles_at() == 0
+        s.take_said("bread", [a_find("we baked", "")])
+        assert finds_of(s) == ["bread.txt", "old", "we baked"]
+        // In a sentence they come first.
+        s.query = "where we baked"; s.found = [a_find("we", "Projects")]; s.quotes = []
+        s.stay_with([a_find("before", "Projects")])
+        study.with { mut u => u.sought = .Some(Sought { query: "where we baked" }) }
+        s.take_sought(study)
+        assert finds_of(s) == ["before"]
+        s.take_said("where we baked", [a_find("we baked", "")])
+        assert finds_of(s) == ["we baked", "we"] && s.next is .None
+        let _ = Mutex.into_inner(move study)
+    }
+}
+
+test "the list doesn't wait for long, and what's chosen stays chosen" {
+    provide { std.sys.Host } {
+        let s = App { jump: true, query: "bread", found: [a_find("a", "Projects"), a_find("b", "")], held_at: std.perf.now_ns() }
+        s.stay_with([a_find("b", "Projects"), a_find("c", "")])
+        s.chosen = 1
+        assert s.found[s.chosen].name == "c"
+        let was = s.unhold()
+        assert was is .Some(_) && finds_of(s) == ["a", "b"] && s.chosen == 0
+        // Long ago.
+        s.held_at = 1
+        s.stay_with([a_find("c", "")])
+        assert finds_of(s) == ["a", "b"] && s.next is .None
+        // Nothing typed, nothing to wait for.
+        s.held_at = std.perf.now_ns()
+        s.query = " "
+        s.stay_with([a_find("c", "")])
+        assert finds_of(s) == ["a", "b"]
+    }
+}
