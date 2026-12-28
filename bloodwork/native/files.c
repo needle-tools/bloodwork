@@ -9,6 +9,7 @@
 #include <string.h>
 #ifdef _WIN32
 #include "../win/win.h"
+#include <io.h>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
