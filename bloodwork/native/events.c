@@ -173,8 +173,10 @@ static FSEventStreamEventId close_beside(void) {
 }
 
 // Watches these folders, one per line, and no others from now on. What was heard so far stays.
-uint64_t bloodwork_beside_watch(const uint8_t *lines, size_t len) {
-    const FSEventStreamEventId since = close_beside();
+uint64_t bloodwork_beside_watch(const uint8_t *lines, size_t len, uint64_t from) {
+    const bool first = !b.stream;
+    FSEventStreamEventId since = close_beside();
+    if (first && from) since = from;
     CFStringRef said = len ? CFStringCreateWithBytes(NULL, lines, (CFIndex)len, kCFStringEncodingUTF8, false) : NULL;
     if (!said) return 0;
     CFArrayRef all = CFStringCreateArrayBySeparatingStrings(NULL, said, CFSTR("\n"));

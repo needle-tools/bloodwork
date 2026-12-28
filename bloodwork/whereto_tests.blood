@@ -472,3 +472,40 @@ test "a look that left places out makes room for a whole one" {
     q.close(660, 100 * GB)
     assert q.looks.len() == 2 && !q.open_before(700)
 }
+
+test "places are kept for the next start, which reads only what changed meanwhile" {
+    if !on_windows() { provide { FileSys, DiskSys, EventSys, std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-kept", |given: str| {
+            let dir = if given.starts_with("/var/") { "/private$given" } else { given.clone() }
+            let place = "$dir/tmp"
+            for d in ["a", "b", "c"] { std.sys.Fs.make_dir_all("$place/$d")? }
+            std.sys.Fs.write("$place/a/one", Vec.filled(100_000, 7u8))?
+            std.sys.Fs.write("$dir/beside-1.bin", std.bytes.of_str("a place that's gone"))?
+            let near = Nearby { dir: dir.clone() }
+            near.keep([place.clone()])
+            assert near.known() == Reach { all: 1 } && near.replayed
+            near.hear(true)
+            assert look_at(mut near, place) == 0 && near.known() == Reach { known: 1, all: 1 }
+            near.note_done()
+            near.save()
+            let was = near.places[0].ix.tree.dirs[0].total
+            assert try { std.sys.Fs.list(dir)?.len() == 2 } catch { std.sys.IoError { .. } => false }
+            // Nobody watches.
+            near.keep([])
+            std.sys.Fs.write("$place/b/two", Vec.filled(3_000_000, 7u8))?
+            let next = Nearby { dir: dir.clone() }
+            next.keep([place.clone()])
+            assert next.known() == Reach { known: 1, all: 1 } && next.places[0].ix.tree.dirs[0].total == was && next.behind()
+            for _i in 0..100 {
+                next.hear(true)
+                let _ = look_at(mut next, place)
+                if next.replayed && next.places[0].ix.tree.dirs[0].total != was { break }
+                std.time.sleep(std.time.millis(100))
+            }
+            assert !next.behind() && next.places[0].ix.tree.dirs[0].total >= was + 3_000_000
+            // Not all of the four folders were read again.
+            assert next.places[0].ix.listed < 4
+            next.keep([])
+        })?
+    } }
+}

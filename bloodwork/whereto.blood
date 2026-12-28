@@ -471,22 +471,50 @@ priv fn hidden_ones(home: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// The places beside the folder of the map. They're read once, and then only where something changed.
-pub struct Nearby { pub places: Vec<Near> = [], watched: bool = false }
+/// With `dir` they're kept there, so the next start needs only what changed since, as for the map.
+pub struct Nearby { pub places: Vec<Near> = [], pub watched: bool = false, pub dir: str = "",
+    /// Everything from before this run has been heard.
+    pub replayed: bool = true
+    /// The last event that was heard, and the last one whose folders were all read.
+    heard_to: u64 = 0
+    done_to: u64 = 0
+    /// What was kept last.
+    kept_to: u64 = 0
+    /// Places that had to be read as a whole, since `took` was last told.
+    anew: Vec<str> = [] }
 /// `whole` is whether all of it was read once. Until then its size says nothing.
 pub struct Near { pub path: str, pub ix: Index, pub whole: bool = false }
 
+/// A place as it was kept, and up to which event that's right.
+priv fn load_near(dir: str, path: str) -> Option<(Near, u64)> needs { DiskSys, EventSys, std.sys.Fs } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(kept_path(dir, path))? } catch { std.sys.IoError { .. } => return .None }
+    let .Some((tree, place)) = Tree.load(raw) else { return .None }
+    let (a, b) = log_id(std.bytes.of_str(path))
+    if !std.bytes.eq(tree.root, std.bytes.of_str(path)) || place.log_a != a || place.log_b != b || place.event == 0 { return .None }
+    let .Some(new) = Index.open(std.bytes.of_str(path)) else { return .None }
+    .Some((Near { path: path.clone(), ix: Index { tree, dev: new.dev, shy: true, hasty: true }, whole: true }, place.event))
+}
+priv fn kept_path(dir: str, path: str) -> str { "$dir/beside-${path_hash(path)}.bin" }
+
 /// Keeps exactly these places.
-pub fn Nearby.keep(mut b: Nearby, paths: Vec<str>) needs { DiskSys, EventSys } {
+pub fn Nearby.keep(mut b: Nearby, paths: Vec<str>) needs { DiskSys, EventSys, std.sys.Fs } {
     if b.places.len() == paths.len() && b.places.all({ q => paths.contains(q.path) }) { return }
-    // First it's listened for changes, then read, so none is missed in between.
-    let lines = ""
-    for path in paths { lines = if lines == "" { path.clone() } else { "$lines\n$path" } }
-    b.watched = EventSys.watch_beside(std.bytes.of_str(lines)) == 1
     let left: Vec<Near> = []
     let old = std.mem.take(mut b.places)
     while old.len() > 0 { let q = old.pop() ?? { break }; if paths.contains(q.path) { left.push(move q) } }
     // They come out from the back.
     left.reverse()
+    let now = EventSys.now()
+    // Once it's listening, what was kept from before is too old.
+    let since: u64 = 0
+    if !b.watched && b.dir != "" { for path in paths { if load_near(b.dir, path) is .Some(got) { let (q, at) = move got; since = if since == 0 { at } else { std.num.min(since, at) }; left.push(move q) } } }
+    // First it's listened for changes, then read, so none is missed in between.
+    let lines = ""
+    for path in paths { lines = if lines == "" { path.clone() } else { "$lines\n$path" } }
+    let was = b.watched
+    b.watched = EventSys.watch_beside(std.bytes.of_str(lines), since) == 1
+    if !b.watched && since != 0 { left.clear() }
+    if !was { b.heard_to = if since != 0 { since } else { now }; b.replayed = !b.watched || since == 0 }
     for path in paths {
         if left.any({ q => q.path == path }) { continue }
         let .Some(ix) = Index.open(std.bytes.of_str(path)) else { continue }
@@ -494,6 +522,7 @@ pub fn Nearby.keep(mut b: Nearby, paths: Vec<str>) needs { DiskSys, EventSys } {
         // What grew shows without opening every file, which on Windows takes a core for minutes.
         ix.hasty = true
         left.push(Near { path: path.clone(), ix: move ix })
+        b.anew.push(path.clone())
     }
     b.places = move left
 }
@@ -505,12 +534,37 @@ pub fn Nearby.hear(mut b: Nearby, all: bool) needs { EventSys } {
     loop {
         let n = EventSys.take_beside(mut raw.slice_mut(0, HEAR_BYTES), if all { 1 } else { 0 })
         if n == 0 { return }
+        // What was lost may have been the word that it's all been told.
+        if n == EVENTS_LOST { b.replayed = true }
         for i in 0..b.places.len() {
-            if n == EVENTS_LOST { b.places[i].ix.ask_again(0u32) } else { let _ = b.places[i].ix.hear(raw.view_of()[0..n]) }
+            if n == EVENTS_LOST { b.places[i].ix.ask_again(0u32); continue }
+            let heard = b.places[i].ix.hear(raw.view_of()[0..n])
+            if heard.reset { b.places[i].ix.ask_again(0u32) }
+            if heard.caught_up { b.replayed = true }
+            b.heard_to = std.num.max(b.heard_to, heard.last)
         }
     }
 }
 priv const HEAR_BYTES: u64 = 262_144
+
+/// Notes that everything heard was read, if it was.
+pub fn Nearby.note_done(mut b: Nearby) { if b.replayed && b.places.all({ q => q.whole && !q.ix.busy() && q.ix.again.len() == 0 }) { b.done_to = b.heard_to } }
+
+/// Keeps the places for the next start, if anything is new. Reading them all again takes minutes.
+pub fn Nearby.save(mut b: Nearby) needs { EventSys, std.sys.Fs } {
+    if b.dir == "" || !b.watched || b.done_to == b.kept_to || b.behind() { return }
+    let names: Vec<str> = []
+    for q in b.places {
+        let file = kept_path(b.dir, q.path)
+        let (log_a, log_b) = log_id(std.bytes.of_str(q.path))
+        if !q.ix.tree.save_to(Place { event: b.done_to, log_a, log_b }, file) { return }
+        names.push(file)
+    }
+    b.kept_to = b.done_to
+    // Places that are gone, or in the map now.
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(b.dir)? } catch { std.sys.IoError { .. } => [] }
+    for e in all { if e.name.starts_with("beside-") && e.name.ends_with(".bin") && !names.contains("${b.dir}/${e.name}") { try { std.sys.Fs.remove("${b.dir}/${e.name}")? } catch { std.sys.IoError { .. } => {} } } }
+}
 
 /// Reads what changed in a place, or all of it the first time, for `most_ms` at most: a full disk is
 /// busy, and then a big place can take many minutes. `go_on` does the rest. Says which one it is, unless
@@ -530,7 +584,7 @@ pub fn Nearby.go_on(mut b: Nearby, most_ms: u64, study: Mutex<Study>) -> bool ne
     let until = std.perf.now_ns() / 1_000_000 + most_ms
     let done = false
     for i in 0..b.places.len() {
-        if !b.places[i].ix.busy() { continue }
+        if !b.places[i].lags() { continue }
         b.read_on(i, until, study)
         if b.places[i].ix.busy() { break }
         done = true
@@ -538,13 +592,28 @@ pub fn Nearby.go_on(mut b: Nearby, most_ms: u64, study: Mutex<Study>) -> bool ne
     done
 }
 
-pub fn Nearby.behind(b: Nearby) -> bool { b.places.any({ q => q.ix.busy() }) }
+/// Whether much of it is unread. Folders that merely changed wait for the next look.
+priv fn Near.lags(q: Near) -> bool { !q.whole || q.ix.deep.len() > 0 }
+pub fn Nearby.behind(b: Nearby) -> bool { !b.replayed || b.places.any({ q => q.lags() }) }
+/// How many places are known, of how many.
+pub fn Nearby.known(b: Nearby) -> Reach { let r = Reach { all: b.places.len() }; for q in b.places { if q.whole { r.known += 1 } }; r }
+@derive(Copy, Eq)
+pub struct Reach { pub known: u64 = 0, pub all: u64 = 0 }
+
+/// Tells the menu how far it is.
+priv fn Nearby.report(b: Nearby, live: Mutex<Live>) needs { DesktopSys } {
+    let r = b.known()
+    let now = if r.known == r.all { Reach {} } else { r }
+    if live.with({ mut l => let new = l.measuring != now; l.measuring = now; new }) { DesktopSys.send('m') }
+}
 
 priv fn Nearby.read_on(mut b: Nearby, i: u64, until: u64, study: Mutex<Study>) needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
+    // Until it's known once, someone may be waiting for it.
+    let lanes = if b.places[i].whole { 1 } else { list_lanes() }
     while b.places[i].ix.busy() {
         if std.perf.now_ns() / 1_000_000 >= until || study.with({ mut s => s.stop }) { return }
         let jobs = b.places[i].ix.deal()
-        let pieces = read_round(jobs, b.places[i].ix.sieve, b.places[i].ix.dev, 1)
+        let pieces = read_round(jobs, b.places[i].ix.sieve, b.places[i].ix.dev, lanes)
         let _ = b.places[i].ix.settle(pieces)
         std.time.sleep(std.time.millis(1))
     }
@@ -561,7 +630,7 @@ priv const LEAST_MS: u64 = 100
 
 /// Looks at all places. Those inside the index are known already. With `patient` it waits for all of
 /// them, for when there's no earlier look.
-priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient: bool, mut beside: Nearby, study: Mutex<Study>) -> Option<Found_> needs { FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient: bool, mut beside: Nearby, study: Mutex<Study>) -> Option<Found_> needs { DesktopSys, FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let (parents, sizes): (Vec<str>, Vec<(str, i64)>) = ([], [])
     let (root, tops) = live.with { mut l => (l.main_path(), l.tops()) }
     let below = if root == "/" { root.clone() } else { "$root/" }
@@ -580,6 +649,7 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient
     for path in all { if !in_one(path, tops) && !outside.contains(path) { outside.push(path.clone()) } }
     beside.keep(outside)
     beside.hear(true)
+    beside.report(live)
     let until = std.perf.now_ns() / 1_000_000 + LOOK_MS
     for i in 0..all.len() {
         let path = all[i]
@@ -604,6 +674,7 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient
             let left = if until > now { until - now } else { 0 }
             let k = beside.catch_up(path, if patient { 86_400_000 } else { std.num.max(LEAST_MS, std.num.min(left, PLACE_MS)) }, study)
             if k == NOWHERE { continue }
+            beside.report(live)
             if !beside.places[k].whole { late = true; skipped.push(path.clone()); continue }
             let t = beside.places[k].ix.tree
             if single { if t.dirs[0].total >= LEAST_PLACE { sizes.push((path.clone(), t.dirs[0].total)) } }
@@ -622,7 +693,9 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient
         parents.push(parent_path(SWAP))
         sizes.push((SWAP, swap))
     }
-    .Some(Found_ { parents, sizes, skipped, late })
+    beside.note_done()
+    // Until it's heard what changed before, the sizes are those of the last run.
+    .Some(Found_ { parents, sizes, skipped, late: late || !beside.replayed })
 }
 
 /// How the disk is right now. It goes into the diagram too. With `fresh`, what programs do counts from here.
@@ -682,13 +755,15 @@ priv fn clean_up(dir: str) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// Looks around until told to stop, and keeps what it found at `keep`.
-pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, keep: str) needs { FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, keep: str) needs { std.sys.Stdio, FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let old: Vec<u8> = try { std.sys.Fs.read(keep)? } catch { std.sys.IoError { .. } => [] }
     let known = Places.unpack(old)
     let told = false
     clean_up(parent_path(keep))
     let heard: u64 = 0
-    let beside = Nearby {}
+    let beside = Nearby { dir: parent_path(keep) }
+    let (look_began, began) = (std.perf.now_ns(), std.perf.now_ns())
+    let (lagged, kept_at) = (false, std.time.wall_ns() / 1_000_000_000)
     let pulse = Mutex.new(Pulse {})
     // A place that took long was read to its end since the last look.
     let caught = false
@@ -707,6 +782,7 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
             let .Some(g) = glimpse_now(live, root, true) else { rest(mut heard, HASTY_MS); continue }
             let before = pulse.with { mut p => let was = std.mem.replace(mut p.peak, .None); p.start(g.free); p.done = false; was }
             let patient = known.looks.len() == 0
+            look_began = std.perf.now_ns()
             caught = false
             first = false
             // What programs did is known at once. The look takes its place when it's done.
@@ -739,12 +815,27 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
         if (look || !told) && known.looks.len() > 0 { told = true; tell_grown(live, known) }
         beside.hear(false)
         if beside.behind() {
-            if beside.go_on(1000, study) { caught = true }
+            if !lagged { began = look_began }
+            lagged = lagged || beside.watched || beside.known().known < beside.places.len()
+            let _ = beside.go_on(1000, study)
+            beside.report(live)
+            if !beside.replayed { rest(mut heard, 200) }
             continue
         }
+        if lagged {
+            lagged = false
+            caught = true
+            // Nobody sees how long this takes, so the log says it when it's much.
+            let took = (std.perf.now_ns() - began) / 1_000_000_000
+            if took >= 20 { std.sys.Stdio.eprintln("It took $took s to measure ${beside.places.len()} folders beside the map${if beside.anew.len() == 0 { "" } else { ", ${beside.anew.len()} of them as a whole" }}") }
+            beside.anew.clear()
+        }
+        // The first time right after everything was read, then once an hour.
+        if beside.kept_to == 0 || now - kept_at >= LOOK_S { let was = beside.kept_to; beside.save(); if beside.kept_to != was { kept_at = now } }
         let pause: u64 = if ready { pulse.with { mut p => p.pace } } else { 1000 }
         rest(mut heard, pause)
     }
+    beside.save()
     let _ = Mutex.into_inner(move pulse)
 }
 pub const SPANS: [i64; 3] = [86_400, 604_800, 2_592_000]
