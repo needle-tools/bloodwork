@@ -5,8 +5,8 @@
 set -eu
 cd "$(dirname "$0")"
 
-BLOOD_TAG=v0.0.19
-BLOOD_COMMIT=2d107f137191b2c89b36998034017627a48fbf34
+BLOOD_TAG=v0.0.25
+BLOOD_COMMIT=427981f4d5a53da52eaa1f70b75170bd23c2de46
 case "$(uname -s)" in MINGW* | MSYS*) windows=1 ;; *) windows= ;; esac
 python=python3
 [ "$windows" ] && python=python
@@ -49,7 +49,7 @@ if [ "$(git -C .deps/blood rev-parse HEAD 2>/dev/null || true)" != "$BLOOD_COMMI
     git -c advice.detachedHead=false clone -q --depth 1 --branch "$BLOOD_TAG" --filter=blob:none --sparse https://github.com/anomalyco/blood .deps/blood
     [ "$(git -C .deps/blood rev-parse HEAD)" = "$BLOOD_COMMIT" ] || { echo "Blood $BLOOD_TAG isn't the expected commit" >&2; exit 1; }
 fi
-git -C .deps/blood sparse-checkout set pkg/ui pkg/abi pkg/verify pkg/syntax
+git -C .deps/blood sparse-checkout set pkg/ui pkg/abi pkg/verify pkg/syntax pkg/color pkg/gpu pkg/motion
 ui=pkg/ui
 if [ ! -f ".deps/wgpu/lib/$wgpu" ]; then
     mkdir -p .deps/wgpu
@@ -148,7 +148,7 @@ fi
 # pkg/ is generated from the pinned checkout, so it's made again from scratch.
 rm -rf pkg
 mkdir pkg
-cp -R .deps/blood/pkg/abi .deps/blood/pkg/ui .deps/blood/pkg/verify .deps/blood/pkg/syntax pkg/
+cp -R .deps/blood/pkg/abi .deps/blood/pkg/ui .deps/blood/pkg/verify .deps/blood/pkg/syntax .deps/blood/pkg/color .deps/blood/pkg/gpu .deps/blood/pkg/motion pkg/
 mkdir -p "$ui/wgpu"
 cp -R .deps/wgpu/include .deps/wgpu/lib "$ui/wgpu/"
 rm -f "$ui/wgpu/lib/"*.dylib "$ui/wgpu/lib/"*.dll "$ui/wgpu/lib/"*.dll.lib "$ui/wgpu/lib/"*.pdb

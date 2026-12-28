@@ -68,8 +68,10 @@ edit("linux/wgpu_linux.c",
       "        WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;\n"
       "        WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;\n"
       "        WGPUSurfaceSourceWindowsHWND win = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;\n"),
-     ("    g->instance = wgpuCreateInstance(&idesc);\n",
+     ("    g->instance = acquire_instance();\n",
       "#ifdef _WIN32\n"
+      "    // Each window has its own, because they don't all present in the same way.\n"
+      "    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;\n"
       "    // Through DirectComposition when the window's own material shows through where nothing is drawn.\n"
       "    WGPUInstanceExtras how = { .chain.sType = (WGPUSType)WGPUSType_InstanceExtras, .backends = WGPUInstanceBackend_DX12, .dx12ShaderCompiler = WGPUDx12Compiler_Fxc,\n"
       "        .dx12PresentationSystem = surf && surf->kind == UI_SURFACE_CLEAR_HWND ? WGPUDx12SwapchainKind_DxgiFromVisual : WGPUDx12SwapchainKind_DxgiFromHwnd };\n"
@@ -79,20 +81,24 @@ edit("linux/wgpu_linux.c",
       "    if (quick) { how.dx12ShaderCompiler = WGPUDx12Compiler_Dxc; how.dxcPath = (WGPUStringView){ quick, strlen(quick) }; how.dxcMaxShaderModel = WGPUDxcMaxShaderModel_V6_5; }\n"
       "    if (ui_win_vulkan) how.backends = WGPUInstanceBackend_Vulkan;\n"
       "    idesc.nextInChain = &how.chain;\n"
-      "#endif\n"
-      "    g->instance = wgpuCreateInstance(&idesc);\n"),
+      "    g->instance = wgpuCreateInstance(&idesc);\n"
+      "#else\n"
+      "    g->instance = acquire_instance();\n"
+      "#endif\n"),
+     ("    if (g->instance) release_instance();\n",
+      "#ifdef _WIN32\n    if (g->instance) wgpuInstanceRelease(g->instance);\n#else\n    if (g->instance) release_instance();\n#endif\n"),
      ("WGPUBackendType_Vulkan;", "\n#ifdef _WIN32\n        ui_win_vulkan ? WGPUBackendType_Vulkan : WGPUBackendType_D3D12;\n#else\n        WGPUBackendType_Metal;\n#endif"),
      # Of two graphics cards, the one that draws the map without a delay.
      ("    aopts.compatibleSurface = g->surface;\n", "    aopts.compatibleSurface = g->surface;\n#ifdef _WIN32\n    aopts.powerPreference = ui_win_saves_power() ? WGPUPowerPreference_LowPower : WGPUPowerPreference_HighPerformance;\n#endif\n"),
      # The window's sidebar material shows through where nothing is drawn. Core Animation blends
      # premultiplied pixels either way; "unpremultiplied" is only wgpu's name for a layer that isn't opaque.
-     ("        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }",
-      "        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Unpremultiplied) { g->alpha_mode = WGPUCompositeAlphaMode_Unpremultiplied; break; }"),
-     ("ca.clearValue = g->post_next ?",
-      "ca.clearValue = g->post_next || g->alpha_mode == WGPUCompositeAlphaMode_Unpremultiplied ?"),
-     ("    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n    const StrokeInst *s_src",
+     ("        if (mode == WGPUCompositeAlphaMode_Opaque) g->alpha_mode = mode;\n",
+      "        if (mode == WGPUCompositeAlphaMode_Unpremultiplied) g->alpha_mode = mode;\n"),
+     ("ca.clearValue = (transparent || g->post_next) ?",
+      "ca.clearValue = (transparent || g->post_next || g->alpha_mode == WGPUCompositeAlphaMode_Unpremultiplied) ?"),
+     ("    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n    draw_layer(g, rp, 0u, base_q,",
       "    if (g_scene_hook) g_scene_hook(g_scene_ctx, g->device, g->queue, rp, g->view_fmt, g->px_w, g->px_h, g->scale);\n"
-      "    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n    const StrokeInst *s_src"))
+      "    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n    draw_layer(g, rp, 0u, base_q,"))
 # wgpu makes its own DirectComposition target for the window, so the shell leaves that to it. And a file
 # descriptor to wait for is on Windows a call of ui_win_ready from any thread.
 edit("win/shell_win.c",
@@ -135,9 +141,9 @@ edit("win/shell_win.c",
       "    AcquireSRWLockExclusive(&g_watch.mu);\n    bool ok = watch == g_watch.id && g_watch.host;\n    if (ok) g_watch.host = 0;\n    ReleaseSRWLockExclusive(&g_watch.mu);\n    return ok;\n"))
 # Symbols with names of the app come from a font of the app.
 edit("win/shell_win.c",
-     ("static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, bool has_icon_face, uint8_t *out_face) {\n",
+     ("static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, const UiText *txt, bool has_icon_face, uint8_t *out_face) {\n",
       "extern const char *ui_win_named_icon(const uint8_t *name, uint32_t len);\n"
-      "static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, bool has_icon_face, uint8_t *out_face) {\n"
+      "static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, const UiText *txt, bool has_icon_face, uint8_t *out_face) {\n"
       "    const char *ours = ui_win_named_icon(name, len);\n"
       "    if (ours) { *out_face = UI_FACE_SLOTS - 1u; return ours; }\n"))
 # An image shows the app as it was asked for. The keys that the test script presses would change that.

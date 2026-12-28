@@ -112,11 +112,13 @@ void ui_text_set_scale(UiText *t, float scale) {
     os_unfair_lock_unlock(&t->mu);
 }
 
-void ui_text_begin_frame(UiText *t) {
-    if (!t) return;
+bool ui_text_begin_frame(UiText *t) {
+    if (!t) return false;
     os_unfair_lock_lock(&t->mu);
-    if (t->atlas_full) forget_glyphs(t);
+    const bool full = t->atlas_full;
+    if (full) forget_glyphs(t);
     os_unfair_lock_unlock(&t->mu);
+    return full;
 }
 
 static CTFontDescriptorRef find_face(const uint8_t *spec, uint64_t len, uint32_t weight) {
