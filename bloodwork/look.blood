@@ -128,23 +128,62 @@ pub fn lower(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// How well a name fits a search, lower is better. None when it doesn't.
-priv fn fit_of(name: str, want: str) -> Option<u64> {
-    let low = lower(name)
-    if want == "" { return .Some(0) }
-    if low == want { return .Some(0) }
-    if low.starts_with(want) { return .Some(1000 + low.len()) }
-    let at = low.find(want) ?? low.len()
-    if at > 0 && at < low.len() {
-        let before = std.bytes.of_str(low)[at - 1]
-        let word = before == '-' || before == '_' || before == ' ' || before == '/' || before == '.'
-        return .Some((if word { 2000 } else { 3000 }) + low.len())
-    }
-    // All its letters, in order.
-    let (h, w) = (std.bytes.of_str(low), std.bytes.of_str(want))
+/// In lower case, and with all that's between words as a space: `needle engine` is meant for `needle-engine` as well.
+priv fn plainly(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(lower(s)) { out.push(if b == '-' || b == '_' || b == '.' { ' ' } else { b }) }
+    out
+}
+
+/// Where a word of `name` that begins with `want` is, or anywhere it is. `low` is the name in plain letters.
+priv fn place_of(name: [u8], low: [u8], want: [u8]) -> Option<bool> {
+    let there = false
     let i: u64 = 0
-    for c in h { if i < w.len() && c == w[i] { i += 1 } }
-    if i == w.len() { .Some(4000 + low.len()) } else { .None }
+    while want.len() > 0 && i + want.len() <= low.len() {
+        if std.bytes.eq(low[i..(i + want.len())], want) {
+            there = true
+            if i == 0 || low[i - 1] == ' ' || low[i - 1] == '/' || (name[i] >= 'A' && name[i] <= 'Z' && name[i - 1] >= 'a' && name[i - 1] <= 'z') { return .Some(true) }
+        }
+        i += 1
+    }
+    if there { .Some(false) } else { .None }
+}
+
+/// Whether nothing of a word goes on after `end`, which makes it the whole word.
+priv fn word_ends(name: [u8], low: [u8], end: u64) -> bool { end >= low.len() || low[end] == ' ' || low[end] == '/' || (end > 0 && name[end] >= 'A' && name[end] <= 'Z' && name[end - 1] >= 'a' && name[end - 1] <= 'z') }
+
+/// How well a name fits a search, lower is better. A whole word is better than the start of a longer one, then the shorter name. None when it doesn't.
+priv fn fit_of(name: str, want_: str) -> Option<u64> {
+    let raw = std.bytes.of_str(name)
+    let (low, want) = (plainly(name), plainly(want_))
+    if want.len() == 0 || std.bytes.eq(low, want) { return .Some(0) }
+    let long = std.num.min(low.len(), 400)
+    if want.len() <= low.len() && std.bytes.eq(low[0..want.len()], want) { return .Some((if word_ends(raw, low, want.len()) { 1000 } else { 1450 }) + long) }
+    if place_of(raw, low, want) is .Some(word) {
+        let whole = false
+        for i in 1..low.len() { if i + want.len() <= low.len() && std.bytes.eq(low[i..(i + want.len())], want) && (low[i - 1] == ' ' || low[i - 1] == '/') && word_ends(raw, low, i + want.len()) { whole = true } }
+        return .Some((if whole { 2000 } else if word { 2450 } else { 3000 }) + long)
+    }
+    // Every word, in any order.
+    let all = want_.contains(" ")
+    let starts = true
+    for w in words_in(want_) { if place_of(raw, low, plainly(w)) is .Some(word) { if !word { starts = false } } else { all = false } }
+    if all { return .Some((if starts { 2500 } else { 3050 }) + long) }
+    // All its letters, in order.
+    let i: u64 = 0
+    for c in low { while i < want.len() && want[i] == ' ' { i += 1 }; if i < want.len() && c == want[i] { i += 1 } }
+    if i == want.len() { .Some(4000 + long) } else { .None }
+}
+
+/// What closeness gives to everything that was found another way.
+pub const FAR_OFF: u64 = 6
+
+/// How close a name is to what's typed: 0 is that name, 1 begins with it and 2 with a longer word, 3 has it as a word and 4 as
+/// the start of one, and 5 has it somewhere.
+pub fn closeness(name: str, query: str) -> u64 {
+    if query == "" { return FAR_OFF }
+    let k = fit_of(name, query) ?? 9000
+    if k == 0 { 0 } else if k < 1450 { 1 } else if k < 2000 { 2 } else if k < 2450 { 3 } else if k < 3000 { 4 } else if k < 4000 { 5 } else { FAR_OFF }
 }
 
 /// The names that fit a search, best first, as indexes. `loose` lets letters be apart.

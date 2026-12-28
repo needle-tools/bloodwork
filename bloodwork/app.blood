@@ -1854,7 +1854,23 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     if query.len() < 3 { s.quotes.clear() } else { study.with { mut t => t.ask.push(.Said(query.clone())) }; EventSys.nudge() }
     s.show_quotes()
     if s.found.len() == 0 { s.offer("Projects", projects, query, 8, true) }
+    s.rank_found()
     if s.chosen >= s.found.len() { s.chosen = 0 }
+}
+
+/// The groups in the order of how close their first one's name is to what's typed. What was
+/// found by its meaning is a guess, so that's after every name that fits. Those that are alike stay as they are.
+pub fn App.rank_found(mut s: App) {
+    let query = std.text.trim(s.query).clone()
+    let at: Option<Msg> = if s.chosen > 0 && s.chosen < s.found.len() { .Some(s.found[s.chosen].go.clone()) } else { .None }
+    let groups: Vec<(u64, u64, u64)> = []
+    for i in 0..s.found.len() {
+        if i == 0 || s.found[i].head != "" { groups.push((if s.found[i].head.ends_with(" about this") || s.found[i].head == SAID_HEAD { FAR_OFF } else { closeness(s.found[i].name, query) }, i, i + 1)) } else { groups[groups.len() - 1].2 = i + 1 }
+    }
+    let sorted: Vec<Goal> = []
+    for near in 0..(FAR_OFF + 1) { for g in groups { if g.0 == near { for i in g.1..g.2 { sorted.push(s.found[i].clone()) } } } }
+    s.found = move sorted
+    s.chosen = if at is .Some(go) { s.found.find_index({ g => g.go == go }) ?? 0 } else { 0 }
 }
 
 pub fn App.append(mut s: App, head: str, all: Vec<Goal>) {
@@ -2054,6 +2070,12 @@ pub fn App.takes_along(s: App, x: f32, y: f32) -> bool {
 }
 
 /// Says which file can be dragged out from here.
+/// Whether the line at the top with the open file's name is there.
+pub fn App.on_heading(s: App, x: f32, y: f32) -> bool {
+    let h = s.heading_
+    h.alpha > 0.3 && s.on_map(x, y) && x.to_f64() >= h.x && x.to_f64() <= h.x + h.w && y.to_f64() >= h.y && y.to_f64() <= h.y + HEADING_H
+}
+
 priv fn App.hold(mut s: App, path: str) needs { DesktopSys } {
     if s.held_file == path { return }
     s.held_file = path.clone()
@@ -2131,7 +2153,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.scrubbing = true; s.reel.playing = false; s.past_open = false; s.scrub(x) }
         .Down { x, y, clicks } => {
             if !s.on_map(x, y) { return }
-            let closed = s.live_leave()
+            // Its name can be dragged out while it's open.
+            let closed = if s.on_heading(x, y) { false } else { s.live_leave() }
             s.living.left = closed
             s.theme = false; s.filters_open = false; s.past_open = false; s.mix.open = false
             s.aim = Aim {}
@@ -2171,7 +2194,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 s.px = x; s.py = y
             } else {
                 let (a, b, c, wire, strand, tie) = (s.hover, s.hover_up, s.hover_leaf, s.wire, s.strand, s.tie)
-                s.hold(if s.on_map(x, y) && s.takes_along(x, y) { s.panel.path.clone() } else { "" })
+                s.hold(if s.on_heading(x, y) { s.heading_.path.clone() } else if s.on_map(x, y) && s.takes_along(x, y) { s.panel.path.clone() } else { "" })
                 if s.on_map(x, y) { s.point(x, y) } else { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }
                 s.px = x; s.py = y
                 let over = if s.on_ruler(x, y) { x } else { -1.0 }
@@ -2182,7 +2205,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Up { x, y } => {
             if !s.pressed { return }
             s.pressed = false
-            let closed = s.living.left
+            let closed = s.living.left || s.on_heading(x, y)
             s.living.left = false
             if s.moved <= 4.0 && !s.flying && (closed || (!on_windows() && s.live_take(x.to_f64(), y.to_f64()))) { return }
             if s.moved <= 4.0 && !s.flying { let k = s.mark_at(x.to_f64(), y.to_f64()); if k != 0 { s.watch_this(k, study); return } }
