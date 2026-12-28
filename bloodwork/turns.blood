@@ -52,6 +52,7 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
     let k: u64 = 0
     let now = Turn_ {}
     let seen: Map<str, bool> = Map.new<str, bool>()
+    let (here, inside) = (l.node(), l.places())
     for i in 0..(l.all.len() + 1) {
         let last = i == l.all.len()
         while k < asked.len() && (last || asked[k].at <= l.all[i].d.began) {
@@ -69,10 +70,15 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
         // Copying each step would be most of the work.
         let (began, ended, act, bad) = (l.all[i].d.began, l.all[i].d.ended, l.all[i].d.act, l.all[i].d.bad)
         if ended == 0 || l.all[i].d.what.len() == 0 { continue }
+        // What helpers do is theirs, but it was done for this question.
+        if !(inside.get(l.all[i].by) ?? false) { continue }
         if now.asked == NOWHERE && now.began == 0 { now.began = began }
-        rows.push(i)
-        now.ends.push((if now.ends.len() > 0 { now.ends[now.ends.len() - 1] } else { 0.0 }) + l.all[i].tall())
         now.ended = std.num.max(now.ended, ended)
+        let own = l.all[i].by == here
+        if own {
+            rows.push(i)
+            now.ends.push((if now.ends.len() > 0 { now.ends[now.ends.len() - 1] } else { 0.0 }) + l.all[i].tall())
+        } else if act == .Say || l.all[i].made { continue }
         if act == .Say { if now.said == NOWHERE { now.said = rows.len() - 1 }; continue }
         now.did += 1
         let q = now.kinds.find_index({ x => x.0 == act }) ?? NOWHERE
@@ -216,6 +222,22 @@ pub fn Scroll.all(c: Scroll) -> f64 { let n = c.turns.len(); if n == 0 { 0.0 } e
 pub fn Scroll.most(c: Scroll, high: f64) -> f64 { std.f64.max(0.0, c.all() + c.below() - high) }
 /// Where the list's start is, from the top of what's seen of it. Whole pixels, so all rows move alike.
 pub fn Scroll.start(c: Scroll, high: f64) -> f64 { std.f64.round((high - c.below() - c.all() + c.is) * 2.0) / 2.0 }
+
+/// The steps that are in sight, by their place in all steps.
+pub fn Scroll.in_sight(c: Scroll, high: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if c.turns.len() == 0 { return out }
+    let at = c.start(high)
+    for k in c.turn_at(-at)..c.turns.len() {
+        let t = c.turns[k]
+        if t.top + at > high { break }
+        for i in t.row_at(-(at + t.top + t.head()))..t.to {
+            if c.row_top(t, i) + at > high { break }
+            out.push(c.rows[i])
+        }
+    }
+    out
+}
 
 /// Goes with the fingers, or glides for a wheel that clicks.
 pub fn Scroll.wheel(mut c: Scroll, dy: f64, precise: bool, high: f64) {

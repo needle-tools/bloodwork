@@ -282,3 +282,31 @@ uint64_t bloodwork_picture_read(const uint8_t *raw, uint64_t len, bool any, uint
 uint64_t bloodwork_picture_of(const uint8_t *bytes, uint64_t len, float *size, uint64_t room) {
     return room < 2 || !len || len > UINT32_MAX ? 0 : shot_of(NULL, bytes, len, false, 2048, size);
 }
+
+void bloodwork_picture_drop(uint64_t handle);
+// A small picture as a square of colours, not multiplied by how clear they are. It's in the middle when it isn't square.
+uint64_t bloodwork_small_icon(const uint8_t *bytes, uint64_t len, uint64_t side, uint8_t *out, uint64_t room) {
+    if (!len || !side || side > 512 || room < side * side * 4) return 0;
+    float size[2] = { 0 };
+    Shot *p = (Shot *)(uintptr_t)bloodwork_picture_of(bytes, len, size, 2);
+    if (!p) return 0;
+    memset(out, 0, side * side * 4);
+    const double fit = (double)side / (p->w > p->h ? p->w : p->h), left = (side - p->w * fit) / 2, top = (side - p->h * fit) / 2;
+    for (uint64_t y = 0; y < side; y++) for (uint64_t x = 0; x < side; x++) {
+        // The average of all points that fall into this one.
+        const double x0 = fmax(0, (x - left) / fit), x1 = fmin(p->w, (x + 1 - left) / fit), y0 = fmax(0, (y - top) / fit), y1 = fmin(p->h, (y + 1 - top) / fit);
+        double sum[4] = { 0 }, all = 0;
+        for (uint32_t j = (uint32_t)y0; j < y1 && j < p->h; j++) for (uint32_t i = (uint32_t)x0; i < x1 && i < p->w; i++) {
+            const double part = (fmin(i + 1, x1) - fmax(i, x0)) * (fmin(j + 1, y1) - fmax(j, y0));
+            if (part <= 0) continue;
+            for (int c = 0; c < 4; c++) sum[c] += part * p->data[((size_t)j * p->w + i) * 4 + c];
+            all += part;
+        }
+        if (all <= 0 || sum[3] <= 0) continue;
+        uint8_t *to = out + (y * side + x) * 4;
+        for (int c = 0; c < 3; c++) to[c] = (uint8_t)fmin(255, sum[c] * 255 / sum[3] + 0.5);
+        to[3] = (uint8_t)fmin(255, sum[3] / all + 0.5);
+    }
+    bloodwork_picture_drop((uint64_t)(uintptr_t)p);
+    return 1;
+}

@@ -51,6 +51,9 @@ pub struct Tail {
     pub past: Vec<Deed> = []
     /// What it said last, between its tools.
     pub words: Vec<Deed> = []
+    /// Which step started it, and what it was asked there.
+    call: u64 = 0
+    about: str = ""
 }
 
 /// Somewhere a session has been.
@@ -61,6 +64,8 @@ pub struct Runner {
     /// Tells it apart from the others, and the one that started it, which is itself for most.
     pub key: u64 = 0
     pub root: u64 = 0
+    /// The step of another one that started it, if that's known.
+    pub call: u64 = 0
     pub file: str = ""
     pub title: str = ""
     pub doing: Doing = .Thinking
@@ -205,6 +210,8 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
         if doing != .Asking {
             let mark = mark_of(line[id..string_end(line, id)])
             let name = string_in(line, v, b"name", 100)
+            // What a helper reports is the last thing it says.
+            if name == "SubagentHandback" { a.tells(input, string_in(line, input, b"message", 60_000), at); a.now(.Finished, "", at); continue }
             let u = if a.ready.remove(mark) is .Some(r) { r } else { use_of(line, name, input, "") }
             let d = deed_with(line, name, input, a.s.cwd, u)
             d.id = mark; d.began = at
@@ -537,7 +544,7 @@ pub fn runners(all: Vec<Tail>, now: i64) -> Vec<Runner> {
     }
     for i in 0..all.len() {
         let a = all[i]
-        let r = Runner { key: mark_of(std.bytes.of_str(a.s.file)), root: mark_of(std.bytes.of_str(all[tops[i]].s.file)), file: a.s.file.clone(), title: a.s.title.clone(), doing: a.state(now), what: a.what.clone(), since: a.since }
+        let r = Runner { key: mark_of(std.bytes.of_str(a.s.file)), root: mark_of(std.bytes.of_str(all[tops[i]].s.file)), file: a.s.file.clone(), title: if a.about != "" { a.about.clone() } else { a.s.title.clone() }, call: a.call, doing: a.state(now), what: a.what.clone(), since: a.since }
         if helpers[i] > 0 && (r.doing == .Finished || r.what.starts_with("Handing over")) { r.doing = .Running; r.what = if helpers[i] == 1 { "1 helper at work" } else { "${helpers[i]} helpers at work" } }
         r.turns = a.turns
         r.deeds = a.deeds.clone()
@@ -605,6 +612,7 @@ priv fn Tail.look(mut a: Tail, study: Mutex<Study>) -> Option<Vec<Hop>> needs { 
         let hops = a.take(map.view_of())
         try { map.close()? } catch { _ => {} }
         a.belong()
+        if a.call == 0 { let m = started_by(a.s.file); a.call = m.0; a.about = m.1.clone() }
         .Some(move hops)
     } catch { std.sys.IoError { .. } => .None }
 }

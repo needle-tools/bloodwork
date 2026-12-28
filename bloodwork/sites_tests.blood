@@ -1,0 +1,29 @@
+namespace bloodwork
+
+test "only public websites are asked for an icon" {
+    for (address, host) in [
+        ("https://github.com/baker/oven", "github.com"), ("http://Docs.Bakery.com?x=1", "docs.bakery.com"),
+        ("https://localhost:8080/", ""), ("https://192.168.1.4/x", ""), ("https://nas/", ""), ("https://oven.local/", ""), ("https://bakery.com:8443/", ""),
+        ("https://me:secret@bakery.com/", ""), ("file:///etc/hosts", ""), ("https://mixer.tail12.ts.net/", ""), ("https://[::1]/", ""), ("", ""), ("https://../x", ""),
+    ] { assert site_of(address) == host }
+}
+
+test "a page is named by its site and where it is there" {
+    for (address, name) in [
+        ("https://www.github.com/baker/oven/?tab=readme", "github.com/baker/oven"), ("https://bakery.com/", "bakery.com"),
+        ("https://docs.bakery.com/en/latest/guides/ovens/how-hot.html#top", "docs.bakery.com/…/how-hot.html"), ("https://me:secret@bakery.com/x", "bakery.com/x"), ("nothing", "a page"),
+    ] { assert page_name(address, 40) == name }
+}
+
+test "a site's icon is the largest one that its page names" {
+    let page = "<html><head><LINK rel=\"stylesheet\" href=\"/a.css\"><link rel=\"shortcut icon\" href=\"/small.png\" sizes=\"16x16\"><link href='img/Big.png?a=1&amp;b=2' rel='apple-touch-icon' sizes='180x180'><link rel=icon href=//cdn.bakery.com/mid.png sizes=32x32></head>"
+    assert icon_link(page, "bakery.com") == "https://bakery.com/img/Big.png?a=1&b=2"
+    assert icon_link("<link rel=\"icon\" type=\"image/svg+xml\" href=\"https://cdn.bakery.com/loaf.svg\"><link rel=\"icon\" href=\"/x.png\" sizes=\"512x512\">", "bakery.com") == "https://cdn.bakery.com/loaf.svg"
+    assert icon_link("<link rel=\"icon\" href=\"data:image/png;base64,AAAA\">", "bakery.com") == "" && icon_link("<link rel=\"icon\" href=\"http://bakery.com/x.png\">", "bakery.com") == "" && icon_link("no page", "bakery.com") == ""
+}
+
+test "black icons are white in the dark list, and all others stay" {
+    assert on_dark([20, 20, 25, 255, 0, 0, 0, 0]) == [235, 235, 230, 255, 255, 255, 255, 0]
+    // Coloured, light, and black with a background of its own.
+    for same in [[90u8, 10, 10, 255, 0, 0, 0, 0], [240, 240, 240, 255, 0, 0, 0, 0], [0, 0, 0, 255, 60, 60, 60, 255]] { assert on_dark(same) == same.to_vec() }
+}

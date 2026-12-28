@@ -39,6 +39,8 @@ pub struct Deed {
     /// The picture that came back: the file with its session, and from where to where it is in there.
     pub seen_in: str = ""
     pub seen: [u64; 2] = [0; 2]
+    /// The website it looked at, if anyone can.
+    pub site: str = ""
 }
 
 /// Where a picture is in what a tool gave back, written in letters.
@@ -437,7 +439,8 @@ fn deed_with(line: [u8], tool: str, input: u64, cwd: str, u: nicify.Use) -> Deed
     if name == "grep" || name == "glob" || name == "find" { return Deed { act: .Search, what: shorter(string_in(line, input, b"pattern", 200), 60) } }
     if name == "websearch" || name == "webfetch" {
         let q = string_in(line, input, b"query", 200)
-        return Deed { act: .Web, what: if q != "" { shorter(q, 60) } else { host_in(string_in(line, input, b"url", 2000)) } }
+        let url = string_in(line, input, b"url", 2000)
+        return Deed { act: .Web, what: if q != "" { shorter(q, 60) } else { page_name(url, 60) }, site: if q != "" { "" } else { site_of(url) } }
     }
     if name == "task" || name == "agent" { return Deed { act: .Helper, what: shorter(string_in(line, input, b"description", 200), 60) } }
     if name == "bash" || name == "shell" || name == "exec_command" || name == "shell_command" {
@@ -462,12 +465,3 @@ fn deed_with(line: [u8], tool: str, input: u64, cwd: str, u: nicify.Use) -> Deed
     Deed { act: .Run, what: shorter(last.replace("_", " "), 60) }
 }
 
-/// The computer that an address is on.
-priv fn host_in(address: str) -> str {
-    let raw = std.bytes.of_str(address)
-    let at = std.bytes.find(raw, 0, raw.len(), b"://")
-    if at >= raw.len() { return "a page" }
-    let end = at + 3
-    while end < raw.len() && raw[end] != '/' && raw[end] != ':' && raw[end] != '?' { end += 1 }
-    std.text.from_utf8_lossy(raw[(at + 3)..end])
-}

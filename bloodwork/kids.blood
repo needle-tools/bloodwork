@@ -1,0 +1,277 @@
+/// The helpers of a session in its list of steps. Each is one row that says what it did. A click goes into it: the
+/// same list, only of its own steps, and further in for the ones it started itself.
+namespace bloodwork
+
+/// A helper: its transcript, the step that started it if that's known, and what it's doing.
+pub struct Kid_ { pub key: u64, pub call: u64 = 0, pub title: str = "", pub busy: bool = false, pub now: str = "", row: u64 = 0 }
+
+/// What helpers did for one step.
+pub struct Inner {
+    pub steps: u64 = 0
+    pub files: u64 = 0
+    pub plus: u64 = 0
+    pub minus: u64 = 0
+    pub bad: u64 = 0
+    pub began: i64 = 0
+    pub ended: i64 = 0
+    pub busy: bool = false
+    /// What it's doing now, or how many helpers there are when it's more than one.
+    pub now: str = ""
+    pub many: u64 = 0
+    pub kinds: Vec<(Act, u64)> = []
+    /// What it said last, which is what it reports.
+    pub said: str = ""
+    seen: Map<str, bool> = Map.new<str, bool>()
+}
+
+/// A helper the list goes into, or a step with several of them, and how the list stood before.
+pub struct Level { pub node: u64, pub row: u64, pub title: str, pub is: f64 = 0.0, pub all: f64 = 0.0 }
+
+/// Which step started a helper, and what it was asked, as Claude keeps it beside the transcript.
+pub fn started_by(file: str) -> (u64, str) needs { std.sys.Fs } {
+    if !file.contains("/subagents/") || !file.ends_with(".jsonl") { return (0, "") }
+    let raw = try { std.sys.Fs.read("${std.text.from_utf8_lossy(std.bytes.of_str(file)[0..(file.len() - 6)])}.meta.json")? } catch { _ => { return (0, "") } }
+    if raw.len() == 0 { return (0, "") }
+    let id = string_in(raw, 0, b"toolUseId", 200)
+    (if id == "" { 0 } else { mark_of(std.bytes.of_str(id)) }, shorter(string_in(raw, 0, b"description", 200), 80))
+}
+
+/// Takes in a helper, or what's new about it.
+pub fn Log.meet(mut l: Log, move k: Kid_) {
+    let found = l.kids.find_index({ o => o.key == k.key }) ?? NOWHERE
+    if found == NOWHERE { l.kids.push(move k); l.version += 1; return }
+    let o = l.kids[found]
+    if o.busy == k.busy && o.now == k.now && (o.call == k.call || k.call == 0) && (o.title == k.title || k.title == "") { return }
+    l.kids[found].busy = k.busy; l.kids[found].now = k.now.clone()
+    if k.call != 0 { l.kids[found].call = k.call }
+    if k.title != "" { l.kids[found].title = k.title.clone() }
+    l.version += 1
+}
+
+/// The helper or step that the list is in, or 0 for the session.
+pub fn Log.node(l: Log) -> u64 { let n = l.into.len(); if n == 0 { 0 } else { l.into[n - 1].node } }
+
+/// Finds the row that opens each helper, and sums up what it did there.
+pub fn Log.join_kids(mut l: Log) {
+    // Rows that were made here are made again.
+    let made = l.all.len()
+    l.all = l.all.filter({ e => !e.made })
+    for e in mut l.all { e.inner = .None }
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..l.all.len() { at.insert(l.all[i].d.id, i) }
+    l.at = move at
+    if l.kids.len() == 0 { return }
+    // From when to when each was at work.
+    let spans: Map<u64, (i64, i64)> = Map.new<u64, (i64, i64)>()
+    for e in l.all { if e.by != 0 {
+        let s = spans.get(e.by) ?? (e.d.began, e.d.ended)
+        spans.insert(e.by, (std.num.min(s.0, e.d.began), std.num.max(s.1, std.num.max(e.d.began, e.d.ended))))
+    } }
+    // One that hasn't done anything yet has no place.
+    let order: Vec<(i64, u64)> = []
+    for i in 0..l.kids.len() { l.kids[i].row = 0; let s = spans.get(l.kids[i].key) ?? (0, 0); if s.0 != 0 { order.push((s.0, i)) } }
+    order.sort_by_key({ o => o.0 })
+    // Most say which step started them. For the others it's one with their name, or the first before them that's still free.
+    let per: Map<u64, u64> = Map.new<u64, u64>()
+    for o in order { let c = l.kids[o.1].call; if c != 0 && l.at.contains(c) { l.kids[o.1].row = c; per.insert(c, (per.get(c) ?? 0) + 1) } }
+    let calls: Vec<u64> = []
+    for i in 0..l.all.len() { if l.all[i].d.act == .Helper { calls.push(i) } }
+    for o in order {
+        if l.kids[o.1].row != 0 { continue }
+        let (named, free, last): (u64, u64, u64) = (0, 0, 0)
+        for i in calls {
+            let e = l.all[i]
+            if e.by == l.kids[o.1].key || e.d.began > o.0 + 1500 { continue }
+            last = e.d.id
+            if per.contains(e.d.id) { continue }
+            if named == 0 && l.kids[o.1].title != "" && e.d.what == l.kids[o.1].title { named = e.d.id }
+            if free == 0 { free = e.d.id }
+        }
+        let row = if named != 0 { named } else if free != 0 { free } else { last }
+        if row != 0 { l.kids[o.1].row = row; per.insert(row, (per.get(row) ?? 0) + 1) }
+    }
+    // A row of its own for each that has no step, or shares one.
+    let more: Vec<Done_> = []
+    for o in order {
+        let k = l.kids[o.1]
+        let many = k.row != 0 && (per.get(k.row) ?? 0) > 1
+        if k.row != 0 && !many { continue }
+        let s = spans.get(k.key) ?? (0, 0)
+        more.push(Done_ { d: Deed { id: k.key, act: .Helper, what: if k.title == "" { "Subagent" } else { k.title.clone() }, began: s.0, ended: std.num.max(s.1, s.0 + 1) }, top: false, by: k.row, made: true })
+        l.kids[o.1].row = k.key
+    }
+    let added = more.len() > 0
+    for e in more { l.all.push(e.clone()) }
+    if added || made != l.all.len() { l.put_in_line() }
+    // What each did counts for its row, and for the rows that one is in.
+    let kid_of: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..l.kids.len() { if l.kids[i].row != 0 { kid_of.insert(l.kids[i].key, i) } }
+    let sums: Map<u64, Inner> = Map.new<u64, Inner>()
+    for i in 0..l.all.len() {
+        let node = l.all[i].by
+        let first = true
+        for _deep in 0..16 {
+            if node == 0 { break }
+            let k = kid_of.get(node) ?? NOWHERE
+            // A step with several helpers is its own row.
+            let row = if k == NOWHERE { node } else { l.kids[k].row }
+            let n = sums.remove(row) ?? Inner { began: l.all[i].d.began }
+            n.count(l.all[i], first)
+            sums.insert(row, move n)
+            let r = l.at.get(row) ?? NOWHERE
+            if r == NOWHERE { break }
+            node = l.all[r].by; first = false
+        }
+    }
+    for k in l.kids {
+        if k.row == 0 { continue }
+        let row = k.row
+        let first = true
+        for _deep in 0..16 {
+            if sums.remove(row) is .Some(n) {
+                let sum = n
+                if k.busy { sum.busy = true; if first { sum.now = k.now.clone() } }
+                sums.insert(row, move sum)
+            }
+            let r = l.at.get(row) ?? NOWHERE
+            if r == NOWHERE || l.all[r].by == 0 { break }
+            let up = l.all[r].by
+            row = { let q = kid_of.get(up) ?? NOWHERE; if q != NOWHERE { l.kids[q].row } else { up } }
+            first = false
+        }
+    }
+    for i in 0..l.all.len() {
+        let id = l.all[i].d.id
+        if sums.remove(id) is .Some(n) { let sum = n; sum.many = per.get(id) ?? 1; l.all[i].inner = .Some(move sum) }
+    }
+}
+
+fn Inner.count(mut n: Inner, e: Done_, own: bool) {
+    let d = e.d
+    n.began = std.num.min(n.began, d.began); n.ended = std.num.max(n.ended, std.num.max(d.began, d.ended))
+    if d.act == .Say { if own { n.said = d.how.clone() }; return }
+    // A row for a helper isn't something it did.
+    if d.what == "" || e.made { return }
+    n.steps += 1
+    let q = n.kinds.find_index({ x => x.0 == d.act }) ?? NOWHERE
+    if q == NOWHERE { n.kinds.push((d.act, 1)) } else { n.kinds[q].1 += 1 }
+    if d.bad { n.bad += 1; return }
+    if !d.act.changes() { return }
+    n.plus += d.plus; n.minus += d.minus
+    if d.path != "" && !n.seen.contains(d.path) { n.seen.insert(d.path.clone(), true); n.files += 1 }
+}
+
+/// For each helper, whether it's the one that's shown or works for that.
+pub fn Log.places(l: Log) -> Map<u64, bool> {
+    let here = l.node()
+    let rows: Map<u64, u64> = Map.new<u64, u64>()
+    for k in l.kids { if k.row != 0 { rows.insert(k.key, k.row) } }
+    let out: Map<u64, bool> = Map.new<u64, bool>()
+    for e in l.all {
+        if out.contains(e.by) { continue }
+        let node = e.by
+        let inside = false
+        for _deep in 0..16 {
+            if node == here { inside = true; break }
+            if node == 0 { break }
+            let row = rows.get(node) ?? node
+            let r = l.at.get(row) ?? NOWHERE
+            if r == NOWHERE { inside = here == 0; break }
+            node = l.all[r].by
+        }
+        out.insert(e.by, inside)
+    }
+    out
+}
+
+/// What a row opens: the helper it started, or itself when there are several.
+pub fn Log.opens(l: Log, id: u64) -> Option<u64> {
+    let r = l.at.get(id) ?? NOWHERE
+    if r == NOWHERE || l.all[r].inner is .None { return .None }
+    let (n, key): (u64, u64) = (0, 0)
+    for k in l.kids { if k.row == id { n += 1; key = k.key } }
+    .Some(if n == 1 { key } else { id })
+}
+
+/// The helper that's shown, as the question at the top of its steps.
+pub fn Log.about(l: Log) -> Vec<Chapter> {
+    let n = l.into.len()
+    if n == 0 { return [] }
+    let began: i64 = 0
+    let r = l.at.get(l.into[n - 1].row) ?? NOWHERE
+    if r != NOWHERE { if l.all[r].inner is .Some(i) { began = i.began } }
+    [Chapter { beat: 0, at: began, line: 0, text: l.into[n - 1].title.clone() }]
+}
+
+/// Goes into a helper, and out of it again to where the list was.
+pub fn App.go_into(mut s: App, id: u64) {
+    let found = s.watch.log.opens(id) ?? 0
+    if found == 0 { return }
+    let r = s.watch.log.at.get(id) ?? NOWHERE
+    if r == NOWHERE { return }
+    let title = s.watch.log.all[r].d.what.clone()
+    s.watch.log.into.push(Level { node: found, row: id, title, is: s.watch.scroll.aim, all: s.watch.scroll.all() })
+    s.watch.scroll = Scroll { foot: s.watch.scroll.foot, y: s.watch.scroll.y, calm: 0.0 }
+    s.fly = Flyout { off_y: s.fly.off_y }; s.fading = true
+}
+pub fn App.go_out(mut s: App) -> bool {
+    let n = s.watch.log.into.len()
+    if n == 0 { return false }
+    let was = s.watch.log.into[n - 1].is
+    s.watch.log.into.truncate(n - 1)
+    s.watch.scroll = Scroll { is: was, aim: was, foot: s.watch.scroll.foot, y: s.watch.scroll.y, calm: 0.0 }
+    s.fly = Flyout { off_y: s.fly.off_y }; s.fading = true
+    true
+}
+
+/// What it's doing, or what that came to.
+pub fn Inner.words(n: Inner) -> str {
+    if n.busy && n.now != "" { return n.now.clone() }
+    let out: Vec<str> = []
+    if n.many > 1 { out.push("${count_text(n.many)} subagents") }
+    out.push(if n.steps == 1 { "1 step" } else { "${count_text(n.steps)} steps" })
+    if n.files > 0 { out.push(if n.files == 1 { "1 file" } else { "${count_text(n.files)} files" }) }
+    std.text.join(out, "  ")
+}
+
+/// How much of it each kind of tool was, in percent, and what came of it, for its card.
+pub fn Inner.shares(n: Inner) -> Vec<(Act, u64)> { let all = std.num.max(1u64, n.steps); let out = n.kinds.map({ x => (x.0, (x.1 * 200 / all + 1) / 2) }); out.sort_by_key({ x => -x.1.to_i64() }); out.filter({ x => x.1 > 0 }) }
+pub fn Inner.facts(n: Inner) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    if n.many > 1 { out.push(("${count_text(n.many)} subagents", 0xb7c4c8u32)) }
+    out.push((if n.steps == 1 { "1 step" } else { "${count_text(n.steps)} steps" }, 0xb7c4c8u32))
+    if n.files > 0 { out.push((if n.files == 1 { "1 file" } else { "${count_text(n.files)} files" }, 0xb7c4c8u32)) }
+    if n.plus > 0 { out.push(("+${count_text(n.plus)}", GREW_LINES)) }
+    if n.minus > 0 { out.push(("−${count_text(n.minus)}", GONE)) }
+    if n.bad > 0 { out.push(("${n.bad} failed", GONE)) }
+    out
+}
+
+priv const BAR_W: f32 = 44.0
+
+/// The second line of its row: which tools it used, as in the overview, and what came of it.
+priv fn draw_inner(mut v: ui.View<Msg>, n: Inner, room: f32) {
+    v.row("inner", ui.Box { w: .Fixed(room), h: .Fixed(15.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.canvas("bar", ui.Size { w: BAR_W, h: 15.0 }) { mut g, _t => {
+            let x: f32 = 0.0
+            for k in n.kinds {
+                let w = BAR_W * k.1.to_f32() / std.num.max(1u64, n.steps).to_f32()
+                g.line(ui.canvas.Pt { x, y: 7.5 }, ui.canvas.Pt { x: x + std.f32.max(0.5, w - 0.4), y: 7.5 }, ui.canvas.StrokeStyle { width: 3.0, ink: pane(k.0.tint(), 0.9) })
+                x += w
+            }
+        } }
+        v.text("t", shorter(n.words(), 60), words(mut v, 10.0, ui.FACE_MONO, if n.busy { TEXT } else { 0x9fb0b5u32 }))
+        if n.plus > 0 { v.text("p", "+${count_text(n.plus)}", words(mut v, 10.0, ui.FACE_MONO, GREW_LINES)) }
+        if n.minus > 0 { v.text("m", "−${count_text(n.minus)}", words(mut v, 10.0, ui.FACE_MONO, GONE)) }
+        if n.bad > 0 { v.text("b", "${n.bad} failed", words(mut v, 10.0, ui.FACE_MONO, GONE)) }
+    }
+}
+
+/// The one row of a helper that's at work, by the row in the list that opens it, and what's in that.
+pub fn Log.at_work(l: Log) -> Vec<(u64, str, Inner)> {
+    let out: Vec<(u64, str, Inner)> = []
+    let here = l.node()
+    if l.kids.len() == 0 { return out }
+    for e in l.all { if e.by == here { if e.inner is .Some(n) { if n.busy { out.push((e.d.id, e.d.what.clone(), n.clone())) } } } }
+    out
+}

@@ -178,6 +178,8 @@ pub fn Watch.busy(w: Watch, root: u64) -> (Vec<(u64, u64)>, Vec<Going>) {
 
 priv const MOST_BUSY: u64 = 4
 priv const MOST_BESIDE: u64 = 3
+/// More helpers than this are only counted here. All of them are in the list once they're done.
+priv const MOST_HELPERS: u64 = 5
 
 /// A line of what goes on now: a step, or something about the command that runs for it.
 pub struct LiveRow {
@@ -193,6 +195,8 @@ pub struct LiveRow {
     pub part: Option<f64> = .None
     pub load: Option<f64> = .None
     pub beats: bool = false
+    /// The row of a helper that a click goes into.
+    pub go: u64 = 0
 }
 
 /// What goes on now, from top to bottom, in at most `high` points.
@@ -201,6 +205,18 @@ pub fn App.live_rows(s: App, high: f64) -> Vec<LiveRow> {
     let key = s.viewed()
     if key == 0 { return out }
     let (open, runs) = s.watch.busy(key)
+    // Only of the one that's shown. The helpers it started have one row each.
+    let l = s.watch.log
+    let here = l.node()
+    open = open.filter({ a => (if s.watch.tracks[a.0].top() { 0 } else { s.watch.tracks[a.0].r.key }) == here && !(s.watch.tracks[a.0].deeds[a.1].act == .Helper && l.opens(s.watch.tracks[a.0].deeds[a.1].id) is .Some(_)) })
+    if l.kids.len() > 0 { runs = runs.filter({ g => let i = l.at.get(g.deed) ?? NOWHERE; if i != NOWHERE { l.all[i].by == here } else { here == 0 } }) }
+    let helpers = l.at_work()
+    for i in 0..helpers.len() {
+        if i == MOST_HELPERS && helpers.len() > MOST_HELPERS + 1 { out.push(LiveRow { h: LOG_ROW, icon: "helper", text: "${helpers.len() - i} more subagents", ink: MUTED }); break }
+        let (id, what, n) = helpers[i].clone()
+        out.push(LiveRow { h: LOG_ROW, icon: Act.Helper.icon(), tint: Act.Helper.tint(), text: what, side: brief_took(s.now_ms - n.began), beats: true, go: id })
+        out.push(LiveRow { h: 16.0, text: n.words(), ink: 0x9fb0b5, mono: true, go: id })
+    }
     let main = if runs.len() > 0 { runs[runs.len() - 1].pid } else { 0 }
     for g in runs { if !g.beside { main = g.pid } }
     let n: u64 = 0
@@ -216,7 +232,7 @@ pub fn App.live_rows(s: App, high: f64) -> Vec<LiveRow> {
     for a in open {
         let k = s.watch.tracks[a.0]
         let d = k.deeds[a.1]
-        let left: f32 = if k.top() { 0.0 } else { INSET }
+        let left: f32 = 0.0
         out.push(LiveRow { h: LOG_ROW, icon: d.act.icon(), tint: d.act.tint(), text: d.what.clone(), side: brief_took(s.now_ms - d.began), left, beats: true })
         for g in runs { if !g.beside && g.deed == d.id && d.id != 0 { add_going(mut out, g, g.pid == main, if s.terminal { high } else { 0.0 }, left) } }
     }
@@ -269,7 +285,7 @@ priv fn draw_live_block(s: App, mut v: ui.View<Msg>, rows: Vec<LiveRow>, w: f32,
         }
     }
     v.on_input { move e => match e.kind {
-        .Down { button: .Left, .. } => .Send(.Terminal)
+        .Down { button: .Left, .. } => .Send(.LiveHit(e.y))
         .Wheel { dx: _, dy, precise } => .Send(.LogWheel(dy, precise))
         _ => .Pass
     } }
@@ -334,3 +350,10 @@ pub fn line_tint(line: str) -> u32 {
 }
 pub const OUT_TINT: u32 = 0xb4c0c4
 
+
+/// The helper whose row is at a height of the block, or 0.
+pub fn live_go(rows: Vec<LiveRow>, y: f64) -> u64 {
+    let at = LIVE_PAD
+    for r in rows { if y >= at && y < at + r.h { return r.go }; at += r.h }
+    0
+}

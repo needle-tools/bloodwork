@@ -579,3 +579,20 @@ __attribute__((constructor)) static void leave_clouds_alone(void) {
 // On the efficiency cores, and behind everyone else's reading.
 #include <sys/resource.h>
 void bloodwork_yield_way(uint64_t on) { (void)setpriority(PRIO_DARWIN_THREAD, 0, on ? PRIO_DARWIN_BG : 0); }
+
+static pthread_mutex_t g_icons = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_icon = PTHREAD_COND_INITIALIZER;
+static bool g_wanted;
+/// The same for whoever gets the icons of websites.
+void bloodwork_await_site(void) {
+    pthread_mutex_lock(&g_icons);
+    while (!g_wanted) pthread_cond_wait(&g_icon, &g_icons);
+    g_wanted = false;
+    pthread_mutex_unlock(&g_icons);
+}
+void bloodwork_want_site(void) {
+    pthread_mutex_lock(&g_icons);
+    g_wanted = true;
+    pthread_cond_signal(&g_icon);
+    pthread_mutex_unlock(&g_icons);
+}

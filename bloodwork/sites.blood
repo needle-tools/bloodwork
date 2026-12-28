@@ -1,0 +1,204 @@
+/// The icons of the websites that sessions looked at. Each is fetched once from the site itself, and only when a step
+/// that used it is in sight.
+namespace bloodwork
+
+/// How big an icon is kept, in points on each side of its square, and how long before it's fetched again.
+priv const FAVICON: u64 = 64
+priv const FAVICON_KEEPS: i64 = 2_592_000
+/// The most that's read of a site's first page, and of an icon.
+priv const SITE_READS: u64 = 1_048_576
+
+/// Which sites are asked for, and the icons that are there: 4 bytes for each point, or none if the site has no icon.
+pub struct Sites { pub asked: Vec<str> = [], pub known: Map<str, bool> = Map.new<str, bool>(), pub came: Vec<Favicon> = [] }
+pub struct Favicon { pub host: str, pub rgba: Vec<u8> }
+
+/// The site of an address if it's a public one: no numbers for a name, nothing in a local network, and only its usual port.
+pub fn site_of(address: str) -> str {
+    let a = lower(address)
+    if !a.starts_with("https://") && !a.starts_with("http://") { return "" }
+    let raw = std.bytes.of_str(a)
+    let from = std.bytes.find(raw, 0, raw.len(), b"://") + 3
+    let end = from
+    while end < raw.len() && raw[end] != '/' && raw[end] != '?' && raw[end] != '#' { end += 1 }
+    let host = std.text.from_utf8_lossy(raw[from..end])
+    let parts = host.split(".")
+    let n: u64 = 0
+    let last: str = ""
+    for p in parts {
+        if p == "" || p.starts_with("-") { return "" }
+        for b in std.bytes.of_str(p) { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return "" } }
+        n += 1; last = p.clone()
+    }
+    let first = std.bytes.of_str(last)
+    if n < 2 || host.len() > 200 || first[0] < 'a' { return "" }
+    for local in ["local", "localhost", "internal", "lan", "home", "corp", "test", "example", "invalid", "arpa", "onion"] { if last == local { return "" } }
+    // Names in someone's own network.
+    if host.ends_with(".ts.net") { return "" }
+    host
+}
+
+/// An address without what's the same for all: "github.com/baker/oven" for "https://www.github.com/baker/oven/?tab=1".
+/// A long one keeps its start and its last part.
+pub fn page_name(address: str, most: u64) -> str {
+    let raw = std.bytes.of_str(address)
+    let at = std.bytes.find(raw, 0, raw.len(), b"://")
+    if at >= raw.len() { return "a page" }
+    let end = at + 3
+    while end < raw.len() && raw[end] != '?' && raw[end] != '#' { end += 1 }
+    // A name and a password before the site aren't for showing.
+    let from = at + 3
+    let k = from
+    while k < end && raw[k] != '/' { if raw[k] == '@' { from = k + 1 }; k += 1 }
+    let t = std.text.from_utf8_lossy(raw[from..end])
+    if t.starts_with("www.") { t = t[4..t.len()].clone() }
+    while t.ends_with("/") { t = t[0..(t.len() - 1)].clone() }
+    if t.char_count() <= most { return t }
+    let parts: Vec<str> = []
+    for p in t.split("/") { parts.push(p.clone()) }
+    if parts.len() > 2 {
+        let short = "${parts[0]}/…/${parts[parts.len() - 1]}"
+        if short.char_count() <= most { return short }
+    }
+    shorter(t, most)
+}
+
+/// Where a page says its icon is, as a full address. The largest that's named wins, but drawings before all others.
+pub fn icon_link(page: str, host: str) -> str {
+    let raw = std.bytes.of_str(page)
+    let low = lower(page)
+    let small = std.bytes.of_str(low)
+    let best: (u64, str) = (0, "")
+    let at: u64 = 0
+    while at < small.len() {
+        let k = std.bytes.find(small, at, small.len(), b"<link")
+        if k >= small.len() { break }
+        let end = std.bytes.find_byte(small, k, small.len(), '>')
+        at = end
+        let rel = tag_value(small, small, k, end, " rel=")
+        if !(" $rel ").contains(" icon ") && !rel.contains("apple-touch-icon") { continue }
+        let href = tag_value(raw, small, k, end, " href=")
+        if href == "" || lower(href).starts_with("data:") { continue }
+        let sizes = tag_value(small, small, k, end, " sizes=")
+        let wide = (sizes.split("x")[0].parse_u64() ?? 16)
+        if lower(href).ends_with(".svg") { wide = 100_000 }
+        if wide + 1 > best.0 { best = (wide + 1, href) }
+    }
+    let to = best.1.replace("&amp;", "&")
+    if to == "" { return "" }
+    if lower(to).starts_with("https://") { return to }
+    if to.starts_with("//") { return "https:$to" }
+    if lower(to).starts_with("http:") { return "" }
+    while to.starts_with("./") { to = to[2..to.len()].clone() }
+    if to.starts_with("/") { "https://$host$to" } else { "https://$host/$to" }
+}
+
+/// What an attribute of a tag says. It's found in `small`, which has the same bytes as `raw`, but no capital letters.
+priv fn tag_value(raw: [u8], small: [u8], from: u64, end: u64, name: str) -> str {
+    let k = std.bytes.find(small, from, end, std.bytes.of_str(name))
+    if k >= end { return "" }
+    let a = k + name.len()
+    if a >= end { return "" }
+    let q = raw[a]
+    let b = a
+    if q == '"' || q == '\'' { a += 1; b = std.bytes.find_byte(raw, a, end, q) } else { while b < end && raw[b] != ' ' && raw[b] != '/' { b += 1 } }
+    std.text.trim(std.text.from_utf8_lossy(raw[a..b])).clone()
+}
+
+/// Loads an address with the system's curl: no cookies, no name of who's asking, and only over https.
+priv fn load_page(address: str) -> Vec<u8> needs { std.sys.Process } {
+    let c = std.sys.command("curl")
+    for a in ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", "--max-time", "8", "-A", "Mozilla/5.0", "--", address.clone()] { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, 10_000_000_000)
+    try {
+        let out = std.sys.run_bytes(c, SITE_READS)?
+        match out.status { .Code { code } => if code == 0u8 { out.stdout } else { [] }, _ => [] }
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+/// Black drawings on nothing can't be seen in a dark list, so those are white.
+pub fn on_dark(rgba: [u8]) -> Vec<u8> {
+    let (bright, grey, seen): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..(rgba.len() / 4) {
+        let a = rgba[i * 4 + 3].to_u64()
+        let most = std.num.max(rgba[i * 4], std.num.max(rgba[i * 4 + 1], rgba[i * 4 + 2])).to_u64()
+        let least = std.num.min(rgba[i * 4], std.num.min(rgba[i * 4 + 1], rgba[i * 4 + 2])).to_u64()
+        bright += most * a; grey += (most - least) * a; seen += a
+    }
+    let out = rgba.to_vec()
+    // One with a background of its own stays as it is.
+    if seen == 0 || seen * 100 > rgba.len() / 4 * 255 * 92 || bright / seen > 80 || grey / seen > 30 { return out }
+    for i in 0..(rgba.len() / 4) { for c in 0..3 { out[i * 4 + c] = 255 - rgba[i * 4 + c] } }
+    out
+}
+
+/// The icon of a site as a square of colours. Empty when it has none.
+priv fn load_icon(host: str) -> Vec<u8> needs { DesktopSys, std.sys.Process } {
+    let page = load_page("https://$host/")
+    for to in [if page.len() > 0 { icon_link(std.text.from_utf8_lossy(page), host) } else { "" }, "https://$host/favicon.ico"] {
+        if to == "" { continue }
+        // It may be somewhere else, but not in the local network.
+        if site_of(to) == "" { continue }
+        let raw = load_page(to)
+        if raw.len() == 0 { continue }
+        let out = std.bytes.Bytes.zeroed(FAVICON * FAVICON * 4)
+        if DesktopSys.small_icon(raw, FAVICON, mut out.slice_mut(0, FAVICON * FAVICON * 4)) == 1 { return on_dark(out.view_of()) }
+    }
+    []
+}
+
+/// Fetches icons as they're asked for, a few at a time, and keeps them in `dir`.
+pub fn run_sites(study: Mutex<Study>, dir: str) needs { EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let old = "$dir/site-icons"
+    loop {
+        let (stop, asked) = study.with { mut s => let a = s.sites.asked.clone(); s.sites.asked = []; (s.stop, a) }
+        if stop { return }
+        if asked.len() == 0 { EventSys.await_site(); continue }
+        let now = std.time.wall_ns() / 1_000_000_000
+        let next = std.sync.Atomic.new(0u64)
+        let _ = std.tasks.run_workers<bool>(std.num.min(4u64, asked.len()), { _lane =>
+            loop {
+                let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if k >= asked.len() || study.with({ mut s => s.stop }) { break }
+                let host = asked[k]
+                let file = "$old/$host"
+                let (there, rgba): (bool, Vec<u8>) = try {
+                    let at = std.sys.Fs.stat(file)?
+                    if now - at.modified.ns / 1_000_000_000 > FAVICON_KEEPS { (false, []) } else { (true, std.sys.Fs.read(file)?) }
+                } catch { std.sys.IoError { .. } => (false, []) }
+                if !there {
+                    rgba = load_icon(host)
+                    // Without an icon it's kept as well, so nobody asks again.
+                    try { std.sys.Fs.create_dir(old)? } catch { std.sys.IoError { .. } => {} }
+                    try { std.sys.Fs.write_atomic(file, rgba)? } catch { std.sys.IoError { .. } => {} }
+                }
+                if rgba.len() == FAVICON * FAVICON * 4 { study.with { mut s => s.sites.came.push(Favicon { host: host.clone(), rgba: rgba.clone() }) } }
+            }
+            true
+        })
+        DesktopSys.send('i')
+    }
+}
+
+/// Asks for the icons of the steps in sight, and hands those that came to the window.
+pub fn App.sites_on(mut s: App, study: Mutex<Study>, window: u64) needs { EventSys, ui.WindowHost } {
+    if !s.settings.icons || window == 0 || !s.watch.on { return }
+    let want: Vec<str> = []
+    let c = s.watch.scroll
+    for i in c.in_sight(s.log_h().to_f64()) {
+        let h = s.watch.log.all[i].d.site
+        if h != "" && !s.asked_sites.contains(h) { s.asked_sites.insert(h.clone(), true); want.push(h.clone()) }
+    }
+    let came = study.with { mut u => for h in want { u.sites.asked.push(h.clone()) }; if u.sites.came.len() == 0 { [] } else { std.mem.take(mut u.sites.came) } }
+    if want.len() > 0 { EventSys.want_site() }
+    for f in came {
+        let id = ui.WindowHost.image(window, 0, f.rgba, FAVICON, FAVICON)
+        if id != 0 { s.site_icons.insert(f.host.clone(), id); s.redraw = true }
+    }
+}
+
+/// The icon for a step, if it looked at a website that has one.
+pub fn App.site_icon(s: App, d: Deed) -> Option<ui.ImageId> {
+    if d.site == "" || d.bad || !s.settings.icons { return .None }
+    let id = s.site_icons.get(d.site) ?? 0
+    if id == 0 { .None } else { .Some(ui.ImageId { raw: id.to_u32() }) }
+}

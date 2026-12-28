@@ -3,7 +3,7 @@
 # Bloodwork
 
 [![Latest release](https://img.shields.io/github/v/release/needle-tools/bloodwork?color=d7263d&label=release)](https://github.com/needle-tools/bloodwork/releases/latest)
-[![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-8b0000)](https://github.com/anomalyco/blood)
+[![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-8b0000)](https://github.com/anomalyco/blood)
 [![WebGPU](https://img.shields.io/badge/WebGPU-wgpu--native-005a9c?logo=webgpu&logoColor=white)](https://github.com/gfx-rs/wgpu-native)
 
 **Get your disk's bloodwork done.** Bloodwork is a native Mac app that maps all your git repositories: how big they are, what depends on what, what's filling your disk, and what your coding agents changed. Written in [Blood](https://github.com/anomalyco/blood), drawn with WebGPU, MIT licensed.
@@ -60,6 +60,8 @@ Orange is a change, green is a commit. Open any step to read that part of the tr
 Press L to follow every session that's at work, or pick one or several. Each has its own colour and leaves a trail from file to file. The line below the map says what it's doing, and when it's waiting for you.
 
 Click one to follow only that. Its timeline appears at the bottom, with every question you asked. Drag it to go back and replay what happened, and press Live to return to now. While a command runs, you see what it prints, how its tests go and which programs are at work. Click that to see more of it. When it's done, you see what it did: the projects it worked in, where code grew or shrank, its tools, time and cost.
+
+Each subagent is one row. Click it to see its own steps, and press Escape to go back. Web pages have the icon of their site, which Bloodwork loads from there. "Load website icons" in the settings turns that off.
 
 ### Keys in your sessions
 
@@ -210,7 +212,7 @@ The "Mine" filter uses the owners you set with `git config bloodwork.owners NAME
 
 ## Build it yourself
 
-Requires [Blood](https://github.com/anomalyco/blood) 0.0.19, Xcode's command line tools, CMake and Python 3.
+Requires [Blood](https://github.com/anomalyco/blood) 0.0.25, Xcode's command line tools, CMake and Python 3.
 
 ```sh
 ./app.sh          # builds and installs to ~/Applications

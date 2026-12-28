@@ -6,6 +6,12 @@ namespace bloodwork
 pub struct Done_ {
     pub d: Deed
     pub top: bool = true
+    /// The helper that did it, or 0 for the session itself.
+    pub by: u64 = 0
+    /// What helpers did for it, when it started any.
+    pub inner: Option<Inner> = .None
+    /// It's only here to open a helper that no step tells about.
+    pub made: bool = false
     /// It looks at something that the command before it is about.
     pub part: bool = false
     /// What it says, in lines as they're shown.
@@ -23,12 +29,15 @@ pub struct Log {
     pub asked: bool = false
     pub whole: bool = false
     per: u64 = 0
+    /// Its helpers, and which of them the list shows: none for the session itself, and the innermost at the end.
+    pub kids: Vec<Kid_> = []
+    pub into: Vec<Level> = []
 }
 
 priv fn same_deed(a: Deed, b: Deed) -> bool { a.ended == b.ended && a.what == b.what && a.note == b.note && a.plus == b.plus && a.minus == b.minus && a.bad == b.bad && a.path == b.path && a.act == b.act && a.out.len() == b.out.len() }
 
 /// Takes in steps, and what's new about those that are known. Gives how many were done meanwhile.
-pub fn Log.hear(mut l: Log, all: Vec<Deed>, top: bool) -> u64 {
+pub fn Log.hear(mut l: Log, all: Vec<Deed>, top: bool, by: u64 = 0) -> u64 {
     let done: u64 = 0
     let late = false
     for d in all {
@@ -40,12 +49,12 @@ pub fn Log.hear(mut l: Log, all: Vec<Deed>, top: bool) -> u64 {
         } else {
             if l.all.len() > 0 { if in_line(l.all[l.all.len() - 1].d) > in_line(d) { late = true } }
             l.at.insert(d.id, l.all.len())
-            l.all.push(Done_ { d: d.clone(), top })
+            l.all.push(Done_ { d: d.clone(), top, by })
             if d.ended != 0 { done += 1 }
         }
         l.version += 1
     }
-    if late { l.sort() }
+    if late { l.put_in_line() }
     done
 }
 
@@ -69,7 +78,7 @@ pub fn Log.recall(mut l: Log, all: Vec<Done_>) {
         l.all.push(move old)
     }
     l.version += 1
-    l.sort()
+    l.put_in_line()
 }
 
 /// Where it goes in the list. What's said comes before what's done then.
@@ -84,7 +93,9 @@ pub fn Log.break_up(mut l: Log, wide: f32) {
 }
 
 /// How high a row is, without the others of its turn.
-pub fn Done_.tall(e: Done_) -> f64 { if e.d.act == .Say { std.num.max(1u64, e.lines.len()).to_f64() * SAID_LINE + SAID_ROOM } else { LOG_ROW } }
+pub fn Done_.tall(e: Done_) -> f64 { if e.d.act == .Say { std.num.max(1u64, e.lines.len()).to_f64() * SAID_LINE + SAID_ROOM } else if e.inner is .Some(_) { LOG_ROW + INNER_H } else { LOG_ROW } }
+/// The line below a helper that says what it did.
+priv const INNER_H: f64 = 17.0
 /// Whether all that was said is in its lines.
 pub fn Done_.shown(e: Done_) -> bool { e.lines.len() > 0 && !e.lines[e.lines.len() - 1].ends_with(" …") && !e.d.how.contains("```") && !e.d.how.contains("\n|") }
 priv const SAID_LINE: f64 = 17.0
@@ -93,7 +104,7 @@ priv const SAID_MOST: u64 = 3
 /// How wide a letter of it is, a bit more than most need.
 priv const SAID_LETTER: f32 = 6.6
 
-priv fn Log.sort(mut l: Log) {
+fn Log.put_in_line(mut l: Log) {
     l.all.sort_by_key({ e => in_line(e.d) })
     l.at = Map.new<u64, u64>()
     for i in 0..l.all.len() { l.at.insert(l.all[i].d.id, i) }
@@ -110,7 +121,7 @@ pub fn Log.join_parts(mut l: Log) {
             continue
         }
         let part = false
-        if last != NOWHERE { if l.all[last].top == l.all[i].top && l.all[last].d.how.len() > 0 {
+        if last != NOWHERE { if l.all[last].by == l.all[i].by && l.all[last].d.how.len() > 0 {
             let name = name_part(l.all[i].d.path)
             part = names_file(l.all[last].d.how, name) || l.all[last].d.out.contains(name)
         } }
@@ -160,8 +171,9 @@ priv fn in_file_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <
 priv const READ_LANES: u64 = 6
 
 /// Reads a whole transcript for all that was done in it, and those of its helpers.
-pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> Vec<Done_> needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> (Vec<Done_>, Vec<Kid_>) needs { std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<Done_> = []
+    let kids: Vec<Kid_> = []
     for i in 0..(helpers.len() + 1) {
         let f = if i == 0 { file.clone() } else { helpers[i - 1].clone() }
         if is_packed(f) { continue }
@@ -171,12 +183,14 @@ pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> Vec<Done_> need
             if teller == .Claude || teller == .OpenCode { for u in uses_in(map.view_of(), READ_LANES) { a.ready.insert(u.0, u.1.clone()) } }
             let _ = a.take(map.view_of())
             try { map.close()? } catch { _ => {} }
-            for d in a.past { out.push(Done_ { d: d.clone(), top: i == 0 }) }
-            for d in a.deeds { out.push(Done_ { d: d.clone(), top: i == 0 }) }
-            for d in a.words { out.push(Done_ { d: d.clone(), top: i == 0 }) }
+            let by = if i == 0 { 0 } else { mark_of(std.bytes.of_str(f)) }
+            if i > 0 { let m = started_by(f); kids.push(Kid_ { key: by, call: m.0, title: if m.1 != "" { m.1.clone() } else { a.s.title.clone() } }) }
+            for d in a.past { out.push(Done_ { d: d.clone(), top: i == 0, by }) }
+            for d in a.deeds { out.push(Done_ { d: d.clone(), top: i == 0, by }) }
+            for d in a.words { out.push(Done_ { d: d.clone(), top: i == 0, by }) }
         } catch { std.sys.IoError { .. } => {} }
     }
-    out
+    (out, kids)
 }
 
 /// Keeps the steps of the session one looks at.
@@ -185,7 +199,12 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
     if key == 0 { return }
     let fresh = s.watch.log.of != key
     if fresh { s.watch.log = Log { of: key }; s.watch.scroll = Scroll {}; s.fly = Flyout {} }
-    for k in s.watch.tracks { if k.r.root == key { let _ = s.watch.log.hear(k.deeds, k.top()); let _ = s.watch.log.hear(k.r.words, k.top()) } }
+    for k in s.watch.tracks { if k.r.root == key { 
+        let by = if k.top() { 0 } else { k.r.key }
+        if by != 0 { s.watch.log.meet(Kid_ { key: by, call: k.r.call, title: k.r.title.clone(), busy: k.here && k.r.doing != .Finished, now: k.r.what.clone() }) }
+        let _ = s.watch.log.hear(k.deeds, k.top(), by)
+        let _ = s.watch.log.hear(k.r.words, k.top(), by)
+    } }
     let files = s.watch.line.files()
     if !s.watch.log.asked && files.len() > 0 && s.watch.line_of == key {
         s.watch.log.asked = true
@@ -200,10 +219,11 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
     let high = s.log_h().to_f64()
     if s.watch.scroll.of != now {
         s.watch.scroll.of = now
+        s.watch.log.join_kids()
         s.watch.log.join_parts()
         s.watch.log.break_up(s.log_w())
         // Until all of it has been read, only the questions since the first known step can have steps.
-        let (turns, rows) = s.watch.log.turns(if s.watch.log.whole { s.watch.line.chapters } else { s.watch.log.known(s.watch.line.chapters) })
+        let (turns, rows) = s.watch.log.turns(if s.watch.log.into.len() > 0 { s.watch.log.about() } else if s.watch.log.whole { s.watch.line.chapters } else { s.watch.log.known(s.watch.line.chapters) })
         let ids: Vec<u64> = Vec.with_capacity(rows.len())
         for i in rows { ids.push(s.watch.log.all[i].d.id) }
         s.watch.scroll.take(move turns, move rows, move ids, high)
@@ -353,8 +373,8 @@ priv fn log_pane(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .So
 /// A question, with what was done for it below. It stays at the top while its steps go by.
 priv fn draw_question(s: App, mut v: ui.View<Msg>, k: u64, y: f64, wide: f32, pinned: bool) {
     let t = s.watch.scroll.turns[k]
-    if t.asked >= s.watch.line.chapters.len() { return }
-    let q = s.watch.line.chapters[t.asked]
+    let q = Chapter { beat: 0, at: 0, line: 0 }
+    if s.watch.log.into.len() > 0 { q = s.watch.log.about()[0].clone() } else if t.asked < s.watch.line.chapters.len() { q = s.watch.line.chapters[t.asked].clone() } else { return }
     let lit = s.fly.lights(y, y + t.head())
     let high = t.head().to_f32()
     set_at(mut v, 0x21_0000_0000 + k, 0.0, y, wide, t.head()) { mut v =>
@@ -363,13 +383,15 @@ priv fn draw_question(s: App, mut v: ui.View<Msg>, k: u64, y: f64, wide: f32, pi
 }
 
 priv fn draw_head(s: App, mut v: ui.View<Msg>, k: u64, q: Chapter, pinned: bool, lit: f32, wide: f32, high: f32) {
+    // Of a helper it's the way back, and what it was asked can't be played from there.
+    let inside = s.watch.log.into.len() > 0
     let tint = blend_tint(if pinned { 0x16232au32 } else { 0x121e24u32 }, FLY_TINT, lit)
     v.stack("head", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(pane(tint, 1.0)), radii: .Some(ui.CornerRadii { tl: 9.0, tr: 9.0 * (1.0 - lit), br: 0.0, bl: 0.0 }), snap_children: true }) }) { mut v =>
-        set_at(mut v, 0, SIGN_X - 17.0, 7.0, 13.0, 13.0) { mut v => icon(mut v, "icon", "rounds", 12.0, ON_AIR) }
+        set_at(mut v, 0, SIGN_X - 17.0, 7.0, 13.0, 13.0) { mut v => icon(mut v, "icon", if inside { "back" } else { "rounds" }, 12.0, if inside { TEXT } else { ON_AIR }) }
         let room = wide - SIGN_X - REPLAY_W
         set_at(mut v, 1, SIGN_X, 5.0, room, 17.0) { mut v => v.text_box("t", q.text, .Fixed(room), .Fixed(17.0), words(mut v, 13.0, ui.FACE_MEDIUM, 0xffffffu32)) }
         set_at(mut v, 3, SIGN_X, 24.0, room, 14.0) { mut v => draw_facts(s, mut v, s.watch.scroll.turns[k], room) }
-        set_at(mut v, 4, wide - REPLAY_W, 5.0, REPLAY_W - 6.0, 24.0) { mut v => tool(mut v, "replay-turn", "play", "", true, MUTED, .GoBeat(q.beat)) }
+        if !inside { set_at(mut v, 4, wide - REPLAY_W, 5.0, REPLAY_W - 6.0, 24.0) { mut v => tool(mut v, "replay-turn", "play", "", true, MUTED, .GoBeat(q.beat)) } }
     }
 }
 
@@ -383,12 +405,12 @@ priv fn draw_step(s: App, mut v: ui.View<Msg>, i: u64, y: f64, wide: f32, under:
     let e = s.watch.log.all[s.watch.scroll.rows[i]]
     let d = e.d
     if d.act == .Say { set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, e.tall()) { mut v => draw_said(mut v, e, wide) }; return }
-    set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, LOG_ROW) { mut v => draw_step_row(s, mut v, e, wide, under) }
+    set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, e.tall()) { mut v => draw_step_row(s, mut v, e, wide, under) }
 }
 
 /// What the agent said, over the steps that it did for that.
 priv fn draw_said(mut v: ui.View<Msg>, e: Done_, wide: f32) {
-    let left: f32 = if e.top { 0.0 } else { INSET }
+    let left: f32 = 0.0
     let room = wide - SIGN_X - left - 8.0
     v.stack("said", ui.Box { w: .Fixed(wide), h: .Fixed(e.tall().to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
         set_at(mut v, 0, SIGN_X + left - 13.0, 14.5, 5.0, 5.0) { mut v => v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.85)), radius: 2.5 }) }) }
@@ -398,13 +420,14 @@ priv fn draw_said(mut v: ui.View<Msg>, e: Done_, wide: f32) {
 
 priv fn draw_step_row(s: App, mut v: ui.View<Msg>, e: Done_, wide: f32, under: bool) {
     let d = e.d
-    let left: f32 = (if e.top { 0.0 } else { INSET }) + (if e.part { INSET } else { 0.0 }) + (if under { UNDER } else { 0.0 })
+    let left: f32 = (if e.part { INSET } else { 0.0 }) + (if under { UNDER } else { 0.0 })
     let room = std.f32.max(40.0, wide - WORDS_X - left - 12.0 - s.side_w(d))
-    v.stack("step", ui.Box { w: .Fixed(wide), h: .Fixed(LOG_ROW.to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
-        set_at(mut v, 0, SIGN_X + left, 4.5, 13.0, 13.0) { mut v => icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) }
+    v.stack("step", ui.Box { w: .Fixed(wide), h: .Fixed(e.tall().to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+        set_at(mut v, 0, SIGN_X + left, 4.5, 13.0, 13.0) { mut v => if s.site_icon(d) is .Some(id) { v.image("site", ui.Size { w: 13.0, h: 13.0 }, id) } else { icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) } }
         set_at(mut v, 1, WORDS_X + left, 3.0, room, 16.0) { mut v => v.text_box("t", d.what, .Fixed(room), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, if under { 0xb4c2c7u32 } else { TEXT })) }
         // How long it took is always at the same place, and what it came to before that.
-        set_at(mut v, 2, WORDS_X, 0.0, wide - WORDS_X - 10.0, LOG_ROW) { mut v => draw_side(mut v, extras_of(d), brief_took(d.ended - d.began), wide - WORDS_X - 10.0, 1.0) }
+        set_at(mut v, 2, WORDS_X, 0.0, wide - WORDS_X - 10.0, LOG_ROW) { mut v => draw_side(mut v, extras_of(d), if e.inner is .Some(n) { brief_took(n.ended - n.began) } else { brief_took(d.ended - d.began) }, wide - WORDS_X - 10.0, 1.0) }
+        if e.inner is .Some(n) { set_at(mut v, 3, WORDS_X + left, LOG_ROW - 3.0, wide - WORDS_X - left - 10.0, 15.0) { mut v => draw_inner(mut v, n, wide - WORDS_X - left - 10.0) } }
     }
 }
 
