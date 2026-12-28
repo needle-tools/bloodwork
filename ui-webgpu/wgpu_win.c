@@ -19,6 +19,11 @@ static int clock_gettime(int which, struct timespec *t) {
     t->tv_nsec = (long)(now.QuadPart % per.QuadPart * 1000000000ll / per.QuadPart);
     return 0;
 }
+// Its locks, as Windows has them.
+#define pthread_mutex_t SRWLOCK
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+#define pthread_mutex_lock AcquireSRWLockExclusive
+#define pthread_mutex_unlock ReleaseSRWLockExclusive
 static int nanosleep(const struct timespec *t, void *rest) { (void)rest; Sleep((DWORD)(t->tv_sec * 1000 + t->tv_nsec / 1000000)); return 0; }
 
 #define UI_LINUX_HAS_WGPU 1
@@ -36,6 +41,7 @@ static int nanosleep(const struct timespec *t, void *rest) { (void)rest; Sleep((
 #define ui_gpu_save_png draw_save_png
 #define ui_gpu_read_pixels draw_read_pixels
 #define ui_gpu_destroy draw_destroy
+#define ui_gpu_set_icon_run_prefix draw_set_icon_run_prefix
 // The same with its arguments in another order.
 #define ui_text_shape_band draw_shape_band
 // Which of the two that Windows has is being tried.
@@ -82,6 +88,7 @@ static bool has_vulkan(void) {
 #undef ui_gpu_save_png
 #undef ui_gpu_read_pixels
 #undef ui_gpu_destroy
+#undef ui_gpu_set_icon_run_prefix
 #undef ui_text_shape_band
 
 uint32_t ui_text_shape_band(UiText *t, const TextRun *runs, uint32_t run_count, const uint8_t *text, uint64_t text_len, bool overlay, uint32_t want_band,
@@ -132,14 +139,20 @@ UiText *ui_gpu_text(UiGpu *g) { return g ? draw_text(g->draw) : NULL; }
 bool ui_gpu_save_png(UiGpu *g, const char *path) { return g && draw_save_png(g->draw, path); }
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *out, uint64_t cap) { return g ? draw_read_pixels(g->draw, out, cap) : 0; }
 
-// Text goes first or last either way: icons are runs of their own.
-void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) { (void)g; (void)count; }
+void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) { if (g) draw_set_icon_run_prefix(g->draw, count); }
 // wgpu paces frames itself, and puts its picture into the window itself.
 uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token) { (void)g; (void)token; return 0; }
+void *ui_gpu_frame_latency_handle(const UiGpu *g) { (void)g; return NULL; }
+void ui_gpu_note_frame_latency_ready(UiGpu *g) { (void)g; }
 void *ui_gpu_swapchain(UiGpu *g) { (void)g; return NULL; }
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g) { (void)g; return 0; }
 bool ui_gpu_upload_external_pixels(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint32_t row, uint32_t order) { (void)g; (void)slot; (void)px; (void)len; (void)w; (void)h; (void)row; (void)order; return false; }
 bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) { (void)g; (void)slot; return false; }
+// Shaders can't be exchanged while it runs, and letters have no ClearType.
+void ui_gpu_set_shader_ready_cb(UiGpu *g, void (*cb)(void *), void *ctx) { (void)g; (void)cb; (void)ctx; }
+bool ui_gpu_reload_shaders_async(UiGpu *g, const uint8_t *src, uint64_t len) { (void)g; (void)src; (void)len; return false; }
+uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *said, uint64_t cap) { (void)g; (void)said; (void)cap; return 0; }
+void ui_gpu_refresh_cleartype(void) {}
 bool ui_gpu_is_warp(const UiGpu *g) { (void)g; return false; }
 uint64_t ui_gpu_device_removed_count(const UiGpu *g) { (void)g; return 0; }
 uint64_t ui_gpu_recover_backoff_us(const UiGpu *g) { (void)g; return 0; }

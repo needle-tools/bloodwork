@@ -54,6 +54,8 @@ edit("linux/ui_linux.h",
       "void         *display;    // struct wl_display *, xcb_connection_t *, CAMetalLayer * or HWND"))
 edit("linux/wgpu_linux.c",
      ("#define _POSIX_C_SOURCE 200809L\n", ""),
+     # wgpu_win.c brings the same locks.
+     ("#include <pthread.h>\n#include <stdatomic.h>\n", "#ifndef _WIN32\n#include <pthread.h>\n#endif\n#include <stdatomic.h>\n"),
      ('#include "../ui_clips.h"\n', '#include "../ui_clips.h"\n#include "wgpu_mac.h"\n\n'
       'static UiSceneHook g_scene_hook;\nstatic void *g_scene_ctx;\n'
       'void ui_gpu_set_scene_hook(UiSceneHook fn, void *ctx) { g_scene_hook = fn; g_scene_ctx = ctx; }\n'
