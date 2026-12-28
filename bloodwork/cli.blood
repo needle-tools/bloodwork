@@ -946,10 +946,15 @@ priv fn show_files(a: Asked, dir: str, home: str, now: i64) -> u8 needs { FileSy
     if a.since > 0 { w.since = now - a.since; w.filters += 1 }
     if w.odd.len() > 0 { return refuse(a, "${w.odd[0]} isn't a filter it knows. For all of them: bloodwork help") }
     if !w.any() { return refuse(a, "What should it look for?") }
-    let calm = t.calmness()
+    // When projects were used is in what the app keeps of them.
+    let kept = Study {}
+    let path = snapshot_path(dir, main_of(chosen_sites(dir, home), home))
+    kept.set_roots(projects_now(t, path))
+    kept.adopt(read_known(path.replace("/index-", "/study-")))
+    let lay = t.lay(kept.uses(), now)
     let ready = std.perf.now_ns()
     let most = if a.limit > 0 { a.limit } else { 20 }
-    let h = t.hunt(w, most, false, calm)
+    let h = t.hunt(w, most, false, lay, now)
     if a.timing { std.sys.Stdio.eprintln("load ${(loaded - began) / 1000} us, prepare ${(ready - loaded) / 1000} us, names ${h.took[0]} us, folders ${h.took[1]} us, files ${h.took[2]} us, of ${t.files} files with ${t.shelf.names()} names in ${t.live} folders") }
     let dirs = std.num.min(h.dirs.len(), if w.folders { most } else { std.num.min(5u64, most) })
     if a.json {
@@ -994,7 +999,8 @@ priv fn find_places(a: Asked, dir: str, home: str, model: Model, mut json: Vec<(
     let files = if named { Vec.new<Hit>() } else { find_files(study.files, plain, .None, most) }
     for h in study.mean(ask, .None, most) { if h.score >= 0.42 && files.len() < most * 2 && !files.any({ f => f.project == h.project && f.file == h.file }) { files.push(h) } }
     let paths: Vec<str> = []
-    if named { for c in t.hunt(Wish.read(plain, 0, home), most, false, t.calmness()).hits { paths.push(t.catch_path(c)) } }
+    let now_ = std.time.wall_ns() / 1_000_000_000
+    if named { for c in t.hunt(Wish.read(plain, 0, home), most, false, t.lay(study.uses(), now_), now_).hits { paths.push(t.catch_path(c)) } }
     for h in files { let p = "${study.roots[h.project.to_u64()]}/${study.files[h.project.to_u64()].path(h.file.to_u64())}"; if !paths.contains(p) { paths.push(p) } }
     if a.json {
         json.push(("projects", array(which.map({ i => project_json(all.list[i], t) }))))

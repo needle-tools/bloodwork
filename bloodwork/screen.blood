@@ -183,7 +183,7 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
             tool(mut v, "disk", "disk", "Disk", disk, TEXT, .Show(.Disk))
             v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
             tool(mut v, "live", "live", "", s.watch.on, if s.watch.on { KEPT_ } else { TEXT }, .Watch)
-            tool(mut v, "find", "search", "", s.jump, TEXT, .OpenJump)
+            tool(mut v, "find", "search", "", s.jump, TEXT, .TurnJump)
             // The disk has nothing to filter.
             if disk { v.row("filters", ui.Box { w: .Fixed(TOOL_W), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: 0.2 }) }) { mut v => icon(mut v, "icon", "filter", 15.0, TEXT) } }
             else { tool(mut v, "filters", "filter", "", s.filters_open || s.filters.count() > 0, TEXT, .FiltersOpen) }
@@ -340,6 +340,9 @@ priv fn draw_jump(s: App, mut v: ui.View<Msg>) {
                 v.on_key(.Up, ui.Mods {}, .Step(-1i32))
                 v.on_key(.Enter, ui.Mods {}, .PickChosen)
                 v.on_key(.Escape, ui.Mods {}, .CloseJump)
+                // The window doesn't get keys while someone types.
+                v.on_key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .TurnJump)
+                v.on_key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .TurnJump)
                 chips_in(mut v, "filters", filter_chips(s.query), box.c - 16.0)
                 v.scroll("found", ui.Box { h: .Fixed(s.found_h()) }) { mut v => v.col("all", ui.Box { snap: true }) { mut v => for i in 0..s.found.len() {
                     let f = s.found[i]
@@ -503,7 +506,7 @@ pub fn draw_app(s: App, mut v: ui.View<Msg>) {
         draw_tip(s, mut v)
     }
     v.key(.Escape, ui.Mods {}, .Out)
-    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenJump)
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .TurnJump)
     v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .EditHere(""))
     v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Picture)
     draw_keys(mut v)
@@ -535,7 +538,7 @@ priv fn draw_keys(mut v: ui.View<Msg>) {
         v.key(.Char { ch: '=' }, m, .Closer(0.5))
         v.key(.Char { ch: '-' }, m, .Closer(-0.5))
     }
-    v.key(.Char { ch: 'f' }, cmd, .OpenJump)
+    v.key(.Char { ch: 'f' }, cmd, .TurnJump)
     v.key(.Char { ch: '/' }, none, .OpenJump)
     v.key(.Char { ch: '/' }, ui.Mods { shift: true }, .OpenJump)
     v.key(.Char { ch: '1' }, cmd, .Show(.Projects))
@@ -931,7 +934,7 @@ pub fn run_app(args: Vec<str>) -> u8
             }
             while !s.quit && s.next_root == "" && s.next_shot == "" {
                 let on = r.next(mut s, { st, mut sh => shell(st, mut sh) }, { id, st, mut v => if id == .Settings { draw_settings(st, mut v) } else { draw_app(st, mut v) } }, { mut st, move msg, mut c =>
-                    let asks = msg == .OpenJump
+                    let asks = msg == .OpenJump || (msg == .TurnJump && !st.jump)
                     let moves = msg is .Walk(_) || msg == .Focus
                     let words_ = msg is .Query(_)
                     let (before, pressed) = (st.ear(), is_press(msg))

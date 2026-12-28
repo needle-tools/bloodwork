@@ -93,14 +93,14 @@ test "a word can be in the name or in any folder above it, and names come first"
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
-priv fn hunted(t: Tree, ask: str, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { t.hunt(Wish.read(ask, 0, ""), 9, false, calm) }
+priv fn hunted(t: Tree, ask: str, l: Lay) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { t.hunt(Wish.read(ask, 0, ""), 9, false, l, 0) }
 
 test "files are in the order their names fit, and a word with an error finds them when nothing else is there" {
     provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |raw: str| {
         let dir = tidy_path(raw)
         a_disk(dir)
         let t = index_of(dir).tree
-        let calm = t.calmness()
+        let calm = t.lay([], 0)
         let all = hunted(t, "castle", calm)
         assert all.count == 7 && !all.nearly && all.hits.len() == 7
         assert t.catch_path(all.hits[0]) == "$dir/shop/assets/castle-wall.glb"
@@ -111,7 +111,22 @@ test "files are in the order their names fit, and a word with an error finds the
         assert apart.nearly && t.catch_path(apart.hits[0]) == "$dir/shop/assets/castle-wall.glb"
         assert hunted(t, "caslte kind:3d", calm).count == 4
         assert hunted(t, "nothere", calm).count == 0 && !hunted(t, "nothere", calm).nearly
-        assert t.hunt(Wish.read("castle", 0, ""), 2, false, calm).hits.len() == 2
+        assert t.hunt(Wish.read("castle", 0, ""), 2, false, calm, 0).hits.len() == 2
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "files with the same name are in the order their projects were used, and what was only downloaded comes later" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |raw: str| {
+        let dir = tidy_path(raw)
+        for d in ["busy/docs", "idle", "cloned", "loose", "busy/node_modules/kit"] { new_dir(dir, d); put_file("$dir/$d/NOTES.md", 10) }
+        let t = index_of(dir).tree
+        // All files are new, so only the projects tell them apart.
+        let now = std.time.wall_ns() / 1_000_000_000 + 40 * DAY
+        let lay = t.lay([("$dir/busy", now - DAY), ("$dir/idle", now - 20 * DAY), ("$dir/cloned", 0)], now)
+        let got = t.hunt(Wish.read("notes", 0, ""), 9, false, lay, now).hits.map({ c => t.catch_path(c).replace("$dir/", "") })
+        assert got == ["busy/docs/NOTES.md", "idle/NOTES.md", "loose/NOTES.md", "cloned/NOTES.md", "busy/node_modules/kit/NOTES.md"]
+        let (there, _) = t.locate(std.bytes.of_str("$dir/cloned"))
+        assert lay.used[there.to_u64()] == NEVER && lay.touched(there, now, now) < now - 80 * DAY
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 

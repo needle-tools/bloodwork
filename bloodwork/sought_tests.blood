@@ -23,7 +23,7 @@ test "what's lit up counts in every folder above it, whichever number a folder h
         std.sys.Fs.write_atomic("$dir/z/three.txt", Vec.filled(700u64, 1u8))?
         let t = index_of(dir).tree
         // Sizes are what files take on the disk, in blocks of 4096. Windows keeps smaller files without one.
-        let got = t.seek_files(".glb", t.calmness(), 0, dir, true)
+        let got = t.seek_files(".glb", t.lay([], 0), 0, dir, true)
         let sums: Vec<i64> = if got.sifter is .Some(f) { f.sums.clone() } else { [] }
         assert got.count == 2 && got.bytes == 20480 && got.files.len() == 0
         for (path, much) in [("", 20480i64), ("/a", 20480), ("/a/b", 8192), ("/a/b/c", 8192), ("/z", 0)] {
@@ -36,7 +36,7 @@ test "what's lit up counts in every folder above it, whichever number a folder h
         sums[a.to_u64()] = 5; sums[c.to_u64()] = 7
         t.sums_up(mut sums)
         assert sums[0] == 12 && sums[a.to_u64()] == 12
-        let listed = t.seek_files("kind:3d by:size", t.calmness(), 0, dir, false)
+        let listed = t.seek_files("kind:3d by:size", t.lay([], 0), 0, dir, false)
         assert listed.files.map({ f => f.name.clone() }) == ["two.glb", "one.glb"] && listed.files[1].about.starts_with("~/a/b/c, ")
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
@@ -50,14 +50,14 @@ test "with a filter the map only has what fits, in every folder" {
         }
         let t = index_of(dir).tree
         let (shop, cakes, notes) = (t.locate(std.bytes.of_str("$dir/shop")).0, t.locate(std.bytes.of_str("$dir/shop/cakes")).0, t.locate(std.bytes.of_str("$dir/shop/notes")).0)
-        let got = t.seek_files("kind:3d", t.calmness(), 0, dir, true)
+        let got = t.seek_files("kind:3d", t.lay([], 0), 0, dir, true)
         let .Some(f) = got.sifter else { assert false }
         assert f.keep(cakes, t.shelf.files_in(cakes)).map({ x => x.name.clone() }) == ["tart.glb"]
         assert contents(t, shop, f.sums).0.map({ k => k.0 }).filter({ k => k != FILES }) == [cakes]
         assert !contents(t, shop, []).0.map({ k => k.0 }).all({ k => k != notes })
         // Whatever is asked, each folder keeps as much as the search found in it.
         for q in ["kind:3d", ".md", "tart", "tart .md", "cakes tart", "cakes/ta", "size:>8000", "kind:image", "tart -old", "in:cakes kind:3d", "changed:7d", "old/bun"] {
-            let .Some(g) = t.seek_files(q, t.calmness(), std.time.wall_ns() / 1_000_000_000, dir, true).sifter else { assert false }
+            let .Some(g) = t.seek_files(q, t.lay([], 0), std.time.wall_ns() / 1_000_000_000, dir, true).sifter else { assert false }
             let count: u64 = 0
             for i in 0..t.dirs.len() {
                 let own = g.sums[i]
@@ -67,7 +67,7 @@ test "with a filter the map only has what fits, in every folder" {
                 for x in g.keep(i.to_u32(), t.shelf.files_in(i.to_u32())) { sum += x.bytes; count += 1 }
                 assert "$q in ${path_str(t, i.to_u32())}: $sum" == "$q in ${path_str(t, i.to_u32())}: $own"
             }
-            assert count == t.seek_files(q, t.calmness(), std.time.wall_ns() / 1_000_000_000, dir, false).count
+            assert count == t.seek_files(q, t.lay([], 0), std.time.wall_ns() / 1_000_000_000, dir, false).count
         }
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
@@ -121,4 +121,10 @@ test "the list doesn't wait for long, and what's chosen stays chosen" {
         s.stay_with([a_find("c", "")])
         assert finds_of(s) == ["a", "b"]
     }
+}
+
+test "a long path loses its middle, and size and date stay" {
+    assert about_it("/home/me/bread/loaf.md", "/home/me", "4 KB, now") == "~/bread, 4 KB, now"
+    let long = about_it("/home/me/bakery/${"shelf/".repeat(30)}end/loaf.md", "/home/me", "4 KB, 2 d ago")
+    assert long.starts_with("~/bakery/") && long.contains("…") && long.ends_with("shelf/end, 4 KB, 2 d ago") && long.char_count() < 92
 }

@@ -60,44 +60,74 @@ pub fn Tree.sums_up(t: Tree, mut sums: Vec<i64>) {
 }
 
 /// Looks for the words in everything there is.
-pub fn Tree.seek_files(t: Tree, query: str, calm: Vec<u8>, now: i64, home: str, light: bool) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let began = std.perf.now_ns()
     let out = Sought { query: query.clone(), early: !t.shelf.on || t.nameless() * 20 > t.live }
     let w = Wish.read(query, now, home)
     if !w.any() { return out }
-    let h = t.hunt(w, if light { 0 } else if w.filters > 0 { LISTED } else { 6 }, light, calm)
+    let h = t.hunt(w, if light { 0 } else if w.filters > 0 { LISTED } else { 6 }, light, l, now)
     out.nearly = h.nearly; out.count = h.count; out.bytes = h.bytes; out.dir_count = h.dir_count
     for c in h.hits {
         let path = t.catch_path(c)
         let e = t.shelf.entry(c.run, c.file.to_u64())
-        let when = if w.rank == .Newest || w.rank == .Oldest || w.since > 0 || w.until >= 0 { ", ${ago_text(e.time, now)}" } else { "" }
-        out.files.push(Goal { name: name_part(path), about: "${short_place(std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(path.len() - name_part(path).len() - 1)]), home)}, ${size_text(e.size)}$when", icon: "file", go: .ShowFull(path) })
+        // What the order goes by.
+        let by_change = w.rank == .Newest || w.rank == .Oldest || w.since > 0 || w.until >= 0 || l.used[c.dir.to_u64()] == NEVER
+        let when = ", ${ago_text(if by_change { e.time } else { l.touched(c.dir, e.time, now) }, now)}"
+        out.files.push(Goal { name: name_part(path), about: about_it(path, home, "${size_text(e.size)}$when"), icon: "file", go: .ShowFull(path) })
     }
     for i in 0..std.num.min(h.dirs.len(), if w.folders { LISTED } else { 4u64 }) {
         let (id, path) = (h.dirs[i], path_str(t, h.dirs[i]))
-        out.dirs.push(Goal { name: name_part(path), about: "${short_place(std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(path.len() - name_part(path).len() - 1)]), home)}, ${size_text(t.dirs[id.to_u64()].total)}", icon: "folder", go: .GoThere(id) })
+        let used = l.used[id.to_u64()]
+        let when = if used > NEVER { ", ${ago_text(used.to_i64(), now)}" } else { "" }
+        out.dirs.push(Goal { name: name_part(path), about: about_it(path, home, "${size_text(t.dirs[id.to_u64()].total)}$when"), icon: "folder", go: .GoThere(id) })
     }
     if light && h.sifter is .Some(f) { let g = f.clone(); g.by = query.clone(); t.sums_up(mut g.sums); out.sifter = .Some(move g) }
     out.took = (std.perf.now_ns() - began) / 1000
     out
 }
 
+/// Where something is and `rest`, which stays readable: a path that's too long for its line loses its middle.
+pub fn about_it(path: str, home: str, rest: str) -> str {
+    let name = name_part(path)
+    let place = short_place(std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(path.len() - name.len() - 1)]), home)
+    let taken = name.char_count() * 7 / 6 + rest.char_count() + 2
+    let room = if taken + 24 > LINE_CHARS { 24 } else { LINE_CHARS - taken }
+    let long = place.char_count()
+    if long <= room { return "$place, $rest" }
+    // Whole letters, which can have several bytes.
+    let (raw, seen, a, b) = (std.bytes.of_str(place), 0u64, 0u64, 0u64)
+    for i in 0..raw.len() {
+        if (raw[i] & 0xC0u8) == 0x80u8 { continue }
+        if seen == room / 3 { a = i }
+        if seen == long - (room - room / 3 - 1) { b = i }
+        seen += 1
+    }
+    "${std.text.from_utf8_lossy(raw[0..a])}…${std.text.from_utf8_lossy(raw[b..raw.len()])}, $rest"
+}
+/// Letters that fit next to an icon in a line of the list.
+priv const LINE_CHARS: u64 = 92
+
 priv fn short_place(dir: str, home: str) -> str { if home != "" && dir.starts_with(home) { "~${std.text.from_utf8_lossy(std.bytes.of_str(dir)[home.len()..dir.len()])}" } else { dir.clone() } }
 
 /// Waits for words and looks for them, until told to stop.
 pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { FileSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Clock } {
-    let calm: Vec<u8> = []
+    let lay = Lay {}
+    let known: Vec<(str, i64)> = []
     let calm_at: u64 = 0
     loop {
         EventSys.await_words()
         let (stop, words, light) = study.with { mut s => (s.stop, std.mem.take(mut s.wanted), std.mem.replace(mut s.light, false)) }
         if stop { return }
         if words == "" { continue }
+        let now = std.perf.now_ns()
+        let stale = now - calm_at > 60_000_000_000
+        let uses = if stale { study.with { mut s => s.uses() } } else { [] }
         let found = live.with { mut l =>
-            let now = std.perf.now_ns()
-            // Which folders are full of other people's files hardly changes.
-            if calm.len() != l.index.tree.dirs.len() || now - calm_at > 60_000_000_000 { calm = l.index.tree.calmness(); calm_at = now }
-            l.index.tree.seek_files(words, calm, std.time.wall_ns() / 1_000_000_000, home, light)
+            let today = std.time.wall_ns() / 1_000_000_000
+            // Which folders are full of other people's files, and which projects are in use, hardly changes.
+            if stale { known = uses.clone() }
+            if lay.calm.len() != l.index.tree.dirs.len() || stale { lay = l.index.tree.lay(known, today); calm_at = now }
+            l.index.tree.seek_files(words, lay, today, home, light)
         }
         study.with { mut s => s.sought = .Some(found.clone()) }
         DesktopSys.send('l')

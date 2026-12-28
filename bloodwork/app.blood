@@ -108,6 +108,8 @@ pub enum Msg {
     /// Settings have been left alone for a moment.
     Settle
     OpenJump
+    /// The same, and closes it when it's open.
+    TurnJump
     CloseJump
     Query(str)
     /// Whatever was found by now is shown.
@@ -1786,11 +1788,12 @@ pub fn App.follow(mut s: App, t: Tree) {
 }
 
 /// Adds the best of `all` to what Jump to found, below a heading.
-pub fn App.offer(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64) {
+pub fn App.offer(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64) { s.offer_used(head, all, query, most, []) }
+priv fn App.offer_used(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64, used: Vec<i64>) {
     let names: Vec<str> = []
     for g in all { names.push(g.name.clone()) }
     let first = true
-    for i in best(names, query, most) {
+    for i in best_used(names, query, most, used) {
         let g = all[i].clone()
         if s.found.any({ f => f.go == g.go }) { continue }
         g.head = if first { head.clone() } else { "" }
@@ -1833,7 +1836,8 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     let query = std.text.trim(s.query).clone()
     if query == "" { s.quotes.clear(); s.offer("Commands", orders, "", 16); s.chosen = 0; return }
     let projects: Vec<Goal> = []
-    for p in s.full.list { projects.push(Goal { name: p.name.clone(), about: "${kind_word(p)}${size_text(p.bytes)}", icon: if kind_icon(p) == "" { host_icon(p) } else { kind_icon(p) }, go: .GoTo(p.id) }) }
+    let used = study.with { mut u => u.uses() }.map({ u => u.1 })
+    for i in 0..s.full.list.len() { let p = s.full.list[i]; let when = if i < used.len() && used[i] > 0 { ", ${ago_text(used[i], s.now_s)}" } else { "" }; projects.push(Goal { name: p.name.clone(), about: "${kind_word(p)}${size_text(p.bytes)}$when", icon: if kind_icon(p) == "" { host_icon(p) } else { kind_icon(p) }, go: .GoTo(p.id) }) }
     let packages: Vec<Goal> = []
     for i in 0..s.full.packages.len() {
         let k = s.full.packages[i]
@@ -1843,7 +1847,7 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     if s.scope_ == .All { for i in 0..s.full.clusters.len() { clusters.push(Goal { name: s.full.clusters[i].name.clone(), about: "${s.full.clusters[i].members.len()} projects", icon: "overview", go: .Cluster(i) }) } }
     if s.reel.what is .Past(_) { s.offer("Commits", s.commit_goals(), query, 6) }
     if s.reel.what is .Past(_) { for g in s.past_goals(query) { if !s.found.any({ f => f.go == g.go }) { s.found.push(g.clone()) } } }
-    s.offer("Projects", projects, query, 5)
+    s.offer_used("Projects", projects, query, 5, used)
     s.offer("Packages", packages, query, 3)
     s.offer("Clusters", clusters, query, 2)
     s.offer("Commands", orders, query, 2)
@@ -1886,7 +1890,7 @@ pub fn App.rank_found(mut s: App) {
         if i == 0 || s.found[i].head != "" { groups.push((if s.found[i].head.ends_with(" about this") || s.found[i].head == SAID_HEAD { .None } else { want.fit(s.found[i].name, true) }, i, i + 1)) } else { groups[groups.len() - 1].2 = i + 1 }
     }
     // Those that fit equally well stay in their order.
-    groups.sort_by({ a, b => match (a.0, b.0) { (.Some(f), .Some(g)) => { let c = f.beats(g); if c != .Equal { c } else { a.1.cmp(b.1) } }, (.Some(_), .None) => .Less, (.None, .Some(_)) => .Greater, _ => a.1.cmp(b.1) } })
+    groups.sort_by({ a, b => match (a.0, b.0) { (.Some(f), .Some(g)) => { let c = f.outdoes(g); if c != .Equal { c } else { a.1.cmp(b.1) } }, (.Some(_), .None) => .Less, (.None, .Some(_)) => .Greater, _ => a.1.cmp(b.1) } })
     let sorted: Vec<Goal> = []
     for g in groups { for i in g.1..g.2 { sorted.push(s.found[i].clone()) } }
     s.found = move sorted
@@ -2350,6 +2354,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.save = true
             if s.sized != s.settings.size { s.asked = false }
         }
+        .TurnJump => { if s.jump { s.on(.CloseJump, live, study, model) } else { s.on(.OpenJump, live, study, model) }; return }
         .OpenJump => { s.jump = true; s.theme = false; s.query = ""; s.chosen = 0; s.seek(study, model) }
         .CloseJump => { s.jump = false; s.next = .None; s.entered = false }
         .Settled => { if s.next is .Some(_) { let _was = s.unhold() }; if s.entered { s.pick(0, live, study, model); return } }

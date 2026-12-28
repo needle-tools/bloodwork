@@ -1,8 +1,9 @@
 /// Which names fit what someone types, and in which order: uFuzzy's matching and ranking by Leon Sorokin, MIT licensed,
 /// https://github.com/leeoniya/uFuzzy, with one error allowed per word (its `intraMode: 1`) and words in any order.
 ///
-/// Three things differ. Letters outside of ASCII are letters and don't split words. A name that's all there is to the search comes
-/// before longer ones. And errors only count when nothing fits without them.
+/// Four things differ. Letters outside of ASCII are letters and don't split words. A name that's all there is to the search comes
+/// before longer ones, whatever its ending if none was typed. Errors only count when nothing fits without them. And among names that
+/// fit equally well, what was used last comes first, where that's known.
 namespace bloodwork
 
 /// Words of a search that may come in any order. With more of them only the order they're typed in counts.
@@ -19,6 +20,8 @@ pub struct Needle {
     nots: Vec<Vec<u8>> = []
     /// The pieces for each order of the words, the one that was typed first.
     orders: Vec<(Vec<u64>, Vec<Bit>)> = []
+    /// There's a dot in it, so an ending may be meant.
+    dotted: bool = false
 }
 
 /// How well a name fits.
@@ -138,7 +141,7 @@ priv fn low_letters(s: [u8]) -> Vec<u8> { let out: Vec<u8> = []; for b in s { ou
 /// Takes a search apart. Words are what's between spaces and signs, `"some words"` have to be there as they are, and a
 /// name with a word that has a minus in front doesn't fit.
 pub fn Needle.of(text: str) -> Needle {
-    let out = Needle {}
+    let out = Needle { dotted: text.contains(".") }
     let t = std.bytes.of_str(text)
     let i: u64 = 0
     while i < t.len() {
@@ -181,6 +184,13 @@ pub fn word_parts(text: str) -> Vec<str> { Needle.of(text.replace("\"", " ").rep
 /// Whether a word is anywhere in a name, without an error.
 priv fn has_low(t: [u8], word: [u8]) -> bool { for i in 0..t.len { if same_at(t, i, word) { return true } }; false }
 
+/// `.md` and the like.
+priv fn is_ending(t: [u8]) -> bool {
+    if t.len < 2 || t.len > 11 || t[0] != '.' { return false }
+    for i in 1..t.len { if !letter_at_all(t[i]) && !is_digit(t[i]) { return false } }
+    true
+}
+
 /// How well a name fits, or none if it doesn't.
 pub fn Needle.fit(q: Needle, name: str, errors: bool) -> Option<Fit> {
     let t = std.bytes.of_str(name)
@@ -220,18 +230,25 @@ pub fn Needle.fit(q: Needle, name: str, errors: bool) -> Option<Fit> {
             for i in before..a { if letter_at_all(t[i]) || is_digit(t[i]) { f.whole = false } }
             if w > 0 { f.apart += a - before } else { f.start = a }
         }
-        if words[n - 1].1 != t.len() { f.whole = false }
+        let last = words[n - 1].1
+        if last != t.len() && (q.dotted || !is_ending(t[last..t.len()])) { f.whole = false }
         return .Some(f)
     }
     .None
 }
 
-/// Which of two fits is better, by how the words are there: what decides between groups of results.
-pub fn Fit.beats(a: Fit, b: Fit) -> std.Ordering {
+/// Which of two fits is better, by which words are there and how: what decides between groups of results.
+pub fn Fit.outdoes(a: Fit, b: Fit) -> std.Ordering {
     if a.order != b.order { return a.order.cmp(b.order) }
     if a.chars != b.chars { return b.chars.cmp(a.chars) }
     if a.extra != b.extra { return a.extra.cmp(b.extra) }
-    if a.bounds != b.bounds { return b.bounds.cmp(a.bounds) }
+    b.bounds.cmp(a.bounds)
+}
+
+/// The same, and by what else is in the name.
+pub fn Fit.beats(a: Fit, b: Fit) -> std.Ordering {
+    let c = a.outdoes(b)
+    if c != .Equal { return c }
     if a.whole != b.whole { return if a.whole { .Less } else { .Greater } }
     a.apart.cmp(b.apart)
 }
@@ -264,7 +281,10 @@ priv fn by_name(a: str, b: str) -> std.Ordering {
 }
 
 /// The names that fit a search, best first, as indexes. All of them in their order when nothing is typed.
-pub fn best(names: Vec<str>, query: str, most: u64) -> Vec<u64> {
+pub fn best(names: Vec<str>, query: str, most: u64) -> Vec<u64> { best_used(names, query, most, []) }
+
+/// The same, and of those that fit equally well the ones used last come first. `used` says when that was for each, in seconds.
+pub fn best_used(names: Vec<str>, query: str, most: u64, used: Vec<i64>) -> Vec<u64> {
     let out: Vec<u64> = []
     if std.text.trim(query) == "" { for i in 0..std.num.min(names.len(), most) { out.push(i) }; return out }
     let q = Needle.of(query)
@@ -275,6 +295,7 @@ pub fn best(names: Vec<str>, query: str, most: u64) -> Vec<u64> {
     found.sort_by({ a, b =>
         let c = a.1.beats(b.1)
         if c != .Equal { c }
+        else if used.len() == names.len() && used[a.0] != used[b.0] { used[b.0].cmp(used[a.0]) }
         else if a.1.start != b.1.start { a.1.start.cmp(b.1.start) }
         else if a.1.cases != b.1.cases { b.1.cases.cmp(a.1.cases) }
         else { let d = by_name(names[a.0], names[b.0]); if d != .Equal { d } else { a.0.cmp(b.0) } }
