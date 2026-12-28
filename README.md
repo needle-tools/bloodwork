@@ -6,15 +6,37 @@
 [![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-8b0000)](https://github.com/anomalyco/blood)
 [![WebGPU](https://img.shields.io/badge/WebGPU-wgpu--native-005a9c?logo=webgpu&logoColor=white)](https://github.com/gfx-rs/wgpu-native)
 
-**Get your disk's bloodwork done.** Bloodwork is a native Mac app that maps all your git repositories: how big they are, what depends on what, what's filling your disk, and what your coding agents changed. Written in [Blood](https://github.com/anomalyco/blood), drawn with WebGPU, MIT licensed.
+**Get your disk's bloodwork done.** Bloodwork is a native Mac app that maps all your git repositories: how big they are, what depends on what, what's filling your disk, and what your coding agents are doing right now. Written in [Blood](https://github.com/anomalyco/blood), drawn with WebGPU, MIT licensed.
 
-**[Download Bloodwork](https://github.com/needle-tools/bloodwork/releases/latest)** for Macs with Apple silicon and macOS 15 or later.
+**[Download Bloodwork](https://github.com/needle-tools/bloodwork/releases/latest)** for Macs with Apple silicon and macOS 15 or later. It also runs on Windows 11, if you [build it yourself](#build-it-yourself).
 
 ![65 projects as cells in seven groups, with lines between those that use each other](docs/map.webp)
 
 Each cell is a git repository, sized by disk space. Lines are dependencies. Related projects sit together. Zoom in for folders and files.
 
 ## Features
+
+### What your agents are doing right now
+
+Press L to follow every session at work: Claude Code, Codex, opencode and pi, next to each other on one map. Each has its own colour and leaves a trail from file to file. The bar below says what it's doing, and lights up when it's waiting for you.
+
+![Five agent sessions at work on the map, one of them waiting for an answer](docs/live.webp)
+
+Click one to follow only that. While a command runs, you see what it prints, how its tests go and which programs are at work. Every step is listed: point at one to read the command, its output and the file it's about, be it code, a picture or a 3D model. Subagents are one row each, and a click takes you to their own steps.
+
+Drag the timeline to go back and replay what happened, and press Live to return to now. When it's done, you see what it did: the projects it worked in, where code grew or shrank, its tools, time and cost.
+
+### What your coding agents did
+
+Replay finished sessions on the map, all at once or one at a time. To find an old one, press ⌘K and write what you remember of it: "the session where we converted the models".
+
+![Seven agent sessions replayed together, with the projects they worked in lit up](docs/sessions.webp)
+
+Orange is a change, green is a commit. Open any step to read that part of the transcript. "To review" lists what agents changed and nobody committed yet. Pick Today, Week or Month to see what they did while you were away: which projects changed, which session did how much, and what isn't committed.
+
+![One session step by step: changes in orange, commits in green, across several projects](docs/session.webp)
+
+A file's details list the sessions and commits that changed it. Pick a folder to get all sessions that worked in it.
 
 ### What filled your disk
 
@@ -27,11 +49,13 @@ The menu bar shows free space over a day, week or month, when the disk will be f
 
 Also: swap, caches, logs and temporary files.
 
-On the map, projects are broken down into packages, build files, caches and git history, with how much of it is in projects untouched for 90 days.
+Point at the diagram to see what grew or shrank at that moment. When a gigabyte comes at once, the menu names the program or the file within seconds.
+
+In Disk mode you see how much is free and what can be made again: packages, build files and caches. A folder says whether its project has work that isn't committed or pushed. Bloodwork itself deletes nothing.
 
 ### Who depends on what
 
-Select a project to see what it uses and what uses it. Isolate it to hide everything unrelated. Point at a line to see the version and where it's written down.
+Select a project to see what it uses and what uses it. Isolate it to hide everything unrelated. Point at a line to see the version and where it's written down. Lines that go the same way are bundled.
 
 ![sourdough-shop and the 16 projects connected to it, with details in a panel](docs/isolate.webp)
 
@@ -44,24 +68,6 @@ Select a file to see every file that uses it, across projects.
 Pick a package to group projects by the version they use. Here: three.js.
 
 ![Projects that use three.js, grouped by version](docs/packages.webp)
-
-### What your coding agents did
-
-Replay sessions of Claude Code, Codex, opencode and pi on the map, all at once or one at a time. To find an old one, press ⌘K and write what you remember of it: "the session where we converted the models".
-
-![Seven agent sessions replayed together, with the projects they worked in lit up](docs/sessions.webp)
-
-Orange is a change, green is a commit. Open any step to read that part of the transcript. "To review" lists what agents changed and nobody committed yet.
-
-![One session step by step: changes in orange, commits in green, across several projects](docs/session.webp)
-
-### What they're doing right now
-
-Press L to follow every session that's at work, or pick one or several. Each has its own colour and leaves a trail from file to file. The line below the map says what it's doing, and when it's waiting for you.
-
-Click one to follow only that. Its timeline appears at the bottom, with every question you asked. Drag it to go back and replay what happened, and press Live to return to now. While a command runs, you see what it prints, how its tests go and which programs are at work. Click that to see more of it. When it's done, you see what it did: the projects it worked in, where code grew or shrank, its tools, time and cost.
-
-Each subagent is one row. Click it to see its own steps, and press Escape to go back. Web pages have the icon of their site, which Bloodwork loads from there. "Load website icons" in the settings turns that off.
 
 ### Keys in your sessions
 
@@ -91,7 +97,7 @@ Replay sessions, the commits of several repositories and disk growth together, i
 | `-word`, `"two words"` | Without a word, or exactly these |
 | `by:size`, `by:date` | Order |
 
-"Show on the map" lights up the folders they're in. In the terminal it's `bloodwork files "kind:3d >100MB"`.
+"Show on the map" leaves only these files and the folders they're in. In the terminal it's `bloodwork files "kind:3d >100MB"`.
 
 Projects and files in them are also found by meaning: "planets and galaxies" finds `moon-phases` and `star-atlas`.
 
@@ -159,7 +165,7 @@ Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, yo
 
 ### Code viewer and editor
 
-Zoom into a file to read it on the map, with syntax highlighting, line numbers and a minimap. Headings and regions are named; click one to go there. Pictures, SVGs, videos, PDFs and fonts show in their cells.
+Zoom into a file to read it on the map, with syntax highlighting, line numbers and a minimap. Headings and regions are named; click one to go there. Pictures, SVGs, videos, PDFs, 3D models and fonts show in their cells. Click a 3D model, PDF, video or Office document to turn, scroll or play it right there with Quick Look. Drag any file into another app.
 
 ⌘E edits a file in its cell. Unsaved changes are kept as drafts, and a file that changed meanwhile isn't overwritten.
 
@@ -173,11 +179,11 @@ Requires Apple silicon and macOS 15 or later.
 
 Download the zip from the [latest release](https://github.com/needle-tools/bloodwork/releases/latest), unpack it and move Bloodwork to Applications. It updates itself.
 
-It maps your home folder by default. Pick another folder or the whole disk in the settings.
+It maps your home folder by default. In the settings, pick other folders and disks, also several at once and external ones, and hide what you don't want on the map, such as `**/node_modules`. Hidden folders still count, so the totals agree with the disk.
 
 To measure your home folder or the whole disk, give Bloodwork Full Disk Access in System Settings > Privacy & Security. Otherwise macOS asks for folders one by one, and Bloodwork waits for each answer. Files that are only in a cloud, such as iCloud or Google Drive, aren't downloaded.
 
-Indexing and search run on your Mac. Your files only change when you edit and save them. The index and drafts are in `~/Library/Application Support/Bloodwork`.
+Indexing and search run on your Mac. Bloodwork loads the icons of web pages that your agents read from those sites. "Load website icons" in the settings turns that off. Your files only change when you edit and save them. The index and drafts are in `~/Library/Application Support/Bloodwork`.
 
 ## Performance
 
@@ -190,20 +196,20 @@ Measuring 40,687 folders with 326,242 files on an M2 Max:
 
 Unlike `du`, Bloodwork counts data shared by APFS clones once.
 
-With 1.15 million folders and 9.9 million files:
+With 1.16 million folders and 10 million files:
 
 | | |
 | --- | --- |
-| First scan | 80 s |
-| Reopening | 35 ms |
+| First scan | 68 s |
+| Reopening | 68 ms |
 | Search, per key press | 0.8 to 4 ms |
 | Search in 17 GB of agent transcripts | 50 to 110 ms |
-| Memory, window open | about 400 MB |
-| Memory, menu bar only | about 270 MB |
+| Memory, window open | about 550 MB |
+| Memory, menu bar only | about 430 MB |
 
 ## How it works
 
-- **Index:** `getattrlistbulk` reads a whole folder per call. After the first scan, FSEvents reports changes, and only those folders are read again, including changes from while the app was closed.
+- **Index:** `getattrlistbulk` reads a whole folder per call. After the first scan, FSEvents reports changes, and only those folders are read again, including changes from while the app was closed. A [model](bloodwork/ledger_tests.blood) checks that none is missed, whatever order they arrive in and wherever Bloodwork is stopped.
 - **Map:** layout and interface are written in Blood and drawn through [wgpu-native](https://github.com/gfx-rs/wgpu-native), using our macOS backend for Blood's `ui` package in [`ui-webgpu`](ui-webgpu).
 - **Search by meaning:** [potion-code-16M](https://huggingface.co/minishlab/potion-code-16M), a static embedding model, on the CPU at about 0.14 ms per text. Works best in English.
 - **Transcripts:** memory-mapped, and only new lines are read after the first time.
@@ -219,7 +225,7 @@ Requires [Blood](https://github.com/anomalyco/blood) 0.0.25, Xcode's command lin
 blood test bloodwork
 ```
 
-On Windows it requires Blood 0.0.22, LLVM, Visual Studio's C++ tools, CMake, Git and Python 3.
+On Windows it requires Blood 0.0.25, LLVM, Visual Studio's C++ tools, CMake, Git and Python 3.
 
 ```powershell
 .\app.ps1         # builds, installs and adds it to the Start menu

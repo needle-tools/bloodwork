@@ -23,25 +23,27 @@ take() {
 take map & take isolate --isolate "$shop" & take search --query "planets and galaxies" & take packages --package three & wait
 take sessions --sessions --play all --at 95 & take session --sessions --play 6 --at 100 & take history --play "$shop" --at 80 & take file --select "$shop/src/checkout" --file slots.ts & wait
 
+# Agents at work. Their first half minute has happened already.
+python3 -I docs/demo/live.py "$demo" 30 34 & sleep 6; take live --follow all; wait
+
 # The menu: look once, let four projects grow, look again.
 grow() { mkdir -p "$projects/$1"; dd if=/dev/urandom of="$projects/$1/big.bin" bs=1m count="$2" 2>/dev/null; }
-"$demo/bloodwork" watch "$projects" "$demo/index.bin" 4 2>/dev/null
+"$demo/bloodwork" watch "$projects" "$demo/index-1.bin" 4 2>/dev/null
 grow sourdough-shop/node_modules/ovens 158; grow star-atlas/dist/tiles 104; grow tape-echo/.cache/reels 76; grow tiny-golem/target/debug 58
-"$demo/bloodwork" watch "$projects" "$demo/index.bin" 5 2>/dev/null
+"$demo/bloodwork" watch "$projects" "$demo/index-1.bin" 5 2>/dev/null
 : > "$demo/places.bin"
-"$demo/bloodwork" menu "$demo/menu.png" 1938 5 5 "$demo/index.bin" "$demo/places.bin"
+"$demo/bloodwork" menu "$demo/menu.png" 1938 5 5 "$demo/index-1.bin" "$demo/places.bin"
 
 HOME="$demo" uv run -q --no-project --with pillow python - "$demo" docs <<'PY'
 import sys
 from PIL import Image, ImageDraw
 demo, docs = sys.argv[1:]
-for name in 'map isolate search packages sessions session history file'.split():
+for name in 'map isolate search packages sessions session history file live'.split():
     Image.open(f'{demo}/{name}.png').convert('RGB').resize((1860, 1200), Image.LANCZOS).save(f'{docs}/{name}.webp', quality=88, method=6)
 # The menu, light above dark.
 m = Image.open(f'{demo}/menu.png').convert('RGB')
-k = 2820 / 1900
-for name, y in ('light', 0), ('dark', 913):
-    c = m.crop((int(18 * k), int((y + 112) * k), int(612 * k), int((y + 705) * k)))
+for name, y in ('light', 0), ('dark', 1410):
+    c = m.crop((8, y + 164, 916, y + 1166))
     mask = Image.new('L', c.size, 0)
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, c.width - 1, c.height - 1), 28, fill=255)
     c.putalpha(mask)
