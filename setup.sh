@@ -155,4 +155,10 @@ rm -f "$ui/wgpu/lib/"*.dylib "$ui/wgpu/lib/"*.dll "$ui/wgpu/lib/"*.dll.lib "$ui/
 cp ui-webgpu/*.m ui-webgpu/*.h ui-webgpu/drive.inc "$ui/mac/"
 cp ui-webgpu/wgpu_win.c "$ui/win/"
 "$python" ui-webgpu/patch.py "$ui"
+# Tests draw without a window, so this tries what a window needs.
+if [ ! "$windows" ]; then
+    clang -x objective-c -fobjc-arc -I"$ui" -I"$ui/linux" -I"$ui/mac" ui-webgpu/window.check "$ui/mac/text_mac.m" -x c -std=c17 -w -I"$ui" -I"$ui/mac" -I"$ui/wgpu/include" "$ui/linux/wgpu_linux.c" -x none "$ui/wgpu/lib/$wgpu" \
+        -framework Metal -framework QuartzCore -framework AppKit -framework CoreText -o .deps/window-check
+    .deps/window-check || { echo "The patched ui package can't draw a window" >&2; exit 1; }
+fi
 echo "$stamp" > .deps/stamp

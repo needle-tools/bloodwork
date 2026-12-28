@@ -88,6 +88,12 @@ edit("linux/wgpu_linux.c",
      ("    if (g->instance) release_instance();\n",
       "#ifdef _WIN32\n    if (g->instance) wgpuInstanceRelease(g->instance);\n#else\n    if (g->instance) release_instance();\n#endif\n"),
      ("WGPUBackendType_Vulkan;", "\n#ifdef _WIN32\n        ui_win_vulkan ? WGPUBackendType_Vulkan : WGPUBackendType_D3D12;\n#else\n        WGPUBackendType_Metal;\n#endif"),
+     # Before a window opens, it looks for a card. That has to be with what draws here, not with Vulkan.
+     ("            .backends = WGPUInstanceBackend_Vulkan,\n",
+      "#ifdef _WIN32\n            .backends = ui_win_vulkan ? WGPUInstanceBackend_Vulkan : WGPUInstanceBackend_DX12,\n#else\n            .backends = WGPUInstanceBackend_Metal,\n#endif\n"),
+     ("            fprintf(stderr, \"ui wgpu: no Vulkan graphics adapter; install a Vulkan driver and \"\n"
+      "                            \"loader (libvulkan.so.1)\\n\");\n",
+      "            fprintf(stderr, \"ui wgpu: no graphics card that can draw here\\n\");\n"),
      # Of two graphics cards, the one that draws the map without a delay.
      ("    aopts.compatibleSurface = g->surface;\n", "    aopts.compatibleSurface = g->surface;\n#ifdef _WIN32\n    aopts.powerPreference = ui_win_saves_power() ? WGPUPowerPreference_LowPower : WGPUPowerPreference_HighPerformance;\n#endif\n"),
      # The window's sidebar material shows through where nothing is drawn. Core Animation blends
