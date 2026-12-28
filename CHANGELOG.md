@@ -42,6 +42,7 @@
 - Less work in the background: folders that a build changes all the time are read less often, git is asked less while you work in another app, and with the window closed Bloodwork takes well under 1% of a processor core.
 - The menu knows within minutes what filled the disk, instead of after up to three hours. Places outside of the scanned folder, such as caches and temporary files, are read once, and then only where something changed.
 - Starting takes much less work: git is only asked about projects in which something changed since the last time, and about submodules.
+- A right click selects what it's on, and its menu has icons again on macOS 27.
 - A folder with very many files or folders no longer ends at "210 more": zoom in or click, and the cell opens.
 - Pictures, videos and 3D models fill their cell, and show up from further away.
 - Files that are seen as a whole no longer show patterns that aren't there.

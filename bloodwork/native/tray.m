@@ -516,6 +516,8 @@ void bloodwork_choose(const uint8_t *lines, uint64_t len) { if (kept_in("menu", 
             NSMenuItem *item = [menu addItemWithTitle:parts[1] action:@selector(pick:) keyEquivalent:@""];
             item.target = target; item.tag = n++;
             item.image = [NSImage imageWithSystemSymbolName:parts[0] accessibilityDescription:nil];
+            // Since macOS 27 they're hidden otherwise.
+            if (@available(macOS 27, *)) item.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
         }
         NSView *view = g_right_in;
         NSPoint at = [view convertPoint:g_right fromView:nil];
@@ -544,15 +546,16 @@ void bloodwork_open_file(const uint8_t *path, uint64_t len) { if (kept_in("opene
 static BloodworkLook *g_look;
 static bool looking(void) { return QLPreviewPanel.sharedPreviewPanelExists && QLPreviewPanel.sharedPreviewPanel.visible; }
 
-// Opens it, or closes it when it's open. With `follow` it only changes what an open one shows.
+// Opens it, or closes it when it shows this already. With `follow` it only changes what an open one shows.
 void bloodwork_quick_look(const uint8_t *path, uint64_t len, uint8_t follow) {
     if (follow && !looking()) return;
     if (kept_in("looked at", path, len)) return;
     @autoreleasepool {
-        if (!follow && looking()) { [QLPreviewPanel.sharedPreviewPanel orderOut:nil]; return; }
         if (!g_look) g_look = [BloodworkLook new];
         NSURL *at = [NSURL fileURLWithPath:text(path, len)];
-        if (follow && [g_look.at isEqual:at]) return;
+        const bool same = [g_look.at isEqual:at];
+        if (!follow && same && looking()) { [QLPreviewPanel.sharedPreviewPanel orderOut:nil]; return; }
+        if (follow && same) return;
         g_look.at = at;
         QLPreviewPanel *panel = QLPreviewPanel.sharedPreviewPanel;
         panel.dataSource = g_look;

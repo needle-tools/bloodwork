@@ -1390,7 +1390,10 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     let now: [u64; 5] = [s.selected.to_u64() + 1, l.version, s.listed, s.now_s.to_u64() / 60, if s.reel.what == .Nothing { 0 } else { s.reel.now() + 1 }]
     let same = true
     for i in 0..5 { if now[i] != s.told[i] { same = false } }
-    if !same { s.told = now; s.panel = s.describe(l.index.tree); if from_top(s.panel.path) { DesktopSys.quick_look(std.bytes.of_str(s.panel.path), true) } }
+    if !same { s.told = now; let before = s.panel.path.clone(); s.panel = s.describe(l.index.tree)
+        // Quick Look goes along when something else is selected, and only then.
+        if before != s.panel.path && from_top(s.panel.path) { DesktopSys.quick_look(std.bytes.of_str(s.panel.path), true) }
+    }
     if pending { s.due = std.perf.now_ns() + 8_000_000 }
     // How long someone has been waiting is a matter of time alone.
     else if s.watch.on && s.due == 0 { s.due = std.perf.now_ns() + 1_000_000_000 }
@@ -2026,6 +2029,22 @@ pub fn App.point(mut s: App, x: f32, y: f32) {
     s.wire = if s.hover == NONE && s.strand is .None && s.tie == 0 { s.wire_at(x.to_f64(), y.to_f64()) } else { .None }
 }
 
+/// Selects the file or folder at a point.
+pub fn App.select_at(mut s: App, x: f32, y: f32) needs { DesktopSys } {
+    if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 }
+    s.tied = .None; s.shut = .None; s.trail.clear()
+    s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected
+    s.hold("")
+}
+
+/// Whether the selected file is at a point, and small enough that dragging it doesn't mean moving the map.
+pub fn App.takes_along(s: App, x: f32, y: f32) -> bool {
+    if !s.has_file() || s.folder_at(x, y) != s.selected || s.file_at(x, y) != s.file { return false }
+    let m = s.map()
+    let .Some(i) = m.hit(x.to_f64(), y.to_f64()) else { return false }
+    m.cells[i].r * 2.0 < std.f64.min(m.free_w(), m.free_h()) * 0.6
+}
+
 /// Says which file can be dragged out from here.
 priv fn App.hold(mut s: App, path: str) needs { DesktopSys } {
     if s.held_file == path { return }
@@ -2132,7 +2151,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Move { x, y } => {
             if s.pressed {
                 s.moved += std.f32.abs(x - s.px) + std.f32.abs(y - s.py)
-                if s.moved > 4.0 {
+                // A file that's dragged out leaves the map where it is.
+                if s.moved > 4.0 && s.held_file == "" {
                     s.reel.follow = false; s.watch.view = false
                     let dx = (x - s.px).to_f64()
                     let dy = (y - s.py).to_f64()
@@ -2141,7 +2161,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 s.px = x; s.py = y
             } else {
                 let (a, b, c, wire, strand, tie) = (s.hover, s.hover_up, s.hover_leaf, s.wire, s.strand, s.tie)
-                s.hold(if s.on_map(x, y) && s.has_file() && s.folder_at(x, y) == s.selected && s.file_at(x, y) == s.file { s.panel.path.clone() } else { "" })
+                s.hold(if s.on_map(x, y) && s.takes_along(x, y) { s.panel.path.clone() } else { "" })
                 if s.on_map(x, y) { s.point(x, y) } else { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }
                 s.px = x; s.py = y
                 let over = if s.on_ruler(x, y) { x } else { -1.0 }
@@ -2159,7 +2179,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.moved <= 4.0 && !s.flying && s.hover == NONE { if s.wire is .Some(k) { s.tied = .Some(s.ends_of(k)); s.selected = 0u32; s.listed += 1; s.make_room(); return } }
             // The rest opens on its own when it's near, so that's where a click on it goes.
             if s.moved <= 4.0 && !s.flying && s.dive_in(x, y, false) { return }
-            if s.moved <= 4.0 && !s.flying { if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 }; s.tied = .None; s.shut = .None; s.trail.clear(); s.selected = s.folder_at(x, y); s.file = s.file_at(x, y); s.file_of = s.selected; s.hold("") }
+            if s.moved <= 4.0 && !s.flying { s.select_at(x, y) }
         }
         .Tip(key, text, keys, at) => { s.tip.over(key, text, keys, at); s.fading = true; return }
         .LogHit(y) => {
