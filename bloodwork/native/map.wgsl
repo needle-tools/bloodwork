@@ -214,7 +214,8 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
   // An open cell is a darker floor for what's in it.
   col = mix(col, col * 0.62, c.open) + hot * vec3f(0.022, 0.03, 0.034);
   // The outline, brighter where the light falls on it.
-  let glint = pow(cos(angle - 2.17) * 0.5 + 0.5, 1.35);
+  // Never below 0: right across from the light, some graphics chips round the cosine to a bit less than -1, and that has no power.
+  let glint = pow(max(cos(angle - 2.17) * 0.5 + 0.5, 0.0), 1.35);
   let stroke = mix(mix(tint_, hex(0xc7d4e4u), 0.3), hex(0xfff0bbu), picked);
   var rim = mix(mix(mix(stroke, hex(0x52728du), (1.0 - glint) * 0.26), pale, glint * 0.59), mix(stroke, pale, glint * 0.16), picked);
   rim = mix(rim, mix(gate_tint, pale, glint * 0.16), gate);
