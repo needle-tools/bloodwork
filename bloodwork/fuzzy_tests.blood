@@ -1,0 +1,27 @@
+namespace bloodwork
+
+test "names are found and put in order the way uFuzzy does it" {
+    let names: Vec<str> = ["bread-oven", "breadOven.usda", "oven_bread_old", "OvenBread", "my-oven", "ovens", "oven", "butter", "crust2024.usd", "crust-2025", "encrusted", "sourdough starter", "crusty/loaf"]
+    // What uFuzzy 1.0.19 says, first with `intraMode: 0`, and with `intraMode: 1` when that finds nothing. "oven" itself comes first here.
+    let said: Vec<(str, Vec<u64>)> = [
+        ("bread oven", [0u64, 1u64, 2u64, 3u64]), ("oven", [6u64, 2u64, 3u64, 4u64, 0u64, 1u64, 5u64]), ("crust", [9u64, 8u64, 12u64, 10u64]),
+        ("crust 2025", [9u64]), ("2025 crust", [9u64]), ("oven -bread", [6u64, 4u64, 5u64]), ("\"oven_bread\"", [2u64]),
+        ("suordough", [11u64]), ("sourdugh", [11u64]), ("tet", [7u64]), ("buter", [7u64]), ("braed ovne", [1u64, 0u64, 3u64, 2u64]), ("crumb", [])
+    ]
+    for (query, want) in said { assert best(names, query, 99) == want }
+    assert best(names, "Oven", 1) == [6u64]
+    assert best(names, "oven", 2) == [6u64, 2u64]
+}
+
+test "a word may have one error, more of it the longer it is, and never in its first letter" {
+    let q = Needle.of("oven")
+    assert q.fit("ovven", true) is .Some(_) && q.fit("oevn", true) is .Some(_)
+    assert q.fit("oben", true) is .None && q.fit("aven", true) is .None && q.fit("ovven", false) is .None
+    assert Needle.of("bread").fit("broad", true) is .Some(_) && Needle.of("bread").fit("brod", true) is .None
+    assert Needle.of("2025").fit("2052", true) is .None
+}
+
+test "letters outside of ASCII belong to their word" {
+    assert best(["br-tchen", "brötchen"], "brötchen", 9) == [1u64]
+    assert Needle.of("").fit("oven", true) is .None && Needle.of("--").fit("oven", true) is .None
+}

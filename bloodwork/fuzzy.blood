@@ -1,0 +1,284 @@
+/// Which names fit what someone types, and in which order: uFuzzy's matching and ranking by Leon Sorokin, MIT licensed,
+/// https://github.com/leeoniya/uFuzzy, with one error allowed per word (its `intraMode: 1`) and words in any order.
+///
+/// Three things differ. Letters outside of ASCII are letters and don't split words. A name that's all there is to the search comes
+/// before longer ones. And errors only count when nothing fits without them.
+namespace bloodwork
+
+/// Words of a search that may come in any order. With more of them only the order they're typed in counts.
+priv const ANY_ORDER: u64 = 5
+priv const NO_END: u64 = 0xFFFF_FFFF_FFFF
+
+/// Letters or digits of a word. `free` says that anything can come before it, which is so for the first of each word.
+priv struct Bit { text: Vec<u8>, free: bool, word: u64, exact: bool }
+priv struct Term { low: Vec<u8>, cased: Vec<u8>, exact: bool }
+
+/// What someone typed, taken apart.
+pub struct Needle {
+    terms: Vec<Term> = []
+    nots: Vec<Vec<u8>> = []
+    /// The pieces for each order of the words, the one that was typed first.
+    orders: Vec<(Vec<u64>, Vec<Bit>)> = []
+}
+
+/// How well a name fits.
+@derive(Copy)
+pub struct Fit {
+    /// Which order of the words it is.
+    pub order: u64 = 0
+    /// Letters of words that are there without an error.
+    pub chars: u64 = 0
+    /// Letters too many inside of words.
+    pub extra: u64 = 0
+    /// Two for each whole word and each that starts where a word does, one for each that starts with a capital inside of one.
+    pub bounds: u64 = 0
+    /// The name is what was typed.
+    pub whole: bool = false
+    /// Letters between words.
+    pub apart: u64 = 0
+    pub start: u64 = 0
+    /// Words with the same capitals.
+    pub cases: u64 = 0
+}
+
+@inline(always) priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline(always) priv fn letter_at_all(c: u8) -> bool { let l = low_of(c); (l >= 'a' && l <= 'z') || c >= 0x80u8 }
+@inline(always) priv fn any_letter(c: u8) -> bool { let l = low_of(c); (l >= 'a' && l <= 'z') || is_digit(c) || c == '\'' }
+
+/// How strong the start of a word is at `i`: 2 after a space or a sign, 1 between letters and digits or before a capital.
+priv fn edge_at(t: [u8], i: u64) -> u64 {
+    if i == 0 || i >= t.len { return 2 }
+    let (a, b) = (t[i - 1], t[i])
+    if letter_at_all(a) && is_digit(b) || is_digit(a) && letter_at_all(b) || (a >= 'a' && a <= 'z' && b >= 'A' && b <= 'Z') { 1 } else { 0 }
+}
+priv fn left_edge(t: [u8], i: u64) -> u64 { if i == 0 || (!letter_at_all(t[i - 1]) && !is_digit(t[i - 1])) { 2 } else { edge_at(t, i) } }
+priv fn right_edge(t: [u8], i: u64) -> u64 { if i >= t.len || (!letter_at_all(t[i]) && !is_digit(t[i])) { 2 } else { edge_at(t, i) } }
+
+@inline(always) priv fn same_at(t: [u8], at: u64, want: [u8]) -> bool {
+    if at + want.len > t.len { return false }
+    for i in 0..want.len { if low_of(t[at + i]) != want[i] { return false } }
+    true
+}
+
+/// How many ways there are to read a piece: as it is, and with each error it may have.
+@inline(always) priv fn ways_of(run: [u8]) -> u64 { if run.len < 3 || is_digit(run[0]) { 1 } else { 1 + 4 * (run.len - 1) } }
+
+/// Where a piece ends that begins at `at`, read one of its ways, or NO_END. The first letter is always right. Short words have
+/// fewer errors: two letters swapped from three letters on, one too many from four, and one wrong or missing from five.
+priv fn end_of_way(t: [u8], at: u64, run: [u8], way: u64) -> u64 {
+    if way == 0 { return if same_at(t, at, run) { at + run.len } else { NO_END } }
+    let n = run.len
+    let (what, i) = ((way - 1) / (n - 1), (way - 1) % (n - 1))
+    if n < 5 && (what == 0 || what == 2 || (what == 3 && n < 4)) { return NO_END }
+    if at + 1 >= t.len || low_of(t[at]) != run[0] || (n > 3 && run[0] != run[1] && low_of(t[at + 1]) == run[0]) { return NO_END }
+    if !same_at(t, at + 1, run[1..(1 + i)]) { return NO_END }
+    let p = at + 1 + i
+    let (q, rest) = (p, 1 + i)
+    match what {
+        0 => { if p >= t.len || !any_letter(t[p]) { return NO_END }; q = p + 1; rest = 2 + i }
+        1 => {
+            if 2 + i >= n || run[1 + i] == run[2 + i] || p + 2 > t.len || low_of(t[p]) != run[2 + i] || low_of(t[p + 1]) != run[1 + i] { return NO_END }
+            q = p + 2; rest = 3 + i
+        }
+        2 => { rest = 2 + i }
+        _ => { if p >= t.len || !any_letter(t[p]) { return NO_END }; q = p + 1 }
+    }
+    if same_at(t, q, run[rest..n]) { q + n - rest } else { NO_END }
+}
+
+/// Puts the pieces from `j` on at the first places where all of them fit. `dead` has from where on each piece is known not to.
+priv fn place_pieces(t: [u8], pieces: Vec<Bit>, j: u64, from: u64, errors: bool, mut spans: Vec<(u64, u64)>, mut dead: Vec<u64>) -> bool {
+    if j == pieces.len() { return true }
+    let run = pieces[j].text
+    let ways = if errors && !pieces[j].exact { ways_of(run) } else { 1u64 }
+    let last = if pieces[j].free { t.len } else { from + 1 }
+    let p = from
+    while p < last && p < t.len {
+        if low_of(t[p]) == run[0] { for w in 0..ways {
+            let e = end_of_way(t, p, run, w)
+            if e == NO_END || (j + 1 < pieces.len() && pieces[j + 1].free && e >= dead[j + 1]) { continue }
+            spans[j] = (p, e)
+            if place_pieces(t, pieces, j + 1, e, errors, mut spans, mut dead) { return true }
+        } }
+        p += 1
+    }
+    if pieces[j].free && from < dead[j] { dead[j] = from }
+    false
+}
+
+/// Where `word` ends that begins at `at` with one error at most, or 0.
+pub fn nearly_at(t: [u8], at: u64, word: [u8]) -> u64 {
+    for w in 0..ways_of(word) { let e = end_of_way(t, at, word, w); if e != NO_END { return e } }
+    0
+}
+
+/// Orders of `n` things, as Heap's algorithm gives them, which is what uFuzzy goes by.
+priv fn orders_of(n: u64) -> Vec<Vec<u64>> {
+    let now: Vec<u64> = []
+    for i in 0..n { now.push(i) }
+    let out: Vec<Vec<u64>> = [now.clone()]
+    let c: Vec<u64> = Vec.filled(n, 0u64)
+    let i: u64 = 1
+    while i < n {
+        if c[i] < i {
+            let k = if i % 2 == 1 { c[i] } else { 0u64 }
+            let p = now[i]
+            now[i] = now[k]
+            now[k] = p
+            c[i] += 1
+            i = 1
+            out.push(now.clone())
+        } else { c[i] = 0; i += 1 }
+    }
+    out
+}
+
+priv fn low_letters(s: [u8]) -> Vec<u8> { let out: Vec<u8> = []; for b in s { out.push(low_of(b)) }; out }
+
+/// Takes a search apart. Words are what's between spaces and signs, `"some words"` have to be there as they are, and a
+/// name with a word that has a minus in front doesn't fit.
+pub fn Needle.of(text: str) -> Needle {
+    let out = Needle {}
+    let t = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == '"' {
+            let e = i + 1
+            while e < t.len() && t[e] != '"' { e += 1 }
+            if e < t.len() && e > i + 1 { out.terms.push(Term { low: low_letters(t[(i + 1)..e]), cased: std.slice.to_vec(t[(i + 1)..e]), exact: true }); i = e + 1; continue }
+        }
+        let skip = t[i] == '-' && (i == 0 || t[i - 1] == ' ')
+        let a = if skip { i + 1 } else { i }
+        let e = a
+        while e < t.len() && (letter_at_all(t[e]) || is_digit(t[e]) || t[e] == '\'') { e += 1 }
+        if e == a { i += 1; continue }
+        if skip { out.nots.push(low_letters(t[a..e])) } else { out.terms.push(Term { low: low_letters(t[a..e]), cased: std.slice.to_vec(t[a..e]), exact: false }) }
+        i = e
+    }
+    let n = out.terms.len()
+    if n == 0 { return out }
+    let all: Vec<Vec<u64>> = if n <= ANY_ORDER { orders_of(n) } else { [Vec.from_fn(n, { k => k })] }
+    for order in all {
+        let pieces: Vec<Bit> = []
+        for w in 0..n {
+            let term = out.terms[order[w]]
+            let a: u64 = 0
+            while a < term.low.len() {
+                let e = if term.exact { term.low.len() } else { a + 1 }
+                while e < term.low.len() && is_digit(term.low[e]) == is_digit(term.low[a]) { e += 1 }
+                pieces.push(Bit { text: std.slice.to_vec(term.low[a..e]), free: a == 0, word: w, exact: term.exact })
+                a = e
+            }
+        }
+        out.orders.push((order.clone(), move pieces))
+    }
+    out
+}
+
+/// The words in a text, in lower case.
+pub fn word_parts(text: str) -> Vec<str> { Needle.of(text.replace("\"", " ").replace("-", " ")).terms.map({ x => std.text.from_utf8_lossy(x.low) }) }
+
+/// Whether a word is anywhere in a name, without an error.
+priv fn has_low(t: [u8], word: [u8]) -> bool { for i in 0..t.len { if same_at(t, i, word) { return true } }; false }
+
+/// How well a name fits, or none if it doesn't.
+pub fn Needle.fit(q: Needle, name: str, errors: bool) -> Option<Fit> {
+    let t = std.bytes.of_str(name)
+    let n = q.terms.len()
+    if n == 0 { return .None }
+    for w in q.nots { if has_low(t, w) { return .None } }
+    // Most names already fail at a word, whatever the order.
+    if !errors { for w in q.terms { if !has_low(t, w.low) { return .None } } }
+    for k in 0..q.orders.len() {
+        let (order, pieces) = q.orders[k]
+        let spans: Vec<(u64, u64)> = Vec.filled(pieces.len(), (0u64, 0u64))
+        let dead: Vec<u64> = Vec.filled(pieces.len(), NO_END)
+        if !place_pieces(t, pieces, 0, 0, errors, mut spans, mut dead) { continue }
+        let words: Vec<(u64, u64)> = Vec.filled(n, (0u64, 0u64))
+        for i in 0..pieces.len() { if pieces[i].free { words[pieces[i].word] = spans[i] } else { words[pieces[i].word].1 = spans[i].1 } }
+        let f = Fit { order: k, whole: true }
+        for w in 0..n {
+            let term = q.terms[order[w]]
+            let long = term.low.len()
+            let (a, e) = words[w]
+            let full = e - a == long && same_at(t, a, term.low)
+            if !full {
+                // It may be there without an error further on, before the next word.
+                let next = if w + 1 < n { words[w + 1].0 } else { t.len() }
+                let p = e
+                while p + long <= next && !full { if same_at(t, p, term.low) { full = true; a = p; e = p + long }; p += 1 }
+                words[w] = (a, e)
+            }
+            if std.bytes.eq(t[a..e], term.cased) { f.cases += 1 }
+            if full {
+                let (l, r) = (left_edge(t, a), right_edge(t, e))
+                f.chars += long
+                f.bounds += l + (if l > 0 && r > 0 { 2 } else { 0 })
+            } else { f.whole = false }
+            if e - a > long { f.extra += e - a - long }
+            let before = if w > 0 { words[w - 1].1 } else { 0u64 }
+            for i in before..a { if letter_at_all(t[i]) || is_digit(t[i]) { f.whole = false } }
+            if w > 0 { f.apart += a - before } else { f.start = a }
+        }
+        if words[n - 1].1 != t.len() { f.whole = false }
+        return .Some(f)
+    }
+    .None
+}
+
+/// Which of two fits is better, by how the words are there: what decides between groups of results.
+pub fn Fit.beats(a: Fit, b: Fit) -> std.Ordering {
+    if a.order != b.order { return a.order.cmp(b.order) }
+    if a.chars != b.chars { return b.chars.cmp(a.chars) }
+    if a.extra != b.extra { return a.extra.cmp(b.extra) }
+    if a.bounds != b.bounds { return b.bounds.cmp(a.bounds) }
+    if a.whole != b.whole { return if a.whole { .Less } else { .Greater } }
+    a.apart.cmp(b.apart)
+}
+
+/// Signs as they're sorted, before digits and letters.
+priv const SIGNS: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+priv fn rank_of(c: u8) -> u64 { std.slice.find_index(std.bytes.of_str(SIGNS), { x => x == c }) ?? (100 + low_of(c).to_u64()) }
+
+/// Names in the order of the alphabet, numbers by how much they are.
+priv fn by_name(a: str, b: str) -> std.Ordering {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let (i, j) = (0u64, 0u64)
+    while i < x.len() && j < y.len() {
+        if is_digit(x[i]) && is_digit(y[j]) {
+            while i < x.len() && x[i] == '0' { i += 1 }
+            while j < y.len() && y[j] == '0' { j += 1 }
+            let (p, q) = (i, j)
+            while p < x.len() && is_digit(x[p]) { p += 1 }
+            while q < y.len() && is_digit(y[q]) { q += 1 }
+            if p - i != q - j { return (p - i).cmp(q - j) }
+            while i < p { if x[i] != y[j] { return x[i].cmp(y[j]) }; i += 1; j += 1 }
+            continue
+        }
+        let (r, s) = (rank_of(x[i]), rank_of(y[j]))
+        if r != s { return r.cmp(s) }
+        i += 1
+        j += 1
+    }
+    (x.len() - i).cmp(y.len() - j)
+}
+
+/// The names that fit a search, best first, as indexes. All of them in their order when nothing is typed.
+pub fn best(names: Vec<str>, query: str, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if std.text.trim(query) == "" { for i in 0..std.num.min(names.len(), most) { out.push(i) }; return out }
+    let q = Needle.of(query)
+    let found: Vec<(u64, Fit)> = []
+    for errors in [false, true] {
+        if found.len() == 0 { for i in 0..names.len() { if q.fit(names[i], errors) is .Some(f) { found.push((i, f)) } } }
+    }
+    found.sort_by({ a, b =>
+        let c = a.1.beats(b.1)
+        if c != .Equal { c }
+        else if a.1.start != b.1.start { a.1.start.cmp(b.1.start) }
+        else if a.1.cases != b.1.cases { b.1.cases.cmp(a.1.cases) }
+        else { let d = by_name(names[a.0], names[b.0]); if d != .Equal { d } else { a.0.cmp(b.0) } }
+    })
+    for f in found { if out.len() < most { out.push(f.0) } }
+    out
+}

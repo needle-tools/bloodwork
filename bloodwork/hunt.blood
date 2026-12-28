@@ -49,8 +49,37 @@ priv fn name_of_letter(starts: [u32], from: u64, to: u64, at: u32) -> u64 {
     a
 }
 
-/// Goes through names `from..to` for one word. `mode`: 0 anywhere, 1 only at the start, 2 only at the end, 3 the whole name.
+/// The whole name counts most, then its start, then the start of a word in it.
+@inline(always) priv fn worth(t: [u8], a: u64, b: u64, first: u64, end: u64) -> u32 {
+    let ends = end == b || t[end] == '.'
+    if first == a { return if ends { 100u32 } else { 80u32 } }
+    if !in_word(t[first - 1]) || (t[first] >= 'A' && t[first] <= 'Z' && t[first - 1] >= 'a') { if ends { 66u32 } else { 58u32 } } else { 36u32 }
+}
+
+/// Goes through names `from..to` for one word that may have an error.
+priv fn find_nearly(starts: [u32], t: [u8], from: u64, to: u64, word: [u8], bit: u32, words: u32, mut out: [u32]) {
+    let c = word[0]
+    let up = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+    let end = starts[to].to_u64()
+    let name = from
+    let at = starts[from].to_u64()
+    while at < end {
+        at = next_of(t, at, end, c, up)
+        if at >= end { break }
+        name = name_of_letter(starts, name, to, at.to_u32())
+        let (a, b) = (starts[name].to_u64(), starts[name + 1].to_u64())
+        let e = nearly_at(t[a..b], at - a, word)
+        if e > 0 {
+            out[name - from] = (out[name - from] | bit) + ((worth(t, a, b, at, a + e) / words) << 16u32)
+            // One is enough.
+            at = b
+        } else { at += 1 }
+    }
+}
+
+/// Goes through names `from..to` for one word. `mode`: 0 anywhere, 1 only at the start, 2 only at the end, 3 the whole name, 4 with an error.
 priv fn find_word(starts: [u32], t: [u8], from: u64, to: u64, word: [u8], mode: u8, bit: u32, words: u32, mut out: [u32]) {
+    if mode == 4u8 { find_nearly(starts, t, from, to, word, bit, words, mut out); return }
     let key = rare_at(word)
     let c = word[key]
     let up = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
@@ -69,11 +98,7 @@ priv fn find_word(starts: [u32], t: [u8], from: u64, to: u64, word: [u8], mode: 
         let (a, b) = (starts[name].to_u64(), starts[name + 1].to_u64())
         if first + n > b || ((mode & 1u8) != 0u8 && first != a) || ((mode & 2u8) != 0u8 && first + n != b) { continue }
         if (out[name - from] & bit) != 0u32 { continue }
-        // The whole name counts most, then its start, then the start of a word in it.
-        let begins = first == a || !in_word(t[first - 1]) || (t[first] >= 'A' && t[first] <= 'Z' && t[first - 1] >= 'a')
-        let ends = first + n == b || t[first + n] == '.'
-        let fit = if first == a { if ends { 100u32 } else { 80u32 } } else if begins { if ends { 66u32 } else { 58u32 } } else { 36u32 }
-        out[name - from] = (out[name - from] | bit) + ((fit / words) << 16u32)
+        out[name - from] = (out[name - from] | bit) + ((worth(t, a, b, first, first + n) / words) << 16u32)
     }
 }
 

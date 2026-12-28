@@ -93,6 +93,28 @@ test "a word can be in the name or in any folder above it, and names come first"
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
+priv fn hunted(t: Tree, ask: str, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { t.hunt(Wish.read(ask, 0, ""), 9, false, calm) }
+
+test "files are in the order their names fit, and a word with an error finds them when nothing else is there" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |raw: str| {
+        let dir = tidy_path(raw)
+        a_disk(dir)
+        let t = index_of(dir).tree
+        let calm = t.calmness()
+        let all = hunted(t, "castle", calm)
+        assert all.count == 7 && !all.nearly && all.hits.len() == 7
+        assert t.catch_path(all.hits[0]) == "$dir/shop/assets/castle-wall.glb"
+        let near = hunted(t, "rodmap", calm)
+        assert near.nearly && near.count == 1 && t.catch_path(near.hits[0]) == "$dir/old/roadmap.pdf"
+        // Whatever is between the words.
+        let apart = hunted(t, "castle_wall", calm)
+        assert apart.nearly && t.catch_path(apart.hits[0]) == "$dir/shop/assets/castle-wall.glb"
+        assert hunted(t, "caslte kind:3d", calm).count == 4
+        assert hunted(t, "nothere", calm).count == 0 && !hunted(t, "nothere", calm).nearly
+        assert t.hunt(Wish.read("castle", 0, ""), 2, false, calm).hits.len() == 2
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
 test "files follow the disk, and are the same after saving, tidying and loading" {
     provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |raw: str| {
         // As the app has it.

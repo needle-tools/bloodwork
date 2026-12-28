@@ -1777,11 +1777,11 @@ pub fn App.follow(mut s: App, t: Tree) {
 }
 
 /// Adds the best of `all` to what Jump to found, below a heading.
-pub fn App.offer(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64, loose: bool) {
+pub fn App.offer(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64) {
     let names: Vec<str> = []
     for g in all { names.push(g.name.clone()) }
     let first = true
-    for i in best(names, query, most, loose) {
+    for i in best(names, query, most) {
         let g = all[i].clone()
         if s.found.any({ f => f.go == g.go }) { continue }
         g.head = if first { head.clone() } else { "" }
@@ -1813,7 +1813,7 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     if s.filters.count() > 0 { orders.push(Goal { name: "Clear filters", about: "", icon: "filter", go: .KeepAll }) }
     s.found.clear()
     let query = std.text.trim(s.query).clone()
-    if query == "" { s.quotes.clear(); s.offer("Commands", orders, "", 16, true); s.chosen = 0; return }
+    if query == "" { s.quotes.clear(); s.offer("Commands", orders, "", 16); s.chosen = 0; return }
     let projects: Vec<Goal> = []
     for p in s.full.list { projects.push(Goal { name: p.name.clone(), about: "${kind_word(p)}${size_text(p.bytes)}", icon: if kind_icon(p) == "" { host_icon(p) } else { kind_icon(p) }, go: .GoTo(p.id) }) }
     let packages: Vec<Goal> = []
@@ -1823,12 +1823,12 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     }
     let clusters: Vec<Goal> = []
     if s.scope_ == .All { for i in 0..s.full.clusters.len() { clusters.push(Goal { name: s.full.clusters[i].name.clone(), about: "${s.full.clusters[i].members.len()} projects", icon: "overview", go: .Cluster(i) }) } }
-    if s.reel.what is .Past(_) { s.offer("Commits", s.commit_goals(), query, 6, false) }
+    if s.reel.what is .Past(_) { s.offer("Commits", s.commit_goals(), query, 6) }
     if s.reel.what is .Past(_) { for g in s.past_goals(query) { if !s.found.any({ f => f.go == g.go }) { s.found.push(g.clone()) } } }
-    s.offer("Projects", projects, query, 5, false)
-    s.offer("Packages", packages, query, 3, false)
-    s.offer("Clusters", clusters, query, 2, false)
-    s.offer("Commands", orders, query, 2, false)
+    s.offer("Projects", projects, query, 5)
+    s.offer("Packages", packages, query, 3)
+    s.offer("Clusters", clusters, query, 2)
+    s.offer("Commands", orders, query, 2)
     let ask = model.encode(spaced(query))
     let alike = study.with { mut t =>
         t.wanted = query.clone(); t.light = false
@@ -1853,7 +1853,6 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     s.append("Files about this", alike)
     if query.len() < 3 { s.quotes.clear() } else { study.with { mut t => t.ask.push(.Said(query.clone())) }; EventSys.nudge() }
     s.show_quotes()
-    if s.found.len() == 0 { s.offer("Projects", projects, query, 8, true) }
     s.rank_found()
     if s.chosen >= s.found.len() { s.chosen = 0 }
 }
@@ -1863,12 +1862,15 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
 pub fn App.rank_found(mut s: App) {
     let query = std.text.trim(s.query).clone()
     let at: Option<Msg> = if s.chosen > 0 && s.chosen < s.found.len() { .Some(s.found[s.chosen].go.clone()) } else { .None }
-    let groups: Vec<(u64, u64, u64)> = []
+    let want = Needle.of(query)
+    let groups: Vec<(Option<Fit>, u64, u64)> = []
     for i in 0..s.found.len() {
-        if i == 0 || s.found[i].head != "" { groups.push((if s.found[i].head.ends_with(" about this") || s.found[i].head == SAID_HEAD { FAR_OFF } else { closeness(s.found[i].name, query) }, i, i + 1)) } else { groups[groups.len() - 1].2 = i + 1 }
+        if i == 0 || s.found[i].head != "" { groups.push((if s.found[i].head.ends_with(" about this") || s.found[i].head == SAID_HEAD { .None } else { want.fit(s.found[i].name, true) }, i, i + 1)) } else { groups[groups.len() - 1].2 = i + 1 }
     }
+    // Those that fit equally well stay in their order.
+    groups.sort_by({ a, b => match (a.0, b.0) { (.Some(f), .Some(g)) => { let c = f.beats(g); if c != .Equal { c } else { a.1.cmp(b.1) } }, (.Some(_), .None) => .Less, (.None, .Some(_)) => .Greater, _ => a.1.cmp(b.1) } })
     let sorted: Vec<Goal> = []
-    for near in 0..(FAR_OFF + 1) { for g in groups { if g.0 == near { for i in g.1..g.2 { sorted.push(s.found[i].clone()) } } } }
+    for g in groups { for i in g.1..g.2 { sorted.push(s.found[i].clone()) } }
     s.found = move sorted
     s.chosen = if at is .Some(go) { s.found.find_index({ g => g.go == go }) ?? 0 } else { 0 }
 }

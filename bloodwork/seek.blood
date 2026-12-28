@@ -27,6 +27,8 @@ pub struct Harvest {
     pub dir_count: u64 = 0
     /// Which files of any folder fit. Only when it's asked for.
     pub sifter: Option<Sifter> = .None
+    /// Nothing had the words as they are, so these are names with an error.
+    pub nearly: bool = false
     /// Microseconds for names, folders and files.
     pub took: Vec<u64> = []
 }
@@ -239,8 +241,10 @@ pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> 
             if steps[steps.len() - 1] != "" { ask_for(mut names_, 14u8, 1u8, std.bytes.of_str(steps[steps.len() - 1])) }
         } else {
             let plain = std.bytes.of_str(word.replace("/", ""))
-            ask_for(mut names_, k.to_u8(), 0u8, plain)
-            ask_for(mut folders_, k.to_u8(), 0u8, plain)
+            // Not for words with digits: 2025 isn't nearly 2026.
+            let how = if w.errors && plain.len() > 2 && !plain.any({ c => c == ' ' || (c >= '0' && c <= '9') }) { 4u8 } else { 0u8 }
+            ask_for(mut names_, k.to_u8(), how, plain)
+            ask_for(mut folders_, k.to_u8(), how, plain)
         }
         k += 1
     }
@@ -272,12 +276,52 @@ pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> 
     out
 }
 
+/// How many files are put in order by how their names fit.
+priv const SORTED: u64 = 200
+
+/// Who comes first of names that are among other people's or not, and fit or don't. Equals stay as they were.
+priv fn in_order_of_fit(names: Vec<(bool, Option<Fit>)>) -> Vec<u64> {
+    let all: Vec<u64> = Vec.from_fn(names.len(), { i => i })
+    all.sort_by({ i, j =>
+        let (a, b) = (names[i], names[j])
+        if a.0 != b.0 { return if b.0 { .Less } else { .Greater } }
+        let c: std.Ordering = match (a.1, b.1) { (.Some(f), .Some(g)) => f.beats(g), (.Some(_), .None) => .Less, (.None, .Some(_)) => .Greater, _ => .Equal }
+        if c != .Equal { c } else { i.cmp(j) }
+    })
+    all
+}
+
+/// Finds what's asked for, with errors in words when there's nothing without, and the names that fit best first. Files among
+/// other people's packages and in what programs made stay behind the others.
+pub fn Tree.hunt(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+    let sorting = w.rank == .Best && w.words.len() > 0 && most > 0
+    let room = if sorting { std.num.max(most, SORTED) } else { most }
+    let (how, out) = (w.clone(), t.look_for(w, room, sums, calm))
+    if out.count == 0 && out.dir_count == 0 && w.words.len() > 0 {
+        let eased = w.eased()
+        let h = t.look_for(eased, room, sums, calm)
+        if h.count > 0 || h.dir_count > 0 { how = move eased; out = move h; out.nearly = true }
+    }
+    if !sorting { return out }
+    let q = how.needle()
+    let names: Vec<(bool, Option<Fit>)> = []
+    for c in out.hits { names.push((calm[c.dir.to_u64()] <= 40u8, q.fit(t.shelf.name_of(c.run, t.shelf.entry(c.run, c.file.to_u64()).name), how.errors))) }
+    let hits = out.hits.clone()
+    out.hits = in_order_of_fit(names).map({ i => hits[i] })
+    names = []
+    for d in out.dirs { names.push((calm[d.to_u64()] <= 40u8, q.fit(std.text.from_utf8_lossy(t.name(d)), how.errors))) }
+    let dirs = out.dirs.clone()
+    out.dirs = in_order_of_fit(names).map({ i => dirs[i] })
+    out.hits.truncate(most)
+    out
+}
+
 /// Folders whose own name has something of what's asked, and whose path has the rest.
 priv fn Tree.folders_like(t: Tree, w: Wish, m: Marks, full: u16, mut out: Harvest) {
     if (full & KIND_BIT) != 0u16 || (w.words.len() == 0 && !w.folders) || w.since > 0 || w.until >= 0 { return }
     let words = full & ~IN_BIT
     let top: Vec<(i64, u32)> = []
-    let keep = if w.folders { 2000u64 } else { 12u64 }
+    let keep = if w.folders { 2000u64 } else { SORTED }
     let least = -0x7FFF_FFFF_FFFF_FFFFi64
     for i in 1..t.dirs.len() {
         if (m.dirs[i] & (full | DEAD_BIT)) != full || (words != 0u16 && (m.own[i] & words) == 0u16) { continue }
