@@ -4,11 +4,13 @@
 namespace bloodwork
 
 /// How big places were at a time. Both lists are numbers of `Places.names`.
-pub struct Look_ { pub at: i64, pub used: i64, pub parents: Vec<u32> = [], pub sizes: Vec<(u32, i64)> = [], pub doings: Vec<Culprit> = [] }
+pub struct Look_ { pub at: i64, pub used: i64, pub parents: Vec<u32> = [], pub sizes: Vec<(u32, i64)> = [], pub doings: Vec<Culprit> = [],
+    /// Some places weren't read to their end, so it's replaced once they are.
+    pub part: bool = false }
 
 /// What a program did since the look before. `what` is "memory" for the one that took most of it, "wrote"
 /// for the one that wrote most, "file" for the file that one has open and "gone" when it's deleted
-/// already, and "snapshots" for how many the disk has.
+/// already, "snapshots" for how many the disk has, and "quick" when no folder was read.
 @derive(Eq)
 pub struct Culprit { pub what: str = "", pub who: str = "", pub bytes: i64 = 0, pub path: str = "" }
 
@@ -155,7 +157,34 @@ pub fn Places.glimpse(mut p: Places, g: Glimpse) {
     for s in p.looks[n - 1].sizes { let name = p.names[s.0.to_u64()]; sizes.push((name.clone(), if name == SWAP { g.swap } else { s.1 })) }
     p.add(g.at, g.used, parents, sizes)
     p.saw(g.doings)
+    p.looks[p.looks.len() - 1].doings.push(Culprit { what: QUICK })
 }
+/// Notes that the last look left places out, which it says itself then.
+pub fn Places.leave_open(mut p: Places) {
+    let n = p.looks.len()
+    if n == 0 { return }
+    p.looks[n - 1].part = true
+    p.looks[n - 1].doings.push(Culprit { what: QUICK })
+}
+
+/// Whether the last look, before the time `at`, left places out.
+pub fn Places.open_before(p: Places, at: i64) -> bool { p.looks.any({ l => l.part && l.at < at }) }
+
+/// Drops looks that left places out, now that all are read: what grew belongs to one piece of time then.
+/// One on a spike stays, or nobody would know of it.
+pub fn Places.close(mut p: Places, at: i64, used: i64) {
+    let kept: Vec<Look_> = []
+    for l in p.looks {
+        let off = l.used - used
+        if l.part && l.at < at && off < SPIKE && off > -SPIKE { continue }
+        kept.push(l.clone())
+        kept[kept.len() - 1].part = false
+    }
+    p.looks = move kept
+}
+
+/// Marks a look that read no folders.
+priv const QUICK: str = "quick"
 
 /// Keeps what was found below `parents`: every look of two days, one every three hours for
 /// eight, then one a day for a month.
@@ -283,7 +312,9 @@ fn Places.between(p: Places, i: u64, k: u64, most: u64) -> Moved {
     let held = most_of(then.doings, "snapshots").bytes
     let gone = if k + 1 < p.looks.len() { now.used - p.looks[k + 1].used } else { 0 }
     let came = if i > 0 { then.used - p.looks[i - 1].used } else { 0 }
-    let (left, why) = why_left(unseen, out.rest, came, gone, then.doings.any({ d => d.what == "snapshots" }) && most_of(seen, "snapshots").bytes > held, seen)
+    // Only what's known without reading folders is new here.
+    let blind = now.doings.any({ d => d.what == QUICK })
+    let (left, why) = why_left(blind, unseen, out.rest, came, gone, then.doings.any({ d => d.what == "snapshots" }) && most_of(seen, "snapshots").bytes > held, seen)
     out.left = left
     out.why = why
     out
@@ -312,10 +343,10 @@ priv fn Places.place_of(p: Places, path: str, k: u64) -> str {
 
 /// What to call `rest`, which no row tells about, and why that is. `unseen` of it is in no place,
 /// `came` is how much had come at the look before, and `gone` how much less there was at the next.
-priv fn why_left(unseen: i64, rest: i64, came: i64, gone: i64, snapped: bool, seen: Vec<Culprit>) -> (str, str) {
+priv fn why_left(blind: bool, unseen: i64, rest: i64, came: i64, gone: i64, snapped: bool, seen: Vec<Culprit>) -> (str, str) {
     let small = rest - unseen
     if std.num.max(unseen, -unseen) < std.num.max(LEAST_MOVE, std.num.max(small, -small)) { return ("Everything else", "Smaller changes") }
-    let elsewhere = "Outside the measured folders"
+    let elsewhere = if blind { "Folders not measured at that time" } else { "Outside the measured folders" }
     if unseen < 0 { return if came >= -unseen / 2 { ("Came and went", "Deleted again") } else { ("Elsewhere", elsewhere) } }
     let (open, wrote) = (most_of(seen, "gone"), most_of(seen, "wrote"))
     if open.bytes >= unseen / 2 { return ("Deleted files", "${open.who} still has them open") }
@@ -441,7 +472,8 @@ priv fn hidden_ones(home: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// The places beside the folder of the map. They're read once, and then only where something changed.
 pub struct Nearby { pub places: Vec<Near> = [], watched: bool = false }
-pub struct Near { pub path: str, pub ix: Index }
+/// `whole` is whether all of it was read once. Until then its size says nothing.
+pub struct Near { pub path: str, pub ix: Index, pub whole: bool = false }
 
 /// Keeps exactly these places.
 pub fn Nearby.keep(mut b: Nearby, paths: Vec<str>) needs { DiskSys, EventSys } {
@@ -480,28 +512,56 @@ pub fn Nearby.hear(mut b: Nearby, all: bool) needs { EventSys } {
 }
 priv const HEAR_BYTES: u64 = 262_144
 
-/// Reads what changed in a place, or all of it the first time. It takes its time, so nothing else has
-/// to. Says which one it is, unless it's gone or it's time to stop.
-pub fn Nearby.catch_up(mut b: Nearby, path: str, study: Mutex<Study>) -> u64 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
+/// Reads what changed in a place, or all of it the first time, for `most_ms` at most: a full disk is
+/// busy, and then a big place can take many minutes. `go_on` does the rest. Says which one it is, unless
+/// it's gone or it's time to stop.
+pub fn Nearby.catch_up(mut b: Nearby, path: str, most_ms: u64, study: Mutex<Study>) -> u64 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
     let i = b.places.find_index({ q => q.path == path }) ?? NOWHERE
     if i == NOWHERE { return NOWHERE }
     if !b.watched && !b.places[i].ix.busy() { b.places[i].ix.deep.push(0u32) }
-    b.places[i].ix.start_again(std.perf.now_ns() / 1_000_000)
+    let began = std.perf.now_ns() / 1_000_000
+    b.places[i].ix.start_again(began)
+    b.read_on(i, began + most_ms, study)
+    if study.with({ mut s => s.stop }) { NOWHERE } else { i }
+}
+
+/// Goes on with what looks left unread, for `most_ms` at most. Says whether that finished a place.
+pub fn Nearby.go_on(mut b: Nearby, most_ms: u64, study: Mutex<Study>) -> bool needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
+    let until = std.perf.now_ns() / 1_000_000 + most_ms
+    let done = false
+    for i in 0..b.places.len() {
+        if !b.places[i].ix.busy() { continue }
+        b.read_on(i, until, study)
+        if b.places[i].ix.busy() { break }
+        done = true
+    }
+    done
+}
+
+pub fn Nearby.behind(b: Nearby) -> bool { b.places.any({ q => q.ix.busy() }) }
+
+priv fn Nearby.read_on(mut b: Nearby, i: u64, until: u64, study: Mutex<Study>) needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
     while b.places[i].ix.busy() {
-        if study.with({ mut s => s.stop }) { return NOWHERE }
+        if std.perf.now_ns() / 1_000_000 >= until || study.with({ mut s => s.stop }) { return }
         let jobs = b.places[i].ix.deal()
         let pieces = read_round(jobs, b.places[i].ix.sieve, b.places[i].ix.dev, 1)
         let _ = b.places[i].ix.settle(pieces)
         std.time.sleep(std.time.millis(1))
     }
-    i
+    b.places[i].whole = true
 }
 
 /// What a look found, and the places it left out because they take long.
-priv struct Found_ { parents: Vec<str>, sizes: Vec<(str, i64)>, skipped: Vec<str> }
+priv struct Found_ { parents: Vec<str>, sizes: Vec<(str, i64)>, skipped: Vec<str>, late: bool }
 
-/// Looks at all places. Those inside the index are known already.
-priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, mut beside: Nearby, study: Mutex<Study>) -> Option<Found_> needs { FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+/// How long a look may take, and one place in it. What isn't read by then keeps the size it had.
+priv const LOOK_MS: u64 = 15_000
+priv const PLACE_MS: u64 = 3000
+priv const LEAST_MS: u64 = 100
+
+/// Looks at all places. Those inside the index are known already. With `patient` it waits for all of
+/// them, for when there's no earlier look.
+priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient: bool, mut beside: Nearby, study: Mutex<Study>) -> Option<Found_> needs { FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let (parents, sizes): (Vec<str>, Vec<(str, i64)>) = ([], [])
     let (root, tops) = live.with { mut l => (l.main_path(), l.tops()) }
     let below = if root == "/" { root.clone() } else { "$root/" }
@@ -513,12 +573,14 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, mut bes
     for q in lazy { all.push(q.clone()) }
     for h in alone { if !h.ends_with("/.codex") && !h.ends_with("/.claude") { lazy.push(h.clone()) } }
     let skipped: Vec<str> = []
+    let late = false
     // What's in the index's own folder, or in the home folder when that's inside of it.
     all.push(if home.starts_with(below) { home.clone() } else { root.clone() })
     let outside: Vec<str> = []
     for path in all { if !in_one(path, tops) && !outside.contains(path) { outside.push(path.clone()) } }
     beside.keep(outside)
     beside.hear(true)
+    let until = std.perf.now_ns() / 1_000_000 + LOOK_MS
     for i in 0..all.len() {
         let path = all[i]
         if study.with({ mut s => s.stop }) { return .None }
@@ -538,8 +600,11 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, mut bes
             for f in found { if f.1 >= LEAST_PLACE && !sizes.any({ s => s.0 == f.0 }) { sizes.push(f.clone()) } }
         } else if !slow && !beside.watched && lazy.contains(path) { skipped.push(path.clone()); continue }
         else {
-            let k = beside.catch_up(path, study)
+            let now = std.perf.now_ns() / 1_000_000
+            let left = if until > now { until - now } else { 0 }
+            let k = beside.catch_up(path, if patient { 86_400_000 } else { std.num.max(LEAST_MS, std.num.min(left, PLACE_MS)) }, study)
             if k == NOWHERE { continue }
+            if !beside.places[k].whole { late = true; skipped.push(path.clone()); continue }
             let t = beside.places[k].ix.tree
             if single { if t.dirs[0].total >= LEAST_PLACE { sizes.push((path.clone(), t.dirs[0].total)) } }
             else {
@@ -557,7 +622,7 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, mut bes
         parents.push(parent_path(SWAP))
         sizes.push((SWAP, swap))
     }
-    .Some(Found_ { parents, sizes, skipped })
+    .Some(Found_ { parents, sizes, skipped, late })
 }
 
 /// How the disk is right now. It goes into the diagram too. With `fresh`, what programs do counts from here.
@@ -586,30 +651,71 @@ priv fn feel(live: Mutex<Live>, pulse: Mutex<Pulse>, root: str) -> bool needs { 
     pulse.with { mut p => p.jumped(free) }
 }
 
+/// Gives the menu what's known.
+priv fn tell_grown(live: Mutex<Live>, known: Places) needs { DesktopSys } {
+    let m: Vec<Moved> = []
+    for span in SPANS { m.push(known.moved(span, 5)) }
+    let steps: Vec<Vec<Moved>> = []
+    for span in SPANS { steps.push(known.steps(span, 5)) }
+    live.with { mut l => l.moved = m.clone(); l.steps = steps.clone(); l.stepped = true; l.version += 1 }
+    // The menu shouldn't wait for it, also when nobody sees the window.
+    DesktopSys.send('m')
+}
+
+/// Whether someone who opens the menu should get a new look.
+pub fn Places.stale(p: Places, now: i64) -> bool { p.looks.len() > 0 && now - p.looks[p.looks.len() - 1].at >= OPENED_S }
+priv const OPENED_S: i64 = 60
+
+/// Whether this is a file of Bloodwork that was being written when it was stopped. It has the time as
+/// an ending, in nanoseconds, and one that's an hour old is written by nobody any more.
+pub fn is_left_over(name: str, now_ns: i64) -> bool {
+    let raw = std.bytes.of_str(name)
+    let dot = std.bytes.rfind_byte(raw, '.') ?? 0
+    if dot == 0 || raw.len() - dot != 20 || !name.contains(".bin.") { return false }
+    let at = str.parse_i64(std.text.from_utf8_lossy(raw[(dot + 1)..raw.len()])) ?? 0
+    at > 0 && now_ns - at > 3_600_000_000_000
+}
+
+priv fn clean_up(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for e in all { if e.kind == .File && is_left_over(e.name, std.time.wall_ns()) { try { std.sys.Fs.remove("$dir/${e.name}")? } catch { std.sys.IoError { .. } => {} } } }
+}
+
 /// Looks around until told to stop, and keeps what it found at `keep`.
 pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, keep: str) needs { FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let old: Vec<u8> = try { std.sys.Fs.read(keep)? } catch { std.sys.IoError { .. } => [] }
     let known = Places.unpack(old)
     let told = false
+    clean_up(parent_path(keep))
     let heard: u64 = 0
     let beside = Nearby {}
     let pulse = Mutex.new(Pulse {})
+    // A place that took long was read to its end since the last look.
+    let caught = false
+    // What came while Bloodwork wasn't running, or started, is only known from a look.
+    let first = true
     let root = live.with { mut l => l.main_path() }
     loop {
         if study.with({ mut s => s.stop }) { break }
         let (ready, used) = live.with { mut l => (l.phase == .Live, l.growth.used()) }
         let now = std.time.wall_ns() / 1_000_000_000
         let jumped = ready && feel(live, pulse, root)
-        let look = ready && used > 0 && (known.due(now, used) || (jumped && known.may_hurry(now)))
+        let asked = (DesktopSys.menu_asks() == 1 || (ready && first)) && known.stale(now)
+        let look = ready && used > 0 && (known.due(now, used) || asked || (jumped && known.may_hurry(now)) || (caught && !beside.behind() && now - known.looks[known.looks.len() - 1].at >= (if known.open_before(now) { HURRY_S } else { SOON_S })))
         if look {
             let slow = known.slow_due(now)
             let .Some(g) = glimpse_now(live, root, true) else { rest(mut heard, HASTY_MS); continue }
             let before = pulse.with { mut p => let was = std.mem.replace(mut p.peak, .None); p.start(g.free); p.done = false; was }
+            let patient = known.looks.len() == 0
+            caught = false
+            first = false
+            // What programs did is known at once. The look takes its place when it's done.
+            if !patient { known.glimpse(g); tell_grown(live, known); told = true }
             let found: Option<Found_> = .None
             // Looking takes a while when memory runs out, and that's when most happens.
             scope {
                 let watcher = fork { let i: u64 = 0; while !pulse.with({ mut p => p.done }) { std.time.sleep(std.time.millis(100)); i += 1; if i % 20 == 0 { let _ = feel(live, pulse, root) } } }
-                found = look_around(live, home, temp, slow, mut beside, study)
+                found = look_around(live, home, temp, slow, patient, mut beside, study)
                 pulse.with { mut p => p.done = true }
                 std.tasks.Task.join_ok(move watcher)
             }
@@ -618,8 +724,10 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
                 let (parents, sizes) = (f.parents.clone(), f.sizes.map({ s => (s.0.clone(), if s.0 == SWAP { g.swap } else { s.1 }) }))
                 if before is .Some(top) { if top.at < g.at && top.used >= g.used + SPIKE { known.glimpse(top) } }
                 known.carry(f.skipped, mut parents, mut sizes)
+                if !f.late { known.close(g.at, g.used) }
                 known.add(g.at, g.used, parents, sizes)
                 known.saw(g.doings)
+                if f.late { known.leave_open() }
                 let after = pulse.with { mut p => let was = std.mem.replace(mut p.peak, .None); if was is .Some(top) { p.start(top.free) }; was }
                 if after is .Some(top) { if top.at > g.at { known.glimpse(top) } }
                 if slow { known.slow_at = now }
@@ -628,17 +736,12 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
                 DesktopSys.trim()
             } else { continue }
         }
-        if (look || !told) && known.looks.len() > 0 {
-            told = true
-            let m: Vec<Moved> = []
-            for span in SPANS { m.push(known.moved(span, 5)) }
-            let steps: Vec<Vec<Moved>> = []
-            for span in SPANS { steps.push(known.steps(span, 5)) }
-            live.with { mut l => l.moved = m.clone(); l.steps = steps.clone(); l.stepped = true; l.version += 1 }
-            // The menu shouldn't wait for it, also when nobody sees the window.
-            DesktopSys.send('m')
-        }
+        if (look || !told) && known.looks.len() > 0 { told = true; tell_grown(live, known) }
         beside.hear(false)
+        if beside.behind() {
+            if beside.go_on(1000, study) { caught = true }
+            continue
+        }
         let pause: u64 = if ready { pulse.with { mut p => p.pace } } else { 1000 }
         rest(mut heard, pause)
     }

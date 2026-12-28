@@ -61,6 +61,8 @@
 
 ### Fixed
 
+- The menu shows what grew right away when the disk fills up quickly. It could stay empty for many minutes, because every folder was measured first.
+- Files that were left behind when Bloodwork was stopped while saving are deleted at the next start.
 - Files that are only in a cloud, such as iCloud or Google Drive, are never downloaded.
 - When macOS keeps folders of the disk to itself, there's a button to give Bloodwork Full Disk Access. Until then macOS asks for folders one by one.
 - Projects with more than 60,000 files show all of them.

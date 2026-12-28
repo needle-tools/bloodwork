@@ -49,7 +49,7 @@ static int g_range;
 // The time that was clicked in the diagram, or 0.
 static double g_pin;
 static HWND g_tray, g_fly;
-static atomic_bool g_opened;
+static atomic_bool g_opened, g_asks;
 static char g_session[4096];
 static uint64_t g_session_len;
 static UINT g_again;
@@ -143,7 +143,9 @@ static wchar_t *piece_at(int range, double t, double *since, double *until) {
         const wchar_t *end = wcschr(at, 2);
         if (!end) return NULL;
         const wchar_t *in = wcschr(at, L'\t'), *to = in ? wcschr(in + 1, L'\t') : NULL;
-        if (to && to < end && t > number(at) && t <= number(to + 1)) {
+        // Free space is asked more often than folders are read, so for two minutes the last piece is meant.
+        const bool last = !end[1] || end[1] == 1;
+        if (to && to < end && t > number(at) && t <= number(to + 1) + (last ? 120 : 0)) {
             wchar_t *out = calloc((size_t)(end - at) + 1, 2);
             if (out) memcpy(out, at, (size_t)(end - at) * 2);
             *since = number(at);
@@ -559,6 +561,7 @@ static void show(void) {
     F.hot = -1; F.over = -1;
     refill();
     atomic_store(&g_opened, true);
+    atomic_store(&g_asks, true);
     ShowWindow(g_fly, SW_SHOW);
     SetForegroundWindow(g_fly);
 }
@@ -683,6 +686,7 @@ void bloodwork_tray_steps(const uint8_t *lists, uint64_t len) { AcquireSRWLockEx
 void bloodwork_tray_recent(const uint8_t *lines, uint64_t len) { AcquireSRWLockExclusive(&g_mu); take(&g_said.recent, lines, len); ReleaseSRWLockExclusive(&g_mu); tell(); }
 void bloodwork_tray_shows(uint64_t which) { AcquireSRWLockExclusive(&g_mu); g_shows = which; ReleaseSRWLockExclusive(&g_mu); tell(); }
 uint64_t bloodwork_tray_opened(void) { return atomic_exchange(&g_opened, false); }
+uint64_t bloodwork_tray_asks(void) { return atomic_exchange(&g_asks, false); }
 uint64_t bloodwork_tray_session(uint8_t *out, uint64_t room) {
     AcquireSRWLockShared(&g_mu);
     const uint64_t n = g_session_len <= room ? g_session_len : 0;

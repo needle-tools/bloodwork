@@ -143,17 +143,22 @@ static double time_at(double over) {
 // The time the list is about, or 0 when it's about all of the diagram.
 static double time_shown(void) { return g_over >= 0 ? time_at(g_over) : g_pin; }
 
+// Free space is asked more often than folders are read, so for this long the last piece is meant.
+#define JUST_NOW 120
+
 // The piece with this time in it: its text, and from when to when it goes.
 static NSString *piece_at(double t, double *from, double *to) {
     if (t <= 0 || g_growth.range >= (int)g_steps.count) return nil;
+    NSString *last = nil;
     for (NSString *piece in g_steps[(NSUInteger)g_growth.range]) {
         NSArray<NSString *> *f = [[piece componentsSeparatedByString:@"\n"].firstObject componentsSeparatedByString:@"\t"];
         if (f.count < 5) continue;
         *from = f[0].doubleValue;
         *to = f[2].doubleValue;
         if (t > *from && t <= *to) return piece;
+        last = piece;
     }
-    return nil;
+    return t > *to && t <= *to + JUST_NOW ? last : nil;
 }
 
 static NSString *time_text(double t, NSString *how) {

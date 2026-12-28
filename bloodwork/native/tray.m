@@ -67,7 +67,7 @@ uint64_t bloodwork_ui_read(uint8_t *out, uint64_t len) {
 void bloodwork_ring(void);
 #include "growth.inc"
 
-static atomic_bool g_opened;
+static atomic_bool g_opened, g_asks;
 static NSArray<NSString *> *g_sessions;
 static NSString *g_session;
 static void fill_recent(void);
@@ -84,7 +84,7 @@ static bool settings_open(void) { for (NSWindow *w in NSApp.windows) if (w.visib
 // A session's file, or a folder.
 - (void)pickNamed:(NSMenuItem *)item { g_session = item.representedObject; bloodwork_ui_send((uint8_t)item.tag); }
 // The times in it are as old as the last time it was filled.
-- (void)menuWillOpen:(NSMenu *)menu { (void)menu; atomic_store(&g_opened, true); bloodwork_ring(); g_over = -1; g_pin = 0; fill_movers(); fill_recent(); }
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; atomic_store(&g_opened, true); atomic_store(&g_asks, true); bloodwork_ring(); g_over = -1; g_pin = 0; fill_movers(); fill_recent(); }
 // Activating the app usually opens the map. Settings asked for in the menu bar come without it.
 - (void)pickSettings:(NSMenuItem *)item {
     (void)item;
@@ -276,6 +276,7 @@ static void show_icon(void) {
     g_item.button.accessibilityLabel = [NSString stringWithFormat:@"Bloodwork, %@. %@.", free, more];
 }
 
+static void fill_movers(void);
 void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t size, double alarm, uint64_t easing, const uint8_t *said, uint64_t said_len) {
     @autoreleasepool {
         g_growth.points = [NSData dataWithBytes:points length:points_len];
@@ -284,6 +285,8 @@ void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t s
         g_growth.easing = easing != 0;
         g_growth.words = [text(said, said_len) componentsSeparatedByString:@"\n"];
         show_icon();
+        // What's under the pointer may be another time now.
+        if (g_over >= 0) fill_movers();
         g_chart.needsDisplay = YES;
     }
 }
@@ -413,6 +416,7 @@ void bloodwork_tray_recent(const uint8_t *lines, uint64_t len) {
 
 uint64_t bloodwork_tray_session(uint8_t *out, uint64_t room) { @autoreleasepool { return put_text(g_session, out, room); } }
 uint64_t bloodwork_tray_opened(void) { return atomic_exchange(&g_opened, false); }
+uint64_t bloodwork_tray_asks(void) { return atomic_exchange(&g_asks, false); }
 
 void bloodwork_tray_shows(uint64_t which) {
     @autoreleasepool { g_shows = which; if (!g_item) return; show_icon(); fill_movers(); fill_recent(); }

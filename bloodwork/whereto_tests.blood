@@ -207,7 +207,7 @@ test "looking around leaves out what macOS would ask about" {
 
 priv fn look_at(mut near: Nearby, path: str) -> u64 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
     let study = Mutex.new(Study {})
-    let k = near.catch_up(path, study)
+    let k = near.catch_up(path, 60_000, study)
     let _ = Mutex.into_inner(move study)
     k
 }
@@ -367,7 +367,7 @@ test "a glimpse knows memory and programs, and the rest is as the last look had 
     let p = two_looks()
     p.glimpse(Glimpse { at: 4700, used: 130 * GB, swap: 20 * GB, doings: [Culprit { what: "memory", who: "render", bytes: 50 * GB }] })
     let last = p.looks[p.looks.len() - 1]
-    assert p.looks.len() == 3 && last.used == 130 * GB && last.doings.len() == 1
+    assert p.looks.len() == 3 && last.used == 130 * GB && last.doings.map({ d => d.what.clone() }) == ["memory", "quick"]
     let q = Places {}
     q.add(0, 100 * GB, ["/tmp", "/System/Volumes"], [("/tmp/a", GB), (SWAP, 2 * GB)])
     q.glimpse(Glimpse { at: 60, used: 118 * GB, swap: 20 * GB })
@@ -400,4 +400,75 @@ test "what the system says about programs is read line by line" {
         let n = EventSys.busiest(b"/", 0, mut raw.slice_mut(0, 16_384))
         for d in doings_of(std.text.from_utf8_lossy(raw.view_of()[0..n])) { assert d.bytes >= 0 && (d.who != "" || d.what == "snapshots") }
     } }
+}
+
+test "a place that takes too long is read on later" {
+    if !on_windows() { provide { FileSys, DiskSys, EventSys, std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-later", |given: str| {
+            let dir = if given.starts_with("/var/") { "/private$given" } else { given.clone() }
+            std.sys.Fs.make_dir_all("$dir/tmp/a")?
+            std.sys.Fs.write("$dir/tmp/a/one", Vec.filled(100_000, 7u8))?
+            let near = Nearby {}
+            near.keep(["$dir/tmp"])
+            let study = Mutex.new(Study {})
+            let k = near.catch_up("$dir/tmp", 0, study)
+            assert k == 0 && !near.places[0].whole && near.behind()
+            assert near.go_on(60_000, study) && near.places[0].whole && !near.behind()
+            assert near.places[0].ix.tree.dirs[0].total >= 100_000
+            // Nothing is left to do.
+            assert !near.go_on(60_000, study)
+            let _ = Mutex.into_inner(move study)
+            near.keep([])
+        })?
+    } }
+}
+
+test "what came since the last look is told before the folders were read" {
+    let p = Places {}
+    p.add(0, 100 * GB, ["/tmp", "/System/Volumes"], [("/tmp/a", GB), (SWAP, 2 * GB)])
+    p.glimpse(Glimpse { at: 600, used: 104 * GB, swap: 2 * GB })
+    assert left_in(p) == ("Elsewhere", "Folders not measured at that time")
+    p.glimpse(Glimpse { at: 600, used: 104 * GB, swap: 3 * GB, doings: [Culprit { what: "wrote", who: "render", bytes: 3 * GB }] })
+    assert p.looks.len() == 2 && left_in(p) == ("Elsewhere", "render wrote 3.0 GB")
+    // It's still known after a restart.
+    assert left_in(Places.unpack(p.pack().view_of())) == ("Elsewhere", "render wrote 3.0 GB")
+    // The look itself takes its place.
+    p.add(600, 104 * GB, ["/tmp", "/System/Volumes"], [("/tmp/a", 4 * GB), (SWAP, 3 * GB)])
+    let m = p.steps(86_400, 5)
+    assert p.looks.len() == 2 && m.len() == 1 && m[0].rows == [("/tmp/a", 3 * GB), (SWAP, GB)] && m[0].rest == 0
+}
+
+test "opening the menu asks for a new look, but not every time" {
+    let p = Places {}
+    assert !p.stale(1000)
+    p.add(1000, GB, [], [])
+    assert !p.stale(1059) && p.stale(1060)
+}
+
+test "only files that were left behind while saving are cleaned up" {
+    let now: i64 = 1_800_007_200_000_000_000
+    assert is_left_over("index-12.bin.1800000000000000000", now)
+    // One that's being written, and ones that are whole.
+    assert !is_left_over("index-12.bin.1800007000000000000", now)
+    for name in ["index-12.bin", "sessions.bin.words", "study-12.bin.held", "notes.1800000000000000000", "index-12.bin.18000000000000000xx"] { assert !is_left_over(name, now) }
+}
+
+test "a look that left places out makes room for a whole one" {
+    let p = Places {}
+    let parents: Vec<str> = ["/tmp"]
+    p.add(0, 100 * GB, parents, [("/tmp/a", GB)])
+    p.add(600, 104 * GB, parents, [("/tmp/a", GB)])
+    p.leave_open()
+    assert p.open_before(660) && !p.open_before(600) && left_in(p) == ("Elsewhere", "Folders not measured at that time")
+    p.close(660, 104 * GB)
+    p.add(660, 104 * GB, parents, [("/tmp/a", 5 * GB)])
+    let m = p.steps(86_400, 5)
+    assert m.len() == 1 && m[0].until == 660 && m[0].rows == [("/tmp/a", 4 * GB)] && m[0].rest == 0 && !p.open_before(700)
+    // A spike that's gone by then stays known.
+    let q = Places {}
+    q.add(0, 100 * GB, parents, [("/tmp/a", GB)])
+    q.add(600, 120 * GB, parents, [("/tmp/a", GB)])
+    q.leave_open()
+    q.close(660, 100 * GB)
+    assert q.looks.len() == 2 && !q.open_before(700)
 }
