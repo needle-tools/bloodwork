@@ -1,0 +1,40 @@
+namespace bloodwork
+
+/// Letters of the same width, and wider ones for code.
+priv fn width_of(text: str, kind: SaidAs) -> f32 { text.char_count().to_f32() * (if kind == .Code { 7.0 } else { 6.0 }) }
+priv fn told_line(l: SaidLine) -> str { let out = ""; for b in l.bits { out = "$out${b.text}" }; out }
+
+test "what's said has no marks, and code and strong words are of their own kind" {
+    let all = said_bits("The `win/` folder is **not** in [the list](https://a.example/b).")
+    assert all.len() == 5
+    assert all[1].text == "win/" && all[1].kind == .Code && all[3].text == "not" && all[3].kind == .Strong
+    assert all[4].text == " in the list."
+    // Marks that belong to nothing stay.
+    assert said_bits("2 * 3 ` 4")[0].text == "2 * 3 ` 4" && said_bits("a_b_c").len() == 1
+}
+
+test "lines break between words and none is wider than there's room for" {
+    let text = "Some words that go on for longer than a line `a/very/long/path/that/fits/on/no/line/at/all.txt` and more.\n\n\n- one\n- two"
+    let all = said_lines(text, 120.0, { t, k => width_of(t, k) })
+    for l in all { for b in l.bits { assert b.x + l.deep + width_of(std.text.trim_end(b.text), b.kind) <= 120.0 } }
+    assert told_line(all[0]) == "Some words that go " && !told_line(all[1]).starts_with(" ")
+    let n = all.len()
+    assert all[n - 1].dot && told_line(all[n - 1]) == "two" && all[n - 1].deep > 0.0
+    // Two empty lines are one.
+    assert all[n - 3].bits.len() == 0 && all[n - 4].bits.len() > 0
+}
+
+test "headings, code and tables of what's said keep their look" {
+    let all = said_lines("## What now\n```\nlet a  = `1`\n```\n| a | bb |\n|---|:--|\n| long one | `c` |", 300.0, { t, k => width_of(t, k) })
+    assert all.len() == 4
+    assert all[0].bits[0].kind == .Strong && told_line(all[0]) == "What now"
+    assert all[1].bits[0].kind == .Code && told_line(all[1]) == "let a  = `1`"
+    assert told_line(all[2]) == "a         bb" && told_line(all[3]) == "long one  c"
+}
+
+test "a text that's cut has one ellipsis, after a whole word" {
+    let all = wrap_words("one two three four five six seven", 12, 2)
+    assert all.len() == 2 && all[1] == "three four …"
+    let tight = wrap_words("one two three fourteen five six seven", 14, 2)
+    assert tight[1] == "fourteen …" && !tight[1].contains("… …")
+}

@@ -1,0 +1,162 @@
+/// What an agent said, set as text instead of as code: marks become letters of another kind.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum SaidAs { Plain, Strong, Code }
+
+/// Letters of one kind, and how far they are from the start of their line.
+pub struct SaidBit { pub text: str, pub kind: SaidAs, pub x: f32 = 0.0 }
+
+pub struct SaidLine {
+    pub bits: Vec<SaidBit> = []
+    pub deep: f32 = 0.0
+    /// It has a point in front of it.
+    pub dot: bool = false
+}
+
+/// The parts of a line between its marks.
+pub fn said_bits(text: str) -> Vec<SaidBit> {
+    let raw = std.bytes.of_str(text)
+    let out: Vec<SaidBit> = []
+    let (from, i): (u64, u64) = (0, 0)
+    let strong = false
+    while i < raw.len() {
+        if raw[i] == '`' {
+            let n: u64 = 1
+            while i + n < raw.len() && raw[i + n] == '`' { n += 1 }
+            let end = std.bytes.find(raw, i + n, raw.len(), raw[i..(i + n)])
+            if end < raw.len() {
+                add_bit(mut out, raw[from..i], if strong { .Strong } else { .Plain })
+                add_bit(mut out, raw[(i + n)..end], .Code)
+                i = end + n; from = i
+            } else { i += n }
+            continue
+        }
+        if raw[i] == '*' {
+            let n: u64 = if i + 1 < raw.len() && raw[i + 1] == '*' { 2 } else { 1 }
+            // A lone star is one, unless another one belongs to it.
+            let pairs = if n == 2 { strong || std.bytes.find(raw, i + 2, raw.len(), b"**") < raw.len() } else { false }
+            if pairs {
+                add_bit(mut out, raw[from..i], if strong { .Strong } else { .Plain })
+                strong = !strong
+                i += 2; from = i
+            } else { i += n }
+            continue
+        }
+        if raw[i] == '[' {
+            let close = std.bytes.find(raw, i, raw.len(), b"](")
+            let end = if close < raw.len() { std.bytes.find_byte(raw, close, raw.len(), ')') } else { raw.len() }
+            if end < raw.len() {
+                add_bit(mut out, raw[from..i], if strong { .Strong } else { .Plain })
+                add_bit(mut out, raw[(i + 1)..close], if strong { .Strong } else { .Plain })
+                i = end + 1; from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    add_bit(mut out, raw[from..raw.len()], if strong { .Strong } else { .Plain })
+    out
+}
+
+priv fn add_bit(mut out: Vec<SaidBit>, raw: [u8], kind: SaidAs) {
+    if raw.len() == 0 { return }
+    let text = std.text.from_utf8_lossy(raw)
+    if out.len() > 0 && out[out.len() - 1].kind == kind { out[out.len() - 1].text = "${out[out.len() - 1].text}$text" } else { out.push(SaidBit { text, kind }) }
+}
+
+/// The lines of what was said when there's room for `wide`. `size` tells how wide letters are.
+pub fn said_lines(text: str, wide: f32, size: |str, SaidAs| -> f32) -> Vec<SaidLine> {
+    let out: Vec<SaidLine> = []
+    let code = false
+    let table: Vec<Vec<str>> = []
+    for l in std.text.trim_end(text).split("\n") {
+        let t = std.text.trim(l)
+        if t.starts_with("```") { code = !code; continue }
+        if code { set_said(mut out, [SaidBit { text: l.replace("\t", "    "), kind: .Code }], 0.0, false, wide, size); continue }
+        if t.starts_with("|") { table.push(table_cells(t)); continue }
+        if table.len() > 0 { set_table(mut out, table, wide, size); table.clear() }
+        // One empty line is enough, and none is needed at the start.
+        if t == "" { if out.len() > 0 && out[out.len() - 1].bits.len() > 0 { out.push(SaidLine {}) }; continue }
+        if t == "---" || t == "***" { continue }
+        if t.starts_with("#") {
+            while t.starts_with("#") { t = "${t[1..t.len()]}" }
+            let bits = said_bits(std.text.trim(t))
+            for b in mut bits { if b.kind == .Plain { b.kind = .Strong } }
+            set_said(mut out, bits, 0.0, false, wide, size)
+            continue
+        }
+        let lead = (l.len() - std.text.trim_start(l).len()).to_f32() * 4.0
+        if t.starts_with("- ") || t.starts_with("* ") { set_said(mut out, said_bits("${t[2..t.len()]}"), 12.0 + lead, true, wide, size); continue }
+        set_said(mut out, said_bits(t), if lead > 0.0 { 12.0 + lead } else { 0.0 }, false, wide, size)
+    }
+    if table.len() > 0 { set_table(mut out, table, wide, size) }
+    while out.len() > 0 && out[out.len() - 1].bits.len() == 0 { let n = out.len() - 1; out.truncate(n) }
+    out
+}
+
+/// Breaks a line where it has to be, between words.
+priv fn set_said(mut out: Vec<SaidLine>, bits: Vec<SaidBit>, deep: f32, dot: bool, wide: f32, size: |str, SaidAs| -> f32) {
+    let line = SaidLine { deep, dot }
+    let x: f32 = 0.0
+    let room = std.f32.max(40.0, wide - deep)
+    for b in bits {
+        let words_ = b.text.split(" ")
+        for i in 0..words_.len() {
+            let w = if i + 1 < words_.len() { "${words_[i]} " } else { words_[i].clone() }
+            if w == "" { continue }
+            let long_ = size(w, b.kind)
+            // The space after the last word of a line may stick out.
+            if x > 0.0 && x + size(std.text.trim_end(w), b.kind) > room { out.push(move line); line = SaidLine { deep }; x = 0.0; if w == " " { continue } }
+            // A path may be longer than a line.
+            while x + long_ > room && size(std.text.trim_end(w), b.kind) > room {
+                let n = std.num.max(1u64, (w.char_count().to_f32() * room / long_).to_u64())
+                let head = std.bytes.of_str(shorter(w, n + 1))
+                let cut = head.len() - 3
+                if cut >= w.len() { break }
+                line.bits.push(SaidBit { text: "${w[0..cut]}", kind: b.kind, x })
+                out.push(move line); line = SaidLine { deep }; x = 0.0
+                w = "${w[cut..w.len()]}"; long_ = size(w, b.kind)
+            }
+            let n = line.bits.len()
+            if n > 0 && line.bits[n - 1].kind == b.kind { line.bits[n - 1].text = "${line.bits[n - 1].text}$w" } else { line.bits.push(SaidBit { text: w, kind: b.kind, x }) }
+            x += long_
+        }
+    }
+    out.push(move line)
+}
+
+priv fn table_cells(row: str) -> Vec<str> {
+    let all = row.split("|")
+    let out: Vec<str> = []
+    for i in 1..all.len() {
+        let t = std.text.trim(all[i])
+        if i + 1 == all.len() && t == "" { break }
+        let bare = ""
+        for b in said_bits(t) { bare = "$bare${b.text}" }
+        out.push(bare)
+    }
+    out
+}
+
+/// A table keeps its columns when they fit, and has its cells one after another when they don't.
+priv fn set_table(mut out: Vec<SaidLine>, rows: Vec<Vec<str>>, wide: f32, size: |str, SaidAs| -> f32) {
+    let long_: Vec<u64> = []
+    for r in rows { if is_rule(r) { continue }; for i in 0..r.len() { if i == long_.len() { long_.push(0) }; long_[i] = std.num.max(long_[i], r[i].char_count()) } }
+    let all: u64 = 0
+    for n in long_ { all += n + 2 }
+    let fits = all.to_f32() * size("0", .Code) <= wide
+    for k in 0..rows.len() {
+        let r = rows[k]
+        if is_rule(r) { continue }
+        let line = ""
+        for i in 0..r.len() {
+            line = "$line${r[i]}"
+            if i + 1 == r.len() { break }
+            if !fits { line = "$line, "; continue }
+            for _n in 0..(long_[i] + 2 - r[i].char_count()) { line = "$line " }
+        }
+        if fits { out.push(SaidLine { bits: [SaidBit { text: line, kind: .Code }] }) } else { set_said(mut out, [SaidBit { text: line, kind: if k == 0 { .Strong } else { .Plain } }], 0.0, false, wide, size) }
+    }
+}
+priv fn is_rule(cells: Vec<str>) -> bool { !cells.any({ c => std.text.trim(c.replace("-", "").replace(":", "")) != "" }) }

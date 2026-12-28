@@ -118,25 +118,71 @@ test "the question stays at the top while its steps go by, and the next one push
     assert c.pinned(400.0) is .None
 }
 
-test "the overview has every turn, longer ones higher, and magnifies the one that's pointed at" {
+/// The overview after the pointer came to rest at a height.
+priv fn lens_at(c: Scroll, y: f64, high: f64) -> Vec<Strip_> {
+    let d = c.clone()
+    d.over_at(y, high)
+    for _i in 0..90 { let _ = d.aim_lens(8.0, high) }
+    d.overview(high)
+}
+
+test "the overview has every turn, longer ones higher, and magnifies what's pointed at" {
     let (l, asked) = long_list(12, 5)
     let _ = l.hear([step_at(900, 4_002_000, 990_000)], true)
     let c = Scroll {}
     fill_list(l, asked, mut c, 400.0)
-    c.over = 350.0
-    for _i in 0..60 { let _ = c.aim_lens(8.0, 400.0) }
-    let all = c.overview(400.0)
-    assert all.len() == c.turns.len()
-    let .Some(b) = c.band_at(350.0, 400.0) else { assert false; return }
-    // What's pointed at is there, and higher than the others.
-    let mine = all[b.0]
-    assert mine.turn == b.0 && mine.y <= 350.0 && mine.y + mine.h >= 350.0 && mine.h > 24.0
-    for i in 1..all.len() { assert std.f64.abs(all[i].y - all[i - 1].y - all[i - 1].h) < 0.001 }
+    let still = c.overview(400.0)
+    assert still.len() == c.turns.len()
     // The fourth one took minutes.
-    c.over = 390.0
-    for _i in 0..60 { let _ = c.aim_lens(8.0, 400.0) }
-    let far = c.overview(400.0)
-    assert far[4].h > far[2].h * 1.5
+    assert still[4].h > still[2].h * 1.5
+    let k = still.len() / 2
+    let mine = lens_at(c, still[k].y + still[k].h / 2.0, 400.0)
+    assert mine[k].h > still[k].h * 1.3 && mine[k].near > 0.99
+}
+
+test "both ends of the overview stay in place wherever the pointer is, and what's under it is what's drawn there" {
+    for many in [1u64, 2, 5, 40, 160] {
+        let (l, asked) = long_list(many, 3)
+        let c = Scroll {}
+        fill_list(l, asked, mut c, 500.0)
+        let still = c.overview(500.0)
+        let n = still.len()
+        let (top, end) = (still[0].y, still[n - 1].y + still[n - 1].h)
+        assert top >= MAP_ROOM - 0.001 && std.f64.abs(end - (500.0 - MAP_ROOM)) < 0.001
+        let edge = c.map_top(500.0)
+        for y in [top - 7.0, top + 0.5, (top + end) / 2.0, end - 0.5, end + 7.0] {
+            c.over_at(y, 500.0)
+            for _i in 0..90 { let _ = c.aim_lens(8.0, 500.0) }
+            let all = c.overview(500.0)
+            assert std.f64.abs(all[0].y - top) < 0.001 && std.f64.abs(all[n - 1].y + all[n - 1].h - end) < 0.001
+            assert c.map_top(500.0) == edge
+            for i in 1..n { assert std.f64.abs(all[i].y - all[i - 1].y - all[i - 1].h) < 0.001 && all[i].h > 0.0 }
+            let .Some(b) = c.band_at(y, 500.0) else { assert false; return }
+            let at = std.f64.max(top, std.f64.min(end, y))
+            assert all[b.0].y <= at + 0.01 && all[b.0].y + all[b.0].h >= at - 0.01
+            // It has room for words.
+            assert all[b.0].h > 19.0
+        }
+    }
+}
+
+test "the overview moves as smoothly as the pointer, and the same way back" {
+    let (l, asked) = long_list(60, 3)
+    let c = Scroll {}
+    fill_list(l, asked, mut c, 500.0)
+    let was = lens_at(c, 200.0, 500.0)
+    let y: f64 = 200.0
+    while y < 260.0 {
+        y += 0.25
+        let now = lens_at(c, y, 500.0)
+        // Nothing goes down when the pointer does, and no edge jumps.
+        for i in 0..now.len() { let far = was[i].y - now[i].y; assert far > -0.26 && far < 2.5 && std.f64.abs(now[i].h - was[i].h) < 1.0 }
+        was = move now
+    }
+    c.over_at(300.0, 500.0)
+    for _i in 0..90 { let _ = c.aim_lens(8.0, 500.0) }
+    let back = lens_at(c, 260.0, 500.0)
+    for i in 0..back.len() { assert std.f64.abs(back[i].y - was[i].y) < 0.02 }
 }
 
 test "with more turns than fit, the overview goes along, and a click goes to a turn" {
@@ -148,9 +194,13 @@ test "with more turns than fit, the overview goes along, and a click goes to a t
     assert all.len() < 400 && all[all.len() - 1].turn == c.turns.len() - 1
     c.go_turn(700, 0.0, 400.0); c.is = c.aim
     assert std.f64.abs(c.start(400.0) + c.turns[700].top) < 1.0
-    let _ = c.aim_lens(9000.0, 400.0)
-    // One of those in sight is magnified.
-    assert c.overview(400.0).any({ b => b.turn >= 700 && b.turn < 704 && b.h > 20.0 })
+    let k = c.overview(400.0).find_index({ b => b.turn == 700 }) ?? 0
+    // The one that's gone to is in sight, and what's pointed at there has room for words.
+    let y = c.overview(400.0)[k].y + 0.5
+    c.over_at(y, 400.0)
+    for _i in 0..90 { let _ = c.aim_lens(8.0, 400.0) }
+    let .Some(b) = c.band_at(y, 400.0) else { assert false; return }
+    assert c.overview(400.0).any({ t => t.turn == b.0 && t.y <= y && t.y + t.h >= y && t.h > 19.0 && t.near > 0.99 })
 }
 
 test "a command is told without what gets it ready" {
@@ -240,7 +290,7 @@ test "the overview stays still under the pointer, and its card makes way after a
     let c = Scroll {}
     fill_list(l, asked, mut c, 400.0)
     c.over_at(200.0, 400.0)
-    let _ = c.aim_lens(1000.0, 400.0)
+    for _i in 0..90 { let _ = c.aim_lens(8.0, 400.0) }
     let .Some(was) = c.band_at(200.0, 400.0) else { assert false; return }
     c.told = .Some(200.0)
     c.go_turn(was.0, 0.0, 400.0)
@@ -258,7 +308,7 @@ test "the overview stays still under the pointer, and its card makes way after a
 test "longer turns are higher in the overview, up to many hours" {
     let c = Scroll { turns: [ Turn_ { asked: 0, began: 0, ended: m * 60_000 } for m in [1i64, 30, 180, 600] ] }
     let all = c.overview(400.0)
-    for i in 1..4 { assert all[i].bar > all[i - 1].bar * 1.2 }
+    for i in 1..4 { assert all[i].h > all[i - 1].h * 1.2 }
 }
 
 test "a long path starts on the line it's on" {
@@ -370,23 +420,6 @@ test "scrolling down shows what's further down, of the code or of what it printe
 test "the light goes from row to row with the card, and is never on two rows in full" {
     let f = Flyout { of: .Some(.Step(1)), much: 1.0, top: 11.0, end: 33.0 }
     assert f.lights(0.0, 22.0) == 0.5 && f.lights(22.0, 44.0) == 0.5 && f.lights(44.0, 66.0) == 0.0
-}
-
-test "the overview's lens goes from one turn to the next without a jump" {
-    let (l, asked) = long_list(12, 5)
-    let c = Scroll {}
-    fill_list(l, asked, mut c, 400.0)
-    c.over = 200.0
-    let _ = c.aim_lens(9000.0, 400.0)
-    let .Some(b) = c.band_at(200.0, 400.0) else { assert false; return }
-    c.over = 200.0 + c.overview(400.0)[b.0].bar * 1.2
-    let was = c.overview(400.0)
-    for _i in 0..200 {
-        let _ = c.aim_lens(1.0, 400.0)
-        let now = c.overview(400.0)
-        for i in 0..now.len() { assert std.f64.abs(now[i].h - was[i].h) < 3.0 && std.f64.abs(now[i].y - was[i].y) < 3.0 }
-        was = move now
-    }
 }
 
 test "the list is joined to the part of the overview that it shows" {
@@ -523,4 +556,18 @@ test "the words between the tools of each agent are heard" {
     let codex = Tail { s: Session { file: "/a/rollout-1.jsonl" }, teller: .Codex }
     let _ = codex.take(std.bytes.of_str("{\"timestamp\":\"2026-01-02T10:00:00.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"I knead it.\"}]}}\n{\"timestamp\":\"2026-01-02T10:00:00.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"Rules\"}]}}\n"))
     assert codex.words.map({ w => w.what.clone() }) == ["I knead it."]
+}
+
+test "what goes on now has a card for each of its steps, joined to all of its lines" {
+    let rows: Vec<LiveRow> = [LiveRow { h: 22.0, text: "Sleep", step: 7 }, LiveRow { h: 14.0, text: "a line", step: 7 }, LiveRow { h: 22.0, text: "5 more subagents" }, LiveRow { h: 22.0, text: "Build", step: 9 }]
+    let .Some(a) = live_step(rows, 30.0) else { assert false; return }
+    assert a.0 == 7 && a.1 == 6.0 && a.2 == 42.0
+    assert live_step(rows, 50.0) is .None && live_step(rows, 2.0) is .None
+    assert live_span(rows, 9) == .Some((64.0, 86.0)) && live_span(rows, 3) is .None
+}
+
+test "a command that nobody started here has a card of its own" {
+    assert Going { deed: 5, pid: 3 }.step() == 5
+    let g = Going { pid: 3, began: 10 }
+    assert g.step() != 0 && g.step() != Going { pid: 4, began: 10 }.step()
 }

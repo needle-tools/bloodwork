@@ -1,0 +1,48 @@
+namespace bloodwork
+
+/// A map with one file open in its middle.
+priv fn looking_at(path: str, wide: f64) -> App {
+    let s = App { mode: .Disk, w: 1000.0, h: 800.0 }
+    s.resize(1000.0, 800.0)
+    let v = view_of(s.map())
+    let (x, y) = (v.x + v.w / 2.0, v.y + v.h / 2.0)
+    s.desk.push(Sheet { path: path.clone(), born: 1, paper: Paper { pic_w: wide, pic_h: wide } })
+    s.open.push(Shown_ { at: 0, part: 1.0, cx: x, cy: y, r: 300.0, folder: 1, name: "a", lay: Spread { pic: Pane { x: x - 150.0, y: y - 100.0, w: 300.0, h: 200.0 } } })
+    s.clock = 1_000_000_000
+    s
+}
+
+test "the system's preview appears once the map rests, and goes when it moves" {
+    provide { DesktopSys } {
+        let s = looking_at("/b/loaf.glb", 100.0)
+        s.live_on()
+        assert s.living.path == "/b/loaf.glb" && !s.living.shown && s.fading
+        s.clock += 400_000_000
+        s.live_on()
+        assert s.living.shown && s.living.box.w == 300.0
+        s.open[0].lay.pic.x += 20.0
+        s.live_on()
+        assert !s.living.shown && s.living.path == "/b/loaf.glb"
+        s.flying = true
+        s.live_on()
+        assert s.living.path == ""
+    }
+}
+
+test "the preview takes the mouse after a click on it, and Escape gives it back" {
+    provide { DesktopSys } {
+        let s = looking_at("/b/recipe.pdf", 100.0)
+        s.live_on(); s.clock += 400_000_000; s.live_on()
+        let b = s.living.box
+        assert !s.live_take(b.x - 5.0, b.y + 5.0) && !s.living.taken && !s.live_leave()
+        assert s.live_take(b.x + 5.0, b.y + 5.0) && s.living.taken
+        assert s.live_leave() && !s.living.taken && s.living.shown
+    }
+}
+
+test "pictures and texts have no other preview, and what the system knows has one" {
+    let kinds: Vec<(str, f64, bool)> = [("a.png", 10.0, false), ("a.rs", 0.0, false), ("a.usdz", 10.0, true), ("a.mp3", 0.0, true), ("a.sketchy", 10.0, true)]
+    for (name, wide, there) in kinds {
+        assert Paper { pic_w: wide }.previews("/b/$name") == there
+    }
+}

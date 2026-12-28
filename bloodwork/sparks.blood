@@ -197,6 +197,21 @@ pub struct LiveRow {
     pub beats: bool = false
     /// The row of a helper that a click goes into.
     pub go: u64 = 0
+    /// The step it's about, which its card tells all of.
+    pub step: u64 = 0
+}
+
+/// The step at a height of the block, and where all that's told of it is.
+pub fn live_step(rows: Vec<LiveRow>, y: f64) -> Option<(u64, f64, f64)> {
+    let at = LIVE_PAD
+    for r in rows { if y >= at && y < at + r.h && r.step != 0 { let p = live_span(rows, r.step)?; return .Some((r.step, p.0, p.1)) }; at += r.h }
+    .None
+}
+pub fn live_span(rows: Vec<LiveRow>, step: u64) -> Option<(f64, f64)> {
+    let out: Option<(f64, f64)> = .None
+    let at = LIVE_PAD
+    for r in rows { if r.step == step && step != 0 { out = .Some((if out is .Some(o) { o.0 } else { at }, at + r.h)) }; at += r.h }
+    out
 }
 
 /// What goes on now, from top to bottom, in at most `high` points.
@@ -214,30 +229,37 @@ pub fn App.live_rows(s: App, high: f64) -> Vec<LiveRow> {
     for i in 0..helpers.len() {
         if i == MOST_HELPERS && helpers.len() > MOST_HELPERS + 1 { out.push(LiveRow { h: LOG_ROW, icon: "helper", text: "${helpers.len() - i} more subagents", ink: MUTED }); break }
         let (id, what, n) = helpers[i].clone()
-        out.push(LiveRow { h: LOG_ROW, icon: Act.Helper.icon(), tint: Act.Helper.tint(), text: what, side: brief_took(s.now_ms - n.began), beats: true, go: id })
-        out.push(LiveRow { h: 16.0, text: n.words(), ink: 0x9fb0b5, mono: true, go: id })
+        out.push(LiveRow { h: LOG_ROW, icon: Act.Helper.icon(), tint: Act.Helper.tint(), text: what, side: brief_took(s.now_ms - n.began), beats: true, go: id, step: id })
+        out.push(LiveRow { h: 16.0, text: n.words(), ink: 0x9fb0b5, mono: true, go: id, step: id })
     }
     let main = if runs.len() > 0 { runs[runs.len() - 1].pid } else { 0 }
     for g in runs { if !g.beside { main = g.pid } }
     let n: u64 = 0
     for g in runs { if g.beside && n < MOST_BESIDE {
         n += 1
+        let from = out.len()
         out.push(LiveRow { h: LOG_ROW, icon: "clock", text: if g.what == "" { "A command" } else { g.what.clone() }, side: brief_took(s.now_ms - g.began) })
         add_going(mut out, g, s.terminal && g.pid == main, high, 0.0)
+        of_step(mut out, from, g.step())
     } }
     for g in runs { if !g.beside && !open.any({ a => s.watch.tracks[a.0].deeds[a.1].id == g.deed && g.deed != 0 }) {
+        let from = out.len()
         out.push(LiveRow { h: LOG_ROW, icon: g.act.icon(), tint: g.act.tint(), text: if g.what == "" { "A command" } else { g.what.clone() }, side: brief_took(s.now_ms - g.began), beats: true })
         add_going(mut out, g, g.pid == main, if s.terminal { high } else { 0.0 }, 0.0)
+        of_step(mut out, from, g.step())
     } }
     for a in open {
         let k = s.watch.tracks[a.0]
         let d = k.deeds[a.1]
         let left: f32 = 0.0
+        let from = out.len()
         out.push(LiveRow { h: LOG_ROW, icon: d.act.icon(), tint: d.act.tint(), text: d.what.clone(), side: brief_took(s.now_ms - d.began), left, beats: true })
         for g in runs { if !g.beside && g.deed == d.id && d.id != 0 { add_going(mut out, g, g.pid == main, if s.terminal { high } else { 0.0 }, left) } }
+        of_step(mut out, from, d.id)
     }
     out
 }
+priv fn of_step(mut out: Vec<LiveRow>, from: u64, step: u64) { for i in from..out.len() { out[i].step = step } }
 
 /// Adds what's known of a command: how far it is, the end of what it prints, and the programs that work for it.
 priv fn add_going(mut out: Vec<LiveRow>, g: Going, main: bool, high: f64, left: f32) {
@@ -267,15 +289,17 @@ priv fn draw_live(s: App, mut v: ui.View<Msg>, side: f32, wide: f32, high: f64) 
     // What's behind it fades out before it gets there.
     let much = std.f64.min(1.0, s.watch.scroll.is / 24.0).to_f32()
     if much > 0.0 { for i in 0..10 { set_at(mut v, 0x50 + i, side, top - 40.0 + i.to_f64() * 4.0, wide, 4.0) { mut v =>
-        v.rect("fade", ui.Box { w: .Fixed(wide), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(pane(0x0b1318u32, much * neck_at((i + 1).to_f32() / 10.0) * 0.96)) }) })
+        v.rect("fade", ui.Box { w: .Fixed(wide), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(pane(PANE_TINT, much * neck_at((i + 1).to_f32() / 10.0))) }) })
     } } }
     let w = if s.terminal { std.f32.max(wide, std.f32.min(TERM_W, s.ruler_at().1 - side)) } else { wide }
     set_at(mut v, 0x5f, side, top, w, foot) { mut v => draw_live_block(s, mut v, rows, w, foot) }
 }
 
 priv fn draw_live_block(s: App, mut v: ui.View<Msg>, rows: Vec<LiveRow>, w: f32, foot: f64) {
-    let look = v.style(ui.Style { bg: .Some(pane(0x0d171du32, 0.98)), border: .Some(pane(0xffffffu32, 0.075)), border_w: 1.0, radius: 9.0, snap_children: true, clip_children: true })
-    v.stack("live", ui.Box { w: .Fixed(w), h: .Fixed(foot.to_f32()), style: look }) { mut v =>
+    v.stack("live", ui.Box { w: .Fixed(w), h: .Fixed(foot.to_f32()), style: log_pane(mut v) }) { mut v =>
+        // Its neck starts at the right edge.
+        let (from, to) = (s.fly.top - s.log_h().to_f64() + foot, s.fly.end - s.log_h().to_f64() + foot)
+        if !s.fly.from_map && s.fly.much > 0.0 && from >= 0.0 && !s.terminal { set_at(mut v, 9000, 0.0, from, w, to - from) { mut v => v.rect("lit", ui.Box { w: .Fixed(w), h: .Fixed((to - from).to_f32()), style: v.style(ui.Style { bg: .Some(pane(FLY_TINT, FLY_ALPHA * smooth(s.fly.much).to_f32())) }) }) } }
         let y = LIVE_PAD
         for i in 0..rows.len() {
             let r = rows[i]
@@ -284,8 +308,11 @@ priv fn draw_live_block(s: App, mut v: ui.View<Msg>, rows: Vec<LiveRow>, w: f32,
             set_at(mut v, i, 0.0, at, w, r.h) { mut v => draw_live_row(s, mut v, r, w) }
         }
     }
+    let by = s.log_h() - foot.to_f32()
     v.on_input { move e => match e.kind {
         .Down { button: .Left, .. } => .Send(.LiveHit(e.y))
+        .Move => .Send(.LiveAt(e.y, e.rect.y - by))
+        .Leave => .Send(.LiveAt(-1.0, e.rect.y - by))
         .Wheel { dx: _, dy, precise } => .Send(.LogWheel(dy, precise))
         _ => .Pass
     } }
@@ -294,12 +321,12 @@ priv fn draw_live_block(s: App, mut v: ui.View<Msg>, rows: Vec<LiveRow>, w: f32,
 priv fn draw_live_row(s: App, mut v: ui.View<Msg>, r: LiveRow, w: f32) {
     let h = r.h.to_f32()
     let side: f32 = if r.side == "" { 12.0 } else { r.side.char_count().to_f32() * MONO_LETTER + 24.0 }
-    let from = WORDS_X + r.left + (if r.part.is_some() { 72.0 } else if r.load.is_some() { 32.0 } else { 0.0 })
+    let from = WORDS_X + UNDER + r.left + (if r.part.is_some() { 72.0 } else if r.load.is_some() { 32.0 } else { 0.0 })
     let room = std.f32.max(20.0, w - from - side)
     v.stack("live-row", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
-        if r.icon != "" { set_at(mut v, 0, SIGN_X + r.left, 4.5, 13.0, 13.0) { mut v => live_sign(s, mut v, r) } }
-        if r.part is .Some(p) { draw_part(mut v, 1, WORDS_X + r.left, 6.0, 60.0, p, r.ink) }
-        if r.load is .Some(p) { draw_part(mut v, 1, WORDS_X + r.left, 6.5, 24.0, p, 0xff9d88) }
+        if r.icon != "" { set_at(mut v, 0, SIGN_X + UNDER + r.left, 4.5, 13.0, 13.0) { mut v => live_sign(s, mut v, r) } }
+        if r.part is .Some(p) { draw_part(mut v, 1, WORDS_X + UNDER + r.left, 6.0, 60.0, p, r.ink) }
+        if r.load is .Some(p) { draw_part(mut v, 1, WORDS_X + UNDER + r.left, 6.5, 24.0, p, 0xff9d88) }
         // The same letters as in the steps above, and those of a terminal for what's printed.
         if r.mono { set_at(mut v, 2, from, (r.h - 14.0) / 2.0, room, 14.0) { mut v => v.text_box("t", r.text, .Fixed(room), .Fixed(14.0), words(mut v, 10.5, ui.FACE_MONO, r.ink)) } }
         else { set_at(mut v, 2, from, 3.0, room, 16.0) { mut v => v.text_box("t", r.text, .Fixed(room), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, r.ink)) } }

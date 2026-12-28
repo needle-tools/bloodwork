@@ -23,6 +23,7 @@ pub enum Msg {
     LogAt(f32, f32)
     LogHit(f32)
     LiveHit(f32)
+    LiveAt(f32, f32)
     LogWheel(f32, bool)
     /// The pointer is over the overview of the turns, holds it, or lets go.
     TurnOver(f32, f32)
@@ -370,6 +371,7 @@ pub struct App {
     awaited: Told = .Nothing
     /// What's played together.
     pub mix: Mix = Mix {}
+    pub living: Living = Living {}
     start_at: u64 = 0
     /// The same as a time in milliseconds.
     start_time: i64 = 0
@@ -1346,6 +1348,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if s.string_up(l.index.tree, l.version, ms) { s.fading = true }
     s.fetch_files(l.index.tree, study)
     s.open_pages(l.index.tree, l.version, study)
+    s.live_on()
     let far = s.aim.path.clone()
     if s.take_aim(l.index.tree) && far != "" { s.read_full(far, study) }
     s.light(ms)
@@ -2128,6 +2131,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.scrubbing = true; s.reel.playing = false; s.past_open = false; s.scrub(x) }
         .Down { x, y, clicks } => {
             if !s.on_map(x, y) { return }
+            let _left = s.live_leave()
             s.theme = false; s.filters_open = false; s.past_open = false; s.mix.open = false
             s.aim = Aim {}
             s.pressed = true; s.moved = 0.0; s.px = x; s.py = y; s.flying = false; s.zoom_left = 0.0
@@ -2177,6 +2181,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Up { x, y } => {
             if !s.pressed { return }
             s.pressed = false
+            if s.moved <= 4.0 && !s.flying && s.live_take(x.to_f64(), y.to_f64()) { return }
             if s.moved <= 4.0 && !s.flying { let k = s.mark_at(x.to_f64(), y.to_f64()); if k != 0 { s.watch_this(k, study); return } }
             if s.moved <= 4.0 && !s.flying && s.follow_tag(x.to_f64(), y.to_f64()) { return }
             if s.moved <= 4.0 && !s.flying && s.tie != 0 { s.open_tie(); return }
@@ -2202,6 +2207,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if id != 0 { s.go_into(id) } else { s.on(.Terminal, live, study, model) }
             return
         }
+        .LiveAt(y, from) => { s.fly.off_y = from - s.list_y(); s.watch.scroll.live_y = y.to_f64(); s.watch.scroll.y = -1.0; s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
         .LogAt(y, from) => { s.fly.off_y = from - s.list_y(); s.watch.scroll.y = y.to_f64(); s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
         .LogWheel(dy, precise) => {
             s.watch.scroll.wheel(dy.to_f64(), precise, s.log_h().to_f64())
@@ -2247,7 +2253,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             // A project that isn't on this map brings back the map of all of them.
             if s.mode == .Projects && s.scope_ != .All && s.whole_of(id) is .Some(_) && s.project_of(id) is .None { s.widen(); s.rescope(.All, true); s.turn = 1.0 }
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
+        .Out => if s.live_leave() {} else if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
             // Leaving a project's own cell goes back to all of them.
             let top = s.mode == .Projects && s.project_of(s.selected) is .Some(_)
@@ -2569,6 +2575,8 @@ pub fn App.menu(mut s: App, what: u8, live: Mutex<Live>) needs { DesktopSys, Eve
         'i' => s.beside = true
         // Files the map asked for have been read.
         'l' => s.looked = 0
+        // Escape, while the preview had the keys.
+        'e' => { let _left = s.live_leave(); s.looked = 0 }
         // What grew has been worked out, which the menu shows.
         'm' => { s.looked = 0; s.menu_at = 0 }
         // There's a newer version, or it has been dealt with.

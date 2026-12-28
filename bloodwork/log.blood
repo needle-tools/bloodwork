@@ -233,7 +233,7 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
     if fresh { s.watch.scroll.foot = foot } else { s.watch.scroll.foot = glide(s.watch.scroll.foot, foot, ms, 60.0) }
     if s.watch.scroll.foot != foot || s.live_rows(high).any({ r => r.beats }) { s.fading = true }
     if s.watch.scroll.step(ms, high) { s.fading = true }
-    if s.watch.scroll.aim_lens(ms, high) { s.fading = true }
+    if s.watch.scroll.aim_lens(ms, high, s.fly.from_map && s.fly.of is .Some(_) && !s.fly.closing) { s.fading = true }
     s.fly_on(ms, high, study)
 }
 
@@ -320,7 +320,7 @@ priv fn draw_turns(s: App, mut v: ui.View<Msg>, wide: f32, high: f32) {
         let end = t.top + t.tall() + at
         if top > tall { break }
         if end < 0.0 { continue }
-        let (a, b) = (std.f64.max(-12.0, top), std.f64.min(tall + 12.0, end))
+        let (a, b) = (std.f64.max(0.0, top), std.f64.min(tall + 12.0, end))
         // One block, so it's plain where a turn starts and ends.
         set_at(mut v, 0x20_0000_0000 + k, 0.0, a, wide, b - a) { mut v => v.rect("back", ui.Box { w: .Fixed(wide), h: .Fixed((b - a).to_f32()), style: log_pane(mut v) }) }
     }
@@ -367,8 +367,15 @@ pub fn Flyout.lights(f: Flyout, top: f64, end: f64) -> f32 {
     (smooth(f.much) * std.f64.max(0.0, std.f64.min(1.0, (std.f64.min(end, f.end) - std.f64.max(top, f.top)) / (end - top)))).to_f32()
 }
 
-/// The panes that the steps and the overview are on.
-priv fn log_pane(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(pane(0x0b1318u32, 0.94)), border: .Some(pane(0xffffffu32, 0.055)), border_w: 1.0, radius: 9.0 }) }
+/// The panes of a session: the overview, its turns, and what goes on now. Nothing shines through them, and what
+/// belongs to the pointer has a brighter line than what's just there.
+pub const PANE_TINT: u32 = 0x0c151b
+pub const PANE_ROUND: f32 = 9.0
+/// What the list shows of the overview, and what joins the two.
+pub const WINDOW_TINT: u32 = 0x18222a
+pub const LINE_CALM: f32 = 0.06
+pub const LINE_LIT: f32 = 0.2
+priv fn log_pane(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(pane(PANE_TINT, 1.0)), border: .Some(pane(0xdcecf2u32, LINE_CALM)), border_w: 1.0, radius: PANE_ROUND, snap_children: true, clip_children: true }) }
 
 /// A question, with what was done for it below. It stays at the top while its steps go by.
 priv fn draw_question(s: App, mut v: ui.View<Msg>, k: u64, y: f64, wide: f32, pinned: bool) {
@@ -386,7 +393,7 @@ priv fn draw_head(s: App, mut v: ui.View<Msg>, k: u64, q: Chapter, pinned: bool,
     // Of a helper it's the way back, and what it was asked can't be played from there.
     let inside = s.watch.log.into.len() > 0
     let tint = blend_tint(if pinned { 0x16232au32 } else { 0x121e24u32 }, FLY_TINT, lit)
-    v.stack("head", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(pane(tint, 1.0)), radii: .Some(ui.CornerRadii { tl: 9.0, tr: 9.0 * (1.0 - lit), br: 0.0, bl: 0.0 }), snap_children: true }) }) { mut v =>
+    v.stack("head", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(pane(tint, 1.0)), radii: .Some(ui.CornerRadii { tl: PANE_ROUND, tr: PANE_ROUND * (1.0 - lit), br: 0.0, bl: 0.0 }), snap_children: true }) }) { mut v =>
         set_at(mut v, 0, SIGN_X - 17.0, 7.0, 13.0, 13.0) { mut v => icon(mut v, "icon", if inside { "back" } else { "rounds" }, 12.0, if inside { TEXT } else { ON_AIR }) }
         let room = wide - SIGN_X - REPLAY_W
         set_at(mut v, 1, SIGN_X, 5.0, room, 17.0) { mut v => v.text_box("t", q.text, .Fixed(room), .Fixed(17.0), words(mut v, 13.0, ui.FACE_MEDIUM, 0xffffffu32)) }
@@ -453,7 +460,7 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
     let tall = high.to_f64() - over
     v.stack("overview", ui.Box { w: .Fixed(MAP_W), h: .Fixed(high), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v =>
         set_at(mut v, 0x2002, 0.0, over, MAP_W, tall) { mut v => v.rect("back", ui.Box { w: .Fixed(MAP_W), h: .Fixed(tall.to_f32()), style: log_pane(mut v) }) }
-        if c.window(high.to_f64()) is .Some(w) { set_at(mut v, 0x2001, 0.0, w.0, MAP_W, w.1 - w.0) { mut v => v.rect("window", ui.Box { w: .Fixed(MAP_W), h: .Fill, style: v.style(ui.Style { bg: .Some(pane(0xdcecf2u32, 0.06)) }) }) } }
+        if c.window(high.to_f64()) is .Some(w) { set_at(mut v, 0x2001, 0.0, w.0, MAP_W, w.1 - w.0) { mut v => v.rect("window", ui.Box { w: .Fixed(MAP_W), h: .Fill, style: v.style(ui.Style { bg: .Some(pane(WINDOW_TINT, 1.0)) }) }) } }
         // What its card is about is part of the card.
         if s.fly.from_map && s.fly.much > 0.0 { set_at(mut v, 0x2000, 0.0, s.fly.top, MAP_W, s.fly.end - s.fly.top) { mut v => v.rect("lit", ui.Box { w: .Fixed(MAP_W), h: .Fill, style: v.style(ui.Style { bg: .Some(pane(FLY_TINT, FLY_ALPHA * smooth(s.fly.much).to_f32())) }) }) } }
         let from: u64 = 0
@@ -463,7 +470,9 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
             v.col_ix(from, ui.Box { w: .Fixed(MAP_W), h: .Fixed(high) }) { mut v => v.canvas("bands", ui.Size { w: MAP_W, h: high }) { mut g, _t => for n in from..to {
                 let b = bands[n]
                 let t = c.turns[b.turn]
-                let thick = std.f64.max(1.0, b.bar - std.f64.min(1.5, b.bar * 0.3))
+                // Next to the pointer a part of the bar makes way for words.
+                let bar = b.h - std.f64.min(1.5, b.h * 0.3)
+                let thick = std.f64.max(1.0, bar - (bar - std.f64.max(3.5, bar - 13.0)) * b.near)
                 let y = b.y + 0.5 + thick / 2.0
                 if b.turn > 0 { if day_of(t.began, s.zone_s) != day_of(c.turns[b.turn - 1].began, s.zone_s) { g.line(ui.canvas.Pt { x: TOOLS_X.to_f32(), y: b.y.to_f32() }, ui.canvas.Pt { x: MAP_W - 6.0, y: b.y.to_f32() }, ui.canvas.StrokeStyle { width: 0.75, ink: pane(0xffffffu32, 0.34) }) } }
                 let (top, end) = (t.top + at, t.top + t.tall() + at)
@@ -474,7 +483,7 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
                     let (p, q) = (std.f64.max(0.0, -top / t.tall()), std.f64.min(1.0, (low - top) / t.tall()))
                     g.line(ui.canvas.Pt { x: 2.0, y: (b.y + p * (b.h - 1.0)).to_f32() }, ui.canvas.Pt { x: 2.0, y: (b.y + std.f64.max(p * (b.h - 1.0) + 1.5, q * (b.h - 1.0))).to_f32() }, ui.canvas.StrokeStyle { width: 2.0, ink: pane(0xffffffu32, 0.9) })
                 }
-                let much: f32 = if seen { 1.0 } else { 0.62 + 0.38 * std.f64.min(1.0, (b.h - b.bar) / LENS).to_f32() }
+                let much: f32 = if seen { 1.0 } else { 0.62 + 0.38 * b.near.to_f32() }
                 let wide = TOOLS_W * (0.12 + 0.88 * sized_(t.steps(), steps))
                 let x = TOOLS_X
                 for k in t.kinds {
@@ -488,12 +497,12 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
             } } }
             from = to
         }
-        // The one in the lens has room for words.
-        for b in bands { if b.h - b.bar >= 14.0 {
+        // Those in the lens have room for words.
+        for b in bands { if b.near > 0.5 && b.h >= 16.0 {
             let t = c.turns[b.turn]
-            let light = std.f64.min(1.0, (b.h - b.bar - 14.0) / 5.0).to_f32()
+            let light = (std.f64.min(1.0, (b.h - 16.0) / 4.0) * (b.near * 2.0 - 1.0)).to_f32()
             let files = if t.files > 0 { if t.files == 1 { "1 file" } else { "${count_text(t.files)} files" } } else { "" }
-            set_at(mut v, 0x1000 + b.turn, TOOLS_X.to_f32(), b.y + b.bar + 1.5, MAP_W - 10.0, 12.0) { mut v => v.text_box("t", std.text.join([ x.clone() for x in [brief_took(t.took()), files.clone()] if x != "" ], "  "), .Fixed(MAP_W - 10.0), .Fixed(11.0), v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_MONO), color: .Some(pane(0xffffffu32, 0.85 * light)) })) }
+            set_at(mut v, 0x1000 + b.turn, TOOLS_X.to_f32(), b.y + b.h - 13.5, MAP_W - 10.0, 12.0) { mut v => v.text_box("t", std.text.join([ x.clone() for x in [brief_took(t.took()), files.clone()] if x != "" ], "  "), .Fixed(MAP_W - 10.0), .Fixed(11.0), v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_MONO), color: .Some(pane(0xffffffu32, 0.85 * light)) })) }
         } }
     }
 }
@@ -523,7 +532,7 @@ priv fn draw_window(s: App, mut v: ui.View<Msg>, high: f32) {
     v.canvas("window", ui.Size { w: MAP_GAP, h: high }) { mut g, _t => if c.window(high.to_f64()) is .Some(w) { if much > 0.0 {
         let at = c.start(high.to_f64())
         let (top, end) = (std.f64.max(0.5, at), std.f64.min(high.to_f64() - c.foot - 0.5, at + c.all()))
-        draw_neck_sides(mut g, MAP_GAP, (w.0.to_f32(), w.1.to_f32()), (top.to_f32(), end.to_f32()), pane(0xdcecf2u32, 0.06 * much), ui.canvas.StrokeStyle { width: 1.0, ink: pane(0xdcecf2u32, 0.22 * much) })
+        draw_neck_sides(mut g, MAP_GAP, (w.0.to_f32(), w.1.to_f32()), (top.to_f32(), end.to_f32()), pane(WINDOW_TINT, much), ui.canvas.StrokeStyle { width: 1.0, ink: pane(0xdcecf2u32, LINE_LIT * much) })
     } } }
 }
 

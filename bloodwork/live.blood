@@ -1,0 +1,68 @@
+/// The system's own preview of a file, over its picture on the map: models turn, films play, documents have all their
+/// pages. It's there once the map rests, and takes the mouse after a click, so moving the map never gets stuck in it.
+namespace bloodwork
+
+pub struct Living { pub path: str = "", pub box: Pane = Pane {}, pub taken: bool = false, since: u64 = 0, shown: bool = false }
+
+/// How long the map rests before it appears.
+priv const LIVE_AFTER: u64 = 350_000_000
+
+/// The file in the middle, if there's a preview for it, and its place in the window.
+fn App.may_live(s: App) -> Option<(str, Pane)> {
+    if s.flying || s.jump || s.reader.open || s.filters_open || s.theme || s.past_open || s.mix.open || s.covered || !s.shown || s.fly.much > 0.0 { return .None }
+    let view = view_of(s.map())
+    let i = s.page_at(view.x + view.w / 2.0, view.y + view.h / 2.0) ?? NOWHERE
+    if i == NOWHERE { return .None }
+    let o = s.open[i]
+    let d = s.desk[o.at]
+    if o.r < s.span() * 0.24 || o.part < 0.95 || d.born == 0 || !d.paper.previews(d.path) { return .None }
+    // Without a picture, such as for sound, it's as large as fits into the cell.
+    let half = o.r * 0.66
+    let p = if d.paper.pic_w > 0.0 { o.lay.pic } else { Pane { x: o.cx - half, y: o.cy - half, w: half * 2.0, h: half * 2.0 } }
+    // Only as far as nothing else is over the map.
+    let (a, b) = (std.f64.max(p.x, view.x), std.f64.max(p.y, view.y))
+    let (w, h) = (std.f64.min(p.x + p.w, view.x + view.w) - a, std.f64.min(p.y + p.h, view.y + view.h) - b)
+    if w < 120.0 || h < 90.0 { return .None }
+    .Some((d.path.clone(), Pane { x: a, y: b, w, h }))
+}
+
+/// Whether the system shows more of a file than the map does.
+pub fn Paper.previews(p: Paper, path: str) -> bool { match sort_for(path) { .Preview => true, .Picture => false, .Text => p.pic_w > 0.0 } }
+
+priv fn same_place(a: Pane, b: Pane) -> bool { std.f64.abs(a.x - b.x) + std.f64.abs(a.y - b.y) + std.f64.abs(a.w - b.w) + std.f64.abs(a.h - b.h) < 0.5 }
+
+/// Shows it once the file has been in the same place for a moment, and takes it away as soon as that changes.
+pub fn App.live_on(mut s: App) needs { DesktopSys } {
+    let .Some(want) = s.may_live() else { s.live_off(); return }
+    if want.0 != s.living.path || !same_place(want.1, s.living.box) {
+        s.live_off()
+        s.living = Living { path: want.0, box: want.1, since: s.clock }
+    }
+    if s.living.shown { return }
+    if s.clock - s.living.since < LIVE_AFTER { s.fading = true; return }
+    s.living.shown = true
+    let b = s.living.box
+    DesktopSys.live_preview(std.bytes.of_str(s.living.path), [b.x.to_f32(), b.y.to_f32(), b.w.to_f32(), b.h.to_f32()])
+}
+
+pub fn App.live_off(mut s: App) needs { DesktopSys } {
+    if s.living.shown { DesktopSys.live_preview([], [0.0f32, 0.0, 0.0, 0.0]) }
+    s.living = Living {}
+}
+
+/// A click on it gives it the mouse. True if there was one.
+pub fn App.live_take(mut s: App, x: f64, y: f64) -> bool needs { DesktopSys } {
+    let b = s.living.box
+    if !s.living.shown || s.living.taken || x < b.x || y < b.y || x > b.x + b.w || y > b.y + b.h { return false }
+    s.living.taken = true
+    DesktopSys.preview_takes(1)
+    true
+}
+
+/// Escape and a click beside it give the mouse back to the map.
+pub fn App.live_leave(mut s: App) -> bool needs { DesktopSys } {
+    if !s.living.taken { return false }
+    s.living.taken = false
+    DesktopSys.preview_takes(0)
+    true
+}

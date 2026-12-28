@@ -23,11 +23,15 @@ pub struct FlyPage {
     pub shares: Vec<(Act, u64)> = []
     pub code: Reader = Reader {}
     pub rows: Vec<CodeRow> = []
+    /// Or what the agent said.
+    pub prose: Vec<SaidLine> = []
     /// Its colours are guessed, because the model wasn't there yet.
     pub plain: bool = false
     /// The step it's about, and whether that's something the agent said.
     pub of: u64 = 0
     pub said: bool = false
+    /// What a command that still runs had printed when this was made.
+    pub ran: u64 = 0
     /// What the command printed.
     pub out: Reader = Reader {}
     pub out_rows: Vec<CodeRow> = []
@@ -89,12 +93,12 @@ priv const BOX_GAP: f64 = 8.0
 /// How high a box with so many lines is.
 priv fn box_h(lines: u64) -> f64 { if lines == 0 { 0.0 } else { lines.to_f64() * FLY_CODE + FLY_INSET.to_f64() * 2.0 } }
 priv fn with_gap(h: f64) -> f64 { if h > 0.0 { h + BOX_GAP } else { 0.0 } }
-pub fn FlyPage.tall(p: FlyPage) -> f64 { p.head_h() + with_gap(box_h(p.rows.len())) + with_gap(box_h(p.out_rows.len())) }
+pub fn FlyPage.tall(p: FlyPage) -> f64 { p.head_h() + with_gap(p.code_h()) + with_gap(box_h(p.out_rows.len())) }
 
 /// How high the boxes of the code and of what it printed are in a card of this height. With too little room for
 /// both, the output keeps nearly half of it.
 pub fn FlyPage.boxes(p: FlyPage, high: f64) -> (f64, f64) {
-    let (code, out) = (box_h(p.rows.len()), box_h(p.out_rows.len()))
+    let (code, out) = (p.code_h(), box_h(p.out_rows.len()))
     let room = high - p.head_h() - (if code > 0.0 { BOX_GAP } else { 0.0 }) - (if out > 0.0 { BOX_GAP } else { 0.0 })
     if code + out <= room { return (code, out) }
     let low = std.f64.max(0.0, std.f64.min(out, std.f64.max(room * 0.45, room - code)))
@@ -104,7 +108,7 @@ pub fn FlyPage.boxes(p: FlyPage, high: f64) -> (f64, f64) {
 /// How far the code and the output can be scrolled.
 pub fn Flyout.most(f: Flyout, high: f64) -> (f64, f64) {
     let (a, b) = f.page.boxes(std.f64.min(high, f.page.tall()))
-    (std.f64.max(0.0, box_h(f.page.rows.len()) - a), std.f64.max(0.0, box_h(f.page.out_rows.len()) - b))
+    (std.f64.max(0.0, f.page.code_h() - a), std.f64.max(0.0, box_h(f.page.out_rows.len()) - b))
 }
 
 /// Scrolls what's at a height of the card, or the only one of the two that can be.
@@ -201,18 +205,15 @@ priv fn FlyPage.take_code(mut p: FlyPage, how: str, per: u64) {
     p.rows = wrap_code(p.code.lines, per)
 }
 
-/// What the agent said, with its marks in colours.
-priv fn FlyPage.take_said(mut p: FlyPage, text: str, per: u64) {
-    p.code.take("said.md", std.bytes.of_str(text))
-    if p.code.note != "" { return }
-    p.code.colour()
-    p.rows = wrap_code(p.code.lines, per)
-    // It's prose, so what doesn't fit goes on at the edge. A list goes on below its words.
-    for k in 0..p.rows.len() { if p.rows[k].from > 0 {
-        let l = p.code.lines[p.rows[k].line]
-        p.rows[k].deep = if l.starts_with("- ") || l.starts_with("* ") { 2 } else if l.len() > 3 && l[1..3] == ". " { 3 } else { 0 }
-    } }
+/// What the agent said, as text.
+priv fn FlyPage.take_said(mut p: FlyPage, text: str) needs { DesktopSys } {
+    p.prose = said_lines(text, p.wide - (FLY_PAD + FLY_INSET) * 2.0, { t, k => DesktopSys.text_width(std.bytes.of_str(t), if k == .Code { SAID_CODE } else { SAID_SIZE }, k == .Code) * (if k == .Strong { 1.05 } else { 1.0 }) })
 }
+priv const SAID_SIZE: f32 = 12.5
+priv const SAID_CODE: f32 = 11.5
+priv const SAID_STEP: f64 = 18.0
+/// How high the box of the code, or of what was said, is.
+fn FlyPage.code_h(p: FlyPage) -> f64 { if p.prose.len() > 0 { p.prose.len().to_f64() * SAID_STEP + FLY_INSET.to_f64() * 2.0 } else { box_h(p.rows.len()) } }
 
 /// What a command printed, in the colours of code. What says how it went keeps a colour for that.
 priv fn FlyPage.take_out(mut p: FlyPage, out: str) {
@@ -382,11 +383,17 @@ priv fn Reader.colour_parts(mut r: Reader) -> bool needs { LexSys } {
 priv fn App.fly_ask(s: App, high: f64) -> Option<FlyAsk> {
     let c = s.watch.scroll
     if c.over >= 0.0 {
-        if c.held || c.told is .Some(_) { return .None }
+        // While the lens opens, what's under the pointer still changes.
+        if c.held || c.told is .Some(_) || !c.lens_open() { return .None }
         let b = c.band_at(c.over, high)?
         return .Some(FlyAsk { of: .Turn(b.0), from_map: true, top: 0.0, end: 0.0 })
     }
     if c.calm < CALM_MS { return .None }
+    if c.live_y >= 0.0 {
+        if s.terminal { return .None }
+        let id = live_step(s.live_rows(high), c.live_y)?.0
+        return .Some(FlyAsk { of: .Step(id), from_map: false, top: 0.0, end: 0.0 })
+    }
     let row = c.row_under(high)?
     // All of it is in the list already.
     if row is .Did(i) { let e = s.watch.log.all[c.rows[i]]; if e.d.act == .Say && e.shown() { return .None } }
@@ -409,7 +416,11 @@ priv fn App.fly_row(s: App, of: FlyOf, from_map: bool, high: f64) -> Option<(f64
             if c.pinned(high) is .Some(p) { if p.0 == k { y = p.1 } }
             .Some((y, y + c.turns[k].head()))
         }
-        .Step(id) => { for i in 0..c.rows.len() { if s.watch.log.all[c.rows[i]].d.id == id { let (y, h) = c.rest_of(.Did(i)); y += at; return if y < -h || y > high - c.foot { .None } else { .Some((y, y + h)) } } }; .None }
+        .Step(id) => {
+            if live_span(s.live_rows(high), id) is .Some(r) { return .Some((high - c.foot + r.0, high - c.foot + r.1)) }
+            for i in 0..c.rows.len() { if s.watch.log.all[c.rows[i]].d.id == id { let (y, h) = c.rest_of(.Did(i)); y += at; return if y < -h || y > high - c.foot { .None } else { .Some((y, y + h)) } } }
+            .None
+        }
     }
 }
 
@@ -428,10 +439,45 @@ pub fn App.fly_on(mut s: App, ms: f64, high: f64, study: Mutex<Study>) needs { L
         let page = s.fly_page(a)
         s.fly.show(FlyAsk { of: a.of, from_map: a.from_map, top: place.0, end: place.1 }, move page, high)
     } }
+    s.renew_fly(high)
     s.tint_fly(study)
     s.fit_file(high)
     let row: Option<(f64, f64)> = if s.fly.of is .Some(of) { s.fly_row(of, s.fly.from_map, high) } else { .None }
     if s.fly.step(ms, row, high) { s.fading = true }
+}
+
+/// A step of the list, or one that goes on, with what its command printed until now.
+fn App.step_of(s: App, id: u64) -> Done_ {
+    let e = Done_ { d: Deed {} }
+    let k = s.watch.log.at.get(id) ?? NOWHERE
+    if k != NOWHERE { e = s.watch.log.all[k].clone() }
+    let (open, runs) = s.watch.busy(s.viewed())
+    for a in open { if s.watch.tracks[a.0].deeds[a.1].id == id { e.d = s.watch.tracks[a.0].deeds[a.1].clone() } }
+    for g in runs { if g.step() == id {
+        if e.d.id == 0 { e.d = Deed { id, act: g.act, what: if g.what == "" { "A command" } else { g.what.clone() }, began: g.began } }
+        e.d.out = std.text.join(g.lines, "\n")
+        e.d.ended = 0
+    } }
+    e
+}
+
+/// What changes while a command runs is on its card, too. Whoever is at the end of its output stays there.
+priv fn App.renew_fly(mut s: App, high: f64) needs { DesktopSys } {
+    let .Some(.Step(id)) = s.fly.of else { return }
+    let ran: u64 = 0
+    let runs = s.watch.busy(s.viewed()).1
+    for g in runs { if g.step() == id { ran = mark_of(std.bytes.of_str(std.text.join(g.lines, "\n"))) } }
+    if ran == s.fly.page.ran { return }
+    let first = s.fly.page.ran == 0
+    let at_end = first || s.fly.out_down >= s.fly.most(high).1 - 1.0
+    if !first {
+        let was = s.fly.page.code.clone()
+        s.fly.page = s.fly_page(FlyAsk { of: .Step(id), from_map: false, top: 0.0, end: 0.0 })
+        // The command is the same one, in the colours it has already.
+        if was.lines == s.fly.page.code.lines { s.fly.page.code = was }
+    }
+    s.fly.page.ran = ran
+    if at_end { s.fly.out_down = s.fly.most(high).1 }
 }
 
 priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
@@ -454,18 +500,17 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
             p.shares = t.shares().filter({ x => x.1 > 0 })
         }
         .Step(id) => {
-            let i = c.rows.find_index({ r => s.watch.log.all[r].d.id == id }) ?? 0
-            let e = s.watch.log.all[c.rows[i]]
+            let e = s.step_of(id)
             let d = e.d
             p.icon = if d.bad { "failed" } else { d.act.icon() }; p.tint = if d.bad { GONE } else { d.act.tint() }
             p.of = d.id
             p.said = d.act == .Say
             if e.inner is .Some(n) {
-                p.wide = 620.0
+                p.wide = std.f32.min(room, 620.0)
                 p.shares = n.shares()
-                if n.said != "" { p.take_said(without_keys(n.said), ((std.f32.min(room, 620.0) - (FLY_PAD + FLY_INSET) * 2.0) / letter).to_u64()) }
+                if n.said != "" { p.take_said(without_keys(n.said)) }
             }
-            else if p.said { p.tint = TEXT; p.take_said(without_keys(d.how), ((std.f32.min(room, 620.0) - (FLY_PAD + FLY_INSET) * 2.0) / letter).to_u64()); p.wide = 620.0 }
+            else if p.said { p.tint = TEXT; p.wide = std.f32.min(room, 620.0); p.take_said(without_keys(d.how)) }
             else if d.how != "" && d.how != d.what {
                 p.take_code(without_keys(d.how), ((std.f32.min(room, 620.0) - (FLY_PAD + FLY_INSET) * 2.0) / letter).to_u64())
                 let longest: u64 = 0
@@ -483,14 +528,14 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
             if d.seen_in != "" {
                 p.file = "${d.seen_in}#${d.seen[0]}"; p.seen_in = d.seen_in.clone(); p.seen = d.seen
                 p.wide = std.f32.max(p.wide, 460.0)
-            } else if d.path != "" && d.act != .Gone && (p.rows.len() == 0 || sort_for(d.path) != .Text) {
+            } else if d.path != "" && d.act != .Gone && (p.rows.len() + p.prose.len() == 0 || sort_for(d.path) != .Text) {
                 p.file = d.path.clone(); p.ended = d.ended
                 p.wide = std.f32.max(p.wide, if sort_for(d.path) == .Text { 620.0 } else { 460.0 })
             }
             p.wide = std.f32.min(room, p.wide)
             if !p.said { p.title = title_lines(d.what, p.wide, 6) }
             p.facts.push((when_text(d.began, s.zone_s), MUTED))
-            let (from, to) = if e.inner is .Some(n) { (n.began, n.ended) } else { (d.began, d.ended) }
+            let (from, to) = if e.inner is .Some(n) { (n.began, n.ended) } else { (d.began, if d.ended == 0 { s.now_ms } else { d.ended }) }
             if !p.said && took_text(to - from) != "" { p.facts.push((took_text(to - from), FACT)) }
             if e.inner is .Some(n) { for x in n.facts() { p.facts.push(x.clone()) } }
             for x in extras_of(d) { p.facts.push((x.0.clone(), if x.1 == MUTED { FACT } else { x.1 })) }
@@ -527,7 +572,7 @@ priv fn App.fit_file(mut s: App, high: f64) {
     }
     let p = s.fly.page
     let bare = p.head_h() - with_gap(p.file_h)
-    let below = with_gap(box_h(p.rows.len())) + with_gap(box_h(p.out_rows.len()))
+    let below = with_gap(p.code_h()) + with_gap(box_h(p.out_rows.len()))
     // Next to a command and its output it leaves them half.
     let room = high - bare - BOX_GAP - std.f64.min(below, (high - bare) * 0.45)
     let (all, seen) = file_fit(s.flown.paper, (p.wide - FLY_PAD * 2.0).to_f64(), room)
@@ -643,7 +688,7 @@ priv fn draw_fly_hold(s: App, mut v: ui.View<Msg>) {
 /// The neck, and one line around it and the card.
 priv fn draw_neck(mut g: ui.canvas.Ctx, gap: f32, w: f32, top: f32, end: f32, y: f32, low: f32, alpha: f32) {
     let fill = pane(FLY_TINT, alpha)
-    let line = ui.canvas.StrokeStyle { width: 1.0, ink: pane(0xdcecf2u32, 0.2) }
+    let line = ui.canvas.StrokeStyle { width: 1.0, ink: pane(0xdcecf2u32, LINE_LIT) }
     let r: f32 = FLY_ROUND
     if gap > 1.0 { draw_neck_sides(mut g, gap, (top, end), (y, low), fill, line) } else { g.line(pt_(gap, y), pt_(gap, low), line) }
     let right = gap + w - 0.5
@@ -677,10 +722,10 @@ priv fn pt_(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
 /// How far a curve is that starts and ends flat, `x` of the way.
 pub fn neck_at(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
 
-priv const FLY_ALPHA: f32 = 0.93
-/// Over the list there's no glass, so nothing may shine through.
-priv fn Flyout.alpha(f: Flyout) -> f32 { if f.from_map { 1.0 } else { FLY_ALPHA } }
-priv const FLY_ROUND: f32 = 9.0
+/// Nothing shines through a card, wherever it is.
+priv const FLY_ALPHA: f32 = 1.0
+priv fn Flyout.alpha(_f: Flyout) -> f32 { FLY_ALPHA }
+priv const FLY_ROUND: f32 = PANE_ROUND
 
 priv fn draw_fly_card(s: App, mut v: ui.View<Msg>, w: f32, h: f32, e: f32) {
     // A file is drawn with the map, below all this, so the card has a hole for it.
@@ -722,7 +767,7 @@ priv fn draw_fly_words(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
     for q in 0..p.shares.len() { set_at(mut v, 300 + q, FLY_PAD + (q % 2).to_f32() * room / 2.0, y + (q / 2).to_f64() * FLY_SHARE, room / 2.0, FLY_SHARE) { mut v => draw_share(mut v, p.shares[q], room / 2.0) } }
     let (code, out) = p.boxes(h.to_f64())
     y = p.head_h() - FLY_PAD.to_f64() + BOX_GAP
-    if code >= 20.0 { set_at(mut v, 3, FLY_PAD, y, room, code) { mut v => draw_code_box(mut v, p, false, s.fly.down, room, code.to_f32()) }; y += code + BOX_GAP }
+    if code >= 20.0 { set_at(mut v, 3, FLY_PAD, y, room, code) { mut v => if p.prose.len() > 0 { draw_prose(mut v, p.prose, s.fly.down, room, code.to_f32()) } else { draw_code_box(mut v, p, false, s.fly.down, room, code.to_f32()) } }; y += code + BOX_GAP }
     if out >= 20.0 { set_at(mut v, 4, FLY_PAD, y, room, out) { mut v => draw_code_box(mut v, p, true, s.fly.out_down, room, out.to_f32()) } }
 }
 
@@ -743,12 +788,34 @@ priv fn draw_code_box(mut v: ui.View<Msg>, p: FlyPage, is_out: bool, down: f64, 
             let deep = if is_out { p.out_rows[i].deep } else { p.rows[i].deep }
             set_at(mut v, 1000 + i, FLY_INSET + deep.to_f32() * step, at, wide - FLY_INSET * 2.0, FLY_CODE) { mut v => draw_code_row(mut v, if is_out { p.out } else { p.code }, if is_out { p.out_rows[i] } else { p.rows[i] }, step) }
         }
-        // How much there is, when that's more than fits.
-        let all = n.to_f64() * FLY_CODE + FLY_INSET.to_f64() * 2.0
-        if all > tall.to_f64() + 1.0 {
-            let long_ = tall.to_f64() / all * (tall.to_f64() - 6.0)
-            set_at(mut v, 1, wide - 5.0, 3.0 + down / all * (tall.to_f64() - 6.0), 3.0, long_) { mut v => v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(long_.to_f32()), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.2)), radius: 1.5 }) }) }
+        draw_much(mut v, n.to_f64() * FLY_CODE + FLY_INSET.to_f64() * 2.0, down, wide, tall.to_f64())
+    }
+}
+
+/// How much there is, when that's more than fits.
+priv fn draw_much(mut v: ui.View<Msg>, all: f64, down: f64, wide: f32, tall: f64) {
+    if all <= tall + 1.0 { return }
+    let long_ = tall / all * (tall - 6.0)
+    set_at(mut v, 1, wide - 5.0, 3.0 + down / all * (tall - 6.0), 3.0, long_) { mut v => v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(long_.to_f32()), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.2)), radius: 1.5 }) }) }
+}
+
+/// What was said, in the letters of text, on the same ground as code.
+priv fn draw_prose(mut v: ui.View<Msg>, lines: Vec<SaidLine>, down: f64, wide: f32, tall: f32) {
+    v.stack("prose", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pane(0x0a1115u32, 0.72)), radius: 6.0, snap_children: true, clip_children: true }) }) { mut v =>
+        let first = std.num.max(0i64, ((down - FLY_INSET.to_f64()) / SAID_STEP).to_i64()).to_u64()
+        for i in first..lines.len() {
+            let y = FLY_INSET.to_f64() + i.to_f64() * SAID_STEP - down
+            if y > tall.to_f64() { break }
+            let l = lines[i]
+            if l.dot { set_at(mut v, 500_000 + i, FLY_INSET + l.deep - 9.0, y + 7.0, 3.5, 3.5) { mut v => v.rect("dot", ui.Box { w: .Fixed(3.5), h: .Fixed(3.5), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.6)), radius: 1.75 }) }) } }
+            for k in 0..l.bits.len() {
+                let b = l.bits[k]
+                let room = wide - FLY_INSET - l.deep - b.x
+                let look = match b.kind { .Code => words(mut v, SAID_CODE, ui.FACE_MONO, 0xa9d3deu32), .Strong => words(mut v, SAID_SIZE, ui.FACE_MEDIUM, 0xffffffu32), .Plain => words(mut v, SAID_SIZE, ui.FACE_REGULAR, 0xd3dee1u32) }
+                set_at(mut v, 1000 + i * 64 + k, FLY_INSET + l.deep + b.x, y, room, SAID_STEP) { mut v => v.text_box("t", b.text, .Fixed(room), .Fixed(SAID_STEP.to_f32()), look) }
+            }
         }
+        draw_much(mut v, lines.len().to_f64() * SAID_STEP + FLY_INSET.to_f64() * 2.0, down, wide, tall.to_f64())
     }
 }
 

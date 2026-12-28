@@ -179,8 +179,18 @@ pub fn wrap_words(text: str, per: u64, most: u64) -> Vec<str> {
         if n > 0 { out.push(line); line = ""; n = 0 }
         if out.len() > most { break }
     }
-    if out.len() > most { out.truncate(most); out[most - 1] = "${shorter(out[most - 1], per - 1)} …" }
+    if out.len() > most { out.truncate(most); out[most - 1] = "${whole_words(out[most - 1], per - 2)} …" }
     out
+}
+
+/// As many whole words as fit, or a part of one that's longer than that.
+priv fn whole_words(text: str, most: u64) -> str {
+    if text.char_count() <= most { return text.clone() }
+    let raw = std.bytes.of_str(shorter(text, most + 1))
+    let end = raw.len() - 3
+    let k = end
+    while k > 0 && raw[k - 1] != 32 { k -= 1 }
+    std.text.trim_end(std.text.from_utf8_lossy(raw[0..(if k > 1 { k } else { end })]))
 }
 
 /// A row: a step by its place among the rows, or the question of a turn.
@@ -201,10 +211,14 @@ pub struct Scroll {
     pub rows: Vec<u64> = []
     ids: Vec<u64> = []
     pub turns: Vec<Turn_> = []
-    /// The pointer in the overview, or below 0, whether it's held down there, and the point that's magnified.
+    /// The pointer in the overview, or below 0, and whether it's held down there.
     pub over: f64 = -1.0
+    /// The pointer in what goes on now, or below 0.
+    pub live_y: f64 = -1.0
     pub held: bool = false
-    lens: f64 = -1.0
+    /// Where the lens is there, in points from its top, and how strong, from 0 to 1.
+    lens: f64 = 0.0
+    grown: f64 = 0.0
     /// Where it was clicked: the card would only be in the way of the turn one went to. And where the overview stays while the
     /// pointer is on it.
     pub told: Option<f64> = .None
@@ -333,21 +347,24 @@ pub fn Scroll.step(mut c: Scroll, ms: f64, high: f64) -> bool {
 
 /// The overview: how wide it is, how much higher the magnified turn gets, and how far that reaches.
 pub const MAP_W: f32 = 108.0
-priv const LENS: f64 = 24.0
-priv const LENS_WIDE: f64 = 0.85
-priv const LENS_ROOM: f64 = 34.0
+/// About how high a turn is in the lens.
+priv const LENS: f64 = 27.0
+/// Above the first and below the last one.
+pub const MAP_ROOM: f64 = 8.0
 
 /// How high a turn is in the overview before that's fitted to the room: more for one that took longer.
 priv fn Turn_.weight(t: Turn_) -> f64 { 3.0 + std.f64.min(42.0, std.f64.sqrt(t.took().to_f64() / 60_000.0) * 1.3) }
 
-/// Where the turns are in an overview `high` points high with nothing magnified, one more than there are, and
+/// Where the turns are in an overview `high` points high, one more than there are, and
 /// how far that is moved up when there are too many of them.
 priv fn Scroll.bands(c: Scroll, high: f64) -> (Vec<f64>, f64) {
     let out: Vec<f64> = [0.0]
     for t in c.turns { out.push(out[out.len() - 1] + t.weight()) }
     let all = out[out.len() - 1]
-    let room = high - LENS_ROOM
-    let by = std.f64.max(0.5, std.f64.min(1.6, room / std.f64.max(1.0, all)))
+    let room = high - MAP_ROOM * 2.0
+    // A few turns have room for the lens, too.
+    let least = std.f64.min(room, LENS + (c.turns.len().to_f64() - 1.0) * 12.0) / std.f64.max(1.0, all)
+    let by = std.f64.max(least, std.f64.max(0.5, std.f64.min(1.6, room / std.f64.max(1.0, all))))
     for y in mut out { y *= by }
     let over = all * by - room
     // With few turns they're at the end, next to the end of the list.
@@ -358,42 +375,74 @@ priv fn Scroll.bands(c: Scroll, high: f64) -> (Vec<f64>, f64) {
 /// How far down in all turns the list is, from 0 to 1.
 pub fn Scroll.looked(c: Scroll, high: f64) -> f64 { let most = c.most(high); if most <= 0.0 { 1.0 } else { 1.0 - c.is / most } }
 
-/// The overview's bands: the turn, where it starts, how high it is, and how high without the lens.
-pub struct Strip_ { pub turn: u64, pub y: f64, pub h: f64, pub bar: f64 }
+/// The overview's lens. It's one curve over all that's in sight: where something is only depends on where the pointer
+/// is, it follows that without a jump, and both ends stay where they are. What's near the pointer gets more room,
+/// and all the rest a bit less.
+@derive(Copy)
+priv struct Lens_ {
+    /// The first point of the turns that's in sight, where that is, and how much is in sight.
+    from: f64
+    top: f64
+    span: f64
+    /// The point that's under the pointer, how much more room it gets, and how far that reaches.
+    at: f64 = 0.0
+    more: f64 = 0.0
+    wide: f64 = 1.0
+}
+
+priv fn bow(u: f64) -> f64 { u / std.f64.sqrt(1.0 + u * u) }
+/// How much room there is before a point when that isn't fitted to the span yet.
+priv fn Lens_.room(l: Lens_, u: f64) -> f64 { u + l.more * l.wide * (bow((u - l.at) / l.wide) + bow(l.at / l.wide)) }
+/// Where a point of the turns is drawn.
+priv fn Lens_.place(l: Lens_, x: f64) -> f64 { l.top + l.span * l.room(x - l.from) / l.room(l.span) }
+/// The point of the turns that's drawn at `y`.
+priv fn Lens_.point(l: Lens_, y: f64) -> f64 {
+    let (a, b): (f64, f64) = (0.0, l.span)
+    for _i in 0..40 { let m = (a + b) / 2.0; if l.place(l.from + m) < y { a = m } else { b = m } }
+    l.from + (a + b) / 2.0
+}
+/// How much a stretch is in the lens, from 0 to 1.
+priv fn Lens_.near(l: Lens_, a: f64, b: f64) -> f64 {
+    let far = std.f64.max(0.0, std.f64.max(a - l.from - l.at, l.from + l.at - b)) / l.wide
+    1.0 / (1.0 + far * far)
+}
+
+priv fn Scroll.lens_in(c: Scroll, at: Vec<f64>, up: f64, high: f64) -> Lens_ {
+    let all = at[at.len() - 1]
+    let l = Lens_ { from: std.f64.max(0.0, up), top: MAP_ROOM + std.f64.max(0.0, -up), span: std.f64.min(all, high - MAP_ROOM * 2.0) }
+    let e = smooth(c.grown)
+    if e <= 0.0 { return l }
+    let each = all / c.turns.len().to_f64()
+    l.wide = std.f64.max(3.0, each * 1.5)
+    l.more = std.f64.max(0.4, std.f64.min(24.0, LENS * 1.35 / each - 1.0)) * e
+    // Which point has to be in the middle of the lens, so that it's drawn there.
+    let (a, b): (f64, f64) = (0.0, l.span)
+    for _i in 0..40 { l.at = (a + b) / 2.0; if l.place(l.from + l.at) < c.lens { a = l.at } else { b = l.at } }
+    l
+}
+
+/// The overview's bands: the turn, where it starts, how high it is, and how much it's in the lens.
+pub struct Strip_ { pub turn: u64, pub y: f64, pub h: f64, pub near: f64 }
 
 pub fn Scroll.overview(c: Scroll, high: f64) -> Vec<Strip_> {
     let out: Vec<Strip_> = []
     if c.turns.len() == 0 { return out }
     let (at, up) = c.bands(high)
-    let p = c.lens
-    let f: u64 = 0
-    while f + 1 < c.turns.len() && at[f + 1] <= p { f += 1 }
-    let part = std.f64.max(0.0, std.f64.min(1.0, (p - at[f]) / (at[f + 1] - at[f])))
-    let grown = Vec.filled(c.turns.len(), 0.0f64)
-    let before: f64 = 0.0
+    let l = c.lens_in(at, up, high)
+    let e = smooth(c.grown)
     for i in 0..c.turns.len() {
-        let far = i.to_f64() + 0.5 - f.to_f64() - part
-        grown[i] = LENS * std.f64.exp(-(far * far) / (LENS_WIDE * LENS_WIDE))
-        if i < f { before += grown[i] } else if i == f { before += grown[i] * part }
-    }
-    // Room for the lens is made evenly from the first to the last, so both ends stay in sight.
-    let by: f64 = LENS_ROOM * p / at[at.len() - 1] - up - before
-    for i in 0..c.turns.len() {
-        let h = at[i + 1] - at[i] + grown[i]
-        let y = at[i] + by
-        by += grown[i]
-        if y + h > 0.0 && y < high { out.push(Strip_ { turn: i, y, h, bar: at[i + 1] - at[i] }) }
+        if at[i + 1] <= l.from || at[i] >= l.from + l.span { continue }
+        let y = l.place(at[i])
+        out.push(Strip_ { turn: i, y, h: l.place(at[i + 1]) - y, near: e * l.near(at[i], at[i + 1]) })
     }
     out
 }
 
-/// Where the overview starts: with few turns there's nothing above them.
+/// Where the overview starts: with few turns there's nothing above them. The lens doesn't change that.
 pub fn Scroll.map_top(c: Scroll, high: f64) -> f64 {
-    let bands = c.overview(high)
-    if bands.len() == 0 { return 0.0 }
-    std.f64.max(0.0, std.f64.floor((bands[0].y - MAP_ROOM) * 2.0) / 2.0)
+    if c.turns.len() == 0 { return 0.0 }
+    std.f64.floor(std.f64.max(0.0, -c.bands(high).1) * 2.0) / 2.0
 }
-priv const MAP_ROOM: f64 = 8.0
 
 /// What of the overview the list shows, from where to where.
 pub fn Scroll.window(c: Scroll, high: f64) -> Option<(f64, f64)> {
@@ -410,36 +459,32 @@ pub fn Scroll.window(c: Scroll, high: f64) -> Option<(f64, f64)> {
     out
 }
 
-/// The point of all turns, `all` high while nothing is magnified, that's at a height of the overview.
-priv fn point_of(all: f64, up: f64, y: f64) -> f64 { std.f64.max(0.0, std.f64.min(all - 0.001, (y + up) / (1.0 + LENS_ROOM / all))) }
-
 /// The turn at a height of the overview, and how far into it that is, from 0 to 1.
 pub fn Scroll.band_at(c: Scroll, y: f64, high: f64) -> Option<(u64, f64)> {
     if c.turns.len() == 0 { return .None }
     let (at, up) = c.bands(high)
-    let p = point_of(at[at.len() - 1], up, y)
+    let p = c.lens_in(at, up, high).point(y)
     let f: u64 = 0
     while f + 1 < c.turns.len() && at[f + 1] <= p { f += 1 }
     .Some((f, (p - at[f]) / (at[f + 1] - at[f])))
 }
 
-/// Moves the lens to the pointer, or to what the list shows. True while it moves.
-pub fn Scroll.aim_lens(mut c: Scroll, ms: f64, high: f64) -> bool {
+/// The lens goes with the pointer, and stays while its card is `held`. True while anything moves.
+pub fn Scroll.aim_lens(mut c: Scroll, ms: f64, high: f64, held: bool = false) -> bool {
     if c.turns.len() == 0 { return false }
-    let (at, up) = c.bands(high)
-    let all = at[at.len() - 1]
-    // From the first turn at its start to the last one at its end.
-    let k: u64 = if c.over < 0.0 { c.turn_at(-c.start(high) + (high - c.below()) * c.looked(high)) } else { 0 }
-    if c.over >= 0.0 { let p = point_of(all, up, c.over); while k + 1 < c.turns.len() && at[k + 1] <= p { k += 1 } }
-    // Its middle, so all of a turn is in the lens wherever in it one points, and the lens glides to the next one.
-    let want = (at[k] + at[k + 1]) / 2.0
-    if c.over < 0.0 { if c.stays is .Some(x) {
+    let on = c.over >= 0.0 || held
+    if !on { if c.stays is .Some(x) {
         let y = glide(x, c.looked(high), ms, 90.0)
         c.stays = if y == c.looked(high) { .None } else { .Some(y) }
     } }
-    c.lens = if c.lens < 0.0 { want } else { glide(c.lens, want, ms, if c.over >= 0.0 { 24.0 } else { 45.0 }) }
-    c.lens != want || (c.over < 0.0 && c.stays is .Some(_))
+    let (was, at) = (c.grown, c.lens)
+    // A mouse moves in whole points, and near the pointer one of them is several.
+    if c.over >= 0.0 { c.lens = if c.grown <= 0.0 { c.over } else { glide(c.lens, c.over, ms, 22.0) } }
+    c.grown = if on { std.f64.min(1.0, c.grown + ms / 130.0) } else { std.f64.max(0.0, c.grown - ms / 160.0) }
+    c.grown != was || c.lens != at || (!on && c.stays is .Some(_))
 }
+
+pub fn Scroll.lens_open(c: Scroll) -> bool { c.grown >= 1.0 }
 
 /// The pointer is at `y` of the overview, or gone below 0. What's under it stays there.
 pub fn Scroll.over_at(mut c: Scroll, y: f64, high: f64) {

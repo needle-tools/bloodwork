@@ -106,6 +106,9 @@ void bloodwork_open_file(const uint8_t *path, uint64_t len) {
 }
 
 // Windows has nothing that shows any file in passing, so it's opened. Nothing follows the selection.
+// Windows has no preview that goes into a window, so the picture on the map stays.
+void bloodwork_preview(const uint8_t *path, uint64_t len, const float *box, uint64_t count) { (void)path; (void)len; (void)box; (void)count; }
+void bloodwork_preview_takes(uint64_t on) { (void)on; }
 void bloodwork_quick_look(const uint8_t *path, uint64_t len, uint8_t follow) { if (!follow) bloodwork_open_file(path, len); }
 
 void bloodwork_browse(const uint8_t *url, uint64_t len) {
