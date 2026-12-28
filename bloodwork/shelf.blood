@@ -222,20 +222,31 @@ pub fn Shelf.files_in(s: Shelf, id: u32) -> Vec<Leaf> needs { FileSys } {
 
 // ---- On disk ----
 
-priv const NOTE_MAGIC: u64 = 0x3230_4554_4F4E_4246u64
+priv const OLD_NOTE: u64 = 0x3230_4554_4F4E_4246u64
+/// This one ends with a sum of it all.
+priv const NOTE_MAGIC: u64 = 0x3330_4554_4F4E_4246u64
 
 /// Where the files of an index are, beside it: the mapped ones with a number, and a note about what changed since.
 pub fn shelf_path(index: str, id: u64) -> str { "${index.replace("/index-", "/files-")}.$id" }
 pub fn note_path(index: str) -> str { index.replace("/index-", "/files-") }
+/// The note about an index that's only being saved. Whichever index is there then, one of both notes fits it.
+pub fn next_note(index: str) -> str { "${note_path(index)}.next" }
 
 /// The number of the mapped files that a note is about, 0 when there are none.
-pub fn shelf_of(note: [u8]) -> u64 { if note.len() < 32 || std.bytes.load_u64_le(note, 0) != NOTE_MAGIC { 0 } else { std.bytes.load_u64_le(note, 16) } }
+pub fn shelf_of(note: [u8]) -> u64 { if note.len() < 32 || (std.bytes.load_u64_le(note, 0) != NOTE_MAGIC && std.bytes.load_u64_le(note, 0) != OLD_NOTE) { 0 } else { std.bytes.load_u64_le(note, 16) } }
 
 /// Says which state of an index a note belongs to.
 pub fn Tree.stamp(t: Tree, place: Place) -> u64 {
     let h = FNV
     for x in [place.event, place.based.to_u64(), t.live, t.files, t.dirs[0].total.to_u64()] { h = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15u64); h = h ^ (h >> 29) }
     h
+}
+
+/// The stamp that one place of several has once it's saved on its own.
+pub fn Tree.stamp_at(t: Tree, top: u32, place: Place) -> u64 {
+    let order = t.in_order(top)
+    let some = Tree { root: [], live: order.len(), files: order.fold(0u64, { n, id => n + t.dirs[id.to_u64()].files.to_u64() }), dirs: [Dir { total: t.dirs[top.to_u64()].total }] }
+    some.stamp(place)
 }
 
 /// Remembers files from now on.
@@ -268,10 +279,10 @@ priv fn Tree.in_order(t: Tree, top: u32) -> Vec<u32> {
 /// Which base has the files of a place, by the folder of the place.
 priv fn Shelf.seat_base(s: Shelf, top: u32) -> Option<u64> { s.bases.find_index({ b => b.top == top }) }
 
-/// Writes what's in memory of a place beside its index. `stamp` is that of the index as it was saved.
+/// Writes what's in memory of a place, before its index is saved with this `stamp`. `use_note` comes after that.
 pub fn Tree.save_note(t: Tree, top: u32, index: str, stamp: u64) -> bool needs { std.sys.Fs } {
     if !t.shelf.on { return true }
-    let .Some(f) = Saver.open(note_path(index)) else { return false }
+    let .Some(f) = Saver.open(next_note(index)) else { return false }
     let order = t.in_order(top)
     let base = if t.shelf.seat_base(top) is .Some(k) { Option<Base>.Some(t.shelf.bases[k]) } else { Option<Base>.None }
     let late = Shelf {}
@@ -297,21 +308,39 @@ pub fn Tree.save_note(t: Tree, top: u32, index: str, stamp: u64) -> bool needs {
     for x in [counts.len(), late.name.len(), late.starts.len(), late.text.len()] { f.b.push_u64_le(x) }
     for all in [counts.view_of(), late.name.view_of(), late.size.view_of(), late.time.view_of(), late.starts.view_of()] { for i in 0..all.len() { f.b.push_u32_le(all[i]); if i % 16_384 == 0 { f.pass() } } }
     f.b.push_bytes(late.text)
+    f.seal()
     f.finish()
+}
+
+/// The index is saved, so its note takes the place of the old one.
+pub fn use_note(index: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.rename(next_note(index), note_path(index))?; true } catch { std.sys.IoError { .. } => false } }
+
+/// It stopped right after an index was saved, so the note for that still has to take its place.
+pub fn late_note(index: str, stamp: u64) needs { std.sys.Fs } {
+    let m = map_file(next_note(index))
+    let raw = m.view_of()
+    let fits = raw.len() >= 32 && std.bytes.load_u64_le(raw, 0) == NOTE_MAGIC && std.bytes.load_u64_le(raw, 8) == stamp && unsealed(raw) is .Some(_)
+    unmap(move m)
+    if fits { let _ = use_note(index) }
 }
 
 /// Takes up the files of a place that was loaded. False when there are none, or when they're about another state of it.
 pub fn Tree.take_note(mut t: Tree, top: u32, index: str, stamp: u64) -> bool needs { FileSys, std.sys.Fs } {
     t.keep_files()
-    let m = map_file(note_path(index))
-    let fine = t.read_note(top, index, stamp, m.view_of())
-    unmap(move m)
-    fine
+    for path in [note_path(index), next_note(index)] {
+        let m = map_file(path)
+        let fine = t.read_note(top, index, stamp, m.view_of())
+        unmap(move m)
+        if fine { return true }
+    }
+    false
 }
 
-priv fn Tree.read_note(mut t: Tree, top: u32, index: str, stamp: u64, raw: [u8]) -> bool needs { FileSys } {
+priv fn Tree.read_note(mut t: Tree, top: u32, index: str, stamp: u64, file: [u8]) -> bool needs { FileSys } {
     let e = Eye {}
-    if e.whole(raw) != NOTE_MAGIC || e.whole(raw) != stamp { return false }
+    let kind = e.whole(file)
+    if (kind != NOTE_MAGIC && kind != OLD_NOTE) || e.whole(file) != stamp { return false }
+    let raw = if kind == OLD_NOTE { file } else { unsealed(file) ?? { return false } }
     let (id, dirs) = (e.whole(raw), e.whole(raw))
     let order = t.in_order(top)
     if !e.ok || dirs != order.len() { return false }

@@ -36,7 +36,7 @@ test "several places are one index, with each folder at its own path" {
         let .Some(alone) = Index.open(std.bytes.of_str("$dir/one")) else { assert false; return }
         alone.drain()
         assert alone.tree.dirs[0].total == total_at(t, "$dir/one")
-        l.settle_seats(100)
+        l.settle_seats(100, 0)
         assert l.phase == .Live && l.index.tree.dirs[0].base == l.index.tree.dirs[0].total
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
@@ -47,14 +47,14 @@ test "each place keeps the snapshot it has on its own" {
         // First there's only one, as it is for everyone until now.
         let .Some(alone) = Live.open(std.bytes.of_str("$dir/one"), [], 100) else { assert false; return }
         alone.index.drain()
-        alone.settled(0, 100)
+        alone.settled(100, 0)
         assert alone.index.tree.save_to(alone.place, "$dir/one.bin")
         let l = Live.open_many([site("$dir/one"), site("$dir/two")], "/nowhere", { p => "$p.bin" }, 200)
         // Only the new one is to be read.
         assert l.index.deep == [l.seats[1].id] && l.seats[0].phase == .CatchingUp && l.seats[1].phase == .Scanning
         assert total_at(l.index.tree, "$dir/one") == alone.index.tree.dirs[0].total
         l.index.drain()
-        l.settle_seats(200)
+        l.settle_seats(200, 0)
         assert l.seats[0].place.based == 100 && l.seats[1].place.based == 200
         let all = Mutex.new(move l)
         assert save_seats(all)
@@ -73,7 +73,7 @@ test "events go to their place, and only a place that lost track is read again" 
         two_places(dir)
         let l = Live.open_many([site("$dir/one"), site("$dir/two")], "/nowhere", { _p => "$dir/none.bin" }, 100)
         l.index.drain()
-        l.settle_seats(100)
+        l.settle_seats(100, 0)
         // The disk goes on meanwhile, so they may have started at different events.
         let first = l.seats[0].place.event
         let start = std.num.max(first, l.seats[1].place.event)
@@ -84,8 +84,14 @@ test "events go to their place, and only a place that lost track is read again" 
         l.hear_seats(raw.view_of())
         assert l.index.shallow.len() == 1
         l.index.drain()
-        l.settle_seats(100)
+        l.settle_seats(100, 0)
         assert total_at(l.index.tree, "$dir/two") > was
+        assert l.seats[1].place.event < start + 5
+        let end = std.bytes.Bytes.new()
+        heard(mut end, 0, 1u32, 0x10u32, "")
+        l.hear_seats(end.view_of())
+        l.settle_seats(100, 0)
+        l.settle_seats(100, SKEW_MS)
         assert l.seats[1].place.event == start + 5 && l.seats[0].place.event == first
         // Lost track of everything on the disk that the first one is on.
         let lost = std.bytes.Bytes.new()
@@ -104,7 +110,7 @@ test "a place whose disk is away keeps its sizes, and catches up when it's back"
         two_places(dir)
         let l = Live.open_many([site("$dir/one"), site("$dir/two")], "/nowhere", { _p => "$dir/none.bin" }, 100)
         l.index.drain()
-        l.settle_seats(100)
+        l.settle_seats(100, 0)
         let (size, event) = (total_at(l.index.tree, "$dir/two"), l.seats[1].place.event)
         // Taking the folder away does what pulling a plug does.
         try { std.sys.Fs.rename("$dir/two", "$dir/drawer")? } catch { std.sys.IoError { .. } => assert false }
@@ -115,7 +121,7 @@ test "a place whose disk is away keeps its sizes, and catches up when it's back"
         let pieces = read_round(l.index.deal(), Sieve {}, 0u32, 1)
         assert l.roll_call() && l.seats[1].away
         let _ = l.index.settle(pieces)
-        l.settle_seats(100)
+        l.settle_seats(100, 0)
         assert l.phase == .Live && total_at(l.index.tree, "$dir/two") == size && l.index.tree.blocked == 0
         assert l.seats[1].place.event == event
         l.index.queue(l.seats[1].id, false)

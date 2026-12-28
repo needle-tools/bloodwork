@@ -95,7 +95,8 @@ int64_t bloodwork_folder_next(uint64_t handle, uint8_t *out, size_t cap) {
         // Behind a link is something that's counted where it is. Files kept in a cloud look like links, but aren't.
         if (dir && (e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(e->EaSize)) continue;
         uint32_t links = 1, kind = dir ? 2 : 1;
-        uint64_t bytes = dir ? 0 : (uint64_t)e->AllocationSize.QuadPart;
+        // A folder says its number there.
+        uint64_t bytes = dir ? (uint64_t)e->FileId.QuadPart : (uint64_t)e->AllocationSize.QuadPart;
         if (l->odd && !dir) look_closely(l->dir, e->FileId, &bytes, &links);
         const uint32_t n = (uint32_t)win_utf8(e->FileName, letters, out + at + 32, cap - at - 32), all = (32 + n + 7) & ~7u;
         const int64_t changed = win_unix(e->LastWriteTime);

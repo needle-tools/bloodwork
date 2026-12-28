@@ -67,6 +67,7 @@ pub fn only_late(flags: u32) -> bool { (flags & KEPT_FLAG) != 0u32 && (flags & G
 priv const DEEP_FLAGS: u32 = 0x7u32
 // EventIdsWrapped | RootChanged
 priv const RESET_FLAGS: u32 = 0x28u32
+priv const ROOT_CHANGED: u32 = 0x20u32
 priv const HISTORY_DONE: u32 = 0x10u32
 /// Only says how far things have been heard. Windows sends these.
 priv const SO_FAR: u32 = 0x40u32
@@ -75,14 +76,14 @@ priv const DATA_VOLUME: str = "/System/Volumes/Data"
 /// What a batch of events adds to the index's queues.
 @derive(Copy)
 pub struct Heard {
-    /// The last event id in the batch, or 0 when it was empty.
+    /// The highest event id in the batch, or 0 when it was empty. They come in any order.
     pub last: u64 = 0
     /// Everything that happened while we weren't running has arrived.
     pub caught_up: bool = false
     /// The log can't be trusted: read everything again.
     pub reset: bool = false
-    /// From this event on, some weren't delivered but are in the log. 0 when none are missing.
-    pub missed: u64 = 0
+    /// Some weren't delivered, but are in the log.
+    pub missed: bool = false
 }
 
 /// The path as the index knows it. The data volume also shows up under its own mount point.
@@ -107,16 +108,18 @@ pub fn Index.hear(mut ix: Index, raw: [u8]) -> Heard {
     let out = Heard {}
     let at: u64 = 0
     while at + 16 <= raw.len() {
-        out.last = std.bytes.load_u64_le(raw, at)
+        let event = std.bytes.load_u64_le(raw, at)
         let flags = std.bytes.load_u32_le(raw, at + 8)
         let n = std.bytes.load_u32_le(raw, at + 12).to_u64()
         let path = raw[(at + 16)..(at + 16 + n)]
         at += 16 + n
         if (flags & HISTORY_DONE) != 0u32 { out.caught_up = true; continue }
-        if (flags & RESET_FLAGS) != 0u32 { out.reset = true; continue }
-        if (flags & SO_FAR) != 0u32 { continue }
-        if only_late(flags) { if out.missed == 0 || out.last < out.missed { out.missed = out.last }; continue }
         let (from, to) = plain_path(path)
+        // Another place's folder was replaced.
+        if (flags & RESET_FLAGS) != 0u32 { if (flags & ROOT_CHANGED) == 0u32 || from == to || above(path[from..to], ix.tree.root) || std.bytes.eq(path[from..to], ix.tree.root) { out.reset = true }; continue }
+        if event > out.last { out.last = event }
+        if (flags & SO_FAR) != 0u32 { continue }
+        if only_late(flags) { out.missed = true; continue }
         let (id, _exact) = if from == to { (0u32, true) } else { ix.tree.locate(path[from..to]) }
         if id == NONE {
             // Something above the measured folder: then everything in it may have changed.

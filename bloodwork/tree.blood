@@ -41,6 +41,8 @@ pub struct Tree {
     /// How much of it all isn't on the map.
     pub hidden: i64 = 0
     pub free: Vec<u32> = []
+    /// Which folder each one is, so that another one of the same name is noticed. 0 where that isn't known.
+    pub marks: Vec<u32> = []
     /// The files in all of them.
     pub shelf: Shelf = Shelf {}
 }
@@ -71,6 +73,13 @@ pub fn Tree.owns(t: Tree) -> Vec<i64> {
     for d in t.dirs { if d.up != NONE { out[d.up.to_u64()] -= d.total } }
     out
 }
+
+/// What tells one folder from another, from its number on the disk.
+pub fn folder_mark(number: u64) -> u32 { let m = ((number ^ (number >> 32)) & 0xFFFF_FFFF).to_u32(); if m == 0u32 && number != 0 { 1u32 } else { m } }
+pub fn Tree.mark(t: Tree, id: u32) -> u32 { if id.to_u64() < t.marks.len() { t.marks[id.to_u64()] } else { 0u32 } }
+pub fn Tree.set_mark(mut t: Tree, id: u32, m: u32) { while t.marks.len() <= id.to_u64() { t.marks.push(0u32) }; t.marks[id.to_u64()] = m }
+/// It's from before folders were told apart.
+pub fn Tree.unmarked(t: Tree) -> bool { t.live > 1 && !t.marks.any({ m => m != 0u32 }) }
 
 /// Appends the folder's absolute path.
 pub fn Tree.path(t: Tree, id: u32, mut out: std.bytes.Bytes) {
@@ -144,6 +153,7 @@ priv fn drop_tree(mut t: Tree, id: u32) {
         if (d.flags & BLOCKED) != 0u8 { t.blocked -= 1 }
         t.live -= 1
         t.shelf.forget(at)
+        t.set_mark(at, 0u32)
         t.dirs[at.to_u64()] = Dir { flags: FREE }
         t.free.push(at)
     }
@@ -216,14 +226,17 @@ pub fn Tree.merge(mut t: Tree, p: Piece, mut more: Vec<u32>) -> i64 {
                 hint = t.dirs[found.to_u64()].next
                 t.dirs[found.to_u64()].flags = t.dirs[found.to_u64()].flags | SEEN
                 kept.push(found)
-                // A shallow job leaves known subfolders alone.
-                if !shallow { ids[k] = found }
+                // A shallow job leaves known subfolders alone, unless it's another folder that has the name now.
+                let had_mark = t.mark(found)
+                if !shallow || (kid.mark != 0u32 && had_mark != 0u32 && kid.mark != had_mark) { ids[k] = found }
             } else {
                 let made = add_dir(mut t, id, name)
                 t.dirs[made.to_u64()].flags = SEEN | flags_for(kid.out)
                 ids[k] = made
                 kept.push(made)
+                found = made
             }
+            if kid.mark != 0u32 && t.mark(found) != kid.mark { t.set_mark(found, kid.mark) }
         }
         let gone = old_first
         while gone != NONE {

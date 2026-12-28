@@ -1,8 +1,10 @@
 /// The snapshot: the whole index in one file, so the app opens with last time's sizes at once.
-/// Layout: a 72-byte header, the root path, the folder records, then their names.
+/// Layout: a 72-byte header, the root path, the folder records, their names, and a sum of all that.
 namespace bloodwork
 
-priv const MAGIC: u64 = 0x3130_5358_534E_454Cu64
+/// The one from before there was a sum is still read.
+priv const OLD_MAGIC: u64 = 0x3130_5358_534E_454Cu64
+priv const MAGIC: u64 = 0x3230_5358_534E_454Cu64
 priv const HEADER: u64 = 72
 priv const RECORD: u64 = 40
 
@@ -21,6 +23,8 @@ pub fn Tree.save(t: Tree, place: Place) -> std.bytes.Bytes {
     t.put_head(place, mut b)
     t.put_dirs(0, t.dirs.len(), mut b)
     t.put_names(0, t.dirs.len(), mut b)
+    let sum = sum_on(0, b.view_of())
+    b.push_u64_le(sum)
     b
 }
 
@@ -50,9 +54,11 @@ pub fn Tree.put_dirs(t: Tree, from: u64, to: u64, mut b: std.bytes.Bytes) {
         b.push_u32_le(d.first)
         b.push_u32_le(d.next)
         b.push_u32_le(d.files)
-        b.push_u32_le(d.name_len.to_u32())
+        let mark = t.mark(i.to_u32())
+        // Its mark is in the upper halves of these two.
+        b.push_u32_le(d.name_len.to_u32() | (mark << 16u32))
         // What's queued isn't saved: events after `place` queue it again. What's hidden is up to the settings.
-        b.push_u32_le((d.flags & ~(QUEUED | OUT | WAY)).to_u32())
+        b.push_u32_le((d.flags & ~(QUEUED | OUT | WAY)).to_u32() | (mark & 0xFFFF_0000u32))
     }
 }
 pub fn Tree.put_names(t: Tree, from: u64, to: u64, mut b: std.bytes.Bytes) {
@@ -75,13 +81,16 @@ pub fn Tree.save_to(t: Tree, place: Place, path: str) -> bool needs { std.sys.Fs
             i = to
         }
     }
+    f.seal()
     f.finish()
 }
 
 /// Reads a snapshot back. `.None` when it isn't one, or was cut short or damaged.
 /// Totals aren't stored: they're summed again here, so they always agree with the folders.
-pub fn Tree.load(raw: [u8]) -> Option<(Tree, Place)> {
-    if raw.len() < HEADER || std.bytes.load_u64_le(raw, 0) != MAGIC { return .None }
+pub fn Tree.load(file: [u8]) -> Option<(Tree, Place)> {
+    if file.len() < HEADER { return .None }
+    let kind = std.bytes.load_u64_le(file, 0)
+    let raw = if kind == MAGIC { unsealed(file) ?? { return .None } } else if kind == OLD_MAGIC { file } else { return .None }
     let place = Place {
         event: std.bytes.load_u64_le(raw, 8)
         log_a: std.bytes.load_u64_le(raw, 16)
@@ -114,6 +123,7 @@ pub fn Tree.load(raw: [u8]) -> Option<(Tree, Place)> {
         name_at += d.name_len.to_u64()
         for link in [d.up, d.first, d.next] { if link != NONE && link.to_u64() >= count { return .None } }
         t.dirs.push(d)
+        t.marks.push((std.bytes.load_u32_le(raw, at + 32) >> 16u32) | (std.bytes.load_u32_le(raw, at + 36) & 0xFFFF_0000u32))
         if (d.flags & FREE) != 0u8 { t.free.push(i.to_u32()); continue }
         t.live += 1
         t.files += d.files.to_u64()

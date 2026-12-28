@@ -9,13 +9,15 @@ test "catching up ends only when the changed folders have been measured" {
     let raw = std.bytes.Bytes.new()
     event(mut raw, 5, 0u32, "/r/a/")
     event(mut raw, 6, 0x10u32, "/r")
-    let to = l.take_events(raw.view_of(), 0, 100)
-    assert to == 6
+    l.take_events(raw.view_of(), 100)
     assert l.phase == .CatchingUp
     assert l.place.event == 4
-    l.settled(to, 0)
+    l.settled(0, 1000)
     assert l.phase == .Live
-    assert l.place.event == 6
+    // An older one may still come for a while.
+    assert l.place.event == 4
+    l.settled(0, 1000 + SKEW_MS)
+    assert l.place.event == 5
 }
 
 test "a log that can't be trusted starts a new scan and keeps the growth baseline" {
@@ -23,11 +25,12 @@ test "a log that can't be trusted starts a new scan and keeps the growth baselin
     let base = l.index.tree.dirs[0].base
     let raw = std.bytes.Bytes.new()
     event(mut raw, 9, 8u32, "/r")
-    assert l.take_events(raw.view_of(), 0, 100) == 100
+    l.take_events(raw.view_of(), 100)
+    assert l.place.event == 100
     assert l.phase == .Scanning
     assert l.index.busy()
     assert !l.save_now
-    l.settled(100, 1)
+    l.settled(1, 0)
     assert l.phase == .Live
     assert l.save_now
     assert l.index.tree.dirs[0].base == base
@@ -57,19 +60,23 @@ test "changes macOS couldn't deliver come from its log, and until then a snapsho
     let raw = std.bytes.Bytes.new()
     event(mut raw, 45, 3u32, "/r")
     event(mut raw, 60, 0u32, "/r/a")
-    let to = l.take_events(raw.view_of(), 50, 100)
-    assert l.index.again.len() == 0 && l.place.event == 45 && l.phase == .Live
+    l.ledger.replayed = true
+    l.take_events(raw.view_of(), 100)
+    assert l.index.again.len() == 0 && l.place.event == 50 && l.phase == .Live
     l.index.shallow.clear()
-    l.settled(to, 0)
-    assert l.place.event == 45 && l.gap.ask(u64.MAX) == 45
+    l.settled(0, 0)
+    l.settled(0, SKEW_MS)
+    assert l.place.event == 50 && l.ledger.ask(l.place.event, u64.MAX) == 50
     let rest = std.bytes.Bytes.new()
     event(mut rest, 61, 0x10u32, "/r")
-    l.settled(l.take_events(rest.view_of(), to, 100), 0)
-    assert l.place.event == 61
+    l.take_events(rest.view_of(), 100)
+    l.settled(0, 0)
+    l.settled(0, SKEW_MS)
+    assert l.place.event == 60
     // The kernel's own losses aren't in the log.
     let gone = std.bytes.Bytes.new()
     event(mut gone, 70, 5u32, "/")
-    let _ = l.take_events(gone.view_of(), 61, 100)
+    l.take_events(gone.view_of(), 100)
     assert l.index.again == [0u32]
 }
 
@@ -90,7 +97,7 @@ test "a folder that couldn't be read is tried again at the next start" {
         set_mode("$dir/shut", "000")
         let .Some(l) = Live.open(root, [], 5) else { assert false; return }
         l.index.drain()
-        l.settled(l.place.event, 5)
+        l.settled(5, 0)
         assert l.index.tree.blocked == 1 && l.index.tree.dirs[0].total < 200_000
         let raw = l.index.tree.save(l.place).view_of().to_vec()
         set_mode("$dir/shut", "755")
@@ -98,5 +105,57 @@ test "a folder that couldn't be read is tried again at the next start" {
         assert next.phase == .CatchingUp
         next.index.drain()
         assert next.index.tree.blocked == 0 && next.index.tree.dirs[0].total >= 200_000
+    })? }
+}
+
+test "folders that swap their names are noticed" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { std.r#test.with_temp_dir("bloodwork-swap", |given: str| {
+        let dir = tidy_path(given)
+        for d in ["small/in", "big/deep/er"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+        std.sys.Fs.write("$dir/big/deep/er/x", Vec.filled(500_000, 7u8))?
+        let .Some(ix) = Index.open(std.bytes.of_str(dir)) else { assert false; return }
+        ix.drain()
+        std.sys.Fs.rename("$dir/small", "$dir/t")?
+        std.sys.Fs.rename("$dir/big", "$dir/small")?
+        std.sys.Fs.rename("$dir/t", "$dir/big")?
+        // That's all the system tells.
+        ix.queue(0u32, false)
+        ix.drain()
+        assert total_at(ix.tree, "$dir/small") >= 500_000 && total_at(ix.tree, "$dir/big") < 500_000
+        assert ix.tree.locate(std.bytes.of_str("$dir/small/deep/er")).1 && !ix.tree.locate(std.bytes.of_str("$dir/big/deep")).1
+        // The next time nothing is new, so only the one folder is read.
+        let read = ix.listed
+        ix.queue(0u32, false)
+        ix.drain()
+        assert ix.listed == read + 1
+    })? }
+}
+
+test "wherever saving stops, the next start has the names of all files" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { std.r#test.with_temp_dir("bloodwork-stop", |given: str| {
+        let dir = tidy_path(given)
+        std.sys.Fs.make_dir_all("$dir/disk/a")?
+        std.sys.Fs.write("$dir/disk/a/one", Vec.filled(10_000, 7u8))?
+        let (root, index) = ("$dir/disk", "$dir/index-1.bin")
+        let .Some(l) = Live.open(std.bytes.of_str(root), [], 5) else { assert false; return }
+        l.index.tree.keep_files()
+        l.index.drain()
+        l.settled(5, 0)
+        // 0: all of it, 1: stopped before the index was there, 2: right after it.
+        for round in [0u64, 1, 2, 1, 0, 2, 2] {
+            let live = Mutex.new(move l)
+            let files = save_files(live, index)
+            assert files.len() == 1
+            if round != 1 { assert live.with { mut m => m.index.tree.save_to(m.place, index) } }
+            if round == 0 { files_saved(files) }
+            let _ = Mutex.into_inner(move live)
+            let .Some(next) = Live.open(std.bytes.of_str(root), std.sys.Fs.read(index)?, 6) else { assert false; return }
+            next.take_files(index)
+            assert next.phase == .CatchingUp && !next.naming && next.index.tree.nameless() == 0
+            write_file("$root/a/more-$round", 9000)
+            next.index.queue(next.index.tree.child(0u32, "a"), false)
+            next.index.drain()
+            l = move next
+        }
     })? }
 }

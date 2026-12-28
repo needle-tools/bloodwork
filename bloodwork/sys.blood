@@ -34,8 +34,9 @@ pub shareable extern service DiskSys {
 
 // O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
 priv const OPEN_FLAGS: i32 = 0x0110_0100
-// RETURNED_ATTRS | ERROR | NAME | DEVID | OBJTYPE | MODTIME
-priv const COMMON: u32 = 0xA000_040Bu32
+// RETURNED_ATTRS | ERROR | NAME | DEVID | OBJTYPE | MODTIME | FILEID
+priv const COMMON: u32 = 0xA200_040Bu32
+priv const NUMBER_BIT: u32 = 0x0200_0000u32
 priv const ERROR_BIT: u32 = 0x2000_0000u32
 priv const REQUIRED: u32 = 0x8000_040Bu32
 priv const DIR_MOUNT: u32 = 0x4u32
@@ -67,6 +68,8 @@ pub struct Found {
     /// Its files among `Piece.found`, from the first to one past the last.
     pub from: u32 = 0u32
     pub to: u32 = 0u32
+    /// See `Tree.marks`.
+    pub mark: u32 = 0u32
 }
 
 /// A folder to list. `deep` also lists everything below it, even where the index has it already.
@@ -187,7 +190,7 @@ priv fn list_folder(mut p: Piece, at: u64, path: [u8], close: bool, mut buf: std
             if std.bytes.load_u32_le(raw, start + 4) == 2u32 {
                 let at_name = p.names.len().to_u32()
                 for b in name { p.names.push(b) }
-                p.rows.push(Found { up: at.to_u32(), name_at: at_name, name_len: name.len().to_u32() })
+                p.rows.push(Found { up: at.to_u32(), name_at: at_name, name_len: name.len().to_u32(), mark: folder_mark(std.bytes.load_u64_le(raw, start + 16)) })
                 continue
             }
             let bytes = std.bytes.load_u64_le(raw, start + 16).to_i64()
@@ -249,12 +252,14 @@ priv fn list_row(mut p: Piece, at: u64, path: [u8], dev: u32, close: bool, mut b
             // When it last changed, in seconds and nanoseconds.
             let time = small_time(std.bytes.load_u64_le(raw, q + 16).to_i64())
             q += 32
+            let mark: u32 = 0u32
+            if (common & NUMBER_BIT) != 0u32 { mark = folder_mark(std.bytes.load_u64_le(raw, q)); q += 8 }
             if kind == 2u32 {
                 // Skip mount points and automount triggers.
                 if (has_dir & DIR_MOUNT) != 0u32 && (std.bytes.load_u32_le(raw, q) & 3u32) != 0u32 { continue }
                 let at_name = p.names.len().to_u32()
                 for b in raw[name_at..(name_at + name_len)] { p.names.push(b) }
-                p.rows.push(Found { up: at.to_u32(), name_at: at_name, name_len: name_len.to_u32() })
+                p.rows.push(Found { up: at.to_u32(), name_at: at_name, name_len: name_len.to_u32(), mark })
             } else if kind == 1u32 && (has_file & FILE_ATTRS) == FILE_ATTRS {
                 let links = std.bytes.load_u32_le(raw, q)
                 let allocated = std.bytes.load_u64_le(raw, q + 4).to_i64()

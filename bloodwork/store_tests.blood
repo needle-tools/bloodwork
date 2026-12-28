@@ -63,7 +63,7 @@ test "events queue each known folder once and note where the log stands" {
     event(mut raw, 9, 1u32, "/r/b/")
     event(mut raw, 10, 0x10u32, "/r")
     let heard = ix.hear(raw.view_of())
-    assert heard.last == 10
+    assert heard.last == 9
     assert heard.caught_up
     assert !heard.reset
     assert ix.shallow.len() == 1
@@ -82,4 +82,20 @@ test "the data volume's own mount point means the same folders" {
     let _ = ix.hear(raw.view_of())
     assert ix.shallow.len() == 1
     assert ix.shallow[0] == ix.tree.child(0u32, "Users")
+}
+
+test "a snapshot with any wrong byte is refused, and one from before there were sums is still read" {
+    let good = sample().save(Place { event: 3 }).view_of().to_vec()
+    for i in 0..good.len() { let bad = good.clone(); bad[i] = bad[i] ^ 0x10u8; assert Tree.load(bad) is .None }
+    let old = std.slice.to_vec(good[0..(good.len() - 8)])
+    old[0] = 0x4Cu8; old[7] = 0x31u8
+    old[6] = 0x30u8
+    assert Tree.load(old) is .Some
+}
+
+test "the sum is the same however a file is cut into pieces" {
+    let raw: Vec<u8> = []
+    for i in 0..61 { raw.push((i * 37 % 251).to_u8()) }
+    for cut in [8u64, 16, 40, 56] { assert sum_on(sum_on(0, raw[0..cut]), raw[cut..raw.len()]) == sum_on(0, raw) }
+    assert sum_on(0, raw[0..60]) != sum_on(0, raw)
 }

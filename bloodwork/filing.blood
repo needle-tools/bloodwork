@@ -11,7 +11,36 @@ pub fn unmap(move m: std.ReadMap) { try { m.close()? } catch { _ => {} } }
 priv const PIECE: u64 = 1_048_576
 
 /// A file on its way to the disk. It takes the place of the old one once all of it is there.
-pub linear struct Saver { path: str, fd: std.os.Fd, pub b: std.bytes.Bytes, ok: bool }
+pub linear struct Saver { path: str, fd: std.os.Fd, pub b: std.bytes.Bytes, ok: bool, sum: u64 = 0 }
+
+/// Sums up bytes, eight at a time, so a file that was damaged or only half written is noticed.
+pub fn sum_on(sum: u64, raw: [u8]) -> u64 {
+    let h = sum
+    let whole = raw.len() / 8 * 8
+    let at: u64 = 0
+    while at < whole { h = (h ^ std.bytes.load_u64_le(raw, at)).wrapping_mul(0x9E37_79B9_7F4A_7C15u64); h = h ^ (h >> 29); at += 8 }
+    if whole < raw.len() {
+        let last = (raw.len() - whole) << 56u32
+        for i in whole..raw.len() { last = last ^ (raw[i].to_u64() << ((i - whole) * 8).to_u32()) }
+        h = (h ^ last).wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+        h = h ^ (h >> 29)
+    }
+    h
+}
+
+/// What's in a file that ends with its sum, or nothing when they don't fit.
+pub fn unsealed(raw: [u8]) -> Option<[u8]> {
+    if raw.len() < 8 { return .None }
+    let n = raw.len() - 8
+    if sum_on(0, raw[0..n]) == std.bytes.load_u64_le(raw, n) { .Some(raw[0..n]) } else { .None }
+}
+
+/// Ends a file with its sum.
+pub fn Saver.seal(mut s: Saver) needs { std.sys.Fs } {
+    s.flush()
+    let sum = sum_on(s.sum, s.b.view_of())
+    s.b.push_u64_le(sum)
+}
 
 pub fn Saver.open(path: str) -> Option<Saver> needs { std.sys.Fs } {
     try { .Some(Saver { path: path.clone(), fd: std.sys.Fs.open("$path.new", .Truncate)?, b: std.bytes.Bytes.with_capacity(PIECE + 65_536), ok: true }) } catch { std.sys.IoError { .. } => .None }
@@ -21,15 +50,21 @@ pub fn Saver.open(path: str) -> Option<Saver> needs { std.sys.Fs } {
 pub fn Saver.pass(mut s: Saver) needs { std.sys.Fs } { if s.b.len() >= PIECE { s.flush() } }
 
 priv fn Saver.flush(mut s: Saver) needs { std.sys.Fs } {
-    if s.b.len() == 0 { return }
-    try { std.sys.Fs.write_all(s.fd, s.b.view_of())? } catch { std.sys.IoError { .. } => s.ok = false }
+    // In steps of eight, as it's summed up. What's left goes with the next.
+    let n = s.b.len() / 8 * 8
+    if n == 0 { return }
+    s.sum = sum_on(s.sum, s.b.view_of()[0..n])
+    try { std.sys.Fs.write_all(s.fd, s.b.view_of()[0..n])? } catch { std.sys.IoError { .. } => s.ok = false }
+    let left = s.b.view_of()[n..s.b.len()].to_vec()
     s.b.clear()
+    s.b.push_bytes(left)
 }
 
 /// True when the new file is in place.
 pub fn Saver.finish(move s: Saver) -> bool needs { std.sys.Fs } {
     s.flush()
-    let Saver { path, fd, b: _, ok } = s
+    if s.b.len() > 0 { try { std.sys.Fs.write_all(s.fd, s.b.view_of())? } catch { std.sys.IoError { .. } => s.ok = false } }
+    let Saver { path, fd, b: _, ok, sum: _ } = s
     try {
         std.sys.Fs.close(move fd)?
         if !ok { std.sys.Fs.remove("$path.new")?; return false }

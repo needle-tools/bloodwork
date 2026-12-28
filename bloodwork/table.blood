@@ -19,7 +19,7 @@ priv const LINK: u32 = 0xC0u32
 priv const LAST: u32 = 0xFFFF_FFFFu32
 
 @derive(Copy)
-pub struct TableDir { pub record: u32, pub up: u32, pub name_at: u32, pub name_len: u32 }
+pub struct TableDir { pub record: u32, pub up: u32, pub name_at: u32, pub name_len: u32, pub mark: u32 = 0u32 }
 
 /// What files of one folder take. `odd` when a plain listing would say something else, because of
 /// second names or streams.
@@ -28,7 +28,7 @@ pub struct TableSum { pub up: u32, pub files: u32, pub own: i64, pub odd: bool }
 
 /// A part of a file whose description takes more than one record. `up` is set on names only.
 @derive(Copy)
-priv struct Loose { record: u32, up: u32, name_at: u32, name_len: u32, bytes: i64, head: bool, dir: bool, time: u32 = 0u32 }
+priv struct Loose { record: u32, up: u32, name_at: u32, name_len: u32, bytes: i64, head: bool, dir: bool, time: u32 = 0u32, mark: u32 = 0u32 }
 
 /// A file under one of its names. `up` is the record of its folder.
 @derive(Copy)
@@ -113,6 +113,8 @@ priv fn TablePart.read_one(mut p: TablePart, mut r: [u8], record: u32) {
     let base = std.bytes.load_u32_le(r, 32)
     let whole = base == 0u32 && std.bytes.load_u16_le(r, 36) == 0u16
     let owner = if whole { record } else { base }
+    // A record is used again for another folder, and then has another count in its number.
+    let mark = folder_mark(record.to_u64() | (std.bytes.load_u16_le(r, 16).to_u64() << 48))
     let used = std.num.min(std.bytes.load_u32_le(r, 24).to_u64(), r.len())
     // Up to eight names are kept at hand. A file with more goes the long way.
     let ups: [u32; 8] = [0u32; 8]
@@ -141,7 +143,7 @@ priv fn TablePart.read_one(mut p: TablePart, mut r: [u8], record: u32) {
         }
         if names > 8 { loose = true }
         names = 0
-        if loose { p.loose.push(Loose { record, up: 0u32, name_at: 0u32, name_len: 0u32, bytes: 0, head: true, dir, time }) }
+        if loose { p.loose.push(Loose { record, up: 0u32, name_at: 0u32, name_len: 0u32, bytes: 0, head: true, dir, time, mark }) }
     }
     while at + 16 <= used {
         let kind = std.bytes.load_u32_le(r, at)
@@ -190,7 +192,7 @@ priv fn TablePart.read_one(mut p: TablePart, mut r: [u8], record: u32) {
         if record == TOP_RECORD { return }
         let from = p.names.len()
         add_name(mut p.names, r[called[0].0..called[0].1])
-        p.dirs.push(TableDir { record, up: ups[0], name_at: from.to_u32(), name_len: (p.names.len() - from).to_u32() })
+        p.dirs.push(TableDir { record, up: ups[0], name_at: from.to_u32(), name_len: (p.names.len() - from).to_u32(), mark })
         return
     }
     let odd = names > 1 || streams > 0
@@ -210,10 +212,10 @@ priv fn join_loose(parts: Vec<TablePart>, mut out: TablePart) {
     let from: u64 = 0
     while from < all.len() {
         let to = from
-        let (dir, head, names, bytes, time) = (false, false, 0i64, 0i64, 0u32)
+        let (dir, head, names, bytes, time, mark) = (false, false, 0i64, 0i64, 0u32, 0u32)
         while to < all.len() && all[to].0.record == all[from].0.record {
             let l = all[to].0
-            if l.head { head = true; dir = l.dir; time = l.time } else if l.up == NONE { bytes += l.bytes } else { names += 1 }
+            if l.head { head = true; dir = l.dir; time = l.time; mark = l.mark } else if l.up == NONE { bytes += l.bytes } else { names += 1 }
             to += 1
         }
         if head && names > 0 && all[from].0.record != TOP_RECORD {
@@ -227,7 +229,7 @@ priv fn join_loose(parts: Vec<TablePart>, mut out: TablePart) {
                     out.files.push(TableFile { up: l.up, name_at: at.to_u32(), name_len: l.name_len, size: small_size(bytes / names), time })
                     continue
                 }
-                out.dirs.push(TableDir { record: l.record, up: l.up, name_at: at.to_u32(), name_len: l.name_len })
+                out.dirs.push(TableDir { record: l.record, up: l.up, name_at: at.to_u32(), name_len: l.name_len, mark })
                 break
             }
         }
@@ -258,7 +260,7 @@ pub fn join_table(move parts: Vec<TablePart>, records: u64, top: u32) -> Piece {
         for d in p.dirs {
             if d.record.to_u64() >= records { continue }
             row_of[d.record.to_u64()] = found.len().to_u32()
-            found.push(TableDir { record: d.record, up: d.up, name_at: d.name_at + shift, name_len: d.name_len })
+            found.push(TableDir { record: d.record, up: d.up, name_at: d.name_at + shift, name_len: d.name_len, mark: d.mark })
         }
     }
     for i in 1..found.len() {
@@ -303,7 +305,7 @@ pub fn join_table(move parts: Vec<TablePart>, records: u64, top: u32) -> Piece {
         while kid != NONE {
             let d = found[kid.to_u64()]
             order.push(kid)
-            out.rows.push(Found { up: i.to_u32(), name_at: d.name_at, name_len: d.name_len })
+            out.rows.push(Found { up: i.to_u32(), name_at: d.name_at, name_len: d.name_len, mark: d.mark })
             kid = next[kid.to_u64()]
         }
         let r = out.rows[i]

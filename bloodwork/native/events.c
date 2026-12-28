@@ -178,16 +178,13 @@ static void on_beside(ConstFSEventStreamRef s, void *ctx, size_t count, void *pa
     pthread_mutex_unlock(&b.mu);
 }
 
-static FSEventStreamEventId close_beside(void) {
-    if (!b.stream) return kFSEventStreamEventIdSinceNow;
-    FSEventStreamFlushSync(b.stream);
-    const FSEventStreamEventId last = FSEventStreamGetLatestEventId(b.stream);
+static void close_beside(void) {
+    if (!b.stream) return;
     FSEventStreamStop(b.stream);
     FSEventStreamInvalidate(b.stream);
     FSEventStreamRelease(b.stream);
     b.stream = NULL;
     dispatch_sync(b.queue, ^{});
-    return last ? last : kFSEventStreamEventIdSinceNow;
 }
 
 void bloodwork_beside_from(const uint8_t *path, size_t len, uint64_t since) {
@@ -196,26 +193,20 @@ void bloodwork_beside_from(const uint8_t *path, size_t len, uint64_t since) {
 }
 uint64_t bloodwork_beside_at(const uint8_t *path, size_t len) { (void)path; (void)len; return b.at; }
 
-// Watches these folders, one per line, and no others from now on. What was heard so far stays.
+// Watches these folders, one per line, and no others from now on. It's all told again from the event said
+// before, or else it begins now. "Since now" would miss what happens until it's listening.
 uint64_t bloodwork_beside_watch(const uint8_t *lines, size_t len) {
-    const bool first = !b.stream;
-    FSEventStreamEventId since = close_beside();
-    if (!first && b.from) {
-        // It's all told again, and the old word that it's done isn't true any more.
-        pthread_mutex_lock(&b.mu);
-        b.len = 0;
-        b.lost = false;
-        pthread_mutex_unlock(&b.mu);
-    }
-    if (first || b.from) {
-        b.at = b.from ? b.from : FSEventsGetCurrentEventId();
-        if (b.from) since = b.from;
-        b.from = 0;
-    }
+    close_beside();
+    pthread_mutex_lock(&b.mu);
+    b.len = 0;
+    b.lost = false;
+    pthread_mutex_unlock(&b.mu);
+    b.at = b.from ? b.from : FSEventsGetCurrentEventId();
+    b.from = 0;
     CFStringRef said = len ? CFStringCreateWithBytes(NULL, lines, (CFIndex)len, kCFStringEncodingUTF8, false) : NULL;
     if (!said) return 0;
     CFArrayRef all = CFStringCreateArrayBySeparatingStrings(NULL, said, CFSTR("\n"));
-    b.stream = FSEventStreamCreate(NULL, on_beside, NULL, all, since, 5, kFSEventStreamCreateFlagNone);
+    b.stream = FSEventStreamCreate(NULL, on_beside, NULL, all, b.at, 5, kFSEventStreamCreateFlagWatchRoot);
     CFRelease(all);
     CFRelease(said);
     if (!b.stream) return 0;
@@ -239,9 +230,6 @@ uint64_t bloodwork_beside_take(uint8_t *out, size_t cap, uint64_t all) {
         uint32_t len;
         memcpy(&len, b.buf + n + 12, 4);
         if (n + 16u + len > cap) break;
-        uint64_t id;
-        memcpy(&id, b.buf + n, 8);
-        if (id > b.at && id != kFSEventStreamEventIdSinceNow) b.at = id;
         n += 16u + len;
     }
     if (n) { memcpy(out, b.buf, n); memmove(b.buf, b.buf + n, b.len - n); b.len -= n; }

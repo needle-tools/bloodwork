@@ -7,12 +7,13 @@ priv fn Live.shelves(l: Live, path: str) -> Vec<(u32, str)> { if l.seats.len() =
 /// Remembers files from now on, starting with the ones that were saved with the index.
 pub fn Live.take_files(mut l: Live, path: str) needs { FileSys, std.sys.Fs } {
     l.index.tree.keep_files()
-    if l.seats.len() == 0 { if l.phase != .Scanning { let stamp = l.index.tree.stamp(l.place); let _ = l.index.tree.take_note(0u32, path, stamp) } }
-    else { for s in l.seats { if s.stamp != 0 { let _ = l.index.tree.take_note(s.id, s.file, s.stamp) } } }
-    l.naming = l.index.tree.nameless() > 0
+    if l.seats.len() == 0 { if l.phase != .Scanning { let stamp = l.index.tree.stamp(l.place); late_note(path, stamp); let _ = l.index.tree.take_note(0u32, path, stamp) } }
+    else { for s in l.seats { if s.stamp != 0 { late_note(s.file, s.stamp); let _ = l.index.tree.take_note(s.id, s.file, s.stamp) } } }
+    l.awaited = l.index.tree.nameless() > 0
+    l.naming = l.awaited || (l.phase != .Scanning && l.index.tree.unmarked())
 }
 
-/// Has everything read again once if files are missing, which nobody has to wait for.
+/// Has everything read again once if files are missing, or folders can't be told apart, which nobody has to wait for.
 pub fn Live.name_all(mut l: Live) {
     if !l.naming || l.phase != .Live || l.index.busy() || l.index.again.len() > 0 { return }
     if l.asked_names {
@@ -40,15 +41,33 @@ priv fn tidy_up(live: Mutex<Live>, top: u32, file: str) -> u64 needs { FileSys, 
     live.with { mut l => l.index.tree.tidied(top, c, handle) }
 }
 
-/// Writes what's new about files beside the index, which has just been saved. Not having it costs a reading at the next start.
-pub fn save_files(live: Mutex<Live>, path: str) needs { FileSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+/// Writes what's new about files beside the index, which is saved right after this. Not having it costs a reading at the
+/// next start. Returns the indexes it's for, each with the number of the mapped files that aren't needed after that.
+pub fn save_files(live: Mutex<Live>, path: str) -> Vec<(str, u64)> needs { FileSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let out: Vec<(str, u64)> = []
     let all = live.with { mut l => l.shelves(path) }
     for (top, file) in all {
-        let stamp = live.with { mut l => if l.seats.len() == 0 { l.saved_as } else if l.seats.find_index({ s => s.id == top }) is .Some(k) { l.seats[k].stamp } else { 0 } }
+        let stamp = live.with { mut l => l.stamp_now(top) }
         if stamp == 0 { continue }
         let old = tidy_up(live, top, file)
         let fine = live.with { mut l => l.index.tree.save_note(top, file, stamp) }
-        if !fine { std.sys.Stdio.eprintln("Couldn't save the names of files beside $file"); continue }
-        if old != 0 { try { std.sys.Fs.remove(shelf_path(file, old))? } catch { std.sys.IoError { .. } => {} } }
+        if fine { out.push((file.clone(), old)) } else { std.sys.Stdio.eprintln("Couldn't save the names of files beside $file") }
+    }
+    out
+}
+
+/// The state that a place will be saved in, or 0 when it won't be.
+priv fn Live.stamp_now(l: Live, top: u32) -> u64 {
+    if l.seats.len() == 0 { return l.index.tree.stamp(l.place) }
+    let .Some(k) = l.seats.find_index({ s => s.id == top }) else { return 0 }
+    if l.seats[k].phase == .Scanning { return 0 }
+    // One that didn't change stays as it was saved.
+    if l.seats[k].dirty { l.index.tree.stamp_at(top, l.seats[k].place) } else { l.seats[k].stamp }
+}
+
+/// The indexes are saved. What only the last ones needed can go.
+pub fn files_saved(all: Vec<(str, u64)>) needs { std.sys.Fs } {
+    for (file, old) in all {
+        if use_note(file) && old != 0 { try { std.sys.Fs.remove(shelf_path(file, old))? } catch { std.sys.IoError { .. } => {} } }
     }
 }

@@ -82,3 +82,25 @@ test "links and clones are charged a share that adds up to the file" {
     // Two clones that share 80 of 100 bytes: 20 private each plus half of the shared part.
     assert charge(100, 20, 1u32, 2u32) == 60
 }
+
+test "another folder with the name of a known one is read, and the same one isn't" {
+    let t = Tree.new("/r")
+    let more: Vec<u32> = []
+    let first = listing(0u32, true, 0, 0u32, ["a"])
+    first.rows[1].mark = 7u32
+    let _ = t.merge(first, mut more)
+    let a = t.child(0u32, "a")
+    let _ = t.merge(listing(a, true, 100, 1u32, ["old"]), mut more)
+    more.clear()
+    let same = listing(0u32, false, 0, 0u32, ["a"])
+    same.rows[1].mark = 7u32
+    let _ = t.merge(same, mut more)
+    assert more.len() == 0
+    let other = listing(0u32, false, 0, 0u32, ["a"])
+    other.rows[1].mark = 8u32
+    let _ = t.merge(other, mut more)
+    assert more == [a] && t.mark(a) == 8u32
+    let .Some((back, _at)) = Tree.load(t.save(Place {}).view_of()) else { assert false }
+    assert back.mark(back.child(0u32, "a")) == 8u32 && !back.unmarked()
+    assert Tree.part(back, 0u32).mark(1u32) == 8u32
+}

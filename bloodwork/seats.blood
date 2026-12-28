@@ -14,11 +14,7 @@ pub struct Seat {
     pub phase: Phase = .Scanning
     /// Its disk isn't there. Its sizes are the last ones known.
     pub away: bool = false
-    /// Every event from before has arrived.
-    pub replayed: bool = false
-    pub gap: Gap = Gap {}
-    /// How far it's been heard.
-    pub heard: u64 = 0
+    pub ledger: Ledger = Ledger {}
     pub dirty: bool = false
     /// The state of its index as it was loaded or saved last.
     pub stamp: u64 = 0
@@ -77,6 +73,8 @@ pub fn Tree.graft(mut t: Tree, path: str, more: Option<Tree>) -> u32 {
         let d = m.dirs[i]
         d.up = moved_id(d.up, id, by); d.first = moved_id(d.first, id, by); d.next = moved_id(d.next, id, by); d.name_at = d.name_at + names
         t.dirs.push(d)
+        let mark = m.mark(i.to_u32())
+        if mark != 0u32 { t.set_mark((t.dirs.len() - 1).to_u32(), mark) }
     }
     for f in m.free { t.free.push(f + by) }
     t.live += m.live - 1
@@ -107,6 +105,7 @@ pub fn Tree.part(t: Tree, id: u32) -> Tree {
             let made = out.dirs.len().to_u32()
             out.dirs.push(Dir { total: d.total, base: d.base, up: to, name_at: out.names.len().to_u32(), files: d.files, name_len: d.name_len, flags: d.flags })
             for b in t.name(kid) { out.names.push(b) }
+            if t.mark(kid) != 0u32 { out.set_mark(made, t.mark(kid)) }
             if last == NONE { out.dirs[to.to_u64()].first = made } else { out.dirs[last.to_u64()].next = made }
             last = made
             out.live += 1
@@ -161,55 +160,58 @@ priv fn Live.look_for(mut l: Live, k: u64) needs { DiskSys, EventSys } {
     }
     let (log_a, log_b) = log_id(path)
     let p = l.seats[k].place
-    l.seats[k].replayed = false
-    l.seats[k].gap = Gap {}
-    l.seats[k].heard = 0
     if l.seats[k].phase != .Scanning && p.event != 0 && log_a != 0 && p.log_a == log_a && p.log_b == log_b { l.seats[k].phase = .CatchingUp }
     else {
         l.seats[k].place.log_a = log_a
         l.seats[k].place.log_b = log_b
         l.scan_seat(k, EventSys.now_at(path))
     }
-    l.seats[k].heard = l.seats[k].place.event
+    l.seats[k].ledger = Ledger {}
 }
 
 /// Hears about a place from where it stands, or from `from` when that's earlier.
-priv fn Live.listen(l: Live, k: u64, from: u64) needs { EventSys } {
+priv fn Live.listen(mut l: Live, k: u64, from: u64) needs { EventSys } {
     if l.seats[k].away { return }
     let e = l.seats[k].place.event
-    let _ = EventSys.start_lane(k, std.bytes.of_str(l.seats[k].path), if from != 0 && from < e && (k == l.main || !on_windows()) && l.seats[k].phase == .CatchingUp { from } else { e }, LATENCY_MS)
+    let early = from != 0 && from < e && (k == l.main || !on_windows()) && l.seats[k].phase == .CatchingUp
+    if early { l.seats[k].ledger.need = from }
+    if EventSys.start_lane(k, std.bytes.of_str(l.seats[k].path), if early { from } else { e }, LATENCY_MS) == 0 { l.seats[k].ledger.deaf(now_ms()) }
 }
 
 /// Starts hearing about all places.
-pub fn Live.listen_all(l: Live, from: u64) needs { EventSys } { for k in 0..l.seats.len() { l.listen(k, from) } }
+pub fn Live.listen_all(mut l: Live, from: u64) needs { EventSys } { for k in 0..l.seats.len() { l.listen(k, from) } }
 
 /// Nothing that was waiting to be told got here.
 pub fn Live.miss_all(mut l: Live) {
-    let now = std.perf.now_ns() / 1_000_000
-    if l.seats.len() == 0 { let _ = l.gap.hear(Heard { missed: std.num.max(l.place.event, 1) }, l.place.event, now); return }
-    for s in mut l.seats { if !s.away { let _ = s.gap.hear(Heard { missed: std.num.max(s.place.event, 1) }, s.place.event, now) } }
+    if l.seats.len() == 0 { if l.ledger.hear(Heard { missed: true }, now_ms()) { l.index.ask_again(0u32) }; return }
+    for k in 0..l.seats.len() { if !l.seats[k].away && l.seats[k].ledger.hear(Heard { missed: true }, now_ms()) { l.index.ask_again(l.seats[k].id) } }
 }
 
-/// Hears again what's missing, where it's time for that. Says whether it was.
+/// Hears again what's missing, where it's time for that. Says whether anything was.
 pub fn Live.hear_again(mut l: Live, now: u64) -> bool needs { EventSys } {
     let any = false
     if l.seats.len() == 0 {
-        let from = l.gap.ask(now)
-        if from != 0 { let _ = EventSys.resume_lane(0, l.index.tree.root, from, LATENCY_MS) }
-        return from != 0
+        let from = l.ledger.ask(l.place.event, now)
+        if from == 0 { return false }
+        any = !l.ledger.calm
+        if EventSys.resume_lane(0, l.index.tree.root, from, LATENCY_MS) == 0 { l.ledger.deaf(now) }
+        return any
     }
     for k in 0..l.seats.len() {
         if l.seats[k].away { continue }
-        let from = l.seats[k].gap.ask(now)
-        if from != 0 { any = true; let _ = EventSys.resume_lane(k, std.bytes.of_str(l.seats[k].path), from, LATENCY_MS) }
+        let from = l.seats[k].ledger.ask(l.seats[k].place.event, now)
+        if from == 0 { continue }
+        if !l.seats[k].ledger.calm { any = true }
+        if EventSys.resume_lane(k, std.bytes.of_str(l.seats[k].path), from, LATENCY_MS) == 0 { l.seats[k].ledger.deaf(now) }
     }
     any
 }
 
 /// How long until that's due, in milliseconds.
-pub fn Live.gap_rest(l: Live, now: u64) -> u64 {
-    let least = l.gap.rest(now) ?? u64.MAX
-    for s in l.seats { if !s.away { least = std.num.min(least, s.gap.rest(now) ?? u64.MAX) } }
+pub fn Live.ledger_rest(l: Live, now: u64) -> u64 {
+    if l.seats.len() == 0 { return l.ledger.rest(now) ?? u64.MAX }
+    let least = u64.MAX
+    for s in l.seats { if !s.away { least = std.num.min(least, s.ledger.rest(now) ?? u64.MAX) } }
     least
 }
 
@@ -233,7 +235,7 @@ priv fn Live.scan_seat(mut l: Live, k: u64, event: u64) {
     left.push(id)
     l.index.deep = move left
     l.seats[k].place.event = event
-    l.seats[k].gap = Gap {}
+    l.seats[k].ledger.anew(now_ms())
     l.seats[k].phase = .Scanning
     l.version += 1
 }
@@ -258,21 +260,11 @@ pub fn Live.hear_seats(mut l: Live, raw: [u8]) needs { EventSys } {
         let k = (flags >> 24u32).to_u64()
         if k >= l.seats.len() || l.seats[k].away { continue }
         let done = (flags & HISTORY_DONE) != 0u32
-        let late = !done && only_late(flags)
-        match l.seats[k].gap.hear(Heard { last: if done { 0 } else { id }, caught_up: done, missed: if late { id } else { 0 } }, l.seats[k].place.event, std.perf.now_ns() / 1_000_000) {
-            .Nothing => {}
-            .All => l.seats[k].replayed = true
-            .GaveUp => { l.seats[k].replayed = true; l.index.ask_again(l.seats[k].id) }
-        }
-        if done { continue }
-        if late {
-            let from = l.seats[k].gap.from
-            if from != 0 && from < l.seats[k].place.event { l.seats[k].place.event = from; l.seats[k].dirty = true; l.dirty = true }
-            continue
-        }
         // The place itself went away or was replaced. Whether its disk is there is looked at apart.
-        if (flags & RESET_FLAGS) != 0u32 { l.scan_seat(k, EventSys.now_at(std.bytes.of_str(l.seats[k].path))); continue }
-        if id > l.seats[k].heard { l.seats[k].heard = id }
+        if !done && (flags & RESET_FLAGS) != 0u32 { l.scan_seat(k, EventSys.now_at(std.bytes.of_str(l.seats[k].path))); continue }
+        let late = !done && only_late(flags)
+        if l.seats[k].ledger.hear(Heard { last: if done { 0 } else { id }, caught_up: done, missed: late }, now_ms()) { l.index.ask_again(l.seats[k].id) }
+        if done || late { continue }
         if (flags & SO_FAR) != 0u32 { continue }
         let (from, to) = plain_path(path)
         let (folder, _exact) = if from == to { l.index.tree.locate("/") } else { l.index.tree.locate(path[from..to]) }
@@ -284,11 +276,11 @@ pub fn Live.hear_seats(mut l: Live, raw: [u8]) needs { EventSys } {
 }
 
 /// Everything heard about has been measured.
-pub fn Live.settle_seats(mut l: Live, now_s: i64) {
+pub fn Live.settle_seats(mut l: Live, now_s: i64, now: u64) {
     let changed = false
     for k in 0..l.seats.len() {
         if l.seats[k].away { continue }
-        let (id, phase, replayed, heard) = (l.seats[k].id, l.seats[k].phase, l.seats[k].replayed, l.seats[k].heard)
+        let (id, phase) = (l.seats[k].id, l.seats[k].phase)
         if phase == .Scanning {
             // The first complete scan is what growth is measured from.
             if l.index.tree.dirs[id.to_u64()].base == 0 { l.index.tree.rebase_at(id); l.seats[k].place.based = now_s }
@@ -298,8 +290,9 @@ pub fn Live.settle_seats(mut l: Live, now_s: i64) {
             l.seek = true
             l.all_changed = true
             changed = true
-        } else if phase == .CatchingUp && replayed { l.seats[k].phase = .Live; changed = true }
-        if !l.seats[k].gap.open() && heard > l.seats[k].place.event { l.seats[k].place.event = heard; l.seats[k].dirty = true; l.dirty = true }
+        } else if phase == .CatchingUp && l.seats[k].ledger.replayed && !l.seats[k].ledger.lost { l.seats[k].phase = .Live; changed = true }
+        let at = l.seats[k].place.event
+        if l.seats[k].ledger.settle(mut at, now) || l.seats[k].ledger.heard > at { l.seats[k].place.event = at; l.seats[k].dirty = true; l.dirty = true }
     }
     if changed { l.version += 1; l.dirty = true; l.index.hasty = false }
     l.sum_up()

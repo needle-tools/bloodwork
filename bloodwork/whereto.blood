@@ -473,9 +473,10 @@ priv fn hidden_ones(home: str) -> Vec<str> needs { std.sys.Fs } {
 /// The places beside the folder of the map. They're read once, and then only where something changed.
 /// With `dir` they're kept there, so the next start needs only what changed since, as for the map.
 pub struct Nearby { pub places: Vec<Near> = [], pub watched: bool = false, pub dir: str = "",
-    /// Everything from before this run has been heard.
-    pub replayed: bool = true
-    gap: Gap = Gap {}
+    /// Only used on a Mac. The journal of Windows has everything in order and loses nothing.
+    pub ledger: Ledger = Ledger { replayed: true }
+    /// Up to which event all of them were read.
+    done: u64 = 0
     /// Places that had to be read as a whole, since `took` was last told.
     anew: Vec<str> = [] }
 /// `whole` is whether all of it was read once. Until then its size says nothing.
@@ -492,6 +493,7 @@ priv fn load_near(dir: str, path: str) -> Option<(Near, u64)> needs { DiskSys, E
     if !std.bytes.eq(tree.root, std.bytes.of_str(path)) || place.log_a != a || place.log_b != b || place.event == 0 { return .None }
     let .Some(new) = Index.open(std.bytes.of_str(path)) else { return .None }
     let ix = Index { tree, dev: new.dev, shy: true, hasty: true }
+    if ix.tree.unmarked() { ix.ask_again(0u32) }
     ix.knock()
     .Some((Near { path: path.clone(), ix: move ix, whole: true, done: place.event, kept: place.event }, place.event))
 }
@@ -512,9 +514,11 @@ pub fn Nearby.keep(mut b: Nearby, paths: Vec<str>) needs { DiskSys, EventSys, st
     let lines = ""
     for path in paths { lines = if lines == "" { path.clone() } else { "$lines\n$path" } }
     let was = b.watched
+    if was && !on_windows() { EventSys.beside_from(b"", b.done) }
     b.watched = EventSys.watch_beside(std.bytes.of_str(lines)) == 1
     if !b.watched && known { left.clear() }
-    if !was { b.replayed = !b.watched || !known }
+    if !was || !on_windows() { b.ledger = Ledger { replayed: !b.watched || (!was && !known) } }
+    if !was { b.done = EventSys.beside_at(b"") }
     for path in paths {
         if left.any({ q => q.path == path }) { continue }
         let .Some(ix) = Index.open(std.bytes.of_str(path)) else { continue }
@@ -535,10 +539,8 @@ pub fn Nearby.hear(mut b: Nearby, all: bool) needs { EventSys } {
         let n = EventSys.take_beside(mut raw.slice_mut(0, HEAR_BYTES), if all { 1 } else { 0 })
         if n == 0 { break }
         let news = Heard {}
-        let done = b.places.fold(u64.MAX, { least, q => std.num.min(least, q.done) })
-        if n == EVENTS_LOST && !on_windows() { news.missed = std.num.max(EventSys.beside_at(b""), 1) }
-        // What was lost may have been the word that it's all been told.
-        else if n == EVENTS_LOST { b.replayed = true }
+        // On Windows, what was lost may have been the word that it's all been told.
+        if n == EVENTS_LOST { if on_windows() { news.caught_up = true } else { news.missed = true } }
         for i in 0..b.places.len() {
             if n == EVENTS_LOST { if on_windows() { b.places[i].ix.ask_again(0u32) }; continue }
             let heard = b.places[i].ix.hear(raw.view_of()[0..n])
@@ -546,25 +548,23 @@ pub fn Nearby.hear(mut b: Nearby, all: bool) needs { EventSys } {
             // It's one stream, so all of them heard the same.
             news = heard
         }
-        match b.gap.hear(news, done, std.perf.now_ns() / 1_000_000) {
-            .Nothing => {}
-            .All => b.replayed = true
-            .GaveUp => { b.replayed = true; for q in mut b.places { q.ix.ask_again(0u32) } }
-        }
-        if b.gap.open() { b.replayed = false }
+        if b.ledger.hear(news, now_ms()) { for q in mut b.places { q.ix.ask_again(0u32) } }
     }
-    let from = b.gap.ask(std.perf.now_ns() / 1_000_000)
+    let from = b.ledger.ask(b.done, now_ms())
     if from != 0 {
         EventSys.beside_from(b"", from)
-        b.watched = EventSys.watch_beside(std.bytes.of_str(std.text.join(b.places.map({ q => q.path.clone() }), "\n"))) == 1
+        if EventSys.watch_beside(std.bytes.of_str(std.text.join(b.places.map({ q => q.path.clone() }), "\n"))) != 1 { b.ledger.deaf(now_ms()) }
     }
 }
+/// Everything from before has been heard.
+pub fn Nearby.told(b: Nearby) -> bool { b.ledger.replayed && !b.ledger.lost }
 priv const HEAR_BYTES: u64 = 262_144
 
 /// Notes that everything heard was read, if it was.
 pub fn Nearby.note_done(mut b: Nearby) needs { EventSys } {
-    if !b.replayed || !b.places.all({ q => q.whole && !q.ix.busy() && q.ix.again.len() == 0 }) { return }
-    for q in mut b.places { q.done = EventSys.beside_at(std.bytes.of_str(q.path)) }
+    if !b.told() || !b.places.all({ q => q.whole && !q.ix.busy() && q.ix.again.len() == 0 }) { return }
+    let _ = b.ledger.settle(mut b.done, now_ms())
+    for q in mut b.places { q.done = if on_windows() { EventSys.beside_at(std.bytes.of_str(q.path)) } else { b.done } }
 }
 
 /// Keeps the places for the next start, if anything is new. Reading them all again takes minutes.
@@ -611,7 +611,7 @@ pub fn Nearby.go_on(mut b: Nearby, most_ms: u64, study: Mutex<Study>) -> bool ne
 
 /// Whether much of it is unread. Folders that merely changed wait for the next look.
 priv fn Near.lags(q: Near) -> bool { !q.whole || q.ix.deep.len() > 0 }
-pub fn Nearby.behind(b: Nearby) -> bool { !b.replayed || b.places.any({ q => q.lags() }) }
+pub fn Nearby.behind(b: Nearby) -> bool { !b.told() || b.places.any({ q => q.lags() }) }
 /// How many places are known, of how many.
 pub fn Nearby.known(b: Nearby) -> Reach { let r = Reach { all: b.places.len() }; for q in b.places { if q.whole { r.known += 1 } }; r }
 @derive(Copy, Eq)
@@ -712,7 +712,7 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient
     }
     beside.note_done()
     // Until it's heard what changed before, the sizes are those of the last run.
-    .Some(Found_ { parents, sizes, skipped, late: late || !beside.replayed })
+    .Some(Found_ { parents, sizes, skipped, late: late || !beside.told() })
 }
 
 /// How the disk is right now. It goes into the diagram too. With `fresh`, what programs do counts from here.
@@ -771,8 +771,11 @@ priv fn noted(dir: str, name: str) -> bool needs { std.sys.Fs } {
     if !name.starts_with("files-") { return false }
     let raw = std.bytes.of_str(name)
     let dot = std.bytes.rfind_byte(raw, '.') ?? 0
-    let note: Vec<u8> = try { std.sys.Fs.read("$dir/${std.text.from_utf8_lossy(raw[0..dot])}")? } catch { std.sys.IoError { .. } => return true }
-    shelf_of(note) == (std.text.from_utf8_lossy(raw[(dot + 1)..raw.len()]).parse_u64() ?? 0)
+    let path = "$dir/${std.text.from_utf8_lossy(raw[0..dot])}"
+    let note: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return true }
+    let next: Vec<u8> = try { std.sys.Fs.read("$path.next")? } catch { std.sys.IoError { .. } => [] }
+    let id = std.text.from_utf8_lossy(raw[(dot + 1)..raw.len()]).parse_u64() ?? 0
+    shelf_of(note) == id || shelf_of(next) == id
 }
 
 pub fn clean_up(dir: str) needs { std.sys.Fs, std.sys.Clock } {
@@ -845,7 +848,7 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
             lagged = lagged || beside.watched || beside.known().known < beside.places.len()
             let _ = beside.go_on(1000, study)
             beside.report(live)
-            if !beside.replayed { rest(mut heard, 200) }
+            if !beside.told() { rest(mut heard, 200) }
             continue
         }
         if lagged {

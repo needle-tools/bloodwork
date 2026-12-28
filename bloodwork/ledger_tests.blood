@@ -1,0 +1,145 @@
+namespace bloodwork
+
+test "changes that weren't delivered are heard again from where all is certain" {
+    let t = Ledger { replayed: true }
+    let done: u64 = 40
+    assert !t.hear(Heard { last: 50 }, 0) && t.ask(done, 0) == 0
+    assert !t.hear(Heard { last: 45, missed: true }, 100) && !t.hear(Heard { missed: true }, 200)
+    assert t.ask(done, 200) == 0 && t.rest(200) == .Some(901)
+    // The end of what the first one had to tell says nothing about what's missing.
+    assert !t.hear(Heard { caught_up: true }, 300) && t.lost
+    assert t.ask(done, 1100) == 40 && t.ask(done, 1100) == 0 && t.rest(1100) is .None
+    assert !t.settle(mut done, 100_000) && done == 40
+    assert !t.hear(Heard { caught_up: true }, 1300) && !t.lost
+}
+
+test "a busy computer gets more time, and a log that never gets through is given up on" {
+    let t = Ledger { replayed: true }
+    let now: u64 = 0
+    for wait in [1000u64, 4000, 16_000] {
+        assert !t.hear(Heard { missed: true }, now)
+        assert t.ask(5, now + wait - 1) == 0 && t.ask(5, now + wait) == 5
+        // What's heard by then isn't all of it: the log is told out of order.
+        let _ = t.hear(Heard { last: 30 }, now + wait)
+        now += wait
+    }
+    assert t.hear(Heard { missed: true }, now) && !t.lost
+}
+
+test "a position counts only once nothing older can come" {
+    let t = Ledger {}
+    let done: u64 = 10
+    let _ = t.hear(Heard { last: 20 }, 0)
+    // The log isn't through, so 15 may still come.
+    assert !t.settle(mut done, 100_000) && done == 10
+    let _ = t.hear(Heard { caught_up: true }, 100_000)
+    assert !t.settle(mut done, 100_000) && !t.settle(mut done, 100_000 + SKEW_MS - 1) && done == 10
+    let _ = t.hear(Heard { last: 25 }, 101_000)
+    assert t.settle(mut done, 100_000 + SKEW_MS) && done == 20
+    assert t.settle(mut done, 100_000 + SKEW_MS * 2) && done == 25
+}
+
+// ---- All that can happen ----
+
+/// Changes have the numbers 1, 2 and so on, and are bits here.
+priv const MODEL_MS: u64 = 10_000_000
+
+@derive(Copy, Eq, Hash)
+struct World {
+    /// How many there have been.
+    n: u64 = 0
+    /// Which ones the index has, and which it only knows of.
+    has: u64 = 0
+    got: u64 = 0
+    /// Not delivered yet: from now, and from the log.
+    fresh: u64 = 0
+    old: u64 = 0
+    /// Still to be told: that the log is through, and that something was lost.
+    end: bool = true
+    word: bool = false
+    /// All has to be read again.
+    all: bool = false
+    t: Ledger = Ledger {}
+    done: u64 = 0
+    saved: u64 = 0
+    saved_has: u64 = 0
+}
+
+@derive(Copy, Eq, Hash, std.Show)
+enum Happening { Change, Tell { i: u64 }, TellOld { i: u64 }, TellEnd, TellLost, Lose { i: u64 }, LoseEnd, Read, ReadAll, Settle, Age, Wait, Ask, Save, Crash }
+
+/// How Bloodwork used to do it, or an assumption that doesn't hold.
+@derive(Copy, Eq)
+enum Flaw { None, TrustsNewest, TrustsLog, GoesOnFromNewest, VeryLate }
+
+@derive(Copy)
+struct Listening { flaw: Flaw, changes: u64 = 3 }
+
+priv fn bit_at(i: u64) -> u64 { 1u64 << (i - 1) }
+priv fn upto(i: u64) -> u64 { (1u64 << i) - 1 }
+
+impl verify.Model<World, Happening> for Listening {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World {}) }
+    fn actions(m: Self, _s: World, mut out: Vec<Happening>) {
+        for i in 1..(m.changes + 1) { out.push(.Tell { i }); out.push(.TellOld { i }); out.push(.Lose { i }) }
+        for a in [Happening.Change, .TellEnd, .TellLost, .LoseEnd, .Read, .ReadAll, .Settle, .Age, .Wait, .Ask, .Save, .Crash] { out.push(a) }
+    }
+    fn step(m: Self, was: World, a: Happening) -> Option<World> {
+        let s = was
+        match a {
+            .Change => { if s.n == m.changes { return .None }; s.n += 1; s.fresh = s.fresh | bit_at(s.n) }
+            // In any order.
+            .Tell { i } => { if (s.fresh & bit_at(i)) == 0 { return .None }; s.fresh = s.fresh & ~bit_at(i); s.got = s.got | bit_at(i); let _ = s.t.hear(Heard { last: i }, MODEL_MS) }
+            .TellOld { i } => { if (s.old & bit_at(i)) == 0 { return .None }; s.old = s.old & ~bit_at(i); s.got = s.got | bit_at(i); let _ = s.t.hear(Heard { last: i }, MODEL_MS) }
+            .TellEnd => { if !s.end || s.old != 0 { return .None }; s.end = false; let _ = s.t.hear(Heard { caught_up: true }, MODEL_MS) }
+            .TellLost => { if !s.word { return .None }; s.word = false; if s.t.hear(Heard { missed: true }, MODEL_MS) { s.all = true } }
+            .Lose { i } => { if ((s.fresh | s.old) & bit_at(i)) == 0 { return .None }; s.fresh = s.fresh & ~bit_at(i); s.old = s.old & ~bit_at(i); s.word = true }
+            .LoseEnd => { if !s.end { return .None }; s.end = false; s.word = true }
+            .Read => { if s.got == 0 { return .None }; s.has = s.has | s.got; s.got = 0 }
+            .ReadAll => { if !s.all { return .None }; s.has = upto(s.n); s.got = 0; s.all = false }
+            .Settle => {
+                if s.got != 0 || s.all { return .None }
+                let _ = s.t.settle(mut s.done, MODEL_MS)
+                if m.flaw == .TrustsNewest { if s.t.replayed && !s.t.lost { s.done = std.num.max(s.done, s.t.heard) } }
+                if m.flaw == .TrustsLog { if !s.t.lost { s.done = std.num.max(s.done, s.t.heard) } }
+            }
+            // Time goes by. What happens now has been told by then, or it's known that it's lost.
+            .Age => { if s.t.mark == 0 || (m.flaw != .VeryLate && (s.fresh != 0 || s.word)) { return .None }; s.t.marked = MODEL_MS - SKEW_MS }
+            .Wait => { if !s.t.lost { return .None }; s.t.due = MODEL_MS }
+            .Ask => {
+                let from = s.t.ask(s.done, MODEL_MS)
+                if from == 0 { return .None }
+                let since = if m.flaw == .GoesOnFromNewest { std.num.max(s.done, s.t.heard) } else { s.done }
+                s.old = upto(s.n) & ~upto(since); s.fresh = 0; s.end = true; s.word = false
+            }
+            .Save => { if s.got != 0 { return .None }; s.saved = s.done; s.saved_has = s.has }
+            .Crash => { s = World { n: s.n, has: s.saved_has, old: upto(s.n) & ~upto(s.saved), done: s.saved, saved: s.saved, saved_has: s.saved_has } }
+        }
+        // What makes no difference any more is left out, so the same isn't looked at twice.
+        if s.t.mark == 0 { s.t.marked = 0 }
+        if !s.t.lost { s.t.due = 0 }
+        if s.t.heard <= s.done { s.t.heard = 0 }
+        s.got = s.got & ~s.has
+        if s == was { .None } else { .Some(s) }
+    }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if (upto(s.done) & ~s.has) != 0 { broken.push(verify.FailureId.invariant("done", .Custom("a change is passed over"))) }
+        if (upto(s.saved) & ~s.saved_has) != 0 { broken.push(verify.FailureId.invariant("saved", .Custom("the next start misses a change"))) }
+        // Nothing is on its way any more, and it thinks it's up to date.
+        let still = s.fresh == 0 && s.old == 0 && s.got == 0 && !s.end && !s.word && !s.all && !s.t.lost
+        if still && (s.has != upto(s.n) || !s.t.replayed) { broken.push(verify.FailureId.invariant("still", .Custom("a change is forgotten"))) }
+    }
+}
+
+test "no change is ever missed, whatever order, loss or crash comes" {
+    let all = verify.spec<Listening, World, Happening>(Listening { flaw: .None }).try_explore(.{ name: "listening", deadlock: false })
+    all.verdict.assert_proved()
+    assert all.verdict is .Proved { stats: .Graph { states: n, .. } } && n > 100_000
+}
+
+test "the proof notices each way of missing changes" {
+    for flaw in [Flaw.TrustsNewest, .TrustsLog, .GoesOnFromNewest, .VeryLate] {
+        let all = verify.spec<Listening, World, Happening>(Listening { flaw, changes: 2 }).try_explore(.{ name: "listening" })
+        assert all.verdict is .Violated { .. }
+    }
+}

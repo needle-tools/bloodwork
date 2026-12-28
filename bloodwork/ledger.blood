@@ -1,0 +1,76 @@
+/// How far everything that changed is certainly in the index. macOS tells of changes out of order, sometimes can't
+/// deliver them, and starts over when asked. Only what this says may be saved, and `ledger_tests.blood` checks it
+/// against all of that.
+namespace bloodwork
+
+/// How long to wait before the log is asked for what's missing, in milliseconds. It gets longer when that fails:
+/// the computer is busy.
+priv const WAITS: [u64; 3] = [1000, 4000, 16_000]
+/// No change is told so much later than a newer one, unless it's from the log. Within a second is normal.
+pub const SKEW_MS: u64 = 30_000
+
+@derive(Copy, Eq, Hash)
+pub struct Ledger {
+    /// Everything from before has been told.
+    pub replayed: bool = false
+    /// Something wasn't delivered, or nobody listens.
+    pub lost: bool = false
+    /// The log is being heard for that.
+    pub running: bool = false
+    /// It's only starting over, so nothing is wrong.
+    pub calm: bool = false
+    /// Someone needs to hear from here on, which is earlier than what's saved. 0 when nobody does.
+    pub need: u64 = 0
+    due: u64 = 0
+    tries: u64 = 0
+    /// The newest change that was heard, and one from a while ago with when that was.
+    pub heard: u64 = 0
+    mark: u64 = 0
+    marked: u64 = 0
+}
+
+/// Takes in what was heard at `now`, in milliseconds. True when the log doesn't get through either, and all has to be read.
+pub fn Ledger.hear(mut t: Ledger, h: Heard, now: u64) -> bool {
+    if h.last > t.heard { t.heard = h.last }
+    if h.missed {
+        // What's on its way already comes again with the rest.
+        if t.lost && !t.running { return false }
+        if t.running { t.tries += 1; t.running = false }
+        t.calm = false
+        // The wait begins again: that the log lost something, too, may be told only after its end.
+        t.mark = 0
+        t.lost = t.tries < WAITS.len()
+        if t.lost { t.due = now + WAITS[t.tries]; return false }
+        t.tries = 0
+        t.replayed = true
+        return true
+    }
+    // The end of what an earlier one had to tell says nothing about what's missing.
+    if h.caught_up && (!t.lost || t.running) { t.lost = false; t.running = false; t.calm = false; t.tries = 0; t.need = 0; t.replayed = true }
+    false
+}
+
+/// Everything that was heard has been read. Moves `done` up to where nothing older can come any more, and says if it did.
+pub fn Ledger.settle(mut t: Ledger, mut done: u64, now: u64) -> bool {
+    if !t.replayed || t.lost { return false }
+    let moved = false
+    if t.mark != 0 && now >= t.marked + SKEW_MS { if t.mark > done { done = t.mark; moved = true }; t.mark = 0 }
+    if t.mark == 0 && t.heard > done { t.mark = t.heard; t.marked = now }
+    moved
+}
+
+/// From where the log should be heard again now, or 0.
+pub fn Ledger.ask(mut t: Ledger, done: u64, now: u64) -> u64 {
+    if !t.lost || t.running || now < t.due { return 0 }
+    t.running = true
+    std.num.max(if t.need != 0 { std.num.min(t.need, done) } else { done }, 1)
+}
+
+/// How long until then, in milliseconds.
+pub fn Ledger.rest(t: Ledger, now: u64) -> Option<u64> { if !t.lost || t.running { .None } else if t.due > now { .Some(t.due - now + 1) } else { .Some(0) } }
+
+/// Listening didn't start. It's tried again.
+pub fn Ledger.deaf(mut t: Ledger, now: u64) { t.lost = true; t.running = false; t.due = now + WAITS[WAITS.len() - 1] }
+
+/// Everything is being read again, so it's heard anew from where that begins.
+pub fn Ledger.anew(mut t: Ledger, now: u64) { t = Ledger { lost: true, calm: true, due: now } }

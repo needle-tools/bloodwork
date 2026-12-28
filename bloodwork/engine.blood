@@ -62,9 +62,7 @@ pub struct Live {
     pub unsaved: bool = false
     /// A scan just finished, and that's too much work to risk losing.
     pub save_now: bool = false
-    /// Every event from before this run has arrived.
-    replayed: bool = false
-    gap: Gap = Gap {}
+    ledger: Ledger = Ledger {}
     /// The chosen places when there are several, in the order of their lanes.
     pub seats: Vec<Seat> = []
     main: u64 = 0
@@ -72,9 +70,9 @@ pub struct Live {
     seek: bool = false
     /// Some files aren't known by name yet, and whether they've been asked for.
     pub naming: bool = false
+    /// Files can be looked for only after that, so it goes quickly.
+    pub awaited: bool = false
     asked_names: bool = false
-    /// The state of the index as it was saved last.
-    saved_as: u64 = 0
 }
 
 /// How long macOS may hold events back to deliver them together.
@@ -123,28 +121,23 @@ pub fn Live.start_scan(mut l: Live, event: u64) {
     l.expect = l.index.tree.live
     l.index.listed = 0
     l.place.event = event
-    l.gap = Gap {}
+    l.ledger.anew(now_ms())
     l.phase = .Scanning
     l.version += 1
 }
 
-/// Takes in a batch of events. Returns the id of the last one.
-pub fn Live.take_events(mut l: Live, raw: [u8], heard_to: u64, now_event: u64) -> u64 {
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Takes in a batch of events.
+pub fn Live.take_events(mut l: Live, raw: [u8], now_event: u64) {
     let heard = l.index.hear(raw)
-    if heard.reset { l.start_scan(now_event); return now_event }
-    match l.gap.hear(heard, l.place.event, std.perf.now_ns() / 1_000_000) {
-        .Nothing => {}
-        .All => l.replayed = true
-        .GaveUp => { l.replayed = true; l.index.ask_again(0u32) }
-    }
-    // Until it's been heard, a snapshot counts up to there only.
-    if l.gap.open() && l.gap.from < l.place.event { l.place.event = l.gap.from; l.dirty = true }
-    if heard.last > heard_to { heard.last } else { heard_to }
+    if heard.reset { l.start_scan(now_event) }
+    else if l.ledger.hear(heard, now_ms()) { l.index.ask_again(0u32) }
 }
 
-/// Everything heard about has been measured, so the log up to `heard_to` is accounted for.
-pub fn Live.settled(mut l: Live, heard_to: u64, now_s: i64) {
-    if l.seats.len() > 0 { l.settle_seats(now_s); return }
+/// Everything heard about has been measured. `now` is in milliseconds.
+pub fn Live.settled(mut l: Live, now_s: i64, now: u64) {
+    if l.seats.len() > 0 { l.settle_seats(now_s, now); return }
     if l.phase == .Scanning {
         l.index.hasty = false
         // The first complete scan is what growth is measured from.
@@ -155,8 +148,9 @@ pub fn Live.settled(mut l: Live, heard_to: u64, now_s: i64) {
         l.expect = 0
         l.version += 1
     }
-    if l.phase == .CatchingUp && l.replayed { l.phase = .Live; l.version += 1 }
-    if !l.gap.open() && heard_to > l.place.event { l.place.event = heard_to; l.dirty = true }
+    if l.phase == .CatchingUp && l.ledger.replayed && !l.ledger.lost { l.phase = .Live; l.version += 1 }
+    // What's read is saved, even if the next start hears of some of it once more.
+    if l.ledger.settle(mut l.place.event, now) || l.ledger.heard > l.place.event { l.dirty = true }
 }
 
 /// Wakes the window, once until it looks.
@@ -235,11 +229,13 @@ pub fn Live.renew(mut l: Live, now_s: i64) -> bool {
 pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u64) needs { FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let (root, since, dev) = live.with { mut l => (std.slice.to_vec(std.bytes.of_str(l.main_path())), if from != 0 && from < l.place.event && l.phase == .CatchingUp { from } else { l.place.event }, l.index.dev) }
     let many = live.with { mut l => if l.seats.len() > 0 { l.listen_all(from) }; l.seats.len() > 0 }
-    if !many { let _ = EventSys.start(root, since, LATENCY_MS) }
+    if !many {
+        let heard = EventSys.start(root, since, LATENCY_MS) != 0
+        live.with { mut l => if since < l.place.event { l.ledger.need = since }; if !heard { l.ledger.deaf(now_ms()) } }
+    }
     let mounted = EventSys.mounts()
     defer { EventSys.stop() }
     let raw = std.bytes.Bytes.zeroed(EVENT_BYTES)
-    let heard_to: u64 = 0
     let saved = std.time.Timer.start()
     let told: u64 = 0
     // Projects on other disks go by their whole path.
@@ -277,13 +273,13 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         if n == EVENTS_LOST { live.with { mut l => if on_windows() { l.scan_again() } else { l.miss_all() } } }
         else if n > 0 {
             let (lost, waits) = live.with { mut l => (l.index.again.len(), l.naming) }
-            heard_to = live.with { mut l => if many { l.hear_seats(raw.view_of()[0..n]); heard_to } else { l.take_events(raw.view_of()[0..n], heard_to, EventSys.now_at(root)) } }
+            live.with { mut l => if many { l.hear_seats(raw.view_of()[0..n]) } else { l.take_events(raw.view_of()[0..n], EventSys.now_at(root)) } }
             // It takes minutes of reading, so the log says why.
             let now_lost: Vec<str> = live.with { mut l => if l.index.again.len() > lost && !waits { let all: Vec<str> = []; for id in l.index.again { all.push(path_str(l.index.tree, id)) }; all } else { [] } }
             if now_lost.len() > 0 { std.sys.Stdio.eprintln("The system lost track of changes, so this is read again: ${std.text.join(now_lost, ", ")}") }
         }
 
-        if live.with({ mut l => l.hear_again(std.perf.now_ns() / 1_000_000) }) { std.sys.Stdio.eprintln("The system couldn't deliver all changes, so they're taken from its log") }
+        if live.with({ mut l => l.hear_again(now_ms()) }) { std.sys.Stdio.eprintln("The system couldn't deliver all changes, so they're taken from its log") }
 
         // A disk came or went.
         if many { let m = EventSys.mounts(); if m != mounted { mounted = m; live.with { mut l => let _ = l.roll_call() } } }
@@ -298,7 +294,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         let (jobs, lanes, sieve) = live.with { mut l =>
             l.name_all()
             l.index.start_again(std.perf.now_ns() / 1_000_000)
-            let lanes: u64 = if l.index.rereading() && l.phase == .Live && !l.naming { 1 } else { list_lanes() }
+            let lanes: u64 = if l.index.rereading() && l.phase == .Live && !(l.naming && l.awaited) { 1 } else { list_lanes() }
             let out: Vec<Job> = if l.index.busy() { l.index.deal() } else { [] }
             if l.phase == .Scanning || l.changed.len() + (if many { 0 } else { out.len() }) > 5000 { l.changed.clear(); l.all_changed = true }
             else { for j in out { if !l.new_to(j.id) { l.changed.push(j.id) } } }
@@ -328,16 +324,19 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             let now = all.pack().view_of().to_vec()
             if !std.bytes.eq(now, kept) { kept = move now; write_kept(keep, kept); show_projects(live, move all, root_, size); continue }
         }
-        // The window waits while it's written, which takes a few hundredths of a second once an hour.
-        let save: Option<bool> = live.with { mut l =>
-            if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(heard_to, std.time.wall_ns() / 1_000_000_000) }
+        let due = live.with { mut l =>
+            if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(std.time.wall_ns() / 1_000_000_000, now_ms()) }
             // A half-read index is never saved: it would pass for a complete one.
             let due = l.dirty && l.phase != .Scanning && !l.index.busy() && (orders.stop || orders.rebase || l.save_now || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else { SAVE_EVERY_MS }))
-            if due { l.dirty = false; l.save_now = false; .Some(if many { true } else { l.saved_as = l.index.tree.stamp(l.place); l.index.tree.save_to(l.place, path) }) } else { .None }
+            if due { l.dirty = false; l.save_now = false }
+            due
         }
-        if save is .Some(kept_) {
-            let fine = if many { save_seats(live) } else { kept_ }
-            if fine { save_files(live, path) }
+        if due {
+            // The files come first, so nothing of the last index is gone before the new one is there.
+            let files = save_files(live, path)
+            // The window waits while it's written, which takes a few hundredths of a second once an hour.
+            let fine = if many { save_seats(live) } else { live.with { mut l => l.index.tree.save_to(l.place, path) } }
+            if fine { files_saved(files) }
             // Losing a snapshot costs a rescan at the next start, nothing more, so carry on.
             if !fine { std.sys.Stdio.eprintln("Couldn't save the index to $path") }
             // It's tried again after a while, and the window says so until then.
@@ -352,7 +351,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             // An order given since the last look had its wake-up emptied out with the events.
             if l.orders.waiting() || (check && l.phase == .Live) { 0 } else if l.index.again.len() == 0 { SAVE_EVERY_MS } else if l.index.again_from > now { l.index.again_from - now + 1 } else { 1 }
         }
-        let ask = live.with { mut l => l.gap_rest(std.perf.now_ns() / 1_000_000) }
+        let ask = live.with { mut l => l.ledger_rest(now_ms()) }
         if ask < nap { nap = ask }
         if n == 0 { let most = std.num.min(nap, (SAMPLE_S * 1000).to_u64()); EventSys.wait(most) }
         // Something writes all the time, often to the same folders. While nobody looks closely, a few seconds' worth is read at once.

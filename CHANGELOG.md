@@ -64,6 +64,9 @@
 - The menu shows what grew right away when the disk fills up quickly. It could stay empty for many minutes, because every folder was measured first.
 - Caches, temporary folders and apps are no longer measured from scratch at every start, only where something changed. While they are measured the first time, the menu says how far it is.
 - When a lot changes at once and macOS can't deliver all of it, Bloodwork takes the rest from the change log of macOS. Before, it read every folder again.
+- A folder that takes the place of another one with the same name is noticed. Builds, updates and package managers do this often, and Bloodwork went on showing the size and contents of the old one. After the update, all folders are read once more in the background.
+- Quitting Bloodwork while it was still catching up could make it miss changes for good.
+- An index that was damaged, for example by a power cut, is noticed and read again instead of showing wrong sizes.
 - Folders that couldn't be read are tried again at every start, so they show up once you give access to them.
 - Files that were left behind when Bloodwork was stopped while saving are deleted at the next start.
 - Files that are only in a cloud, such as iCloud or Google Drive, are never downloaded.

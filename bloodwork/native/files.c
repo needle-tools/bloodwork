@@ -245,6 +245,12 @@ uint64_t bloodwork_shelf_write(const uint8_t *path, size_t len, uint64_t number,
     for (size_t i = 0; i < n_order; i++) { RUN(i) sum += (uint32_t)(b_ - a_); ink(&p, &sum, 4); }
     for (uint64_t i = 0; i < h.names; i++) { TEXT_OF((uint64_t)from[i], q, n); ink(&p, q, n); }
     ok = p.ok && !fflush(f);
+#ifndef _WIN32
+    // It's too big to be checked at every start, so it has to be all there before anything refers to it.
+    if (ok && fcntl(fileno(f), F_BARRIERFSYNC) < 0) ok = !fsync(fileno(f));
+#else
+    if (ok) ok = !_commit(_fileno(f));
+#endif
 done:
     if (f && fclose(f)) ok = 0;
     free(to); free(from); free(slots); free(buf);
