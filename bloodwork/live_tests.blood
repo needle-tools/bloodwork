@@ -12,31 +12,37 @@ priv fn looking_at(path: str, wide: f64) -> App {
     s
 }
 
-test "the system's preview appears once the map rests, and goes when it moves" {
+test "a click on the picture opens the preview, and the picture stays until that has loaded" {
     provide { DesktopSys } {
         let s = looking_at("/b/loaf.glb", 100.0)
-        s.live_on()
-        assert s.living.path == "/b/loaf.glb" && !s.living.shown && s.fading
-        s.clock += 400_000_000
-        s.live_on()
-        assert s.living.shown && s.living.box.w == 300.0
-        s.open[0].lay.pic.x += 20.0
-        s.live_on()
-        assert !s.living.shown && s.living.path == "/b/loaf.glb"
-        s.flying = true
-        s.live_on()
-        assert s.living.path == ""
+        let p = s.open[0].lay.pic
+        s.live_on(1000.0)
+        assert s.living.path == "" && s.live_words("/b/loaf.glb") == "click to open"
+        assert !s.live_take(p.x - 5.0, p.y + 5.0) && s.living.path == ""
+        assert s.live_take(p.x + 5.0, p.y + 5.0) && s.living.path == "/b/loaf.glb"
+        // It has more room than the picture, for when the model is turned.
+        assert s.living.box.w > p.w && s.living.box.h > p.h
+        s.live_on(1000.0)
+        assert s.pictured("/b/loaf.glb") == 1.0 && s.live_words("/b/loaf.glb") == "opening"
+        s.live_there()
+        s.live_on(1000.0)
+        assert s.pictured("/b/loaf.glb") == 0.0 && s.pictured("/b/other.glb") == 1.0 && s.live_words("/b/loaf.glb") == "Esc to close"
     }
 }
 
-test "the preview takes the mouse after a click on it, and Escape gives it back" {
+test "the picture is back as soon as the map moves, and on Escape" {
     provide { DesktopSys } {
         let s = looking_at("/b/recipe.pdf", 100.0)
-        s.live_on(); s.clock += 400_000_000; s.live_on()
-        let b = s.living.box
-        assert !s.live_take(b.x - 5.0, b.y + 5.0) && !s.living.taken && !s.live_leave()
-        assert s.live_take(b.x + 5.0, b.y + 5.0) && s.living.taken
-        assert s.live_leave() && !s.living.taken && s.living.shown
+        let p = s.open[0].lay.pic
+        assert !s.live_leave()
+        assert s.live_take(p.x + 5.0, p.y + 5.0)
+        s.live_there(); s.live_on(1000.0)
+        s.open[0].cx += 20.0
+        s.live_on(16.0)
+        assert s.living.path == "" && s.pictured("/b/recipe.pdf") == 1.0
+        assert s.live_take(p.x + 5.0, p.y + 5.0) && s.live_leave() && s.living.path == "" && s.pictured("/b/recipe.pdf") == 1.0
+        s.flying = true
+        assert !s.live_take(p.x + 5.0, p.y + 5.0)
     }
 }
 
@@ -44,5 +50,26 @@ test "pictures and texts have no other preview, and what the system knows has on
     let kinds: Vec<(str, f64, bool)> = [("a.png", 10.0, false), ("a.rs", 0.0, false), ("a.usdz", 10.0, true), ("a.mp3", 0.0, true), ("a.sketchy", 10.0, true)]
     for (name, wide, there) in kinds {
         assert Paper { pic_w: wide }.previews("/b/$name") == there
+    }
+}
+
+test "what the system says about a preview reaches the map, and isn't a choice from a menu" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, LexSys, DesktopSys, EventSys } {
+        let s = looking_at("/b/loaf.glb", 100.0)
+        let live = Mutex.new(Live { index: Index { tree: sample(), dev: 0u32 }, place: Place {}, phase: .Live })
+        let study = Mutex.new(Study {})
+        let p = s.open[0].lay.pic
+        s.choices = [Choice { icon: "eye", text: "Close", go: .Set(.Shut) }]
+        let _there = DesktopSys.wake_fd()
+        let took = s.live_take(p.x + 5.0, p.y + 5.0) && !s.living.shown
+        DesktopSys.send('P')
+        s.on(.Wake, live, study, Model {})
+        let shown = s.living.shown
+        DesktopSys.send('e')
+        s.on(.Wake, live, study, Model {})
+        let path = s.living.path.clone()
+        let _ = Mutex.into_inner(move live)
+        let _ = Mutex.into_inner(move study)
+        assert took && shown && path == ""
     }
 }

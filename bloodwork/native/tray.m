@@ -564,42 +564,48 @@ void bloodwork_quick_look(const uint8_t *path, uint64_t len, uint8_t follow) {
     }
 }
 
-// The preview of a file inside the window, on top of the map. Until it's clicked the mouse goes through to the map.
+// The preview of a file inside the window, in the place of its picture. It has the mouse and the keyboard until it's closed.
 @interface BloodworkGlass : NSView
-@property bool takes;
 @property (strong) QLPreviewView *look;
+@property (strong) id keys;
+@property (weak) NSResponder *before;
 @end
 @implementation BloodworkGlass
-- (NSView *)hitTest:(NSPoint)p { return self.takes ? [super hitTest:p] : nil; }
 - (BOOL)isFlipped { return YES; }
 @end
 static BloodworkGlass *g_glass;
-static uint64_t g_glass_turn;
 
-static void take_glass(bool on) {
-    if (!g_glass) return;
-    static id keys;
-    static __weak NSResponder *before;
-    if (keys) { [NSEvent removeMonitor:keys]; keys = nil; }
-    g_glass.takes = on;
-    g_glass.layer.borderWidth = on ? 1.5 : 0;
-    if (!on) { if (before) [g_glass.window makeFirstResponder:before]; before = nil; return; }
-    before = g_glass.window.firstResponder;
-    // It has the keyboard as well then, but Escape is for leaving it.
-    keys = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
-        if (e.keyCode != 53) return e;
-        bloodwork_ui_send('e');
-        return nil;
-    }];
+static void close_glass(void) {
+    BloodworkGlass *g = g_glass;
+    if (!g) return;
+    g_glass = nil;
+    if (g.keys) [NSEvent removeMonitor:g.keys];
+    [g.window makeFirstResponder:g.before ?: g.window.contentView];
+    [g.look close];
+    [g removeFromSuperview];
 }
 
-void bloodwork_preview_takes(uint64_t on) { if (!kept_in(on ? "preview takes the mouse" : "map takes the mouse", NULL, 0)) @autoreleasepool { take_glass(on); } }
+// What it shows is put into its container once it has loaded.
+static bool filled(NSView *look) {
+    for (NSView *v in look.subviews) if (v.subviews.count) return true;
+    return false;
+}
+
+static void await_glass(BloodworkGlass *g) {
+    if (g != g_glass) return;
+    if (!filled(g.look)) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ await_glass(g); }); return; }
+    // Its first picture comes a moment later.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (g != g_glass) return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0.16; g.animator.alphaValue = 1; }];
+        bloodwork_ui_send('P');
+    });
+}
 
 void bloodwork_preview(const uint8_t *path, uint64_t len, const float *box, uint64_t count) {
-    if (kept_in(len ? "preview" : "no preview", path, len)) return;
+    if (kept_in(len ? "preview" : "no preview", path, len)) { if (len) bloodwork_ui_send('P'); return; }
     @autoreleasepool {
-        g_glass_turn++;
-        if (g_glass) { take_glass(false); [g_glass.look close]; [g_glass removeFromSuperview]; g_glass = nil; }
+        close_glass();
         if (!len || count != 4) return;
         NSWindow *window = nil;
         for (NSWindow *w in NSApp.windows) if (w.visible && is_map(w)) window = w;
@@ -607,22 +613,28 @@ void bloodwork_preview(const uint8_t *path, uint64_t len, const float *box, uint
         if (!root) return;
         const CGFloat top = root.isFlipped ? box[1] : root.bounds.size.height - box[1] - box[3];
         BloodworkGlass *g = [[BloodworkGlass alloc] initWithFrame:NSMakeRect(box[0], top, box[2], box[3])];
-        g.wantsLayer = YES; g.layer.cornerRadius = 8; g.layer.masksToBounds = YES; g.layer.borderColor = [NSColor colorWithSRGBRed:0.66 green:0.85 blue:0.92 alpha:0.9].CGColor;
+        g.wantsLayer = YES; g.layer.masksToBounds = YES;
         g.look = [[QLPreviewView alloc] initWithFrame:g.bounds style:QLPreviewViewStyleCompact];
         g.look.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         // Nothing makes a sound without being asked to.
         g.look.autostarts = NO; g.look.shouldCloseWithWindow = NO;
         g.look.previewItem = (id<QLPreviewItem>)[NSURL fileURLWithPath:text(path, len)];
         [g addSubview:g.look];
-        // It's empty while it loads, so what's on the map stays in sight for that long.
+        // The picture on the map stays in sight until it has loaded.
         g.alphaValue = 0;
         // Menus and hints stay over it.
         NSView *over = nil;
         for (NSView *v in root.subviews) if ([v isKindOfClass:NSClassFromString(@"UiOverlayMetalView")]) over = v;
         if (over) [root addSubview:g positioned:NSWindowBelow relativeTo:over]; else [root addSubview:g];
+        g.before = window.firstResponder;
+        [window makeFirstResponder:g.look];
+        g.keys = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+            if (e.keyCode != 53) return e;
+            bloodwork_ui_send('e');
+            return nil;
+        }];
         g_glass = g;
-        const uint64_t turn = g_glass_turn;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ if (turn == g_glass_turn) g.animator.alphaValue = 1; });
+        await_glass(g);
     }
 }
 
