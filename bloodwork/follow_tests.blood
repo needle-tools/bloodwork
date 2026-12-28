@@ -106,6 +106,34 @@ test "a session isn't finished while those it started are at work" {
     assert runners([main, kid], START)[0].doing == .Finished
 }
 
+test "a session isn't finished while a command it started runs on, nor while one of its helpers' does" {
+    let main = Tail { s: Session { file: "/p/c1.jsonl", id: "c1", title: "Tidy up" }, doing: .Finished, heard: START }
+    let kid = Tail { s: Session { file: "/p/c1/subagents/agent-x.jsonl" }, doing: .Finished, heard: START }
+    kid.belong()
+    let now = START + 600_000
+    let one = runners([main.clone(), kid.clone()], now, [2u64, 0])
+    assert one[0].doing == .Running && one[0].what == "2 commands running" && one[1].doing == .Finished
+    let two = runners([main.clone(), kid.clone()], now, [0u64, 1])
+    assert two[0].doing == .Running && two[0].what == "1 helper at work" && two[1].what == "1 command running"
+    assert runners([main.clone(), kid.clone()], now, [1u64, 1])[0].what == "1 helper and 1 command at work"
+    assert runners([main, kid], now, [0u64, 0])[0].doing == .Finished
+}
+
+test "what Claude calls busy is known for programs that still run" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-busy", |given: str| {
+            std.sys.Fs.make_dir_all("$given/sessions")?
+            std.sys.Fs.write("$given/sessions/71.json", std.bytes.of_str("{\"pid\":71,\"sessionId\":\"a-1\",\"status\":\"busy\"}"))?
+            std.sys.Fs.write("$given/sessions/72.json", std.bytes.of_str("{\"pid\":72,\"sessionId\":\"a-2\",\"status\":\"idle\"}"))?
+            // Its program is gone.
+            std.sys.Fs.write("$given/sessions/73.json", std.bytes.of_str("{\"pid\":73,\"sessionId\":\"a-3\",\"status\":\"busy\"}"))?
+            std.sys.Fs.write("$given/sessions/71.x.key", std.bytes.of_str("busy"))?
+            assert busy_sessions(given, { pid => pid != 73 }) == ["a-1"]
+            assert busy_sessions("$given/none", { _p => true }) == []
+        })?
+    }
+}
+
 test "nothing is told twice when nothing changed" {
     let a = Tail { s: Session { file: "/a.jsonl" }, doing: .Thinking, heard: START }
     assert same_runners(runners([a.clone()], START), runners([a.clone()], START + 5000))

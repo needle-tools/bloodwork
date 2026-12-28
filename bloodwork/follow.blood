@@ -524,8 +524,8 @@ pub fn Tail.open(known: Option<Session>, file: str, raw: [u8]) -> Tail {
 }
 
 /// The runners as the window sees them. Those a session started are part of it, and as long as they
-/// work, it isn't finished either.
-pub fn runners(all: Vec<Tail>, now: i64) -> Vec<Runner> {
+/// work, it isn't finished either. Nor is one whose own commands still run, of which `jobs` has the number for each.
+pub fn runners(all: Vec<Tail>, now: i64, jobs: Vec<u64> = []) -> Vec<Runner> {
     let by_id: Map<str, u64> = Map.new<str, u64>()
     for i in 0..all.len() { if all[i].s.id != "" { by_id.insert(all[i].s.id.clone(), i) } }
     let out: Vec<Runner> = []
@@ -540,16 +540,40 @@ pub fn runners(all: Vec<Tail>, now: i64) -> Vec<Runner> {
             top = k
         }
         tops.push(top)
-        if top != i && all[i].state(now) != .Finished { helpers[top] += 1 }
+        if top != i && (all[i].state(now) != .Finished || (i < jobs.len() && jobs[i] > 0)) { helpers[top] += 1 }
     }
     for i in 0..all.len() {
         let a = all[i]
         let r = Runner { key: mark_of(std.bytes.of_str(a.s.file)), root: mark_of(std.bytes.of_str(all[tops[i]].s.file)), file: a.s.file.clone(), title: if a.about != "" { a.about.clone() } else { a.s.title.clone() }, call: a.call, doing: a.state(now), what: a.what.clone(), since: a.since }
-        if helpers[i] > 0 && (r.doing == .Finished || r.what.starts_with("Handing over")) { r.doing = .Running; r.what = if helpers[i] == 1 { "1 helper at work" } else { "${helpers[i]} helpers at work" } }
+        let own: u64 = if i < jobs.len() { jobs[i] } else { 0 }
+        if r.doing == .Finished && own + helpers[i] > 0 || helpers[i] > 0 && r.what.starts_with("Handing over") { r.doing = .Running; r.what = at_work_text(helpers[i], own) }
         r.turns = a.turns
         r.deeds = a.deeds.clone()
         r.words = a.words.clone()
         out.push(move r)
+    }
+    out
+}
+
+priv fn at_work_text(helpers: u64, jobs: u64) -> str {
+    let a = if helpers == 0 { "" } else if helpers == 1 { "1 helper" } else { "$helpers helpers" }
+    let b = if jobs == 0 { "" } else if jobs == 1 { "1 command" } else { "$jobs commands" }
+    if a == "" { "$b running" } else if b == "" { "$a at work" } else { "$a and $b at work" }
+}
+
+/// The sessions that Claude itself calls busy, which can be long after they last wrote anything. It has a file for
+/// each of its programs that runs, and `there` tells whether one still does.
+pub fn busy_sessions(claude: str, there: |i32| -> bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("$claude/sessions")? } catch { std.sys.IoError { .. } => [] }
+    for e in all {
+        if e.kind != .File || !e.name.ends_with(".json") { continue }
+        let raw: Vec<u8> = try { std.sys.Fs.read("$claude/sessions/${e.name}")? } catch { std.sys.IoError { .. } => [] }
+        let .Some(k) = field(raw, 0, b"status") else { continue }
+        if !says(raw, k, b"busy") { continue }
+        let pid = std.num.parse_i32(e.name[0..(e.name.len() - 5)]) ?? 0
+        let id = string_in(raw, 0, b"sessionId", 80)
+        if id != "" && pid > 0 && there(pid) { out.push(id) }
     }
     out
 }
@@ -574,7 +598,11 @@ pub fn new_transcripts(homes: Homes, open: Vec<str>, mut seen: Map<str, i64>) ->
     let dirs: Vec<(str, Teller)> = []
     for name in folders_in("${homes.claude}/projects") { dirs.push(("${homes.claude}/projects/$name", .Claude)) }
     // What a session started is in a folder with the session's name.
-    for f in open { if f.ends_with(".jsonl") && !f.contains("/subagents/") { dirs.push(("${std.text.from_utf8_lossy(std.bytes.of_str(f)[0..(f.len() - 6)])}/subagents", .Claude)) } }
+    for f in open { if f.ends_with(".jsonl") && !f.contains("/subagents/") {
+        let below = "${std.text.from_utf8_lossy(std.bytes.of_str(f)[0..(f.len() - 6)])}/subagents"
+        dirs.push((below.clone(), .Claude))
+        for flow in folders_in("$below/workflows") { dirs.push(("$below/workflows/$flow", .Claude)) }
+    } }
     // Codex has a folder for each day. Around midnight two of them are in use.
     for y in last_of(folders_in("${homes.codex}/sessions"), 1) { for m in last_of(folders_in("${homes.codex}/sessions/$y"), 1) { for d in last_of(folders_in("${homes.codex}/sessions/$y/$m"), 2) { dirs.push(("${homes.codex}/sessions/$y/$m/$d", .Codex)) } } }
     if homes.pi != "" { for name in folders_in("${homes.pi}/sessions") { dirs.push(("${homes.pi}/sessions/$name", .Pi)) } }
@@ -658,6 +686,7 @@ pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { ProcSys, UnpackSys, 
     let (seen, passed, checkouts): (Map<str, i64>, Map<str, i64>, Map<str, str>) = (Map.new<str, i64>(), Map.new<str, i64>(), Map.new<str, str>())
     let (looked_new, looked_all, titles_of): (u64, u64, u64) = (0, 0, 0)
     let copied: u64 = 0
+    let (busy, looked_busy): (Vec<str>, u64) = ([], 0)
     loop {
         let (stop, on, away, told_of) = study.with { mut u => (u.stop, u.watched.on, u.gaze == .Away, u.told_of) }
         if stop { return }
@@ -679,6 +708,14 @@ pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { ProcSys, UnpackSys, 
             if is_packed(f.file) || f.size == 0 || now - f.changed / 1_000_000 > LONG_MS / 2 || (passed.get(f.file) ?? 0) == f.changed || open.any({ r => r.s.file == f.file }) { continue }
             open.push(Tail { s: Session { file: f.file.clone() }, teller: f.teller })
         }
+        if looked_busy == 0 || tick - looked_busy > NEW_NS {
+            busy = busy_sessions(homes.claude, { pid => load_of(pid).began > 0 }); looked_busy = std.perf.now_ns()
+            for id in busy {
+                if open.any({ o => o.s.id == id || o.s.file.ends_with("/$id.jsonl") }) { continue }
+                let file = study.with { mut u => if u.sessions.find_index({ q => q.id == id }) is .Some(k) { u.sessions[k].file.clone() } else { "" } }
+                if file != "" && stamp_of(file) != 0 { open.push(Tail { s: Session { file }, teller: .Claude }) }
+            }
+        }
         let fresh: Vec<(u64, Vec<Hop>)> = []
         for r in mut open {
             if r.look(study) is .Some(hops) {
@@ -691,12 +728,16 @@ pub fn run_watch(study: Mutex<Study>, homes: Homes) needs { ProcSys, UnpackSys, 
         // One that others were started from stays for as long as they do.
         let parents = missing_parents(open, study)
         for p in parents.0 { open.push(Tail { s: Session { file: p.0.clone() }, teller: p.1 }) }
+        // So does one that has commands running, or helpers that do.
+        floor.look(open, tick)
+        for r in open { if r.s.id != "" && (busy.contains(r.s.id) || floor.has(r.s.file)) && !parents.1.contains(r.s.id) { parents.1.push(r.s.id.clone()) } }
         for r in open { if r.size > 0 && r.over(now) && !parents.1.contains(r.s.id) { passed.insert(r.s.file.clone(), r.changed) } }
         open = open.filter({ r => (r.size > 0 || parents.0.any({ p => p.0 == r.s.file })) && (r.size == 0 || !r.over(now) || parents.1.contains(r.s.id)) })
         // Codex keeps names somewhere else, and whoever reads everything knows them.
         if told_of != titles_of { titles_of = told_of; for r in mut open { let file = r.s.file.clone(); let title = study.with { mut u => if u.briefs.len() == u.sessions.len() && u.sessions.find_index({ q => q.file == file }) is .Some(k) { u.briefs[k].title.clone() } else { "" } }; if title != "" { r.s.title = title } } }
-        floor.look(open, tick)
-        let list = runners(open, now)
+        let jobs: Vec<u64> = []
+        for r in open { jobs.push(floor.of(r.s.file).len()) }
+        let list = runners(open, now, jobs)
         for r in mut list { r.going = floor.of(r.file); if r.going.len() > 0 { r.ran = floor.told } }
         for r in mut list { for d in mut r.deeds { if d.path != "" { d.path = main_checkout(d.path, mut checkouts) } } }
         let changed = study.with { mut u =>
