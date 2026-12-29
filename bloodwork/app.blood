@@ -30,12 +30,13 @@ pub enum Msg {
     TurnHold(f32, f32)
     TurnLet
     /// The pointer came onto the card of a step, or left it, and scrolls its code.
-    FlyOver(bool)
-    FlyAt(f32, f32)
-    FlyHit(f32, f32)
+    FlyOver(bool, bool)
+    FlyAt(f32, f32, bool)
+    FlyHit(f32, f32, bool)
+    FlyLet
     /// Opens an address in the browser, or a file here.
     GoLink(str)
-    FlyWheel(f32, f32)
+    FlyWheel(f32, f32, bool)
     /// What the session did altogether, or its steps.
     Recap
     Wheel { x: f32, y: f32, dx: f32, dy: f32, zoom: bool }
@@ -437,7 +438,9 @@ pub struct App {
     pub caught_up: bool = false
     /// How far the time here is from UTC, in seconds.
     pub zone_s: i64 = 0
-    pub fly: Flyout = Flyout {}
+    /// The list of steps of the session one looks at, and the same on the card of a helper.
+    pub deck: Deck = Deck {}
+    pub inlay: Deck = Deck {}
     /// How much is free on the disk, and how much fits.
     pub free: i64 = 0
     pub fits: i64 = 0
@@ -1426,9 +1429,9 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     // The card of a step is on glass, too.
     if s.on_step() {
         let (x, w) = s.fly_x()
-        let (y, h) = s.fly.now()
-        s.lens = Quad { a: s.ruler_at().0 + x, b: s.list_y() + s.fly.off_y + y.to_f32(), c: w, d: h.to_f32() }
-        s.lensed = std.f64.max(s.lensed, smooth(s.fly.much))
+        let (y, h) = s.deck.fly.now()
+        s.lens = Quad { a: s.ruler_at().0 + x, b: s.list_y() + s.deck.fly.off_y + y.to_f32(), c: w, d: h.to_f32() }
+        s.lensed = std.f64.max(s.lensed, smooth(s.deck.fly.much))
     }
     s.turn_names()
     s.glaze(ms)
@@ -1512,7 +1515,7 @@ priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
 }
 
 /// Whether the glass is the card of a step. That one is a panel itself, so it isn't over any.
-priv fn App.on_step(s: App) -> bool { s.viewed() != 0 && s.reel.what == .Nothing && s.fly.much > 0.0 && !s.recaps() }
+priv fn App.on_step(s: App) -> bool { s.viewed() != 0 && s.reel.what == .Nothing && s.deck.fly.much > 0.0 && !s.recaps() }
 
 /// Measures a card and puts it beside the pointer.
 priv fn App.set_down(s: App, move c: Card) -> Card needs { DesktopSys } {
@@ -1574,7 +1577,7 @@ pub fn App.make_room(mut s: App) {
     let left = if s.browse && !s.map_only { BROWSE_W.to_f64() } else { 0.0 }
     let right = if s.has_panel() { PANEL_W.to_f64() } else { 0.0 }
     // The steps of a session are beside what they're about, when there's room for both.
-    if s.viewed() != 0 && s.reel.what == .Nothing && !s.recaps() && s.watch.scroll.turns.len() > 0 { let list = (20.0 + s.map_w() + s.log_w()).to_f64(); if s.w.to_f64() - left - right - list > 420.0 { left += list } }
+    if s.viewed() != 0 && s.reel.what == .Nothing && !s.recaps() && s.deck.scroll.turns.len() > 0 { let list = (20.0 + s.map_w() + s.log_w()).to_f64(); if s.w.to_f64() - left - right - list > 420.0 { left += list } }
     let top: f64 = if s.map_only { 30.0 } else { TOP_H.to_f64() + 6.0 }
     let bottom: f64 = if s.reel.what != .Nothing { REEL_H.to_f64() + (if s.reel.chapters.len() > 0 { 72.0 } else { 0.0 }) } else if s.watch.on { s.watch_h().to_f64() } else if s.map_only { 14.0 } else { 34.0 }
     s.disk.make_room(left, right, top, bottom)
@@ -2301,18 +2304,18 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         }
         .Tip(key, text, keys, at) => { s.tip.over(key, text, keys, at); s.fading = true; return }
         .LogHit(x, y) => {
-            s.watch.scroll.x = x; s.watch.scroll.y = y.to_f64(); s.watch.scroll.live_y = -1.0; s.fading = true
+            s.deck.scroll.x = x; s.deck.scroll.y = y.to_f64(); s.deck.scroll.live_y = -1.0; s.fading = true
             let link = s.link_under()
             if link != "" { s.on(.GoLink(link), live, study, model); return }
-            match s.watch.scroll.row_under(s.log_h().to_f64()) {
-                .Some(.Asked(k)) => if !s.go_out() { s.watch.scroll.go_turn(k, 0.0, s.log_h().to_f64()); s.watch.scroll.calm = 0.0 }
-                .Some(.Did(i)) => { let d = s.watch.log.all[s.watch.scroll.rows[i]].d.clone(); if s.watch.log.opens(d.id) is .Some(_) { s.go_into(d.id) } else if d.path != "" && d.act != .Gone { s.on(.ShowFull(d.path.clone()), live, study, model) } }
+            match s.deck.scroll.row_under(s.log_h().to_f64()) {
+                .Some(.Asked(k)) => if !s.go_out() { s.deck.scroll.go_turn(k, 0.0, s.log_h().to_f64()); s.deck.scroll.calm = 0.0 }
+                .Some(.Did(i)) => { let d = s.watch.log.all[s.deck.scroll.rows[i]].d.clone(); if s.watch.log.opens(d.id) is .Some(_) { s.go_into(d.id) } else if d.path != "" && d.act != .Gone { s.on(.ShowFull(d.path.clone()), live, study, model) } }
                 .None => {}
             }
             return
         }
         .LiveHit(x, y) => {
-            s.watch.scroll.x = x; s.watch.scroll.live_y = y.to_f64()
+            s.deck.scroll.x = x; s.deck.scroll.live_y = y.to_f64()
             let link = s.link_under()
             if link != "" { s.on(.GoLink(link), live, study, model); return }
             let high = s.log_h().to_f64()
@@ -2320,38 +2323,63 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if id != 0 { s.go_into(id) } else { s.on(.Terminal, live, study, model) }
             return
         }
-        .LiveAt(x, y, from) => { s.watch.scroll.x = x; s.fly.off_y = from - s.list_y(); s.watch.scroll.live_y = y.to_f64(); s.watch.scroll.y = -1.0; s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
-        .LogAt(x, y, from) => { s.watch.scroll.x = x; s.watch.scroll.live_y = -1.0; s.fly.off_y = from - s.list_y(); s.watch.scroll.y = y.to_f64(); s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
+        .LiveAt(x, y, from) => { s.deck.scroll.x = x; s.deck.fly.off_y = from - s.list_y(); s.deck.scroll.live_y = y.to_f64(); s.deck.scroll.y = -1.0; s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
+        .LogAt(x, y, from) => { s.deck.scroll.x = x; s.deck.scroll.live_y = -1.0; s.deck.fly.off_y = from - s.list_y(); s.deck.scroll.y = y.to_f64(); s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
         .LogWheel(dy, precise) => {
-            s.watch.scroll.wheel(dy.to_f64(), precise, s.log_h().to_f64())
+            s.deck.scroll.wheel(dy.to_f64(), precise, s.log_h().to_f64())
             // With the fingers it has moved already. The rest can wait until they're still.
-            if !precise || s.fly.of is .Some(_) || s.watch.scroll.over >= 0.0 { s.fading = true } else if !s.fading { s.due = std.perf.now_ns() + 150_000_000 }
+            if !precise || s.deck.fly.of is .Some(_) || s.deck.scroll.over >= 0.0 { s.fading = true } else if !s.fading { s.due = std.perf.now_ns() + 150_000_000 }
             return
         }
         .TurnOver(y, from) => {
-            s.fly.off_y = from - s.list_y()
-            s.watch.scroll.over_at(y.to_f64(), s.log_h().to_f64()); s.watch.scroll.y = -1.0; s.fading = true
-            if s.watch.scroll.held { let high = s.log_h().to_f64(); if s.watch.scroll.band_at(s.watch.scroll.over, high) is .Some(b) { s.watch.scroll.go_turn(b.0, b.1, high) } }
+            s.deck.fly.off_y = from - s.list_y()
+            s.deck.scroll.over_at(y.to_f64(), s.log_h().to_f64()); s.deck.scroll.y = -1.0; s.fading = true
+            if s.deck.scroll.held { let high = s.log_h().to_f64(); if s.deck.scroll.band_at(s.deck.scroll.over, high) is .Some(b) { s.deck.scroll.go_turn(b.0, b.1, high) } }
             return
         }
         .TurnHold(y, from) => {
-            s.fly.off_y = from - s.list_y()
+            s.deck.fly.off_y = from - s.list_y()
             let high = s.log_h().to_f64()
-            s.watch.scroll.over_at(y.to_f64(), high); s.watch.scroll.told = .Some(y.to_f64()); s.watch.scroll.held = true; s.fading = true
-            if s.watch.scroll.band_at(s.watch.scroll.over, high) is .Some(b) { s.watch.scroll.go_turn(b.0, 0.0, high) }
+            s.deck.scroll.over_at(y.to_f64(), high); s.deck.scroll.told = .Some(y.to_f64()); s.deck.scroll.held = true; s.fading = true
+            if s.deck.scroll.band_at(s.deck.scroll.over, high) is .Some(b) { s.deck.scroll.go_turn(b.0, 0.0, high) }
             return
         }
-        .FlyOver(on) => { s.fly.over = on; if on { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; s.fading = true; return }
-        .FlyAt(x, y) => { s.fly.at_x = x; s.fly.at_y = y.to_f64(); s.on(.FlyOver(true), live, study, model); return }
-        .FlyHit(x, y) => {
-            s.fly.at_x = x; s.fly.at_y = y.to_f64(); s.fly.over = true; s.fading = true
+        // `deep` is the card of the list that's on the card of a helper.
+        .FlyOver(on, deep) => {
+            if deep { s.inlay.fly.over = on }
+            s.deck.fly.over = on
+            if !on || deep { s.point_inlay(-1.0, -1.0) }
+            if on { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }
+            s.fading = true
+            return
+        }
+        .FlyAt(x, y, deep) => {
+            if deep { s.inlay.fly.at_x = x; s.inlay.fly.at_y = y.to_f64() } else { s.deck.fly.at_x = x; s.deck.fly.at_y = y.to_f64(); s.inlay.fly.over = false }
+            s.on(.FlyOver(true, deep), live, study, model)
+            if !deep { s.point_inlay(x, y.to_f64()) }
+            return
+        }
+        .FlyHit(x, y, deep) => {
+            s.on(.FlyAt(x, y, deep), live, study, model)
+            let inlaid = s.inlay.inner
+            if inlaid { s.swap_decks() }
             let link = s.link_under()
-            if link != "" { s.on(.GoLink(link), live, study, model) }
+            if inlaid { s.swap_decks() }
+            if link != "" { s.on(.GoLink(link), live, study, model); return }
+            if inlaid && !deep { let file = s.hit_inlay(x, y.to_f64()); if file != "" { s.on(.ShowFull(file), live, study, model) } }
             return
         }
+        .FlyLet => { s.inlay.scroll.held = false; s.fading = true; return }
         .GoLink(to) => if to.starts_with("/") { s.on(.ShowFull(file_at(to)), live, study, model) } else { DesktopSys.browse(std.bytes.of_str(to)); return }
-        .FlyWheel(dy, y) => { s.fly.wheel(dy.to_f64(), y.to_f64(), s.log_h().to_f64()); s.fading = true; return }
-        .TurnLet => { s.watch.scroll.held = false; s.fading = true; return }
+        .FlyWheel(dy, y, deep) => {
+            let tall = s.fly_h().to_f64()
+            if deep { s.inlay.fly.wheel(dy.to_f64(), y.to_f64(), tall) }
+            else if s.inlay.inner { s.inlay.scroll.wheel(dy.to_f64(), true, s.inlay.high.to_f64()) }
+            else { s.deck.fly.wheel(dy.to_f64(), y.to_f64(), tall) }
+            s.fading = true
+            return
+        }
+        .TurnLet => { s.deck.scroll.held = false; s.fading = true; return }
         .Recap => { let on = s.recaps(); s.watch.recap.choice = .Some(!on); s.watch.view = true; s.watch.fresh = true }
         .TipOff => { s.tip.leave(); s.fading = true; return }
         .Leave => { s.over_ruler = -1.0; s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }

@@ -218,13 +218,14 @@ pub fn App.live_rows(s: App, high: f64) -> Vec<LiveRow> {
     let out: Vec<LiveRow> = []
     let key = s.viewed()
     if key == 0 { return out }
+    let full = s.terminal && !s.deck.inner
     let (open, runs) = s.watch.busy(key)
     // Only of the one that's shown. The helpers it started have one row each.
     let l = s.watch.log
     let here = l.node()
     open = open.filter({ a => (if s.watch.tracks[a.0].top() { 0 } else { s.watch.tracks[a.0].r.key }) == here && !(s.watch.tracks[a.0].deeds[a.1].act == .Helper && l.opens(s.watch.tracks[a.0].deeds[a.1].id) is .Some(_)) })
     if l.kids.len() > 0 { runs = runs.filter({ g => let i = l.at.get(g.deed) ?? NOWHERE; if i != NOWHERE { l.all[i].by == here } else { here == 0 } }) }
-    if s.watch.scroll.tells { if s.said_now() is .Some(i) { out.push(live_row(l.all[i])) } }
+    if s.deck.scroll.tells { if s.said_now() is .Some(i) { out.push(live_row(l.all[i])) } }
     let helpers = l.at_work()
     for i in 0..helpers.len() {
         if i == MOST_HELPERS && helpers.len() > MOST_HELPERS + 1 { out.push(live_row(Done_ { d: Deed { act: .Helper, what: "${helpers.len() - i} more subagents" } })); break }
@@ -238,13 +239,13 @@ pub fn App.live_rows(s: App, high: f64) -> Vec<LiveRow> {
         n += 1
         let from = out.len()
         out.push(live_row(g.deed_of()))
-        add_going(mut out, g, s.terminal && g.pid == main, high)
+        add_going(mut out, g, full && g.pid == main, high)
         of_step(mut out, from, g.step())
     } }
     for g in runs { if !g.beside && !open.any({ a => s.watch.tracks[a.0].deeds[a.1].id == g.deed && g.deed != 0 }) {
         let from = out.len()
         out.push(live_row(g.deed_of()))
-        add_going(mut out, g, g.pid == main, if s.terminal { high } else { 0.0 })
+        add_going(mut out, g, g.pid == main, if full { high } else { 0.0 })
         of_step(mut out, from, g.step())
     } }
     for a in open {
@@ -252,7 +253,7 @@ pub fn App.live_rows(s: App, high: f64) -> Vec<LiveRow> {
         let d = k.deeds[a.1]
         let from = out.len()
         out.push(live_row(Done_ { d: Deed { id: d.id, act: d.act, what: d.what.clone(), path: d.path.clone(), site: d.site.clone(), note: d.note.clone(), plus: d.plus, minus: d.minus, began: d.began } }))
-        for g in runs { if !g.beside && g.deed == d.id && d.id != 0 { add_going(mut out, g, g.pid == main, if s.terminal { high } else { 0.0 }) } }
+        for g in runs { if !g.beside && g.deed == d.id && d.id != 0 { add_going(mut out, g, g.pid == main, if full { high } else { 0.0 }) } }
         of_step(mut out, from, d.id)
     }
     out
@@ -279,39 +280,39 @@ priv const LIVE_PAD: f64 = 6.0
 pub fn live_high(rows: Vec<LiveRow>) -> f64 { if rows.len() == 0 { return 0.0 }; let all = LIVE_PAD * 2.0; for r in rows { all += r.h }; all }
 
 /// What goes on now, as a block at the end of the list. It stays there while the steps before it go by behind it.
-priv fn draw_live(s: App, mut v: ui.View<Msg>, side: f32, wide: f32, high: f64) {
-    let foot = s.watch.scroll.foot
+priv fn draw_live(s: App, dk: Deck, mut v: ui.View<Msg>, side: f32, wide: f32, high: f64) {
+    let foot = dk.scroll.foot
     if foot <= 1.0 { return }
-    let rows = s.live_rows(high)
+    let rows = dk.live.clone()
     let top = high - foot
     // What's behind it fades out before it gets there.
-    let much = std.f64.min(1.0, s.watch.scroll.is / 24.0).to_f32()
+    let much = std.f64.min(1.0, dk.scroll.is / 24.0).to_f32()
     if much > 0.0 { for i in 0..10 { set_at(mut v, 0x50 + i, side, top - 40.0 + i.to_f64() * 4.0, wide, 4.0) { mut v =>
         v.rect("fade", ui.Box { w: .Fixed(wide), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(pane(PANE_TINT, much * neck_at((i + 1).to_f32() / 10.0))) }) })
     } } }
-    let w = if s.terminal { std.f32.max(wide, std.f32.min(TERM_W, s.ruler_at().1 - side)) } else { wide }
-    set_at(mut v, 0x5f, side, top, w, foot) { mut v => draw_live_block(s, mut v, rows, w, foot, if s.watch.scroll.joined() { 1.0 - much } else { 0.0 }) }
+    let w = if s.terminal && !dk.inner { std.f32.max(wide, std.f32.min(TERM_W, s.ruler_at().1 - side)) } else { wide }
+    set_at(mut v, 0x5f, side, top, w, foot) { mut v => draw_live_block(s, dk, mut v, rows, w, foot, if dk.scroll.joined() { 1.0 - much } else { 0.0 }) }
 }
 
 /// `joined` says how much it's the end of the block above it, from 0 to 1: then it has no upper edge.
-priv fn draw_live_block(s: App, mut v: ui.View<Msg>, rows: Vec<LiveRow>, w: f32, foot: f64, joined: f32) {
-    let n = s.watch.scroll.turns.len()
-    let under = s.watch.scroll.tells || (n > 0 && s.watch.scroll.turns[n - 1].said != NOWHERE)
+priv fn draw_live_block(s: App, dk: Deck, mut v: ui.View<Msg>, rows: Vec<LiveRow>, w: f32, foot: f64, joined: f32) {
+    let n = dk.scroll.turns.len()
+    let under = dk.scroll.tells || (n > 0 && dk.scroll.turns[n - 1].said != NOWHERE)
     v.stack("live", ui.Box { w: .Fixed(w), h: .Fixed(foot.to_f32()), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v =>
         let up = PANE_ROUND.to_f64() * 2.0 * joined.to_f64()
         set_at(mut v, 9001, 0.0, 0.0 - up, w, foot + up) { mut v => v.rect("back", ui.Box { w: .Fixed(w), h: .Fixed((foot + up).to_f32()), style: log_pane(mut v) }) }
         // Its neck starts at the right edge.
-        let (from, to) = (s.fly.top - s.log_h().to_f64() + foot, s.fly.end - s.log_h().to_f64() + foot)
-        if !s.fly.from_map && s.fly.much > 0.0 && from >= 0.0 && !s.terminal { set_at(mut v, 9000, 0.0, from, w, to - from) { mut v => v.rect("lit", ui.Box { w: .Fixed(w), h: .Fixed((to - from).to_f32()), style: v.style(ui.Style { bg: .Some(pane(FLY_TINT, FLY_ALPHA * smooth(s.fly.much).to_f32())) }) }) } }
+        let (from, to) = (dk.fly.top - s.log_h_in(dk).to_f64() + foot, dk.fly.end - s.log_h_in(dk).to_f64() + foot)
+        if !dk.fly.from_map && dk.fly.much > 0.0 && from >= 0.0 && (!s.terminal || dk.inner) { set_at(mut v, 9000, 0.0, from, w, to - from) { mut v => v.rect("lit", ui.Box { w: .Fixed(w), h: .Fixed((to - from).to_f32()), style: v.style(ui.Style { bg: .Some(pane(FLY_TINT, FLY_ALPHA * smooth(dk.fly.much).to_f32())) }) }) } }
         let y = LIVE_PAD
         for i in 0..rows.len() {
             let r = rows[i]
             let at = y
             y += r.h
-            set_at(mut v, i, 0.0, at, w, r.h) { mut v => if r.e is .Some(e) { draw_any(s, mut v, e, w, under) } else { draw_live_line(mut v, r, w, if under { UNDER } else { 0.0 }) } }
+            set_at(mut v, i, 0.0, at, w, r.h) { mut v => if r.e is .Some(e) { draw_any(s, dk, mut v, e, w, under) } else { draw_live_line(mut v, r, w, if under { UNDER } else { 0.0 }) } }
         }
     }
-    let by = s.log_h() - foot.to_f32()
+    let by = s.log_h_in(dk) - foot.to_f32()
     v.on_input { move e => match e.kind {
         .Down { button: .Left, .. } => .Send(.LiveHit(e.x, e.y))
         .Move => .Send(.LiveAt(e.x, e.y, e.rect.y - by))

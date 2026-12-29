@@ -16,7 +16,7 @@
 - Links in agent messages are now clickable. Web addresses open in your browser, files open on the map.
 - Agent messages in the list of steps now show bold words, code, numbered lists and quotes.
 - Running steps in a followed session now look like finished ones, and sit right below your last question.
-- Point at a running subagent to see its latest steps and messages as they happen.
+- Point at a subagent to see everything it did, live while it runs. Its card has the same list and overview as the session, and you can scroll it and point at single steps.
 - The agent's last message now stays in sight above the running steps when you scroll up.
 
 ### Fixed

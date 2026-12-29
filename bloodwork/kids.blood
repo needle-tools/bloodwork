@@ -199,11 +199,11 @@ pub fn App.go_into(mut s: App, id: u64) {
     let title = s.watch.log.all[r].d.what.clone()
     let span = s.row_span(id)
     let from = [span.0, span.1]
-    s.watch.log.into.push(Level { node: found, row: id, title, is: s.watch.scroll.aim, all: s.watch.scroll.all(), from })
-    s.watch.dive = Dive { from }
+    s.watch.log.into.push(Level { node: found, row: id, title, is: s.deck.scroll.aim, all: s.deck.scroll.all(), from })
+    s.deck.dive = Dive { from }
     s.moved_level()
-    s.watch.scroll = Scroll { foot: s.watch.scroll.foot, y: s.watch.scroll.y, calm: 0.0 }
-    s.fly = Flyout { off_y: s.fly.off_y }; s.fading = true
+    s.deck.scroll = Scroll { foot: s.deck.scroll.foot, y: s.deck.scroll.y, calm: 0.0 }
+    s.deck.fly = Flyout { off_y: s.deck.fly.off_y }; s.fading = true
 }
 pub fn App.go_out(mut s: App) -> bool {
     let n = s.watch.log.into.len()
@@ -216,11 +216,11 @@ pub fn App.go_out(mut s: App) -> bool {
 pub fn App.out_to(mut s: App, n: u64) {
     if n >= s.watch.log.into.len() { return }
     let was = s.watch.log.into[n].is
-    s.watch.dive = Dive { from: s.watch.log.into[n].from, out: true }
+    s.deck.dive = Dive { from: s.watch.log.into[n].from, out: true }
     s.watch.log.into.truncate(n)
     s.moved_level()
-    s.watch.scroll = Scroll { is: was, aim: was, foot: s.watch.scroll.foot, y: s.watch.scroll.y, calm: 0.0 }
-    s.fly = Flyout { off_y: s.fly.off_y }; s.fading = true
+    s.deck.scroll = Scroll { is: was, aim: was, foot: s.deck.scroll.foot, y: s.deck.scroll.y, calm: 0.0 }
+    s.deck.fly = Flyout { off_y: s.deck.fly.off_y }; s.fading = true
 }
 
 /// What's shown is of another one now, so the map looks at what that one touched.
@@ -253,18 +253,102 @@ pub fn Log.works(l: Log) -> bool {
     if l.all[r].inner is .Some(i) { i.busy } else { false }
 }
 
-/// The last steps of a helper, by the row that opens it, the newest at the end.
-pub fn Log.recent(l: Log, row: u64, most: u64) -> Vec<Done_> {
-    let out: Vec<Done_> = []
-    let node = l.opens(row) ?? 0
-    if node == 0 { return out }
-    for k in 0..l.all.len() {
-        if out.len() == most { break }
-        let e = l.all[l.all.len() - 1 - k]
-        if e.by == node && e.d.what != "" { out.push(e.clone()) }
+/// The list on the card goes by the same code as the other one, which is put aside for that long.
+pub fn App.swap_decks(mut s: App) {
+    let was = std.mem.replace(mut s.deck, Deck {})
+    s.deck = std.mem.replace(mut s.inlay, Deck {})
+    s.inlay = was
+    let into = std.mem.replace(mut s.watch.log.into, [])
+    s.watch.log.into = std.mem.replace(mut s.deck.into, [])
+    s.inlay.into = into
+}
+
+/// The helper that the card is about.
+fn App.carded(s: App) -> u64 {
+    if s.deck.fly.page.deck_h <= 0.0 { return 0 }
+    if s.deck.fly.of is .Some(.Step(id)) { id } else { 0 }
+}
+
+/// Goes on with the list on the card of a helper.
+pub fn App.inlay_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, LexSys, DesktopSys } {
+    let id = s.carded()
+    if id == 0 { if s.inlay.inner { s.inlay = Deck {} }; return }
+    let fresh = !s.inlay.inner || s.inlay.into[0].row != id
+    if fresh {
+        let r = s.watch.log.at_id(id)
+        s.inlay = Deck { inner: true, into: [Level { node: s.watch.log.opens(id) ?? 0, row: id, title: if r == NOWHERE { "" } else { s.watch.log.all[r].d.what.clone() } }] }
+        s.inlay.high = s.fly_h()
     }
-    out.reverse()
-    out
+    if s.inlay.fly.over { s.deck.fly.over = true }
+    s.place_inlay()
+    s.swap_decks()
+    s.deck_on(ms, fresh, study)
+    s.swap_decks()
+    // As high as its steps, if there's room for all of them.
+    let tall = std.f64.max(60.0, s.inlay.scroll.all() + s.inlay.scroll.below())
+    if s.deck.fly.page.deck_h != tall { s.deck.fly.page.deck_h = tall; s.fading = true }
+    if fresh { if s.deck.fly.much <= 0.2 { s.deck.fly.settle(s.fly_h().to_f64()) }; s.place_inlay() }
+}
+
+/// Where the list on the card is, from where the other one starts.
+fn App.place_inlay(mut s: App) {
+    let (x, w) = s.fly_x()
+    let f = s.deck.fly
+    let left = x + FLY_PAD
+    let top = f.y + f.page.deck_top()
+    let high = std.f64.max(20.0, f.page.boxes(f.h).0).to_f32()
+    let all = s.ruler_at().1
+    s.inlay.at_x = left; s.inlay.at_y = top; s.inlay.high = high
+    s.inlay.maps = w >= FLY_PAD * 2.0 + s.log_w() + s.map_w() && s.map_w() > 0.0
+    s.inlay.flip = all - x - w < FLY_GAP + 300.0
+}
+
+/// The pointer on the card of a helper, from the left end of the overview and from the card's top: it's in the list that's there.
+pub fn App.point_inlay(mut s: App, x: f32, y: f64) needs { EventSys } {
+    if !s.inlay.inner { return }
+    let (lx, ly) = (x - s.inlay.at_x, y - s.deck.fly.page.deck_top())
+    let high = s.inlay.high.to_f64()
+    let (from, to) = (s.list_x_in(s.inlay), s.map_x_in(s.inlay))
+    let foot = s.inlay.scroll.foot
+    let there = ly >= 0.0 && ly < high && x >= 0.0
+    let on_map = s.inlay.scroll.held || (there && s.inlay.maps && lx >= to && lx < to + MAP_W && ly >= s.inlay.scroll.map_top(high))
+    let on_list = there && !on_map && lx >= from && lx < from + s.log_w()
+    s.fading = true
+    if on_map {
+        s.inlay.scroll.y = -1.0; s.inlay.scroll.live_y = -1.0
+        s.inlay.scroll.over_at(ly, high)
+        if s.inlay.scroll.held { if s.inlay.scroll.band_at(s.inlay.scroll.over, high) is .Some(b) { s.inlay.scroll.go_turn(b.0, b.1, high) } }
+        return
+    }
+    if s.inlay.scroll.over >= 0.0 { s.inlay.scroll.over_at(-1.0, high) }
+    s.inlay.scroll.x = lx - from
+    let low = foot > 1.0 && ly >= high - foot
+    s.inlay.scroll.y = if on_list && !low { ly } else { -1.0 }
+    s.inlay.scroll.live_y = if on_list && low { ly - high + foot } else { -1.0 }
+}
+
+/// A click there. What a step opens is opened from inside, and the rest of the card goes into its helper.
+pub fn App.hit_inlay(mut s: App, x: f32, y: f64) -> str needs { EventSys } {
+    s.point_inlay(x, y)
+    let high = s.inlay.high.to_f64()
+    let over = s.inlay.scroll.over
+    if over >= 0.0 {
+        s.inlay.scroll.told = .Some(over); s.inlay.scroll.held = true
+        if s.inlay.scroll.band_at(over, high) is .Some(b) { s.inlay.scroll.go_turn(b.0, 0.0, high) }
+        return ""
+    }
+    let go: u64 = 0
+    let c = s.inlay.scroll
+    if c.live_y >= 0.0 { go = live_go(s.inlay.live, c.live_y) }
+    else if c.row_under(high) is .Some(.Did(i)) {
+        let d = s.watch.log.all[c.rows[i]].d.clone()
+        if s.watch.log.opens(d.id) is .Some(_) { go = d.id } else { return if d.act != .Gone { d.path.clone() } else { "" } }
+    }
+    let id = s.carded()
+    s.inlay = Deck {}
+    s.go_into(id)
+    if go != 0 { s.go_into(go) }
+    ""
 }
 
 /// What it's doing, or what that came to.
