@@ -8,6 +8,7 @@ priv fn viewer_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
         .FoundWheel(dy) => { s.found_at += dy.to_f64(); s.keep_found() }
         .Grab(clicks) => s.toast = "grabbed $clicks"
         .Down { .. } => s.toast = "map"
+        .Query(q) => s.query = q.clone()
         _ => {}
     }
     cmds
@@ -68,4 +69,26 @@ test "the wheel moves the list of what was found" {
     let _ = w.step_with(s, mut sh, text, draw_app)
     w.input_with(mut s, .Wheel { x: 600.0, y: 400.0, dy: 40.0 }, draw_app, viewer_on)
     assert s.found_at > 0.0
+}
+
+test "the panel scrolls to its last line" {
+    let s = App { peek: true }
+    s.resize(1200.0, 780.0)
+    s.panel.title = "Oven"
+    for i in 0..200 { s.panel.rows.push(Row { name: "row $i", value: "", go: .Some(.Query("$i")) }) }
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(4096u64, 1200.0, 780.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    let hit: Vec<str> = []
+    for dy in [0.0f32, 200.0, 20_000.0] {
+        w.input_with(mut s, .Wheel { x: 1080.0, y: 500.0, dy }, draw_app, viewer_on)
+        let _ = w.step_with(s, mut sh, text, draw_app)
+        w.input_with(mut s, .Down { x: 1080.0, y: 500.0 }, draw_app, viewer_on)
+        w.input_with(mut s, .Up { x: 1080.0, y: 500.0 }, draw_app, viewer_on)
+        hit.push(s.query.clone())
+    }
+    // The last one is at the bottom then, and the pointer is a bit above it.
+    assert hit[0] != "" && hit[0] != hit[1] && hit[2].starts_with("18")
 }

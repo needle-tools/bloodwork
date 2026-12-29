@@ -47,6 +47,7 @@
 - Fixed older Codex sessions opening without their steps.
 - Fixed edits in older Codex sessions being listed and counted twice.
 - Fixed the estimated context of older Codex sessions ignoring some of the summaries.
+- Fixed the panels zooming or moving the map instead of scrolling.
 - Fixed the map standing still while a followed Codex session runs commands with several parts.
 - Fixed the menu bar listing folders as grown by terabytes after the map got another folder, and counting folders such as Library twice.
 - Fixed raw transcript text covering the map in a replayed session.
