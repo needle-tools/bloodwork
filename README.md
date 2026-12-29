@@ -6,7 +6,7 @@
 [![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-8b0000)](https://github.com/anomalyco/blood)
 [![WebGPU](https://img.shields.io/badge/WebGPU-wgpu--native-005a9c?logo=webgpu&logoColor=white)](https://github.com/gfx-rs/wgpu-native)
 
-**Get your disk's bloodwork done.** Bloodwork is a native Mac app that maps all your git repositories: how big they are, what depends on what, what's filling your disk, and what your coding agents are doing right now. Written in [Blood](https://github.com/anomalyco/blood), drawn with WebGPU, MIT licensed.
+**Get your disk's bloodwork done.** Bloodwork is a native Mac app that maps all your git repositories: how big they are, what depends on what, what's filling your disk, and what your coding agents are up to. Written in [Blood](https://github.com/anomalyco/blood), drawn with WebGPU, MIT licensed.
 
 **[Download Bloodwork](https://github.com/needle-tools/bloodwork/releases/latest)** for Macs with Apple silicon and macOS 15 or later. It also runs on Windows 11, if you [build it yourself](#build-it-yourself).
 
@@ -15,28 +15,6 @@
 Each cell is a git repository, sized by disk space. Lines are dependencies. Related projects sit together. Zoom in for folders and files.
 
 ## Features
-
-### What your agents are doing right now
-
-Press L to follow every session at work: Claude Code, Codex, opencode and pi, next to each other on one map. Each has its own colour and leaves a trail from file to file. The bar below says what it's doing, and lights up when it's waiting for you.
-
-![Five agent sessions at work on the map, one of them waiting for an answer](docs/live.webp)
-
-Click one to follow only that. While a command runs, you see what it prints, how its tests go and which programs are at work. Every step is listed: point at one to read the command, its output and the file it's about, be it code, a picture or a 3D model. Subagents are one row each, and a click takes you to their own steps.
-
-Drag the timeline to go back and replay what happened, and press Live to return to now. When it's done, you see what it did: the projects it worked in, where code grew or shrank, its tools, time and cost.
-
-### What your coding agents did
-
-Replay finished sessions on the map, all at once or one at a time. To find an old one, press ⌘K and write what you remember of it: "the session where we converted the models".
-
-![Seven agent sessions replayed together, with the projects they worked in lit up](docs/sessions.webp)
-
-Orange is a change, green is a commit. Open any step to read that part of the transcript. "To review" lists what agents changed and nobody committed yet. Pick Today, Week or Month to see what they did while you were away: which projects changed, which session did how much, and what isn't committed.
-
-![One session step by step: changes in orange, commits in green, across several projects](docs/session.webp)
-
-A file's details list the sessions and commits that changed it. Pick a folder to get all sessions that worked in it.
 
 ### What filled your disk
 
@@ -69,17 +47,31 @@ Pick a package to group projects by the version they use. Here: three.js.
 
 ![Projects that use three.js, grouped by version](docs/packages.webp)
 
-### Keys in your sessions
+### What your coding agents are up to
 
-Agents print environment files and commands with passwords in them, and all of it stays in the transcripts as plain text. Bloodwork marks sessions that contain API keys, private keys, or random values in anything called a password, token or secret. Click the key to see the place. Keys aren't stored or sent anywhere.
+Replay finished sessions on the map, all at once or one at a time. To find an old one, press ⌘K and write what you remember of it: "the session where we converted the models".
+
+![Seven agent sessions replayed together, with the projects they worked in lit up](docs/sessions.webp)
+
+Orange is a change, green is a commit. Open any step to read that part of the transcript. "To review" lists what agents changed and nobody committed yet. Pick Today, Week or Month to see what they did while you were away: which projects changed, which session did how much, and what isn't committed.
+
+![One session step by step: changes in orange, commits in green, across several projects](docs/session.webp)
+
+A file's details list the sessions and commits that changed it. Pick a folder to get all sessions that worked in it.
+
+Press L to follow every session at work: Claude Code, Codex, opencode and pi, next to each other on one map. Each has its own colour and leaves a trail from file to file. The bar below says what it's doing, and lights up when it's waiting for you.
+
+![Five agent sessions at work on the map, one of them waiting for an answer](docs/live.webp)
+
+Click one to follow only that. While a command runs, you see what it prints, how its tests go and which programs are at work. Every step is listed: point at one to read the command, its output and the file it's about, be it code, a picture or a 3D model. Subagents are one row each, and a click takes you to their own steps.
+
+Drag the timeline to go back and replay what happened, and press Live to return to now. When it's done, you see what it did: the projects it worked in, where code grew or shrank, its tools, time and cost.
 
 ### Git history
 
 Play a project's commits by branch, year or month. Marks above the timeline are agent sessions from the same time. Compare any two commits to see the lines added and removed in each file.
 
 ![Commit 31 of 39 in sourdough-shop compared with an older one, with the lines added and removed in each file](docs/history.webp)
-
-### Everything together
 
 Replay sessions, the commits of several repositories and disk growth together, in the order they happened. Press the layers button in a replay to add something or leave it out, and choose the time. In Disk mode, History shows how the disk filled up: how much each place grew or shrank, and how full the disk was.
 
@@ -105,38 +97,9 @@ For sessions, describe what you remember: "the session where we moved the shop t
 
 ![Searching for "planets and galaxies" finds exoplanet-notes, moon-phases, light-pollution and star-atlas](docs/search.webp)
 
-### In the terminal
+### Keys in your sessions
 
-For you and your coding agents. No command changes or deletes anything.
-
-```sh
-bloodwork disk                  # free space, how fast it goes, and what grew
-bloodwork left                  # what this agent session left on the disk
-bloodwork left --all            # temporary folders of all sessions, the biggest first
-bloodwork spare                 # packages, build files and caches that can be made again
-bloodwork size ~/shop           # how big a folder is, what's in it, and what grew
-bloodwork find "the session where we moved the shop to another host"
-bloodwork keys                  # keys, tokens and passwords that ended up in sessions, and where
-bloodwork session ID            # what happened in a session: questions, answers, files, commits, time and cost
-bloodwork session ID --at 1234  # all of what was said there. Searches give the position
-bloodwork changed src/cart.ts   # which sessions changed a file, or something in a folder
-bloodwork project shop          # what it uses, what uses it, and its sessions
-```
-
-Add `--json` for programs. `bloodwork help` lists everything.
-
-To install the command:
-
-```sh
-ln -s /Applications/Bloodwork.app/Contents/MacOS/bloodwork ~/.local/bin/bloodwork
-```
-
-For agents, add this to your `AGENTS.md` or `CLAUDE.md`:
-
-```
-`bloodwork help` shows how to find old agent sessions, projects and files, and where disk space went.
-When you're done, run `bloodwork left` to see what your session left on the disk.
-```
+Agents print environment files and commands with passwords in them, and all of it stays in the transcripts as plain text. Bloodwork marks sessions that contain API keys, private keys, or random values in anything called a password, token or secret. Click the key to see the place. Keys aren't stored or sent anywhere.
 
 ### Filters
 
@@ -172,6 +135,39 @@ Zoom into a file to read it on the map, with syntax highlighting, line numbers a
 Highlighting runs on the GPU with [gpu-lexer](https://www.npmjs.com/package/gpu-lexer).
 
 ![A TypeScript file on the map, zoomed in until its text is readable](docs/file.webp)
+
+### In the terminal
+
+For you and your coding agents. No command changes or deletes anything.
+
+```sh
+bloodwork disk                  # free space, how fast it goes, and what grew
+bloodwork left                  # what this agent session left on the disk
+bloodwork left --all            # temporary folders of all sessions, the biggest first
+bloodwork spare                 # packages, build files and caches that can be made again
+bloodwork size ~/shop           # how big a folder is, what's in it, and what grew
+bloodwork find "the session where we moved the shop to another host"
+bloodwork keys                  # keys, tokens and passwords that ended up in sessions, and where
+bloodwork session ID            # what happened in a session: questions, answers, files, commits, time and cost
+bloodwork session ID --at 1234  # all of what was said there. Searches give the position
+bloodwork changed src/cart.ts   # which sessions changed a file, or something in a folder
+bloodwork project shop          # what it uses, what uses it, and its sessions
+```
+
+Add `--json` for programs. `bloodwork help` lists everything.
+
+To install the command:
+
+```sh
+ln -s /Applications/Bloodwork.app/Contents/MacOS/bloodwork ~/.local/bin/bloodwork
+```
+
+For agents, add this to your `AGENTS.md` or `CLAUDE.md`:
+
+```
+`bloodwork help` shows how to find old agent sessions, projects and files, and where disk space went.
+When you're done, run `bloodwork left` to see what your session left on the disk.
+```
 
 ## Install
 
