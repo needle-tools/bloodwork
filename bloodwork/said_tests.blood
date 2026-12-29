@@ -6,9 +6,9 @@ priv fn told_line(l: SaidLine) -> str { let out = ""; for b in l.bits { out = "$
 
 test "what's said has no marks, and code and strong words are of their own kind" {
     let all = said_bits("The `win/` folder is **not** in [the list](https://a.example/b).")
-    assert all.len() == 5
+    assert all.len() == 7
     assert all[1].text == "win/" && all[1].kind == .Code && all[3].text == "not" && all[3].kind == .Strong
-    assert all[4].text == " in the list."
+    assert all[4].text == " in " && all[5].text == "the list" && all[5].to == "https://a.example/b" && all[6].text == "." && all[6].to == ""
     // Marks that belong to nothing stay.
     assert said_bits("2 * 3 ` 4")[0].text == "2 * 3 ` 4" && said_bits("a_b_c").len() == 1
 }
@@ -29,7 +29,10 @@ test "headings, code and tables of what's said keep their look" {
     assert all.len() == 4
     assert all[0].bits[0].kind == .Strong && told_line(all[0]) == "What now"
     assert all[1].bits[0].kind == .Code && told_line(all[1]) == "let a  = `1`"
-    assert told_line(all[2]) == "a         bb" && told_line(all[3]) == "long one  c"
+    // The columns start at the same place, and what's in them keeps its look.
+    assert all[2].rule && all[2].bits[0].text == "a" && all[2].bits[1].kind == .Strong && !all[3].rule
+    assert all[3].bits[0].text == "long one" && all[3].bits[1].text == "c" && all[3].bits[1].kind == .Code
+    assert all[2].bits[1].x == all[3].bits[1].x && all[2].bits[1].x > 48.0
 }
 
 test "a text that's cut has one ellipsis, after a whole word" {
@@ -37,4 +40,60 @@ test "a text that's cut has one ellipsis, after a whole word" {
     assert all.len() == 2 && all[1] == "three four …"
     let tight = wrap_words("one two three fourteen five six seven", 14, 2)
     assert tight[1] == "fourteen …" && !tight[1].contains("… …")
+}
+
+priv fn to(text: str) -> Vec<str> { let out: Vec<str> = []; for b in said_bits(text) { if b.to != "" { out.push("${b.text}>${b.to}") } }; out }
+
+test "addresses lead somewhere, without what ends the sentence" {
+    assert to("Reload https://192.0.2.8:8443/live/ to get them.") == ["https://192.0.2.8:8443/live/>https://192.0.2.8:8443/live/"]
+    assert to("See (http://a.example/b_(c)), or https://b.example.") == ["http://a.example/b_(c)>http://a.example/b_(c)", "https://b.example>https://b.example"]
+    assert to("**[Bake](https://a.example/x_(y))** <https://c.example/>") == ["Bake>https://a.example/x_(y)", "https://c.example/>https://c.example/"]
+    assert to("[`oven.ts`](/work/oven.ts#L12)") == ["oven.ts>/work/oven.ts#L12"] && to("`https://a.example/`").len() == 1
+    // Those that a click couldn't follow are only words.
+    assert to("[a](oven.md) [b](javascript:x) shttps://no.example https:// http").len() == 0
+    let shown = ""
+    for b in said_bits("<https://c.example/> *slanted* 2 * 3") { shown = "$shown${b.text}" }
+    assert shown == "https://c.example/ slanted 2 * 3"
+}
+
+test "the file of an address has no line number" {
+    assert file_at("/work/oven.ts#L12") == "/work/oven.ts" && file_at("/work/oven.ts:12:3") == "/work/oven.ts" && file_at("/work/my%20oven.ts") == "/work/my oven.ts"
+    assert file_at("/work/8080") == "/work/8080"
+}
+
+test "the pointer finds an address where it's drawn, also after a line break" {
+    let all = said_lines("Go to https://a.example/a/long/way/to/bread now", 120.0, { t, k => width_of(t, k) })
+    let found: u64 = 0
+    for i in 0..all.len() { for b in all[i].bits { if b.to != "" {
+        found += 1
+        assert link_at(all, b.x + 1.0, i.to_f64() * 18.0 + 9.0, 18.0) == "https://a.example/a/long/way/to/bread"
+        assert link_at(all, b.x + b.w + 1.0, i.to_f64() * 18.0 + 9.0, 18.0) == ""
+    } } }
+    assert found > 1 && link_at(all, 2.0, 9.0, 18.0) == "" && link_at(all, 2.0, -1.0, 18.0) == "" && link_at(all, 2.0, 999.0, 18.0) == ""
+}
+
+test "a table that's too wide breaks the words of its wide columns" {
+    let all = said_lines("| Bread | What it is |\n|--|--|\n| Rye | a dark and heavy loaf that keeps for a week |\n| Bun | small |", 160.0, { t, k => width_of(t, k) })
+    for l in all { for b in l.bits { assert b.x + width_of(std.text.trim_end(b.text), b.kind) <= 160.0 } }
+    assert all.len() > 4 && all[0].rule && told_line(all[1]).starts_with("Rye") && !all[1].rule
+    assert column_widths([10.0, 20.0], 100.0) == [10.0, 20.0] && column_widths([10.0, 500.0, 300.0], 210.0) == [10.0, 100.0, 100.0]
+    assert column_widths([], 100.0).len() == 0
+}
+
+test "lists with numbers and quotes are further in, also after a line break" {
+    let all = said_lines("1. Knead the dough for quite some time\n2. Bake\n\n> Bread is life", 120.0, { t, k => width_of(t, k) })
+    assert all[0].mark == "1." && all[1].mark == "" && all[1].deep == all[0].deep && all[0].deep > 12.0
+    let n = all.len()
+    assert all[n - 1].quote && told_line(all[n - 1]) == "Bread is life" && all[n - 3].mark == "2."
+}
+
+priv fn start(text: str) -> (Vec<SaidLine>, bool) { said_start(text, 150.0, 2, { t, k => width_of(t, k) }) }
+
+test "the start of what's said keeps its look and says when there's more" {
+    let (short, more) = start("**Done.** See https://a.example/")
+    assert !more && short.len() == 2 && short[0].bits[0].kind == .Strong && short[1].bits[0].to == "https://a.example/"
+    let (long_, rest) = start("One two three four\n\nfive six seven eight nine ten eleven twelve thirteen fourteen")
+    assert rest && long_.len() == 2 && told_line(long_[1]).ends_with(" …")
+    for l in long_ { for b in l.bits { assert b.x + width_of(b.text, b.kind) <= 150.0 } }
+    assert start("Look:\n```\nlet a = 1\n```").1 && start("Look:\n```\nlet a = 1\n```").0.len() == 1
 }

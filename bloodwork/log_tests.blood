@@ -517,7 +517,10 @@ test "the end of the list makes room for what goes on now" {
     let high: f64 = 400.0
     let free = c.start(high)
     c.foot = 100.0
-    assert c.start(high) == free - 100.0
+    // It takes the place of the room below the last block.
+    assert c.start(high) == free - 86.0 && c.joined()
+    c.apart = true
+    assert c.start(high) == free - 100.0 && !c.joined()
     assert live_high([]) == 0.0
     assert live_high([LiveRow { h: 22.0, text: "a" }, LiveRow { h: 14.0, text: "b" }]) == 48.0
 }
@@ -536,8 +539,8 @@ test "output says in one colour how a line went" {
 test "what the agent says is above the steps it did for that, and isn't counted as one" {
     let l = Log { of: 1 }
     let _ = l.hear([step_at(1, 100, 10), step_at(2, 300, 10)], true)
-    let _ = l.hear([Deed { id: 50, act: .Say, what: "First I look at the bread, and then at everything else that is in the oven right now.", how: "x", began: 300, ended: 301 }], true)
-    l.break_up(300.0)
+    let _ = l.hear([Deed { id: 50, act: .Say, what: "First I look at the bread, and then at everything else that is in the oven right now.", how: "First I look at the **bread**, and then at everything else that is in the oven right now.", began: 300, ended: 301 }], true)
+    l.break_up(300.0, { t, _k => t.char_count().to_f32() * 6.0 })
     let (turns, rows) = l.turns([Chapter { beat: 0, at: 50, line: 0, text: "Bake" }])
     assert rows.map({ i => l.all[i].d.id }) == [1, 50, 2]
     let t = turns[0]
@@ -570,4 +573,50 @@ test "a command that nobody started here has a card of its own" {
     assert Going { deed: 5, pid: 3 }.step() == 5
     let g = Going { pid: 3, began: 10 }
     assert g.step() != 0 && g.step() != Going { pid: 4, began: 10 }.step()
+}
+
+priv fn words_at(id: u64, at: i64, text: str) -> Deed { Deed { id, act: .Say, what: plain_said(text), how: text.clone(), began: at, ended: at + 1 } }
+
+test "a message in the list has its look and its addresses" {
+    let l = Log { of: 1 }
+    let _ = l.hear([words_at(50, 300, "**Baked.** See https://a.example/bread for all.\n\n| a |\n|--|\n| b |")], true)
+    l.break_up(400.0, { t, _k => t.char_count().to_f32() * 6.0 })
+    let e = l.all[0]
+    assert e.lines[0].bits[0].kind == .Strong && e.lines[0].bits[0].text == "Baked." && !e.shown()
+    let .Some(b) = e.lines[0].bits.find({ b => b.to != "" }) else { assert false; return }
+    let found: u64 = 0
+    for x in 0..400u64 { if e.link_at(x.to_f32(), 15.0) == "https://a.example/bread" { found += 1 } }
+    assert found.to_f32() >= b.w - 1.0 && found.to_f32() <= b.w + 1.0 && e.link_at(4.0, 15.0) == ""
+}
+
+test "what the agent said last is known, but not from before the question" {
+    let l = Log { of: 1 }
+    let _ = l.hear([words_at(50, 300, "One"), words_at(51, 400, "Two")], true)
+    let _ = l.hear([step_at(2, 500, 10)], true)
+    let _ = l.hear([words_at(52, 450, "Of a helper")], false, 9)
+    assert l.last_said(100) == .Some(l.at_id(51)) && l.last_said(450) is .None
+}
+
+test "what goes on now doesn't move what one reads further up" {
+    let l = Log { of: 1 }
+    let steps: Vec<Deed> = []
+    for i in 0..60u64 { steps.push(step_at(i + 1, 100 + i.to_i64() * 20, 10)) }
+    let _ = l.hear(steps, true)
+    let _ = l.hear([words_at(99, 1295, "Now the oven")], true)
+    l.break_up(300.0, { t, _k => t.char_count().to_f32() * 6.0 })
+    let (turns, rows) = l.turns([Chapter { beat: 0, at: 50, line: 0, text: "Bake" }])
+    let high: f64 = 400.0
+    let c = Scroll {}
+    c.take(move turns, move rows, [ i for i in 0..61u64 ], high)
+    c.set_foot(60.0)
+    let said = c.rows[c.rows.len() - 1]
+    // At the end it's in sight, right above that.
+    assert !c.hides(said, high, 60.0)
+    c.wheel(-200.0, true, high)
+    let at = c.start(high)
+    assert c.hides(said, high, 60.0)
+    c.set_foot(100.0)
+    assert c.start(high) == at && c.hides(said, high, 60.0)
+    c.set_foot(60.0)
+    assert c.start(high) == at && !c.hides(c.rows[0], high, 60.0)
 }

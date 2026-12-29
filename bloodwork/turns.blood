@@ -206,6 +206,7 @@ pub struct Scroll {
     pub aim: f64 = 0.0
     /// Where the pointer is in it, from its top, or below 0, and for how long it hasn't been scrolled.
     pub y: f64 = -1.0
+    pub x: f32 = 0.0
     pub calm: f64 = 1000.0
     /// Places in the log, and the ids of what's there.
     pub rows: Vec<u64> = []
@@ -215,6 +216,10 @@ pub struct Scroll {
     pub over: f64 = -1.0
     /// The pointer in what goes on now, or below 0.
     pub live_y: f64 = -1.0
+    /// What the agent said last is out of sight below, so what goes on now repeats it.
+    pub tells: bool = false
+    /// What goes on now has a pane of its own, and isn't the end of the last block.
+    pub apart: bool = false
     pub held: bool = false
     /// Where the lens is there, in points from its top, and how strong, from 0 to 1.
     lens: f64 = 0.0
@@ -226,9 +231,23 @@ pub struct Scroll {
     of: [u64; 3] = [0u64; 3]
 }
 
-/// Below the last block.
+/// Below the last block. What goes on now is its end.
 priv const LIST_END: f64 = 14.0
-fn Scroll.below(c: Scroll) -> f64 { LIST_END + c.foot }
+fn Scroll.below(c: Scroll) -> f64 { if c.apart { LIST_END + c.foot } else { std.f64.max(LIST_END, c.foot) } }
+pub fn Scroll.joined(c: Scroll) -> bool { !c.apart && c.foot > LIST_END }
+
+/// Makes room for what goes on now. Whoever reads further up keeps what they read where it is.
+pub fn Scroll.set_foot(mut c: Scroll, foot: f64) {
+    let was = c.below()
+    c.foot = foot
+    if c.aim > LOG_ROW * 1.5 { let by = c.below() - was; c.is = std.f64.max(0.0, c.is + by); c.aim = std.f64.max(0.0, c.aim + by) }
+}
+
+/// Whether a row, by its place in the log, is below what's seen of the list when what goes on now is `foot` high.
+pub fn Scroll.hides(c: Scroll, row: u64, high: f64, foot: f64) -> bool {
+    for i in 0..c.rows.len() { let k = c.rows.len() - 1 - i; if c.rows[k] == row { return c.start(high) + c.rest_of(.Did(k)).0 >= high - foot } }
+    false
+}
 /// For how long after scrolling no card comes.
 pub const CALM_MS: f64 = 140.0
 

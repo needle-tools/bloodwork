@@ -111,7 +111,7 @@ void bloodwork_preview(const uint8_t *path, uint64_t len, const float *box, uint
 void bloodwork_quick_look(const uint8_t *path, uint64_t len, uint8_t follow) { if (!follow) bloodwork_open_file(path, len); }
 
 void bloodwork_browse(const uint8_t *url, uint64_t len) {
-    if (len < 8 || memcmp(url, "https://", 8)) return;
+    if (len < 8 || (memcmp(url, "https://", 8) && memcmp(url, "http://", 7))) return;
     wchar_t *at = win_wide(url, len);
     if (at) open_with(L"open", at, NULL);
     free(at);

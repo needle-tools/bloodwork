@@ -96,11 +96,11 @@ static void wipe(Board *b) { GdiFlush(); memset(b->px, 0, (size_t)b->w * (size_t
 // GDI evens out letters for black on white, which makes them thin the other way around.
 static uint8_t cover(uint32_t px) { return (uint8_t)(px >> 8 & 255); }
 
-float bloodwork_text_width(const uint8_t *text, uint64_t len, float size, bool mono) {
+static float width_in(const uint8_t *text, uint64_t len, float size, bool mono, int weight) {
     enum { FINE = 16 };
     wchar_t *s = win_wide(text, len);
     HDC dc = CreateCompatibleDC(NULL);
-    HFONT font = font_of(mono ? even_font() : L"Segoe UI", (int)lroundf(size * FINE), FW_NORMAL);
+    HFONT font = font_of(mono ? even_font() : L"Segoe UI", (int)lroundf(size * FINE), weight);
     SIZE box = { 0 };
     if (s && dc && font) { HGDIOBJ was = SelectObject(dc, font); GetTextExtentPoint32W(dc, s, (int)wcslen(s), &box); SelectObject(dc, was); }
     if (font) DeleteObject(font);
@@ -108,6 +108,8 @@ float bloodwork_text_width(const uint8_t *text, uint64_t len, float size, bool m
     free(s);
     return (float)box.cx / FINE;
 }
+float bloodwork_text_width(const uint8_t *text, uint64_t len, float size, bool mono) { return width_in(text, len, size, mono, FW_NORMAL); }
+float bloodwork_strong_width(const uint8_t *text, uint64_t len, float size) { return width_in(text, len, size, false, FW_MEDIUM); }
 
 // As on the Mac: `tile * count` wide, `tile` high.
 uint32_t bloodwork_icons(uint8_t *alpha, uint32_t tile, uint32_t room) {

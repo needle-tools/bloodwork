@@ -11,10 +11,17 @@
 ### Improved
 
 - Switching between Projects and Disk now works like refocusing a microscope: the map blurs, changes while it's out of focus, and sharpens again.
+- Links in agent messages are now clickable. Web addresses open in your browser, files open on the map.
+- Agent messages in the list of steps now show bold words, code, numbered lists and quotes.
+- Running steps in a followed session now look like finished ones, and sit right below your last question.
+- The agent's last message now stays in sight above the running steps when you scroll up.
 
 ### Fixed
 
+- Fixed Bloodwork staying at "Catching up", and keeping the processor busy, while programs write a lot of files (macOS).
 - Fixed the camera flying past the projects when starting to follow live sessions.
+- Fixed wide tables in agent messages losing their columns.
+- Fixed the list of steps jumping while you read further up, when a running command prints more.
 - Fixed blurred projects and lines in the background reacting to the pointer.
 - Fixed names on the map staying sharp behind panels.
 - Fixed the text of panels showing through the card at the pointer and through tooltips.

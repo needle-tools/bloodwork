@@ -20,10 +20,10 @@ pub enum Msg {
     Tip(str, str, str, ui.Rect)
     TipOff
     /// The pointer is that far down the list of steps, or below 0 when it left. The list scrolls.
-    LogAt(f32, f32)
-    LogHit(f32)
-    LiveHit(f32)
-    LiveAt(f32, f32)
+    LogAt(f32, f32, f32)
+    LogHit(f32, f32)
+    LiveHit(f32, f32)
+    LiveAt(f32, f32, f32)
     LogWheel(f32, bool)
     /// The pointer is over the overview of the turns, holds it, or lets go.
     TurnOver(f32, f32)
@@ -31,6 +31,10 @@ pub enum Msg {
     TurnLet
     /// The pointer came onto the card of a step, or left it, and scrolls its code.
     FlyOver(bool)
+    FlyAt(f32, f32)
+    FlyHit(f32, f32)
+    /// Opens an address in the browser, or a file here.
+    GoLink(str)
     FlyWheel(f32, f32)
     /// What the session did altogether, or its steps.
     Recap
@@ -303,6 +307,9 @@ priv struct Panel {
 }
 
 pub struct App {
+    /// The address under the pointer, and whether the pointer is a hand for it.
+    pub link: str = ""
+    pub hand: bool = false
     mode: Mode = .Projects
     /// Files on the map: what's on the GPU, what's in view, and the names on them.
     desk: Vec<Sheet> = []
@@ -2291,8 +2298,10 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.moved <= 4.0 && !s.flying { s.select_at(x, y) }
         }
         .Tip(key, text, keys, at) => { s.tip.over(key, text, keys, at); s.fading = true; return }
-        .LogHit(y) => {
-            s.watch.scroll.y = y.to_f64(); s.fading = true
+        .LogHit(x, y) => {
+            s.watch.scroll.x = x; s.watch.scroll.y = y.to_f64(); s.watch.scroll.live_y = -1.0; s.fading = true
+            let link = s.link_under()
+            if link != "" { s.on(.GoLink(link), live, study, model); return }
             match s.watch.scroll.row_under(s.log_h().to_f64()) {
                 .Some(.Asked(k)) => if !s.go_out() { s.watch.scroll.go_turn(k, 0.0, s.log_h().to_f64()); s.watch.scroll.calm = 0.0 }
                 .Some(.Did(i)) => { let d = s.watch.log.all[s.watch.scroll.rows[i]].d.clone(); if s.watch.log.opens(d.id) is .Some(_) { s.go_into(d.id) } else if d.path != "" && d.act != .Gone { s.on(.ShowFull(d.path.clone()), live, study, model) } }
@@ -2300,14 +2309,17 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             }
             return
         }
-        .LiveHit(y) => {
+        .LiveHit(x, y) => {
+            s.watch.scroll.x = x; s.watch.scroll.live_y = y.to_f64()
+            let link = s.link_under()
+            if link != "" { s.on(.GoLink(link), live, study, model); return }
             let high = s.log_h().to_f64()
             let id = live_go(s.live_rows(high), y.to_f64())
             if id != 0 { s.go_into(id) } else { s.on(.Terminal, live, study, model) }
             return
         }
-        .LiveAt(y, from) => { s.fly.off_y = from - s.list_y(); s.watch.scroll.live_y = y.to_f64(); s.watch.scroll.y = -1.0; s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
-        .LogAt(y, from) => { s.fly.off_y = from - s.list_y(); s.watch.scroll.y = y.to_f64(); s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
+        .LiveAt(x, y, from) => { s.watch.scroll.x = x; s.fly.off_y = from - s.list_y(); s.watch.scroll.live_y = y.to_f64(); s.watch.scroll.y = -1.0; s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
+        .LogAt(x, y, from) => { s.watch.scroll.x = x; s.watch.scroll.live_y = -1.0; s.fly.off_y = from - s.list_y(); s.watch.scroll.y = y.to_f64(); s.fading = true; if y >= 0.0 { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; return }
         .LogWheel(dy, precise) => {
             s.watch.scroll.wheel(dy.to_f64(), precise, s.log_h().to_f64())
             // With the fingers it has moved already. The rest can wait until they're still.
@@ -2328,6 +2340,14 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             return
         }
         .FlyOver(on) => { s.fly.over = on; if on { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }; s.fading = true; return }
+        .FlyAt(x, y) => { s.fly.at_x = x; s.fly.at_y = y.to_f64(); s.on(.FlyOver(true), live, study, model); return }
+        .FlyHit(x, y) => {
+            s.fly.at_x = x; s.fly.at_y = y.to_f64(); s.fly.over = true; s.fading = true
+            let link = s.link_under()
+            if link != "" { s.on(.GoLink(link), live, study, model) }
+            return
+        }
+        .GoLink(to) => if to.starts_with("/") { s.on(.ShowFull(file_at(to)), live, study, model) } else { DesktopSys.browse(std.bytes.of_str(to)); return }
         .FlyWheel(dy, y) => { s.fly.wheel(dy.to_f64(), y.to_f64(), s.log_h().to_f64()); s.fading = true; return }
         .TurnLet => { s.watch.scroll.held = false; s.fading = true; return }
         .Recap => { let on = s.recaps(); s.watch.recap.choice = .Some(!on); s.watch.view = true; s.watch.fresh = true }

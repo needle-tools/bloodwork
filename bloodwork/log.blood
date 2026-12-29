@@ -14,8 +14,9 @@ pub struct Done_ {
     pub made: bool = false
     /// It looks at something that the command before it is about.
     pub part: bool = false
-    /// What it says, in lines as they're shown.
-    pub lines: Vec<str> = []
+    /// What it says, in lines as they're shown, and whether there's more.
+    pub lines: Vec<SaidLine> = []
+    pub cut: bool = false
 }
 
 /// The steps of one session, the oldest first.
@@ -28,7 +29,7 @@ pub struct Log {
     /// What was done before anyone looked has been asked for.
     pub asked: bool = false
     pub whole: bool = false
-    per: u64 = 0
+    wide: f32 = 0.0
     /// Its helpers, and which of them the list shows: none for the session itself, and the innermost at the end.
     pub kids: Vec<Kid_> = []
     pub into: Vec<Level> = []
@@ -85,24 +86,41 @@ pub fn Log.recall(mut l: Log, all: Vec<Done_>) {
 priv fn in_line(d: Deed) -> i64 { d.began * 2 + (if d.act == .Say { 0 } else { 1 }) }
 
 /// Breaks up what was said, for a list this wide.
-pub fn Log.break_up(mut l: Log, wide: f32) {
-    let per = ((wide - SIGN_X - 14.0) / SAID_LETTER).to_u64()
-    let anew = per != l.per
-    l.per = per
-    for i in 0..l.all.len() { if l.all[i].d.act == .Say && (anew || l.all[i].lines.len() == 0) { l.all[i].lines = wrap_words(without_keys(l.all[i].d.what), per, SAID_MOST) } }
+pub fn Log.break_up(mut l: Log, wide: f32, size: |str, SaidAs| -> f32) {
+    let anew = wide != l.wide
+    l.wide = wide
+    for i in 0..l.all.len() { if l.all[i].d.act == .Say && (anew || l.all[i].lines.len() == 0) {
+        let (lines, cut) = said_start(without_keys(l.all[i].d.how), wide - SIGN_X - 14.0, SAID_MOST, size)
+        l.all[i].lines = lines; l.all[i].cut = cut
+    } }
 }
+
+/// What the agent said last since `from`, in what's shown.
+pub fn Log.last_said(l: Log, from: i64) -> Option<u64> {
+    let here = l.node()
+    for k in 0..l.all.len() {
+        let i = l.all.len() - 1 - k
+        if l.all[i].d.began < from { return .None }
+        if l.all[i].d.act == .Say && l.all[i].by == here && l.all[i].d.what != "" { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Log.at_id(l: Log, id: u64) -> u64 { l.at.get(id) ?? NOWHERE }
+
+/// The address at a point of what was said.
+pub fn Done_.link_at(e: Done_, x: f32, y: f64) -> str { if e.d.act == .Say { link_at(e.lines, x - SIGN_X, y - SAID_TOP, SAID_LINE) } else { "" } }
 
 /// How high a row is, without the others of its turn.
 pub fn Done_.tall(e: Done_) -> f64 { if e.d.act == .Say { std.num.max(1u64, e.lines.len()).to_f64() * SAID_LINE + SAID_ROOM } else if e.inner is .Some(_) { LOG_ROW + INNER_H } else { LOG_ROW } }
 /// The line below a helper that says what it did.
 priv const INNER_H: f64 = 17.0
 /// Whether all that was said is in its lines.
-pub fn Done_.shown(e: Done_) -> bool { e.lines.len() > 0 && !e.lines[e.lines.len() - 1].ends_with(" …") && !e.d.how.contains("```") && !e.d.how.contains("\n|") }
+pub fn Done_.shown(e: Done_) -> bool { e.lines.len() > 0 && !e.cut }
 priv const SAID_LINE: f64 = 17.0
 priv const SAID_ROOM: f64 = 13.0
+priv const SAID_TOP: f64 = 8.0
 priv const SAID_MOST: u64 = 3
-/// How wide a letter of it is, a bit more than most need.
-priv const SAID_LETTER: f32 = 6.6
 
 fn Log.put_in_line(mut l: Log) {
     l.all.sort_by_key({ e => in_line(e.d) })
@@ -221,7 +239,7 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
         s.watch.scroll.of = now
         s.watch.log.join_kids()
         s.watch.log.join_parts()
-        s.watch.log.break_up(s.log_w())
+        s.watch.log.break_up(s.log_w(), { t, k => said_width(t, k) })
         // Until all of it has been read, only the questions since the first known step can have steps.
         let (turns, rows) = s.watch.log.turns(if s.watch.log.into.len() > 0 { s.watch.log.about() } else if s.watch.log.whole { s.watch.line.chapters } else { s.watch.log.known(s.watch.line.chapters) })
         let ids: Vec<u64> = Vec.with_capacity(rows.len())
@@ -229,12 +247,23 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
         s.watch.scroll.take(move turns, move rows, move ids, high)
     }
     // The block of what goes on now is as high as that takes, and the steps before it make room.
+    s.watch.scroll.apart = s.terminal
+    s.watch.scroll.tells = false
     let foot = std.f64.min(high * 0.8, live_high(s.live_rows(high)))
-    if fresh { s.watch.scroll.foot = foot } else { s.watch.scroll.foot = glide(s.watch.scroll.foot, foot, ms, 60.0) }
-    if s.watch.scroll.foot != foot || s.live_rows(high).any({ r => r.beats }) { s.fading = true }
+    if foot > 0.0 { if s.said_now() is .Some(i) { if s.watch.scroll.hides(i, high, foot) { s.watch.scroll.tells = true; foot = std.f64.min(high * 0.8, foot + s.watch.log.all[i].tall()) } } }
+    if fresh { s.watch.scroll.foot = foot } else { s.watch.scroll.set_foot(glide(s.watch.scroll.foot, foot, ms, 60.0)) }
+    if s.watch.scroll.foot != foot || s.live_rows(high).any({ r => r.step != 0 }) { s.fading = true }
     if s.watch.scroll.step(ms, high) { s.fading = true }
     if s.watch.scroll.aim_lens(ms, high, s.fly.from_map && s.fly.of is .Some(_) && !s.fly.closing) { s.fading = true }
     s.fly_on(ms, high, study)
+    let link = s.link_under()
+    if link != s.link { s.link = link; s.redraw = true }
+}
+
+/// What the agent said last for the question it's at.
+pub fn App.said_now(s: App) -> Option<u64> {
+    let n = s.watch.scroll.turns.len()
+    if n == 0 { .None } else { s.watch.log.last_said(s.watch.scroll.turns[n - 1].began) }
 }
 
 /// How much room the steps have.
@@ -300,9 +329,9 @@ priv fn draw_log_row(s: App, mut v: ui.View<Msg>, side: f32, wide: f32, high: f3
     v.stack("list", ui.Box { w: .Fixed(wide), h: .Fixed(low), style: v.style(ui.Style { snap_children: true, clip_children: true }) }) { mut v => draw_turns(s, mut v, wide, high) }
     v.on_input { move e => match e.kind {
         // Rows don't take clicks themselves, or they'd keep the pointer's movement to themselves, too.
-        .Move => .Send(.LogAt(e.y, e.rect.y))
-        .Leave => .Send(.LogAt(-1.0, e.rect.y))
-        .Down { button: .Left, .. } => .Send(.LogHit(e.y))
+        .Move => .Send(.LogAt(e.x, e.y, e.rect.y))
+        .Leave => .Send(.LogAt(0.0, -1.0, e.rect.y))
+        .Down { button: .Left, .. } => .Send(.LogHit(e.x, e.y))
         .Wheel { dx: _, dy, precise } => .Send(.LogWheel(dy, precise))
         _ => .Pass
     } }
@@ -320,7 +349,9 @@ priv fn draw_turns(s: App, mut v: ui.View<Msg>, wide: f32, high: f32) {
         let end = t.top + t.tall() + at
         if top > tall { break }
         if end < 0.0 { continue }
-        let (a, b) = (std.f64.max(0.0, top), std.f64.min(tall + 12.0, end))
+        // What goes on now is the end of the last one.
+        let joined = c.joined() && k + 1 == c.turns.len()
+        let (a, b) = (std.f64.max(0.0, top), std.f64.min(tall + 12.0, if joined { end + PANE_ROUND.to_f64() * 2.0 } else { end }))
         // One block, so it's plain where a turn starts and ends.
         set_at(mut v, 0x20_0000_0000 + k, 0.0, a, wide, b - a) { mut v => v.rect("back", ui.Box { w: .Fixed(wide), h: .Fixed((b - a).to_f32()), style: log_pane(mut v) }) }
     }
@@ -411,29 +442,31 @@ priv fn blend_tint(a: u32, b: u32, t: f32) -> u32 {
 priv fn draw_step(s: App, mut v: ui.View<Msg>, i: u64, y: f64, wide: f32, under: bool) {
     let e = s.watch.log.all[s.watch.scroll.rows[i]]
     let d = e.d
-    if d.act == .Say { set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, e.tall()) { mut v => draw_said(mut v, e, wide) }; return }
+    if d.act == .Say { set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, e.tall()) { mut v => draw_said(mut v, e, wide, s.link) }; return }
     set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, e.tall()) { mut v => draw_step_row(s, mut v, e, wide, under) }
 }
 
 /// What the agent said, over the steps that it did for that.
-priv fn draw_said(mut v: ui.View<Msg>, e: Done_, wide: f32) {
-    let left: f32 = 0.0
-    let room = wide - SIGN_X - left - 8.0
+priv fn draw_said(mut v: ui.View<Msg>, e: Done_, wide: f32, lit: str) {
     v.stack("said", ui.Box { w: .Fixed(wide), h: .Fixed(e.tall().to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
-        set_at(mut v, 0, SIGN_X + left - 13.0, 14.5, 5.0, 5.0) { mut v => v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.85)), radius: 2.5 }) }) }
-        for i in 0..e.lines.len() { set_at(mut v, 1 + i, SIGN_X + left, 8.0 + i.to_f64() * SAID_LINE, room, SAID_LINE) { mut v => v.text_box("t", e.lines[i], .Fixed(room), .Fixed(SAID_LINE.to_f32()), words(mut v, 12.5, ui.FACE_REGULAR, 0xf2f7f8u32)) } }
+        for i in 0..e.lines.len() { draw_said_line(mut v, i * 64, e.lines[i], SIGN_X, SAID_TOP + i.to_f64() * SAID_LINE, wide - SIGN_X - 8.0, SAID_LINE, 0xf2f7f8, lit) }
     }
 }
 
+/// A step, also one that still goes on: its sign beats, and its time runs.
 priv fn draw_step_row(s: App, mut v: ui.View<Msg>, e: Done_, wide: f32, under: bool) {
     let d = e.d
+    let on = d.ended == 0
+    let began = if e.inner is .Some(n) { n.began } else { d.began }
+    let took = brief_took((if on { s.now_ms } else if e.inner is .Some(n) { n.ended } else { d.ended }) - began)
+    let beat: f32 = if on { (0.6 + 0.4 * std.f64.abs(std.f64.sin(s.now_ms.to_f64() / 420.0))).to_f32() } else { 1.0 }
     let left: f32 = (if e.part { INSET } else { 0.0 }) + (if under { UNDER } else { 0.0 })
     let room = std.f32.max(40.0, wide - WORDS_X - left - 12.0 - s.side_w(d))
     v.stack("step", ui.Box { w: .Fixed(wide), h: .Fixed(e.tall().to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
-        set_at(mut v, 0, SIGN_X + left, 4.5, 13.0, 13.0) { mut v => if s.site_icon(d) is .Some(id) { v.image("site", ui.Size { w: 13.0, h: 13.0 }, id) } else { icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) } }
-        set_at(mut v, 1, WORDS_X + left, 3.0, room, 16.0) { mut v => v.text_box("t", d.what, .Fixed(room), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, if under { 0xb4c2c7u32 } else { TEXT })) }
+        set_at(mut v, 0, SIGN_X + left, 4.5, 13.0, 13.0) { mut v => v.row("sign", ui.Box { w: .Fixed(13.0), h: .Fixed(13.0), style: v.style(ui.Style { opacity: beat }) }) { mut v => if s.site_icon(d) is .Some(id) { v.image("site", ui.Size { w: 13.0, h: 13.0 }, id) } else { icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) } } }
+        set_at(mut v, 1, WORDS_X + left, 3.0, room, 16.0) { mut v => v.text_box("t", d.what, .Fixed(room), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, if under && !on { 0xb4c2c7u32 } else { TEXT })) }
         // How long it took is always at the same place, and what it came to before that.
-        set_at(mut v, 2, WORDS_X, 0.0, wide - WORDS_X - 10.0, LOG_ROW) { mut v => draw_side(mut v, extras_of(d), if e.inner is .Some(n) { brief_took(n.ended - n.began) } else { brief_took(d.ended - d.began) }, wide - WORDS_X - 10.0, 1.0) }
+        set_at(mut v, 2, WORDS_X, 0.0, wide - WORDS_X - 10.0, LOG_ROW) { mut v => draw_side(mut v, extras_of(d), took, wide - WORDS_X - 10.0, 1.0) }
         if e.inner is .Some(n) { set_at(mut v, 3, WORDS_X + left, LOG_ROW - 3.0, wide - WORDS_X - left - 10.0, 15.0) { mut v => draw_inner(mut v, n, wide - WORDS_X - left - 10.0) } }
     }
 }

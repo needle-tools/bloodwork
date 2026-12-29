@@ -49,6 +49,9 @@ pub struct FlyPage {
 }
 
 pub struct Flyout {
+    /// Where the pointer is on it, from the left end of the overview and from its own top.
+    pub at_x: f32 = 0.0
+    pub at_y: f64 = 0.0
     pub of: Option<FlyOf> = .None
     pub from_map: bool = false
     next: Option<FlyOf> = .None
@@ -120,6 +123,14 @@ pub fn Flyout.wheel(mut f: Flyout, dy: f64, y: f64, high: f64) {
     let low = y > f.page.head_h() - FLY_PAD.to_f64() + with_gap(code)
     if (low && most.1 > 0.0) || most.0 <= 0.0 { f.out_down = std.f64.max(0.0, std.f64.min(most.1, f.out_down + dy)) }
     else { f.down = std.f64.max(0.0, std.f64.min(most.0, f.down + dy)) }
+}
+
+/// The address under the pointer in what was said, for a card that starts at `x`.
+pub fn Flyout.link_at(f: Flyout, x: f32, high: f64) -> str {
+    if f.page.prose.len() == 0 { return "" }
+    let y = f.at_y - (f.page.head_h() - FLY_PAD.to_f64() + BOX_GAP)
+    if y < 0.0 || y >= f.page.boxes(std.f64.min(high, f.page.tall())).0 { return "" }
+    link_at(f.page.prose, f.at_x - x - FLY_PAD - FLY_INSET, y - FLY_INSET.to_f64() + f.down, SAID_STEP)
 }
 
 /// Goes on by `ms` with what's pointed at. True when the card is to be about something else now, which `show` tells.
@@ -207,10 +218,8 @@ priv fn FlyPage.take_code(mut p: FlyPage, how: str, per: u64) {
 
 /// What the agent said, as text.
 priv fn FlyPage.take_said(mut p: FlyPage, text: str) needs { DesktopSys } {
-    p.prose = said_lines(text, p.wide - (FLY_PAD + FLY_INSET) * 2.0, { t, k => DesktopSys.text_width(std.bytes.of_str(t), if k == .Code { SAID_CODE } else { SAID_SIZE }, k == .Code) * (if k == .Strong { 1.05 } else { 1.0 }) })
+    p.prose = said_lines(text, p.wide - (FLY_PAD + FLY_INSET) * 2.0, { t, k => said_width(t, k) })
 }
-priv const SAID_SIZE: f32 = 12.5
-priv const SAID_CODE: f32 = 11.5
 priv const SAID_STEP: f64 = 18.0
 /// How high the box of the code, or of what was said, is.
 fn FlyPage.code_h(p: FlyPage) -> f64 { if p.prose.len() > 0 { p.prose.len().to_f64() * SAID_STEP + FLY_INSET.to_f64() * 2.0 } else { box_h(p.rows.len()) } }
@@ -676,7 +685,8 @@ priv fn draw_fly_hold(s: App, mut v: ui.View<Msg>) {
     set_at(mut v, 0x41, edge, f.y, x - edge + w, f.h) { mut v =>
         v.rect("hold", ui.Box { w: .Fixed(x - edge + w), h: .Fixed(f.h.to_f32()) })
         v.on_input { move e => match e.kind {
-            .Move => .Send(.FlyOver(true))
+            .Move => .Send(.FlyAt(e.x + edge, e.y))
+            .Down { button: .Left, .. } => .Send(.FlyHit(e.x + edge, e.y))
             .Down { .. } => .Send(.FlyOver(true))
             .Leave => .Send(.FlyOver(false))
             .Wheel { dx: _, dy, precise } => .Send(.FlyWheel(if precise { dy } else { dy * 3.0 }, e.y))
@@ -767,7 +777,7 @@ priv fn draw_fly_words(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
     for q in 0..p.shares.len() { set_at(mut v, 300 + q, FLY_PAD + (q % 2).to_f32() * room / 2.0, y + (q / 2).to_f64() * FLY_SHARE, room / 2.0, FLY_SHARE) { mut v => draw_share(mut v, p.shares[q], room / 2.0) } }
     let (code, out) = p.boxes(h.to_f64())
     y = p.head_h() - FLY_PAD.to_f64() + BOX_GAP
-    if code >= 20.0 { set_at(mut v, 3, FLY_PAD, y, room, code) { mut v => if p.prose.len() > 0 { draw_prose(mut v, p.prose, s.fly.down, room, code.to_f32()) } else { draw_code_box(mut v, p, false, s.fly.down, room, code.to_f32()) } }; y += code + BOX_GAP }
+    if code >= 20.0 { set_at(mut v, 3, FLY_PAD, y, room, code) { mut v => if p.prose.len() > 0 { draw_prose(mut v, p.prose, s.fly.down, room, code.to_f32(), s.link) } else { draw_code_box(mut v, p, false, s.fly.down, room, code.to_f32()) } }; y += code + BOX_GAP }
     if out >= 20.0 { set_at(mut v, 4, FLY_PAD, y, room, out) { mut v => draw_code_box(mut v, p, true, s.fly.out_down, room, out.to_f32()) } }
 }
 
@@ -800,20 +810,13 @@ priv fn draw_much(mut v: ui.View<Msg>, all: f64, down: f64, wide: f32, tall: f64
 }
 
 /// What was said, in the letters of text, on the same ground as code.
-priv fn draw_prose(mut v: ui.View<Msg>, lines: Vec<SaidLine>, down: f64, wide: f32, tall: f32) {
+priv fn draw_prose(mut v: ui.View<Msg>, lines: Vec<SaidLine>, down: f64, wide: f32, tall: f32, lit: str) {
     v.stack("prose", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pane(0x0a1115u32, 0.72)), radius: 6.0, snap_children: true, clip_children: true }) }) { mut v =>
         let first = std.num.max(0i64, ((down - FLY_INSET.to_f64()) / SAID_STEP).to_i64()).to_u64()
         for i in first..lines.len() {
             let y = FLY_INSET.to_f64() + i.to_f64() * SAID_STEP - down
             if y > tall.to_f64() { break }
-            let l = lines[i]
-            if l.dot { set_at(mut v, 500_000 + i, FLY_INSET + l.deep - 9.0, y + 7.0, 3.5, 3.5) { mut v => v.rect("dot", ui.Box { w: .Fixed(3.5), h: .Fixed(3.5), style: v.style(ui.Style { bg: .Some(pane(0xffffffu32, 0.6)), radius: 1.75 }) }) } }
-            for k in 0..l.bits.len() {
-                let b = l.bits[k]
-                let room = wide - FLY_INSET - l.deep - b.x
-                let look = match b.kind { .Code => words(mut v, SAID_CODE, ui.FACE_MONO, 0xa9d3deu32), .Strong => words(mut v, SAID_SIZE, ui.FACE_MEDIUM, 0xffffffu32), .Plain => words(mut v, SAID_SIZE, ui.FACE_REGULAR, 0xd3dee1u32) }
-                set_at(mut v, 1000 + i * 64 + k, FLY_INSET + l.deep + b.x, y, room, SAID_STEP) { mut v => v.text_box("t", b.text, .Fixed(room), .Fixed(SAID_STEP.to_f32()), look) }
-            }
+            draw_said_line(mut v, 1000 + i * 64, lines[i], FLY_INSET, y, wide - FLY_INSET * 2.0, SAID_STEP, 0xd3dee1, lit)
         }
         draw_much(mut v, lines.len().to_f64() * SAID_STEP + FLY_INSET.to_f64() * 2.0, down, wide, tall.to_f64())
     }

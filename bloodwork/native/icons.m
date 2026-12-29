@@ -103,12 +103,15 @@ static NSImage *find_icon(NSString *name) {
     return [[NSImage alloc] initWithData:[svg dataUsingEncoding:NSUTF8StringEncoding]];
 }
 // How wide a line gets, in the fonts the ui draws with.
+static float width_in(const uint8_t *text, uint64_t len, NSFont *font) {
+    NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+    return s && font ? (float)[s sizeWithAttributes:@{ NSFontAttributeName: font }].width : 0;
+}
 float bloodwork_text_width(const uint8_t *text, uint64_t len, float size, bool mono) {
-    @autoreleasepool {
-        NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
-        NSFont *font = mono ? CFBridgingRelease(CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, size, NULL)) : [NSFont systemFontOfSize:size];
-        return s && font ? (float)[s sizeWithAttributes:@{ NSFontAttributeName: font }].width : 0;
-    }
+    @autoreleasepool { return width_in(text, len, mono ? CFBridgingRelease(CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, size, NULL)) : [NSFont systemFontOfSize:size]); }
+}
+float bloodwork_strong_width(const uint8_t *text, uint64_t len, float size) {
+    @autoreleasepool { return width_in(text, len, [NSFont systemFontOfSize:size weight:NSFontWeightMedium]); }
 }
 
 extern NSImage *(*ui_named_icon)(NSString *name);
