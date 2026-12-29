@@ -376,7 +376,9 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
             let fresh = study.with { mut s => news_in(s.sessions, now) }
             if fresh > 0 {
                 if fresh > 2_000_000_000 { note(study, "Reading sessions") }
-                let old = study.with { mut s => s.sessions.clone() }
+                // One at a time, or the window would wait for all of them. Nobody else changes the list.
+                let old: Vec<Session> = []
+                for i in 0..study.with({ mut s => s.sessions.len() }) { old.push(study.with { mut s => s.sessions[i].clone() }) }
                 let news = changed_files(old, now)
                 let (all, _read) = read_transcripts(move old, now, 6, words)
                 // Everyone else's places have been through this.
@@ -390,7 +392,8 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
                 let (at_round, its_roots, its_checked) = study.with { mut s => (s.round, s.roots.clone(), s.checked.clone()) }
                 let briefs = brief(all, its_roots)
                 flag(mut briefs, its_checked)
-                study.with { mut s => s.briefs = move briefs; s.sessions = move all; s.told_of += 1; s.version += 1; if s.round != at_round { round = at_round; stale = true } }
+                // The ones from before come out of there, so that nobody waits while they're freed.
+                study.with { mut s => std.mem.swap(mut s.briefs, mut briefs); std.mem.swap(mut s.sessions, mut all); s.told_of += 1; s.version += 1; if s.round != at_round { round = at_round; stale = true } }
                 if fresh > 2_000_000_000 { note(study, "") }
                 tell_menu(study)
                 DesktopSys.trim()

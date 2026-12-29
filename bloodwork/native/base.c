@@ -1,5 +1,6 @@
 // Asks a database of SQLite, which macOS and Windows both come with. It's looked up while running, so there's
 // nothing to link.
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -79,3 +80,8 @@ void bloodwork_base_take(uint64_t told, uint8_t *into, uint64_t room) {
     if (t->len) memcpy(into, t->data, t->len < room ? t->len : room);
     free(t->data); free(t);
 }
+
+// How often someone has typed something else to look for. Whoever still looks for what was there before can stop.
+static _Atomic uint64_t g_asked;
+void bloodwork_ask_anew(void) { atomic_fetch_add(&g_asked, 1); }
+uint64_t bloodwork_asked(void) { return atomic_load(&g_asked); }

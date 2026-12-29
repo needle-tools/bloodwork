@@ -138,8 +138,11 @@ pub fn DiskMap.leaf(m: DiskMap, d: Drawn) -> Option<Leaf> {
 /// until then.
 pub fn run_leaves(study: Mutex<Study>, model: Model, words: str, places: str) needs { UnpackSys, DiskSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     let git = find_git()
+    let known = Memory {}
     loop {
         let (stop, ask, more) = study.with { mut s => (s.stop, std.mem.take(mut s.folders), std.mem.take(mut s.ask)) }
+        // After the words, so those that come with a new number are never taken for old ones.
+        let turn = EventSys.asked()
         if stop { return }
         if ask.len() == 0 && more.len() == 0 { EventSys.nap(); continue }
         for a in ask {
@@ -150,9 +153,11 @@ pub fn run_leaves(study: Mutex<Study>, model: Model, words: str, places: str) ne
         let last: str = ""
         for m in more { if m is .Said(q) { last = q.clone() } }
         if last != "" {
-            let goals = recall_goals(study, model, words, last)
-            study.with { mut s => s.answers.push(Answer { to: .Said(last.clone()), goals: goals.clone() }) }
-            DesktopSys.send('l')
+            let goals = recall_goals(study, mut known, model, words, last, .Some(turn))
+            if EventSys.asked() == turn {
+                study.with { mut s => s.answers.push(Answer { to: .Said(last.clone()), goals: move goals }) }
+                DesktopSys.send('l')
+            }
         }
         for m in more {
             if m is .Said(_) { continue }

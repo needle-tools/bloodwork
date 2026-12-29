@@ -128,3 +128,39 @@ test "a long path loses its middle, and size and date stay" {
     let long = about_it("/home/me/bakery/${"shelf/".repeat(30)}end/loaf.md", "/home/me", "4 KB, 2 d ago")
     assert long.starts_with("~/bakery/") && long.contains("…") && long.ends_with("shelf/end, 4 KB, 2 d ago") && long.char_count() < 92
 }
+
+test "a search gives up once someone types something else" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-late", |raw: str| {
+        let dir = tidy_path(raw)
+        std.sys.Fs.write_atomic("$dir/bread.txt", Vec.filled(700u64, 1u8))?
+        let t = index_of(dir).tree
+        let l = t.lay([], 0)
+        assert t.seek_files("bread", l, 0, dir, false).count == 1
+        l.turn = .Some(EventSys.asked())
+        EventSys.ask_anew()
+        assert is_late(l.turn) && t.seek_files("bread", l, 0, dir, false).count == 0
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "what was found shows while a search still has the index" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, LexSys, DesktopSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-held", |raw: str| {
+        let dir = tidy_path(raw)
+        let live = Mutex.new(Live { index: index_of(dir), place: Place {}, phase: .Live })
+        let study = Mutex.new(Study { sought: .Some(Sought { query: "bread", files: [a_find("bread.txt", "")], count: 1 }) })
+        let s = App { jump: true, query: "bread" }
+        let held = std.sync.Atomic.new(0u64)
+        scope {
+            let other = fork { live.with { mut _l => held.store(1, std.sync.Ordering.Release); while held.load(std.sync.Ordering.Acquire) == 1 { std.time.sleep(std.time.millis(1)) } } }
+            while held.load(std.sync.Ordering.Acquire) == 0 { std.time.sleep(std.time.millis(1)) }
+            s.refresh(live, study)
+            // It looks at the map again soon.
+            assert finds_of(s) == ["bread.txt"] && s.looked == 0 && s.due > 0
+            held.store(2, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move other)
+        }
+        s.refresh(live, study)
+        assert s.looked > 0
+        let _ = Mutex.into_inner(move live)
+        let _ = Mutex.into_inner(move study)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

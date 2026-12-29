@@ -160,7 +160,11 @@ priv fn tally_page(page: Vec<u8>, key: u64, words_: Vec<str>) -> Option<Tally> {
 }
 
 /// Counts `words_` in everything that was said in the transcripts of `there`.
-pub fn tally(raw: [u8], words_: Vec<str>, there: Map<u64, u64>) -> Vec<Tally> needs { std.tasks.Tasks } {
+pub fn tally(raw: [u8], words_: Vec<str>, there: Map<u64, u64>) -> Vec<Tally> needs { UnpackSys, std.tasks.Tasks } { tally_until(raw, words_, there, .None) }
+/// Whether nobody waits for what's found for `turn`, a number of `EventSys.asked`, because someone typed something else.
+priv fn no_use(turn: Option<u64>) -> bool needs { UnpackSys } { if turn is .Some(n) { UnpackSys.asked() != n } else { false } }
+/// The same, but it stops when that's of no use any more.
+priv fn tally_until(raw: [u8], words_: Vec<str>, there: Map<u64, u64>, turn: Option<u64>) -> Vec<Tally> needs { UnpackSys, std.tasks.Tasks } {
     if words_.len() == 0 { return [] }
     let pages: Vec<Page> = []
     for p in pages_in(raw) { if there.contains(p.key) { pages.push(p) } }
@@ -169,7 +173,7 @@ pub fn tally(raw: [u8], words_: Vec<str>, there: Map<u64, u64>) -> Vec<Tally> ne
         let out: Vec<Tally> = []
         loop {
             let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            if i >= pages.len() { break }
+            if i >= pages.len() || no_use(turn) { break }
             if tally_page(unpack_page(raw, pages[i]), pages[i].key, words_) is .Some(t) { out.push(t.clone()) }
         }
         out
@@ -251,14 +255,16 @@ pub fn respell(word: str, all: Vec<Session>) -> Option<str> {
 
 /// The sessions that fit best. `ask` is what the whole question means, `titles` what the titles do, and
 /// `now` is in seconds.
-pub fn recall(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, raw: [u8], now: i64, most: u64) -> Vec<Recalled> needs { std.tasks.Tasks } { recall_by(all, want, ask, titles, Sense {}, raw, now, most) }
+pub fn recall(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, raw: [u8], now: i64, most: u64) -> Vec<Recalled> needs { UnpackSys, std.tasks.Tasks } { recall_by(all, want, ask, titles, Sense {}, raw, now, most) }
 
 /// How much it counts that a question is this close, by the language model. It's right far more often
 /// than words are, so it decides, and words choose among what's about equally close.
 priv fn meant_as(near: f64) -> f64 { 16.0 * std.f64.max(0.0, near - 0.25) }
 
 /// The same with what the language model makes of it, if there's one.
-pub fn recall_by(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, sense: Sense, raw: [u8], now: i64, most: u64) -> Vec<Recalled> needs { std.tasks.Tasks } {
+pub fn recall_by(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, sense: Sense, raw: [u8], now: i64, most: u64) -> Vec<Recalled> needs { UnpackSys, std.tasks.Tasks } { recall_until(all, want, ask, titles, sense, raw, now, most, .None) }
+/// The same, with nothing found when that's of no use any more.
+priv fn recall_until(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, sense: Sense, raw: [u8], now: i64, most: u64, turn: Option<u64>) -> Vec<Recalled> needs { UnpackSys, std.tasks.Tasks } {
     let n = all.len()
     let (by_id, by_key): (Map<str, u64>, Map<u64, u64>) = (Map.new<str, u64>(), Map.new<u64, u64>())
     for i in 0..n { if all[i].id != "" { by_id.insert(all[i].id.clone(), i) }; by_key.insert(mark_of(std.bytes.of_str(all[i].file)), i) }
@@ -269,12 +275,14 @@ pub fn recall_by(all: Vec<Session>, want: Want, ask: Vector, titles: Vectors, se
         while all[k].parent != "" && steps < 8 { let up = by_id.get(all[k].parent) ?? NOWHERE; if up == NOWHERE || up == k { break }; k = up; steps += 1 }
         top.push(k)
     }
-    let told = tally(raw, want.words, by_key)
+    let told = tally_until(raw, want.words, by_key, turn)
+    if no_use(turn) { return [] }
     // A word that nobody ever said may be misspelt.
     let words = want.words.clone()
     let other = false
     for w in 0..words.len() { if words[w].len() > 4 && !told.any({ t => t.counts[w] > 0.0 }) { if respell(words[w], all) is .Some(b) { words[w] = b; other = true } } }
-    if other { told = tally(raw, words, by_key) }
+    if other { told = tally_until(raw, words, by_key, turn) }
+    if no_use(turn) { return [] }
     let m = words.len()
     let has: Vec<bool> = Vec.filled(n * m, false)
     let (asked, long, many): (f64, f64, f64) = (0.0, 0.0, 0.0)
@@ -408,18 +416,50 @@ pub fn title_meanings(all: Vec<Session>, model: Model) -> Vectors {
     out
 }
 
-/// What Jump to shows for a question about sessions.
-pub fn recall_goals(study: Mutex<Study>, model: Model, words: str, query: str) -> Vec<Goal> needs { UnpackSys, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+/// What a search needs of all sessions, kept from one search to the next.
+pub struct Memory { of: Option<u64> = .None, all: Vec<Session> = [], titles: Vectors = Vectors {} }
+
+/// Looks whether the sessions have changed. They're copied one at a time, so the window never waits for all of them.
+pub fn Memory.refresh(mut m: Memory, study: Mutex<Study>, model: Model) {
+    loop {
+        let (told_of, n) = study.with { mut u => (u.told_of, u.sessions.len()) }
+        if m.of == .Some(told_of) { return }
+        let all: Vec<Session> = []
+        while all.len() < n {
+            let one: Option<Session> = study.with { mut u => if u.told_of == told_of { .Some(u.sessions[all.len()].asked_of()) } else { .None } }
+            let .Some(q) = one else { break }
+            all.push(q)
+        }
+        // Another list came in between.
+        if all.len() < n { continue }
+        m.titles = title_meanings(all, model)
+        m.all = move all
+        m.of = .Some(told_of)
+    }
+}
+
+/// A session without what was done in it, which is most of it.
+priv fn Session.asked_of(q: Session) -> Session {
+    Session {
+        file: q.file.clone(), teller: q.teller, id: q.id.clone(), parent: q.parent.clone(), title: q.title.clone(), steps: q.steps.filter({ t => t.kind == PROMPT })
+        asks: q.asks.clone(), about: q.about.clone(), ends: q.ends.clone(), end_lines: q.end_lines.clone(), began: q.began, ended: q.ended
+    }
+}
+
+/// What Jump to shows for a question about sessions. Nothing when that's of no use any more.
+pub fn recall_goals(study: Mutex<Study>, mut known: Memory, model: Model, words: str, query: str, turn: Option<u64>) -> Vec<Goal> needs { UnpackSys, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     let now = std.time.wall_ns() / 1_000_000_000
     let wish = Wish.read(query, now, "")
     let only = wish.only == .Sessions
     let query = if only { wish.said() } else { query.clone() }
     let want = want_of(query)
     let ask = model.encode(if want.words.len() > 0 { spaced(std.text.join(want.words, " ")) } else { query })
-    let all = study.with { mut u => u.sessions.clone() }
+    known.refresh(study, model)
+    let all = known.all
+    if no_use(turn) { return [] }
     let m = map_file(words)
     let dir = std.text.from_utf8_lossy(std.bytes.of_str(words)[0..(std.bytes.rfind_byte(std.bytes.of_str(words), '/') ?? 0)])
-    let found = recall_by(all, want, ask, title_meanings(all, model), sense(dir, query), m.view_of(), now, if only { all.len() } else { 6 })
+    let found = recall_until(all, want, ask, known.titles, sense(dir, query), m.view_of(), now, if only { all.len() } else { 6 }, turn)
     unmap(move m)
     let out: Vec<Goal> = []
     for f in found {

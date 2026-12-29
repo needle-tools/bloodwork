@@ -42,6 +42,7 @@
 - Fixed the processor use of running programs looking like progress above 100%: it's now shown in cores.
 - Fixed wrong totals for running tests, for example when a command starts several test runs, leaves tests out or prints a lot at once.
 - Fixed the menu bar icon staying mostly grey on a nearly full disk: below 20 GB all its dots are filled, and they turn red one after another until all are red below 1 GB.
+- Fixed typing in the search lagging while files and sessions are searched.
 - Fixed the map standing still while a followed Codex session runs commands with several parts.
 - Fixed the menu bar listing folders as grown by terabytes after the map got another folder, and counting folders such as Library twice.
 - Fixed raw transcript text covering the map in a replayed session.

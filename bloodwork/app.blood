@@ -1328,39 +1328,47 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { s
     s.follow_edit()
     // What's left to review changes with every commit.
     if s.reviewing && s.tales && s.rounds_of != s.learned { s.rounds_of = s.learned; s.rounds = study.with { mut u => u.rounds() } }
-    live.with { mut l =>
-        s.lap("index")
-        s.due = 0
-        s.looked = std.perf.now_ns()
-        l.told = false
-        s.sentence(l)
-        DesktopSys.set_status(std.bytes.of_str(s.menu_line(l.measuring)), if s.busy { 1 } else { 0 })
-        // Finding what grew most takes a moment, and the menu isn't open most of the time.
-        if !s.headless && l.growth.samples.len() > 0 && (s.menu_at == 0 || s.looked - s.menu_at > 10_000_000_000) {
-            s.menu_at = s.looked
-            let told_ = l.moved.clone()
-            // Until it's known where else to look, there's what the index knows.
-            if !told_.any({ m => m.rows.len() > 0 }) {
-                let own = Moved { since: l.place.based, inside: if l.seats.len() > 1 { "" } else { place_name(l.main_path()) } }
-                // That goes through all folders, and soon it's known better.
-                if !s.grown_asked && l.phase != .Scanning { s.grown_asked = true; for m in l.index.tree.grown(5, LEAST_MOVE) { s.grown_rows.push((path_str(l.index.tree, m.0), m.1)) } }
-                own.rows = s.grown_rows.clone()
-                told_ = [own.clone(), own.clone(), own]
-            }
-            for m in mut told_ { m.explain(l.index.tree, s.home) }
-            DesktopSys.set_growth(l.growth.points().view_of(), l.growth.size, l.growth.alarm(), l.growth.shortage(), std.bytes.of_str(l.growth.text()))
-            DesktopSys.set_movers(std.bytes.of_str(moved_text(told_)))
-            if l.stepped {
-                l.stepped = false
-                for span in mut l.steps { for m in mut span { m.locate(l.index.tree, s.home) } }
-                DesktopSys.set_steps(std.bytes.of_str(steps_text(l.steps)))
-            }
-        }
-        s.lap("menu")
-        if s.shown && !s.covered { s.look(mut l, study) } else { s.tell_study(mut l, study) }
-        s.lap("rest")
+    // The search for files has the index until it's done. What's behind the list can wait for that, the list can't.
+    if s.jump && !s.headless {
+        let looked = if s.seeks_files() { false } else { live.try_with({ mut l => s.look_over(mut l, study) }) is .Some(_) }
+        if !looked { s.due = std.perf.now_ns() + 8_000_000 }
     }
+    else { live.with { mut l => s.look_over(mut l, study) } }
     if s.laps.last - s.laps.from > SLOW_NS { s.slow = s.laps.text() }
+}
+
+/// The part of that for which it needs the index.
+priv fn App.look_over(mut s: App, mut l: Live, study: Mutex<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+    s.lap("index")
+    s.due = 0
+    s.looked = std.perf.now_ns()
+    l.told = false
+    s.sentence(l)
+    DesktopSys.set_status(std.bytes.of_str(s.menu_line(l.measuring)), if s.busy { 1 } else { 0 })
+    // Finding what grew most takes a moment, and the menu isn't open most of the time.
+    if !s.headless && l.growth.samples.len() > 0 && (s.menu_at == 0 || s.looked - s.menu_at > 10_000_000_000) {
+        s.menu_at = s.looked
+        let told_ = l.moved.clone()
+        // Until it's known where else to look, there's what the index knows.
+        if !told_.any({ m => m.rows.len() > 0 }) {
+            let own = Moved { since: l.place.based, inside: if l.seats.len() > 1 { "" } else { place_name(l.main_path()) } }
+            // That goes through all folders, and soon it's known better.
+            if !s.grown_asked && l.phase != .Scanning { s.grown_asked = true; for m in l.index.tree.grown(5, LEAST_MOVE) { s.grown_rows.push((path_str(l.index.tree, m.0), m.1)) } }
+            own.rows = s.grown_rows.clone()
+            told_ = [own.clone(), own.clone(), own]
+        }
+        for m in mut told_ { m.explain(l.index.tree, s.home) }
+        DesktopSys.set_growth(l.growth.points().view_of(), l.growth.size, l.growth.alarm(), l.growth.shortage(), std.bytes.of_str(l.growth.text()))
+        DesktopSys.set_movers(std.bytes.of_str(moved_text(told_)))
+        if l.stepped {
+            l.stepped = false
+            for span in mut l.steps { for m in mut span { m.locate(l.index.tree, s.home) } }
+            DesktopSys.set_steps(std.bytes.of_str(steps_text(l.steps)))
+        }
+    }
+    s.lap("menu")
+    if s.shown && !s.covered { s.look(mut l, study) } else { s.tell_study(mut l, study) }
+    s.lap("rest")
 }
 
 /// A look that takes longer than this is written down, with what took the time.
@@ -1873,12 +1881,12 @@ pub fn App.follow(mut s: App, t: Tree) {
 
 /// Adds the best of `all` to what Jump to found, below a heading.
 pub fn App.offer(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64) { s.offer_used(head, "", all, query, most, []) }
-fn App.offer_used(mut s: App, head: str, more: str, all: Vec<Goal>, query: str, most: u64, used: Vec<i64>) {
-    let names: Vec<str> = []
-    for g in all { names.push(g.name.clone()) }
+pub fn App.offer_used(mut s: App, head: str, more: str, all: Vec<Goal>, query: str, most: u64, used: Vec<i64>) { s.offer_named(head, more, all.map({ g => g.name.clone() }), query, most, used, { _s, i => all[i].clone() }) }
+/// The same by names alone. Only those that fit are made with `goal`, since there can be thousands.
+pub fn App.offer_named(mut s: App, head: str, more: str, names: Vec<str>, query: str, most: u64, used: Vec<i64>, goal: |App, u64| -> Goal) {
     let first = true
     for i in best_used(names, query, most, used) {
-        let g = all[i].clone()
+        let g = goal(s, i)
         if s.found.any({ f => f.go == g.go }) { continue }
         if first { g.head = head.clone(); g.more = more.clone() } else { g.head = ""; g.more = "" }
         first = false
@@ -1892,6 +1900,7 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     let new = s.next is .None
     s.next = .None
     s.entered = false
+    EventSys.ask_anew()
     s.gather(study, model)
     if new { s.held_at = std.perf.now_ns() }
     s.stay_with(was)
@@ -1919,33 +1928,31 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     if s.filters.count() > 0 { orders.push(Goal { name: "Clear filters", about: "", icon: "filter", go: .KeepAll }) }
     s.found.clear()
     let query = std.text.trim(s.query).clone()
-    if query == "" { s.quotes.clear(); s.offer("Commands", orders, "", 16); s.chosen = 0; return }
+    // The seeker can get ready before the first letter.
+    if query == "" { EventSys.beckon(); s.quotes.clear(); s.offer("Commands", orders, "", 16); s.chosen = 0; return }
     // With a view open it's about what's in there.
     let folders = s.seeks_in()
     let ours: Vec<bool> = Vec.filled(s.full.list.len(), folders.len() == 0)
     if folders.len() > 0 { for i in projects_in(s.full, folders) { ours[i] = true } }
     study.with { mut u => u.within = folders.clone() }
-    let projects: Vec<Goal> = []
     let used = study.with { mut u => u.uses() }.map({ u => u.1 })
-    for i in 0..s.full.list.len() { let p = s.full.list[i]; let when = if i < used.len() && used[i] > 0 { ", ${ago_text(used[i], s.now_s)}" } else { "" }; projects.push(Goal { name: p.name.clone(), about: "${kind_word(p)}${size_text(p.bytes)}$when", icon: if kind_icon(p) == "" { host_icon(p) } else { kind_icon(p) }, go: .GoTo(p.id) }) }
-    let packages: Vec<Goal> = []
+    let packages: Vec<u64> = []
     for i in 0..s.full.packages.len() {
         let k = s.full.packages[i]
-        if k.users > 1 || k.name == query { packages.push(Goal { name: k.name.clone(), about: "${k.versions.len()} ${if k.versions.len() == 1 { "version" } else { "versions" }}, ${k.users} projects", icon: "package", go: .Package(i) }) }
+        if k.users > 1 || k.name == query { packages.push(i) }
     }
     let clusters: Vec<Goal> = []
     if s.scope_ == .All && s.mode == .Projects { for i in 0..s.projects.clusters.len() { clusters.push(Goal { name: s.projects.clusters[i].name.clone(), about: "${s.projects.clusters[i].members.len()} projects", icon: "overview", go: .Cluster(i) }) } }
     if s.reel.what is .Past(_) { s.offer("Commits", s.commit_goals(), query, 6) }
     if s.reel.what is .Past(_) { for g in s.past_goals(query) { if !s.found.any({ f => f.go == g.go }) { s.found.push(g.clone()) } } }
-    let (theirs, their_use): (Vec<Goal>, Vec<i64>) = ([], [])
-    for i in 0..projects.len() { if ours[i] { theirs.push(projects[i].clone()); their_use.push(if i < used.len() { used[i] } else { 0 }) } }
     let wish = Wish.read(query, s.now_s, s.home)
-    if wish.only == .Projects { s.gather_projects(wish, projects, ours, used, model.encode(spaced(wish.said()))); return }
+    if wish.only == .Projects { s.gather_projects(wish, ours, used, model.encode(spaced(wish.said()))); return }
     if wish.only == .Sessions { s.gather_sessions(wish, query, study); return }
-    s.offer_used("Projects", "kind:project", theirs, query, 5, their_use)
-    let (told, when) = s.told_goals(wish)
-    s.offer_used("Sessions", "kind:session", told, query, 3, when)
-    s.offer("Packages", packages, query, 3)
+    let theirs: Vec<u64> = []
+    for i in 0..s.full.list.len() { if ours[i] { theirs.push(i) } }
+    s.offer_projects("kind:project", theirs, query, 5, used)
+    s.offer_sessions("kind:session", s.told_in(wish), query, 3)
+    s.offer_named("Packages", "", packages.map({ i => s.full.packages[i].name.clone() }), query, 3, [], { a, k => a.package_goal(packages[k]) })
     s.offer("Clusters", clusters, query, 2)
     s.offer("Commands", orders, query, 2)
     let ask = model.encode(spaced(query))
@@ -1958,7 +1965,7 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     EventSys.beckon()
     s.show_sought()
     if wish.filters > 0 { s.quotes.clear(); if s.chosen >= s.found.len() { s.chosen = 0 }; return }
-    let about = s.projects_about(ask, projects, ours, 4)
+    let about = s.projects_about(ask, ours, used, 4)
     s.append("Projects about this", "kind:project", about)
     s.append("Files about this", "kind:file", alike)
     if query.len() < 3 { s.quotes.clear() } else { study.with { mut t => t.ask.push(.Said(query.clone())) }; EventSys.nudge() }
@@ -1968,14 +1975,14 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
 }
 
 /// Projects whose own words are about it, even when their name isn't.
-pub fn App.projects_about(s: App, ask: Vector, all: Vec<Goal>, ours: Vec<bool>, most: u64) -> Vec<Goal> {
+pub fn App.projects_about(s: App, ask: Vector, ours: Vec<bool>, used: Vec<i64>, most: u64) -> Vec<Goal> {
     let near: Vec<Hit> = []
     if ask.scale > 0.0 { for i in 0..s.full.vectors.scales.len() {
         if s.full.vectors.scales[i] == 0.0 || i >= ours.len() || !ours[i] { continue }
         let k = s.full.vectors.near(ask, i)
         if k > 0.32 { put_hit(mut near, Hit { project: i.to_u32(), file: 0u32, score: k }, most) }
     } }
-    near.map({ h => all[h.project.to_u64()].clone() })
+    near.map({ h => s.project_goal(h.project.to_u64(), used) })
 }
 
 /// The groups in the order of how close their first one's name is to what's typed. What was
@@ -2005,6 +2012,18 @@ pub fn App.append(mut s: App, head: str, more: str, all: Vec<Goal>) {
         first = false
         s.found.push(g)
     }
+}
+
+/// `used` says when someone last worked in each project.
+pub fn App.project_goal(s: App, i: u64, used: Vec<i64>) -> Goal {
+    let p = s.full.list[i]
+    let when = if i < used.len() && used[i] > 0 { ", ${ago_text(used[i], s.now_s)}" } else { "" }
+    Goal { name: p.name.clone(), about: "${kind_word(p)}${size_text(p.bytes)}$when", icon: if kind_icon(p) == "" { host_icon(p) } else { kind_icon(p) }, go: .GoTo(p.id) }
+}
+
+priv fn App.package_goal(s: App, i: u64) -> Goal {
+    let k = s.full.packages[i]
+    Goal { name: k.name.clone(), about: "${k.versions.len()} ${if k.versions.len() == 1 { "version" } else { "versions" }}, ${k.users} projects", icon: "package", go: .Package(i) }
 }
 
 priv fn file_goal(full: Projects, files: Vec<FileList>, h: Hit) -> Goal {

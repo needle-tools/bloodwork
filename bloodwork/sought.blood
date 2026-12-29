@@ -122,19 +122,23 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
         EventSys.await_words()
         let (stop, words, light, within, most) = study.with { mut s => (s.stop, std.mem.take(mut s.wanted), std.mem.replace(mut s.light, false), s.within.clone(), std.mem.replace(mut s.listing, LISTED)) }
         if stop { return }
-        if words == "" { continue }
+        // After the words: those that come with a new number are never taken for old ones.
+        let turn = EventSys.asked()
         let now = std.perf.now_ns()
         let stale = now - calm_at > 60_000_000_000
         let uses = if stale { study.with { mut s => s.uses() } } else { [] }
-        let found = live.with { mut l =>
+        let found: Option<Sought> = live.with { mut l =>
             let today = std.time.wall_ns() / 1_000_000_000
             // Which folders are full of other people's files, and which projects are in use, hardly changes.
             if stale { known = uses.clone() }
             if lay.calm.len() != l.index.tree.dirs.len() || stale { lay = l.index.tree.lay(known, today); calm_at = now }
             lay.within = within.clone()
-            l.index.tree.seek_files(words, lay, today, home, light, most)
+            // Only the map waits for what it shows itself, whatever someone types next.
+            lay.turn = if light { .None } else { .Some(turn) }
+            if words == "" { .None } else { .Some(l.index.tree.seek_files(words, lay, today, home, light, most)) }
         }
-        study.with { mut s => s.sought = .Some(found.clone()) }
+        if found is .None || is_late(lay.turn) { continue }
+        study.with { mut s => s.sought = move found }
         DesktopSys.send('l')
     }
 }
@@ -150,45 +154,58 @@ pub fn Wish.in_time(w: Wish, at: i64) -> bool { at >= w.since && (w.until < 0 ||
 priv fn last_use(used: Vec<i64>, i: u64) -> i64 { if i < used.len() { used[i] } else { 0i64 } }
 
 /// Only projects: all that fit, or with nothing but filters all there are, the ones used last first.
-pub fn App.gather_projects(mut s: App, w: Wish, all: Vec<Goal>, ours: Vec<bool>, used: Vec<i64>, ask: Vector) {
+pub fn App.gather_projects(mut s: App, w: Wish, ours: Vec<bool>, used: Vec<i64>, ask: Vector) {
     s.quotes.clear()
     let some: Vec<u64> = []
-    for i in 0..all.len() { let much = s.full.list[i].bytes; if ours[i] && much >= w.least && (w.most < 0 || much <= w.most) && w.in_time(last_use(used, i)) { some.push(i) } }
+    for i in 0..s.full.list.len() { let much = s.full.list[i].bytes; if ours[i] && much >= w.least && (w.most < 0 || much <= w.most) && w.in_time(last_use(used, i)) { some.push(i) } }
     if w.words.len() == 0 {
         if w.ranked && w.rank == .Biggest { some.sort_by({ a, b => s.full.list[b].bytes.cmp(s.full.list[a].bytes) }) } else { some.sort_by({ a, b => last_use(used, b).cmp(last_use(used, a)) }) }
-        s.put_group("Projects", "", some.map({ i => all[i].clone() }))
+        s.put_group("Projects", "", some.map({ i => s.project_goal(i, used) }))
     } else {
-        s.offer_used("Projects", "", some.map({ i => all[i].clone() }), w.said(), some.len(), some.map({ i => last_use(used, i) }))
-        let left: Vec<bool> = Vec.filled(all.len(), false)
+        s.offer_projects("", some, w.said(), some.len(), used)
+        let left: Vec<bool> = Vec.filled(ours.len(), false)
         for i in some { left[i] = true }
-        s.append("Projects about this", "", s.projects_about(ask, all, left, all.len()))
+        s.append("Projects about this", "", s.projects_about(ask, left, used, ours.len()))
     }
     if s.chosen >= s.found.len() { s.chosen = 0 }
 }
 
-/// Sessions by their titles, and when each was last used.
-pub fn App.told_goals(s: App, w: Wish) -> (Vec<Goal>, Vec<i64>) {
-    let (out, when): (Vec<Goal>, Vec<i64>) = ([], [])
+/// Those of `some` projects whose name fits.
+pub fn App.offer_projects(mut s: App, more: str, some: Vec<u64>, query: str, most: u64, used: Vec<i64>) {
+    s.offer_named("Projects", more, some.map({ i => s.full.list[i].name.clone() }), query, most, some.map({ i => last_use(used, i) }), { a, k => a.project_goal(some[k], used) })
+}
+
+/// Those of `some` sessions whose title fits.
+pub fn App.offer_sessions(mut s: App, more: str, some: Vec<u64>, query: str, most: u64) {
+    s.offer_named("Sessions", more, some.map({ i => shorter(s.briefs[i].title, 60) }), query, most, some.map({ i => s.briefs[i].ended }), { a, k => a.session_goal(some[k]) })
+}
+
+priv fn App.session_goal(s: App, i: u64) -> Goal {
+    let b = s.briefs[i]
+    Goal { name: shorter(b.title, 60), about: "${ago_text(b.ended / 1000, s.now_s)}, ${b.teller.name()}", icon: "clock", go: .Quote(i, NOWHERE) }
+}
+
+/// The sessions that can be found by their title.
+pub fn App.told_in(s: App, w: Wish) -> Vec<u64> {
+    let out: Vec<u64> = []
     let part = s.seeks_in().len() > 0
     for i in 0..s.briefs.len() {
         let b = s.briefs[i]
         if b.inner || b.bare || (part && !s.counts(b.key)) || !w.in_time(b.ended / 1000) { continue }
-        out.push(Goal { name: shorter(b.title, 60), about: "${ago_text(b.ended / 1000, s.now_s)}, ${b.teller.name()}", icon: "clock", go: .Quote(i, NOWHERE) })
-        when.push(b.ended)
+        out.push(i)
     }
-    (out, when)
+    out
 }
 
 /// Only sessions: those whose title fits, then those in which it was said. With nothing but filters all of them, the last ones first.
 pub fn App.gather_sessions(mut s: App, w: Wish, query: str, study: Mutex<Study>) needs { EventSys } {
-    let (told, when) = s.told_goals(w)
+    let told = s.told_in(w)
     if w.words.len() == 0 {
         s.quotes.clear()
-        let order: Vec<u64> = Vec.from_fn(told.len(), { i => i })
-        order.sort_by({ a, b => when[b].cmp(when[a]) })
-        s.put_group("Sessions", "", order.map({ i => told[i].clone() }))
+        told.sort_by({ a, b => s.briefs[b].ended.cmp(s.briefs[a].ended) })
+        s.put_group("Sessions", "", told.map({ i => s.session_goal(i) }))
     } else {
-        s.offer_used("Sessions", "", told, w.said(), told.len(), when)
+        s.offer_sessions("", told, w.said(), told.len())
         study.with { mut t => t.ask.push(.Said(query.clone())) }
         EventSys.nudge()
         s.show_quotes()
@@ -285,6 +302,9 @@ pub fn App.take_sought(mut s: App, study: Mutex<Study>) needs { std.sys.Clock } 
 /// How long the list waits for sessions, and for files, before it shows what's there. In nanoseconds.
 pub const SAID_WAIT: u64 = 450_000_000
 pub const FILES_WAIT: u64 = 700_000_000
+
+/// Whether the files for these words aren't there yet.
+pub fn App.seeks_files(s: App) -> bool { let q = std.text.trim(s.query); q != "" && s.sought.query != q }
 
 /// Whether there's more to come for these words that's worth waiting for. Files, sessions and names come one after
 /// the other, and each would push the others around.

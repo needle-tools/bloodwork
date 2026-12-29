@@ -11,7 +11,7 @@ priv fn one(name: str, title: str, days: i64, all: Vec<(u64, u32, str)>, mut int
     Session { file: "/$name", id: name.clone(), title: title.clone(), began: at, ended: at }
 }
 
-priv fn names(all: Vec<Session>, query: str, raw: std.bytes.Bytes) -> Vec<str> needs { std.tasks.Tasks } {
+priv fn names(all: Vec<Session>, query: str, raw: std.bytes.Bytes) -> Vec<str> needs { UnpackSys, std.tasks.Tasks } {
     recall(all, want_of(query), Vector {}, Vectors {}, raw.view_of(), THEN, 6).map({ f => all[f.session].id.clone() })
 }
 
@@ -27,7 +27,7 @@ test "a question keeps only the words that say something" {
 }
 
 test "the session that's about it comes before one that mentions it" {
-    provide { std.tasks.PoolTasks } {
+    provide { UnpackSys, std.tasks.PoolTasks } {
         let raw = std.bytes.Bytes.new()
         let all: Vec<Session> = [
             one("mention", "Tidy the shop", 0, [(0, BY_USER, "tidy up the shop please"), (10, BY_AGENT, "There's also a gltf file here.")], mut raw),
@@ -44,7 +44,7 @@ test "the session that's about it comes before one that mentions it" {
 }
 
 test "of two alike, the last one is the one from last time" {
-    provide { std.tasks.PoolTasks } {
+    provide { UnpackSys, std.tasks.PoolTasks } {
         let raw = std.bytes.Bytes.new()
         let all: Vec<Session> = [
             one("old", "Trailer", 200, [(0, BY_USER, "make a trailer"), (5, BY_USER, "the trailer again")], mut raw),
@@ -56,7 +56,7 @@ test "of two alike, the last one is the one from last time" {
 }
 
 test "what a helper said is found under the session that started it" {
-    provide { std.tasks.PoolTasks } {
+    provide { UnpackSys, std.tasks.PoolTasks } {
         let raw = std.bytes.Bytes.new()
         let all: Vec<Session> = [
             one("main", "Garden plan", 3, [(0, BY_USER, "plan the garden")], mut raw),
@@ -110,8 +110,7 @@ test "a session whose title fits comes before files with a longer name, and only
     provide { std.sys.Host } {
         let s = App { jump: true, now_s: 1_000_000, briefs: [a_brief("Paint the fence", 1, 900_000), a_brief("Kiln repairs on Monday", 2, 800_000), a_brief("Kiln", 3, 700_000)] }
         s.query = "kiln"
-        let (told, when) = s.told_goals(Wish.read("kiln", s.now_s, ""))
-        s.offer_used("Sessions", "kind:session", told, "kiln", 3, when)
+        s.offer_sessions("kind:session", s.told_in(Wish.read("kiln", s.now_s, "")), "kiln", 3)
         s.append("2 files", "kind:file", [Goal { name: "kilnfire.c", about: "", icon: "file", go: .ShowFull("/a/kilnfire.c") }])
         s.rank_found()
         assert s.found.map({ g => g.name.clone() }) == ["Kiln", "Kiln repairs on Monday", "kilnfire.c"]
@@ -133,11 +132,10 @@ test "only sessions, only projects or only files" {
 test "only projects are the ones used last first, without a word" {
     let s = App { now_s: 1_000_000 }
     for (name, bytes) in [("oven", 5i64), ("kiln", 90), ("fence", 7)] { s.full.list.push(Project { id: 1u32, path: "/a/$name", name: name.clone(), bytes }) }
-    let all: Vec<Goal> = [Goal { name: p.name.clone(), about: "", icon: "", go: .Query(p.name.clone()) } for p in s.full.list]
-    s.gather_projects(Wish.read("kind:project", 0, ""), all, [true, true, true], [10, 0, 30], Vector {})
+    s.gather_projects(Wish.read("kind:project", 0, ""), [true, true, true], [10, 0, 30], Vector {})
     assert s.found.map({ g => g.name.clone() }) == ["fence", "oven", "kiln"]
     s.found = []
-    s.gather_projects(Wish.read("kind:project by:size", 0, ""), all, [true, true, false], [10, 0, 30], Vector {})
+    s.gather_projects(Wish.read("kind:project by:size", 0, ""), [true, true, false], [10, 0, 30], Vector {})
     assert s.found.map({ g => g.name.clone() }) == ["kiln", "oven"]
 }
 
@@ -163,7 +161,7 @@ test "Claude's notes to itself aren't something someone asked" {
 }
 
 test "without the text model sessions are still found by their words" {
-    provide { std.tasks.PoolTasks } {
+    provide { UnpackSys, std.tasks.PoolTasks } {
         let raw = std.bytes.Bytes.new()
         let all: Vec<Session> = [one("a", "Kiln", 1, [(0, BY_USER, "heat the kiln")], mut raw)]
         all[0].asks = ["heat the kiln"]
@@ -174,7 +172,7 @@ test "without the text model sessions are still found by their words" {
 }
 
 test "one question that has it all comes before a long session with a bit of it here and there" {
-    provide { std.tasks.PoolTasks } {
+    provide { UnpackSys, std.tasks.PoolTasks } {
         let raw = std.bytes.Bytes.new()
         let much: Vec<(u64, u32, str)> = []
         for i in 0u64..60 { much.push((i * 10, BY_USER, if i % 3 == 0 { "the oven" } else if i % 3 == 1 { "a timer" } else { "it beeps" })) }
@@ -184,7 +182,7 @@ test "one question that has it all comes before a long session with a bit of it 
 }
 
 test "a misspelt word finds what was meant" {
-    provide { std.tasks.PoolTasks } {
+    provide { UnpackSys, std.tasks.PoolTasks } {
         let raw = std.bytes.Bytes.new()
         let all: Vec<Session> = [one("a", "Taxes", 1, [(0, BY_USER, "read the invoices")], mut raw), one("b", "Bread", 1, [(0, BY_USER, "bake bread")], mut raw)]
         all[0].asks = ["read the invoices"]
@@ -194,7 +192,7 @@ test "a misspelt word finds what was meant" {
 }
 
 test "what the language model finds comes before what only has the words" {
-    provide { std.tasks.PoolTasks } {
+    provide { UnpackSys, std.tasks.PoolTasks } {
         let raw = std.bytes.Bytes.new()
         let all: Vec<Session> = [
             one("a", "Shop", 1, [(0, BY_USER, "Move the shop to another host"), (10, BY_AGENT, "Done")], mut raw),
@@ -205,5 +203,36 @@ test "what the language model finds comes before what only has the words" {
         near.insert((mark_of(std.bytes.of_str("/b")), 0), 0.7); near.insert((mark_of(std.bytes.of_str("/a")), 0), 0.3)
         assert recall_by(all, want_of("shop host"), Vector {}, Vectors {}, Sense { near, on: true }, raw.view_of(), THEN, 6)[0].session == 1
         assert recall(all, want_of("shop host"), Vector {}, Vectors {}, raw.view_of(), THEN, 6)[0].session == 0
+    }
+}
+
+test "sessions are only copied again when they've changed, and without what was done" {
+    provide { UnpackSys, std.tasks.PoolTasks, std.sys.Host } {
+        let study = Mutex.new(Study {})
+        let q = Session { file: "/a", id: "a", title: "Bake bread", asks: ["bake"] }
+        q.add(0, 0, PROMPT, "/a", 0u8)
+        q.add(5, 0, EDIT, "/a", 0u8)
+        study.with { mut u => u.sessions = [q.clone()]; u.told_of = 1 }
+        let known = Memory {}
+        known.refresh(study, Model {})
+        assert known.all.len() == 1 && known.all[0].title == "Bake bread" && known.all[0].asks == ["bake"]
+        assert known.all[0].steps.map({ t => t.line }) == [0u64]
+        // Nobody said that anything changed.
+        study.with { mut u => u.sessions[0].title = "Bake rolls" }
+        known.refresh(study, Model {})
+        assert known.all[0].title == "Bake bread"
+        study.with { mut u => u.told_of = 2 }
+        known.refresh(study, Model {})
+        assert known.all[0].title == "Bake rolls" && known.titles.scales.len() == 1
+        let _ = Mutex.into_inner(move study)
+    }
+}
+
+test "a search in sessions that's late finds nothing" {
+    provide { UnpackSys, std.tasks.PoolTasks } {
+        let raw = std.bytes.Bytes.new()
+        let all: Vec<Session> = [one("a", "Kiln", 1, [(0, BY_USER, "heat the kiln")], mut raw)]
+        assert recall_until(all, want_of("kiln"), Vector {}, Vectors {}, Sense {}, raw.view_of(), THEN, 6, .None).len() == 1
+        assert recall_until(all, want_of("kiln"), Vector {}, Vectors {}, Sense {}, raw.view_of(), THEN, 6, .Some(UnpackSys.asked() + 1000)).len() == 0
     }
 }

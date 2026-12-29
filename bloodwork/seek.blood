@@ -19,7 +19,7 @@ pub struct Catch { pub run: u32, pub file: u32, pub dir: u32, pub score: u64 }
 pub struct Harvest {
     pub count: u64 = 0
     pub bytes: i64 = 0
-    /// How many there are of each kind.
+    /// How many there are of each kind, when some of them are asked for.
     pub kinds: Vec<u64> = []
     pub hits: Vec<Catch> = []
     /// Folders whose own name fits, the best first, and how many there are.
@@ -97,11 +97,12 @@ priv fn look_at_folders(t: Tree, ask: Vec<u8>) -> Vec<u32> needs { std.tasks.Tas
 }
 
 /// The same for each name of a file, those in files first.
-priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64) -> Vec<u32> needs { FileSys, std.tasks.Tasks } {
+priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: Option<u64>) -> Vec<u32> needs { FileSys, std.tasks.Tasks } {
     let out: Vec<u32> = Vec.filled(t.shelf.names(), 0u32)
     let first_late = t.shelf.names_late()
     let go = FileSys.marker()
     std.tasks.par_for_chunks_mut(mut out, NAMES_AT_ONCE, { i, mut part =>
+        if is_late(turn) { return }
         let from = i * NAMES_AT_ONCE
         let to = from + part.len
         for b in t.shelf.bases {
@@ -233,7 +234,9 @@ pub fn Tree.calmness(t: Tree) -> Vec<u8> {
 }
 
 /// Finds what's asked for. `most` is how many files to name, and `sums` whether each folder should say how much of it was found.
-pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { t.look_in_turn(w, most, sums, calm, .None) }
+/// The same, but what it finds is of no use once `is_late` says so.
+priv fn Tree.look_in_turn(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>, turn: Option<u64>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let out = Harvest { kinds: Vec.filled(KINDS_WIDE, 0u64) }
     if !t.shelf.on || !w.any() { return out }
     let began = std.perf.now_ns()
@@ -263,9 +266,11 @@ pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> 
     if w.inside != "" { full = full | IN_BIT; if !from_top(w.inside) { ask_for(mut folders_, 13u8, 3u8, std.bytes.of_str(w.inside)) } }
     let want = w.kinds | (if w.ends.len() > 0 { 1u64 << CHOSEN.to_u32() } else { 0u64 })
     if want != 0 { full = full | KIND_BIT }
-    let table = ending_table(w.ends)
+    // Working out the kind of every name takes longer than looking for a word in it.
+    let table: Vec<u64> = if want != 0 { ending_table(w.ends) } else { [] }
 
-    let look = look_at_files(t, names_, table, want)
+    let look = look_at_files(t, names_, table, want, turn)
+    if is_late(turn) { return out }
     let named = std.perf.now_ns()
     let about = look_at_folders(t, folders_)
     let m = t.fold_marks(w, about, slashed, calm)
@@ -278,8 +283,9 @@ pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> 
     }
     t.folders_like(w, m, full, most, mut out)
     let folded = std.perf.now_ns()
+    if is_late(turn) { return out }
     if !w.folders {
-        let (each, limits) = t.go_through_files(w, m, full, look, most, sums, mut out)
+        let (each, limits) = t.go_through_files(w, m, full, look, most, sums, turn, mut out)
         if sums { out.sifter = .Some(Sifter { sums: each, dirs: std.mem.take(mut m.dirs), ready: std.mem.take(mut m.ready), names: names_.clone(), table: std.slice.to_vec(table), kinds: want, want: limits }) }
     }
     let done = std.perf.now_ns()
@@ -300,7 +306,11 @@ pub struct Lay {
     pub used: Vec<u32> = []
     /// Only these folders are looked into, when there are any.
     pub within: Vec<str> = []
+    /// Someone types, and this is `EventSys.asked` for these words. Once it's another number, nobody wants to know any more.
+    pub turn: Option<u64> = .None
 }
+/// Whether the rest of a search can be left out, because someone typed something else since `turn`.
+pub fn is_late(turn: Option<u64>) -> bool needs { FileSys } { if turn is .Some(n) { FileSys.asked() != n } else { false } }
 pub const NEVER: u32 = 1u32
 /// A project that was only ever downloaded has new files, but nobody touched them. So they count as that much older.
 priv const ONLY_THERE: i64 = 90 * DAY
@@ -360,10 +370,11 @@ priv fn in_order_of_fit(names: Vec<(bool, Option<Fit>, i64)>) -> Vec<u64> {
 pub fn Tree.hunt(t: Tree, w: Wish, most: u64, sums: bool, l: Lay, now: i64) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let sorting = w.rank == .Best && w.words.len() > 0 && most > 0
     let room = if sorting { std.num.max(most, SORTED) } else { most }
-    let (how, out) = (w.clone(), t.look_for(w, room, sums, l.near))
+    let (how, out) = (w.clone(), t.look_in_turn(w, room, sums, l.near, l.turn))
+    if is_late(l.turn) { return out }
     if out.count == 0 && out.dir_count == 0 && w.words.len() > 0 {
         let eased = w.eased()
-        let h = t.look_for(eased, room, sums, l.near)
+        let h = t.look_in_turn(eased, room, sums, l.near, l.turn)
         if h.count > 0 || h.dir_count > 0 { how = move eased; out = move h; out.nearly = true }
     }
     if !sorting { return out }
@@ -405,7 +416,7 @@ priv fn Tree.folders_like(t: Tree, w: Wish, m: Marks, full: u16, most: u64, mut 
     out.dirs = top.map({ x => x.1 })
 }
 
-priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u32>, most: u64, sums: bool, mut out: Harvest) -> (Vec<i64>, Vec<u32>) needs { FileSys, std.tasks.Tasks } {
+priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u32>, most: u64, sums: bool, turn: Option<u64>, mut out: Harvest) -> (Vec<i64>, Vec<u32>) needs { FileSys, std.tasks.Tasks } {
     let want: Vec<u32> = [
         full.to_u32(), (full & IN_BIT).to_u32(), small_size(w.least), if w.most >= 0 { small_size(w.most) } else { 0xFFFF_FFFFu32 },
         small_time(w.since), if w.until >= 0 { small_time(w.until) } else { 0xFFFF_FFFFu32 },
@@ -428,7 +439,7 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
         let runs: Vec<u64> = Vec.filled(if sums { RUNS_AT_ONCE } else { 0u64 }, 0u64)
         loop {
             let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            if i >= jobs.len() { break }
+            if i >= jobs.len() || is_late(turn) { break }
             let (b, a) = jobs[i]
             for r in mut runs { r = 0 }
             if b == NOWHERE { fit_late(t.shelf.name, t.shelf.size, t.shelf.time, t.shelf.lines, a, std.num.min(late, a + RUNS_AT_ONCE), t.shelf.at, folders, m.ready, look[first_late..look.len()], want, mut got, mut runs) }
