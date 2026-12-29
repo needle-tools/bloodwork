@@ -69,6 +69,9 @@ priv const DEEP_FLAGS: u32 = 0x7u32
 priv const RESET_FLAGS: u32 = 0x28u32
 priv const ROOT_CHANGED: u32 = 0x20u32
 priv const HISTORY_DONE: u32 = 0x10u32
+/// Added here: what's missing is from before the listening began.
+priv const PAST_LOST: u32 = 0x800000u32
+pub fn of_past(flags: u32) -> bool { (flags & PAST_LOST) != 0u32 }
 /// Only says how far things have been heard. Windows sends these.
 priv const SO_FAR: u32 = 0x40u32
 priv const DATA_VOLUME: str = "/System/Volumes/Data"
@@ -80,10 +83,14 @@ pub struct Heard {
     pub last: u64 = 0
     /// Everything that happened while we weren't running has arrived.
     pub caught_up: bool = false
+    /// Up to which event all has been told then, or 0.
+    pub until: u64 = 0
     /// The log can't be trusted: read everything again.
     pub reset: bool = false
     /// Some weren't delivered, but are in the log.
     pub missed: bool = false
+    /// Some of those are from before the listening began.
+    pub past: bool = false
 }
 
 /// The path as the index knows it. The data volume also shows up under its own mount point.
@@ -113,13 +120,13 @@ pub fn Index.hear(mut ix: Index, raw: [u8]) -> Heard {
         let n = std.bytes.load_u32_le(raw, at + 12).to_u64()
         let path = raw[(at + 16)..(at + 16 + n)]
         at += 16 + n
-        if (flags & HISTORY_DONE) != 0u32 { out.caught_up = true; continue }
+        if (flags & HISTORY_DONE) != 0u32 { out.caught_up = true; out.until = event; continue }
         let (from, to) = plain_path(path)
         // Another place's folder was replaced.
         if (flags & RESET_FLAGS) != 0u32 { if (flags & ROOT_CHANGED) == 0u32 || from == to || above(path[from..to], ix.tree.root) || std.bytes.eq(path[from..to], ix.tree.root) { out.reset = true }; continue }
         if event > out.last { out.last = event }
         if (flags & SO_FAR) != 0u32 { continue }
-        if only_late(flags) { out.missed = true; continue }
+        if only_late(flags) { out.missed = true; if of_past(flags) { out.past = true }; continue }
         let (id, _exact) = if from == to { (0u32, true) } else { ix.tree.locate(path[from..to]) }
         if id == NONE {
             // Something above the measured folder: then everything in it may have changed.

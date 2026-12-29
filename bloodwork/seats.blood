@@ -183,8 +183,8 @@ pub fn Live.listen_all(mut l: Live, from: u64) needs { EventSys } { for k in 0..
 
 /// Nothing that was waiting to be told got here.
 pub fn Live.miss_all(mut l: Live) {
-    if l.seats.len() == 0 { if l.ledger.hear(Heard { missed: true }, now_ms()) { l.index.ask_again(0u32) }; return }
-    for k in 0..l.seats.len() { if !l.seats[k].away && l.seats[k].ledger.hear(Heard { missed: true }, now_ms()) { l.index.ask_again(l.seats[k].id) } }
+    if l.seats.len() == 0 { if l.ledger.hear(Heard { missed: true, past: true }, now_ms()) { l.index.ask_again(0u32) }; return }
+    for k in 0..l.seats.len() { if !l.seats[k].away && l.seats[k].ledger.hear(Heard { missed: true, past: true }, now_ms()) { l.index.ask_again(l.seats[k].id) } }
 }
 
 /// Hears again what's missing, where it's time for that. Says whether anything was.
@@ -263,7 +263,7 @@ pub fn Live.hear_seats(mut l: Live, raw: [u8]) needs { EventSys } {
         // The place itself went away or was replaced. Whether its disk is there is looked at apart.
         if !done && (flags & RESET_FLAGS) != 0u32 { l.scan_seat(k, EventSys.now_at(std.bytes.of_str(l.seats[k].path))); continue }
         let late = !done && only_late(flags)
-        if l.seats[k].ledger.hear(Heard { last: if done { 0 } else { id }, caught_up: done, missed: late }, now_ms()) { l.index.ask_again(l.seats[k].id) }
+        if l.seats[k].ledger.hear(Heard { last: if done { 0 } else { id }, caught_up: done, until: if done { id } else { 0 }, missed: late, past: late && of_past(flags) }, now_ms()) { l.index.ask_again(l.seats[k].id) }
         if done || late { continue }
         if (flags & SO_FAR) != 0u32 { continue }
         let (from, to) = plain_path(path)
@@ -290,7 +290,7 @@ pub fn Live.settle_seats(mut l: Live, now_s: i64, now: u64) {
             l.seek = true
             l.all_changed = true
             changed = true
-        } else if phase == .CatchingUp && l.seats[k].ledger.replayed && !l.seats[k].ledger.lost { l.seats[k].phase = .Live; changed = true }
+        } else if phase == .CatchingUp && l.seats[k].ledger.replayed { l.seats[k].phase = .Live; changed = true }
         let at = l.seats[k].place.event
         if l.seats[k].ledger.settle(mut at, now) || l.seats[k].ledger.heard > at { l.seats[k].place.event = at; l.seats[k].dirty = true; l.dirty = true }
     }

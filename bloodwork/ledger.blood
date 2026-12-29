@@ -17,6 +17,10 @@ pub struct Ledger {
     pub lost: bool = false
     /// The log is being heard for that.
     pub running: bool = false
+    /// Something new was lost while that's heard. It goes on, and the log is asked once more after it.
+    pub again: bool = false
+    /// Everything up to here has been told, and counts once it's been read.
+    sure: u64 = 0
     /// It's only starting over, so nothing is wrong.
     pub calm: bool = false
     /// Someone needs to hear from here on, which is earlier than what's saved. 0 when nobody does.
@@ -29,48 +33,62 @@ pub struct Ledger {
     marked: u64 = 0
 }
 
+/// Whether what happened before is still being told.
+priv fn Ledger.on_its_way(t: Ledger) -> bool { t.running || (!t.replayed && !t.lost) }
+
 /// Takes in what was heard at `now`, in milliseconds. True when the log doesn't get through either, and all has to be read.
 pub fn Ledger.hear(mut t: Ledger, h: Heard, now: u64) -> bool {
     if h.last > t.heard { t.heard = h.last }
     if h.missed {
         // What's on its way already comes again with the rest.
         if t.lost && !t.running { return false }
-        if t.running { t.tries += 1; t.running = false }
-        t.calm = false
-        // The wait begins again: that the log lost something, too, may be told only after its end.
+        // The wait begins again.
         t.mark = 0
-        t.lost = t.tries < WAITS.len()
-        if t.lost { t.due = now + WAITS[t.tries]; return false }
-        t.tries = 0
-        t.replayed = true
-        return true
+        if h.past {
+            if t.on_its_way() { t.tries += 1; t.running = false }
+            t.calm = false; t.again = false
+            t.lost = t.tries < WAITS.len()
+            if t.lost { t.due = now + WAITS[t.tries]; return false }
+            t.tries = 0
+            t.replayed = true
+            return true
+        }
+        // macOS loses what's new while it reads its log. Starting over each time would never come to an end.
+        if t.on_its_way() { t.again = true } else { t.lost = true; t.calm = false; t.due = now + WAITS[0]; return false }
     }
     // The end of what an earlier one had to tell says nothing about what's missing.
-    if h.caught_up && (!t.lost || t.running) { t.lost = false; t.running = false; t.calm = false; t.tries = 0; t.need = 0; t.replayed = true }
+    if h.caught_up && t.on_its_way() {
+        t.running = false; t.calm = false; t.tries = 0; t.need = 0; t.replayed = true
+        t.sure = std.num.max(t.sure, h.until)
+        t.lost = t.again; t.again = false
+        if t.lost { t.due = now + WAITS[0] }
+    }
     false
 }
 
 /// Everything that was heard has been read. Moves `done` up to where nothing older can come any more, and says if it did.
 pub fn Ledger.settle(mut t: Ledger, mut done: u64, now: u64) -> bool {
-    if !t.replayed || t.lost { return false }
     let moved = false
+    if t.sure > done { done = t.sure; moved = true }
+    t.sure = 0
+    if !t.replayed || t.lost { return moved }
     if t.mark != 0 && now >= t.marked + SKEW_MS { if t.mark > done { done = t.mark; moved = true }; t.mark = 0 }
     if t.mark == 0 && t.heard > done { t.mark = t.heard; t.marked = now }
     moved
 }
 
-/// From where the log should be heard again now, or 0.
+/// From where the log should be heard again now, or 0. What was told last time is read first, so there's less to tell each time.
 pub fn Ledger.ask(mut t: Ledger, done: u64, now: u64) -> u64 {
-    if !t.lost || t.running || now < t.due { return 0 }
+    if !t.lost || t.running || now < t.due || t.sure > done { return 0 }
     t.running = true
     std.num.max(if t.need != 0 { std.num.min(t.need, done) } else { done }, 1)
 }
 
 /// How long until then, in milliseconds.
-pub fn Ledger.rest(t: Ledger, now: u64) -> Option<u64> { if !t.lost || t.running { .None } else if t.due > now { .Some(t.due - now + 1) } else { .Some(0) } }
+pub fn Ledger.rest(t: Ledger, now: u64) -> Option<u64> { if !t.lost || t.running || t.sure != 0 { .None } else if t.due > now { .Some(t.due - now + 1) } else { .Some(0) } }
 
 /// Listening didn't start. It's tried again.
-pub fn Ledger.deaf(mut t: Ledger, now: u64) { t.lost = true; t.running = false; t.due = now + WAITS[WAITS.len() - 1] }
+pub fn Ledger.deaf(mut t: Ledger, now: u64) { t.lost = true; t.running = false; t.again = false; t.due = now + WAITS[WAITS.len() - 1] }
 
 /// Everything is being read again, so it's heard anew from where that begins.
 pub fn Ledger.anew(mut t: Ledger, now: u64) { t = Ledger { lost: true, calm: true, due: now } }

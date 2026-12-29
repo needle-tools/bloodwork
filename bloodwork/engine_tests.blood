@@ -8,16 +8,31 @@ test "catching up ends only when the changed folders have been measured" {
     let l = live_with(.CatchingUp)
     let raw = std.bytes.Bytes.new()
     event(mut raw, 5, 0u32, "/r/a/")
-    event(mut raw, 6, 0x10u32, "/r")
+    event(mut raw, 5, 0x10u32, "/r")
+    event(mut raw, 8, 0u32, "/r/a/")
     l.take_events(raw.view_of(), 100)
     assert l.phase == .CatchingUp
     assert l.place.event == 4
     l.settled(0, 1000)
     assert l.phase == .Live
-    // An older one may still come for a while.
-    assert l.place.event == 4
-    l.settled(0, 1000 + SKEW_MS)
+    // All of the past has been told. After that, an older one may still come for a while.
     assert l.place.event == 5
+    l.settled(0, 1000 + SKEW_MS)
+    assert l.place.event == 8
+}
+
+test "losing something new while macOS reads its log doesn't keep it from being up to date" {
+    let l = live_with(.CatchingUp)
+    let raw = std.bytes.Bytes.new()
+    event(mut raw, 5, 0u32, "/r/a/")
+    event(mut raw, 9, 3u32, "/")
+    event(mut raw, 7, 0x10u32, "/r")
+    l.take_events(raw.view_of(), 100)
+    l.index.shallow.clear()
+    l.settled(0, 1000)
+    assert l.phase == .Live && l.place.event == 7 && l.index.again.len() == 0
+    // What was lost is asked for from there on.
+    assert l.ledger.ask(l.place.event, u64.MAX) == 7
 }
 
 test "a log that can't be trusted starts a new scan and keeps the growth baseline" {
@@ -68,9 +83,11 @@ test "changes macOS couldn't deliver come from its log, and until then a snapsho
     l.settled(0, SKEW_MS)
     assert l.place.event == 50 && l.ledger.ask(l.place.event, u64.MAX) == 50
     let rest = std.bytes.Bytes.new()
-    event(mut rest, 61, 0x10u32, "/r")
+    event(mut rest, 58, 0x10u32, "/r")
     l.take_events(rest.view_of(), 100)
     l.settled(0, 0)
+    // The log says that all is told up to there, and the rest counts a while later.
+    assert l.place.event == 58
     l.settled(0, SKEW_MS)
     assert l.place.event == 60
     // The kernel's own losses aren't in the log.

@@ -20,7 +20,10 @@
 
 static struct {
     pthread_mutex_t  mu;
-    FSEventStreamRef streams[LANES];  // one per chosen place, mostly just the first
+    // Two per chosen place, mostly just for the first. One tells what happens, the other what happened before
+    // it began, and ends with that. While macOS reads the past it can't keep up with what's new, and loses that.
+    FSEventStreamRef streams[LANES], past[LANES];
+    uint64_t         began[LANES];
     dispatch_queue_t queue;
     uint8_t         *buf;
     size_t           len, cap;
@@ -47,15 +50,57 @@ static void put(uint64_t id, uint32_t flags, const char *path, uint32_t n) {
     g.len = need;
 }
 
+enum { DONE = 0x10, LOST = 0x06, PAST_LOST = 0x800000 };
+
+static void close_stream(FSEventStreamRef *s) {
+    if (!*s) return;
+    FSEventStreamStop(*s);
+    FSEventStreamInvalidate(*s);
+    FSEventStreamRelease(*s);
+    *s = NULL;
+}
+
 static void on_events(ConstFSEventStreamRef s, void *ctx, size_t count, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
     (void)s;
     const uint32_t lane = (uint32_t)(uintptr_t)ctx << 24;
     char **names = paths;
     pthread_mutex_lock(&g.mu);
     bool was_empty = g.len == 0 && !g.overflow;
-    for (size_t i = 0; i < count; i++) put(ids[i], (flags[i] & 0xFFFFFFu) | lane, names[i], (uint32_t)strlen(names[i]));
+    for (size_t i = 0; i < count; i++) if (!(flags[i] & DONE)) put(ids[i], (flags[i] & 0x7FFFFFu) | lane, names[i], (uint32_t)strlen(names[i]));
+    const bool any = g.len > 0 || g.overflow;
     pthread_mutex_unlock(&g.mu);
-    if (was_empty) { ssize_t ignored = write(g.fds[1], "e", 1); (void)ignored; }
+    if (was_empty && any) { ssize_t ignored = write(g.fds[1], "e", 1); (void)ignored; }
+}
+
+// The end says up to which event all has been told now. What's newer, or lost of that, is for the other stream.
+static void on_past(ConstFSEventStreamRef s, void *ctx, size_t count, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
+    (void)s;
+    const uint64_t k = (uint64_t)(uintptr_t)ctx;
+    const uint32_t lane = (uint32_t)k << 24;
+    char **names = paths;
+    bool done = false;
+    pthread_mutex_lock(&g.mu);
+    bool was_empty = g.len == 0 && !g.overflow;
+    for (size_t i = 0; i < count && !done; i++) {
+        done = flags[i] & DONE;
+        if (done) put(g.began[k], DONE | lane, "", 0);
+        else if (ids[i] <= g.began[k]) put(ids[i], (flags[i] & 0x7FFFFFu) | (flags[i] & LOST ? PAST_LOST : 0) | lane, names[i], (uint32_t)strlen(names[i]));
+    }
+    const bool any = g.len > 0 || g.overflow;
+    pthread_mutex_unlock(&g.mu);
+    if (was_empty && any) { ssize_t ignored = write(g.fds[1], "e", 1); (void)ignored; }
+    if (done) close_stream(&g.past[k]);
+}
+
+static FSEventStreamRef open_stream(FSEventStreamCallback told, void *ctx, CFArrayRef all, uint64_t since, double latency, FSEventStreamCreateFlags flags, dispatch_queue_t queue) {
+    FSEventStreamContext which = { .info = ctx };
+    FSEventStreamRef s = FSEventStreamCreate(NULL, told, &which, all, since, latency, flags);
+    if (!s) return NULL;
+    FSEventStreamSetDispatchQueue(s, queue);
+    if (FSEventStreamStart(s)) return s;
+    FSEventStreamInvalidate(s);
+    FSEventStreamRelease(s);
+    return NULL;
 }
 
 // Starts watching 'path' from event 'since', or from now when it's 0. Returns 1 when it started.
@@ -69,17 +114,20 @@ uint64_t bloodwork_events_start_lane(uint64_t lane, const uint8_t *path, size_t 
     if (!p) return 0;
     CFArrayRef all = CFArrayCreate(NULL, (const void **)&p, 1, &kCFTypeArrayCallBacks);
     CFRelease(p);
-    FSEventStreamContext which = { .info = (void *)(uintptr_t)lane };
-    FSEventStreamRef s = FSEventStreamCreate(NULL, on_events, &which, all, since ? since : kFSEventStreamEventIdSinceNow,
-                                   (double)latency_ms / 1000.0, kFSEventStreamCreateFlagWatchRoot);
-    CFRelease(all);
-    if (!s) return 0;
     if (!g.queue) g.queue = dispatch_queue_create("tools.needle.bloodwork.events", DISPATCH_QUEUE_SERIAL);
-    FSEventStreamSetDispatchQueue(s, g.queue);
-    if (FSEventStreamStart(s)) { g.streams[lane] = s; return 1; }
-    FSEventStreamInvalidate(s);
-    FSEventStreamRelease(s);
-    return 0;
+    void *which = (void *)(uintptr_t)lane;
+    const double latency = (double)latency_ms / 1000.0;
+    // On the queue, so the end of the past can't come before it's known which stream that is.
+    __block bool fine = false;
+    dispatch_sync(g.queue, ^{
+        g.began[lane] = FSEventsGetCurrentEventId();
+        g.streams[lane] = open_stream(on_events, which, all, since ? g.began[lane] : kFSEventStreamEventIdSinceNow, latency, kFSEventStreamCreateFlagWatchRoot, g.queue);
+        if (g.streams[lane] && since) g.past[lane] = open_stream(on_past, which, all, since, latency, kFSEventStreamCreateFlagNone, g.queue);
+        fine = g.streams[lane] && (!since || g.past[lane]);
+        if (!fine) close_stream(&g.streams[lane]);
+    });
+    CFRelease(all);
+    return fine;
 }
 
 uint64_t bloodwork_events_start(const uint8_t *path, size_t len, uint64_t since, uint64_t latency_ms) {
@@ -88,12 +136,8 @@ uint64_t bloodwork_events_start(const uint8_t *path, size_t len, uint64_t since,
 
 void bloodwork_events_stop_lane(uint64_t lane) {
     if (lane >= LANES || !g.streams[lane]) return;
-    FSEventStreamStop(g.streams[lane]);
-    FSEventStreamInvalidate(g.streams[lane]);
-    FSEventStreamRelease(g.streams[lane]);
-    g.streams[lane] = NULL;
     // The queue is serial, so after this no callback is still running.
-    dispatch_sync(g.queue, ^{});
+    dispatch_sync(g.queue, ^{ close_stream(&g.streams[lane]); close_stream(&g.past[lane]); });
 }
 
 // The same place again from an earlier event. What it had still to tell comes again with that, and
@@ -152,40 +196,48 @@ uint64_t bloodwork_events_take(uint8_t *out, size_t cap) {
 
 // A second stream, for the places beside the folder of the map. Whoever asks for its events does so
 // now and then, so nothing is woken up for them. Same records as above.
-static struct { pthread_mutex_t mu; FSEventStreamRef stream; dispatch_queue_t queue; uint8_t *buf; size_t len, cap; bool lost; uint64_t from, at; } b = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static struct { pthread_mutex_t mu; FSEventStreamRef stream, past; uint64_t began; dispatch_queue_t queue; uint8_t *buf; size_t len, cap; bool lost; uint64_t from, at; } b = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void put_beside(uint64_t id, uint32_t flags, const char *name) {
+    const uint32_t n = (uint32_t)strlen(name);
+    const size_t need = b.len + 16u + n;
+    if (b.lost) return;
+    if (need > b.cap) {
+        size_t cap = b.cap ? b.cap * 2 : 65536;
+        while (cap < need) cap *= 2;
+        uint8_t *grown = cap > BUFFER_MAX ? NULL : realloc(b.buf, cap);
+        if (!grown) { b.lost = true; return; }
+        b.buf = grown;
+        b.cap = cap;
+    }
+    memcpy(b.buf + b.len, &id, 8);
+    memcpy(b.buf + b.len + 8, &flags, 4);
+    memcpy(b.buf + b.len + 12, &n, 4);
+    memcpy(b.buf + b.len + 16, name, n);
+    b.len = need;
+}
 
 static void on_beside(ConstFSEventStreamRef s, void *ctx, size_t count, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
     (void)s; (void)ctx;
-    char **names = paths;
     pthread_mutex_lock(&b.mu);
-    for (size_t i = 0; i < count && !b.lost; i++) {
-        const uint32_t n = (uint32_t)strlen(names[i]);
-        const size_t need = b.len + 16u + n;
-        if (need > b.cap) {
-            size_t cap = b.cap ? b.cap * 2 : 65536;
-            while (cap < need) cap *= 2;
-            uint8_t *grown = cap > BUFFER_MAX ? NULL : realloc(b.buf, cap);
-            if (!grown) { b.lost = true; break; }
-            b.buf = grown;
-            b.cap = cap;
-        }
-        memcpy(b.buf + b.len, &ids[i], 8);
-        memcpy(b.buf + b.len + 8, &flags[i], 4);
-        memcpy(b.buf + b.len + 12, &n, 4);
-        memcpy(b.buf + b.len + 16, names[i], n);
-        b.len = need;
-    }
+    for (size_t i = 0; i < count; i++) if (!(flags[i] & DONE)) put_beside(ids[i], flags[i] & 0x7FFFFFu, ((char **)paths)[i]);
     pthread_mutex_unlock(&b.mu);
 }
 
-static void close_beside(void) {
-    if (!b.stream) return;
-    FSEventStreamStop(b.stream);
-    FSEventStreamInvalidate(b.stream);
-    FSEventStreamRelease(b.stream);
-    b.stream = NULL;
-    dispatch_sync(b.queue, ^{});
+static void on_beside_past(ConstFSEventStreamRef s, void *ctx, size_t count, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
+    (void)s; (void)ctx;
+    bool done = false;
+    pthread_mutex_lock(&b.mu);
+    for (size_t i = 0; i < count && !done; i++) {
+        done = flags[i] & DONE;
+        if (done) put_beside(b.began, DONE, "");
+        else if (ids[i] <= b.began) put_beside(ids[i], (flags[i] & 0x7FFFFFu) | (flags[i] & LOST ? PAST_LOST : 0), ((char **)paths)[i]);
+    }
+    pthread_mutex_unlock(&b.mu);
+    if (done) close_stream(&b.past);
 }
+
+static void close_beside(void) { if (b.queue) dispatch_sync(b.queue, ^{ close_stream(&b.stream); close_stream(&b.past); }); }
 
 void bloodwork_beside_from(const uint8_t *path, size_t len, uint64_t since) {
     (void)path; (void)len;
@@ -206,22 +258,29 @@ uint64_t bloodwork_beside_watch(const uint8_t *lines, size_t len) {
     CFStringRef said = len ? CFStringCreateWithBytes(NULL, lines, (CFIndex)len, kCFStringEncodingUTF8, false) : NULL;
     if (!said) return 0;
     CFArrayRef all = CFStringCreateArrayBySeparatingStrings(NULL, said, CFSTR("\n"));
-    b.stream = FSEventStreamCreate(NULL, on_beside, NULL, all, b.at, 5, kFSEventStreamCreateFlagWatchRoot);
+    if (!b.queue) b.queue = dispatch_queue_create("tools.needle.bloodwork.beside", DISPATCH_QUEUE_SERIAL);
+    __block bool fine = false;
+    dispatch_sync(b.queue, ^{
+        b.began = FSEventsGetCurrentEventId();
+        b.stream = open_stream(on_beside, NULL, all, b.began, 5, kFSEventStreamCreateFlagWatchRoot, b.queue);
+        if (b.stream) b.past = open_stream(on_beside_past, NULL, all, b.at, 5, kFSEventStreamCreateFlagNone, b.queue);
+        fine = b.past != NULL;
+        if (!fine) close_stream(&b.stream);
+    });
     CFRelease(all);
     CFRelease(said);
-    if (!b.stream) return 0;
-    if (!b.queue) b.queue = dispatch_queue_create("tools.needle.bloodwork.beside", DISPATCH_QUEUE_SERIAL);
-    FSEventStreamSetDispatchQueue(b.stream, b.queue);
-    if (FSEventStreamStart(b.stream)) return 1;
-    FSEventStreamInvalidate(b.stream);
-    FSEventStreamRelease(b.stream);
-    b.stream = NULL;
-    return 0;
+    return fine;
 }
 
 // As `bloodwork_events_take`. With `all`, what just happened is waited for.
 uint64_t bloodwork_beside_take(uint8_t *out, size_t cap, uint64_t all) {
-    if (all && b.stream) FSEventStreamFlushSync(b.stream);
+    // On the queue, where the one for the past closes itself. Flushing it from there would wait for itself.
+    if (all) {
+        __block FSEventStreamRef now = NULL, past = NULL;
+        if (b.queue) dispatch_sync(b.queue, ^{ if ((now = b.stream)) FSEventStreamRetain(now); if ((past = b.past)) FSEventStreamRetain(past); });
+        if (past) { FSEventStreamFlushAsync(past); FSEventStreamRelease(past); }
+        if (now) { FSEventStreamFlushSync(now); FSEventStreamRelease(now); }
+    }
     pthread_mutex_lock(&b.mu);
     size_t n = 0;
     const bool lost = b.lost;
