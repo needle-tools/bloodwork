@@ -61,6 +61,9 @@ pub struct Watch {
     pub view: bool = true
     /// The ones to follow, or none for all of them, and whether it began with all of them.
     pub only: Vec<u64> = []
+    /// With a view open, all means those that worked in it.
+    pub apart: bool = false
+    pub ours: Vec<u64> = []
     pub whole: bool = true
     pub tracks: Vec<Track> = []
     /// Which news it has, and how often anything in the lines below has changed.
@@ -105,7 +108,8 @@ pub fn Track.top(k: Track) -> bool { k.r.key == k.r.root }
 pub fn Watch.tint_of(w: Watch, key: u64) -> u32 { for k in w.tracks { if k.r.key == key { return k.shown() } }; TEXT }
 
 /// Whether a session is one of those to follow. Helpers go with the one that started them.
-pub fn Watch.follows(w: Watch, root: u64) -> bool { w.only.len() == 0 || w.only.contains(root) }
+pub fn Watch.follows(w: Watch, root: u64) -> bool { is_followed(w.only, w.apart, w.ours, root) }
+priv fn is_followed(only: Vec<u64>, apart: bool, ours: Vec<u64>, root: u64) -> bool { if only.len() == 0 { !apart || ours.contains(root) } else { only.contains(root) } }
 
 /// Takes in what's new. Sessions keep their colour for as long as they're here.
 pub fn Watch.take(mut w: Watch, all: Vec<Runner>) {
@@ -279,7 +283,7 @@ pub fn App.start_watch(mut s: App, only: Vec<u64>, study: Mutex<Study>) needs { 
     if s.shot != "" { s.say("Not available in a snapshot"); return }
     if s.reel.what != .Nothing { s.untell() }
     s.jump = false; s.theme = false; s.filters_open = false; s.reader.open = false
-    s.watch = Watch { on: true, whole: only.len() == 0, only: only.clone() }
+    s.watch = Watch { on: true, whole: only.len() == 0, only: only.clone(), apart: s.watch.apart, ours: s.watch.ours.clone() }
     s.crew.off = false
     s.listed += 1
     study.with { mut u => u.watched = Watched { on: true } }
@@ -334,7 +338,7 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
     if on == 0.0 && s.watch.much == 0.0 { return }
     s.watch.much = glide(s.watch.much, on, ms, 150.0)
     if s.watch.much != on { s.fading = true }
-    if s.watch.much == 0.0 { s.watch = Watch {}; return }
+    if s.watch.much == 0.0 { s.watch = Watch { apart: s.watch.apart, ours: s.watch.ours.clone() }; return }
     let known = s.watch.version
     let news: Option<(u64, Vec<Runner>)> = if !s.watch.on { .None } else { study.with { mut u =>
         if u.watched.version == known { return .None }
@@ -347,7 +351,7 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
     let root = std.text.from_utf8_lossy(t.root)
     let changed = false
     let w = std.mem.replace(mut s.watch, Watch {})
-    let only = w.only.clone()
+    let (only, apart, ours) = (w.only.clone(), w.apart, w.ours.clone())
     for k in mut w.tracks {
         let been = k.been.len()
         let (was, places) = (k.part, k.next.len())
@@ -368,7 +372,7 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
             let left = list.filter({ a => a.folder != NONE && !t.is_free(a.folder) })
             if q == 0 { k.been = last_stays(left, TRAIL) } else { k.next = left }
         }
-        if k.step(ms, only.len() == 0 || only.contains(k.r.root)) { s.fading = true }
+        if k.step(ms, is_followed(only, apart, ours, k.r.root)) { s.fading = true }
         if k.spark(ms) { s.fading = true }
         if k.been.len() != been || k.next.len() != places || (was < 1.0) != (k.part < 1.0) { changed = true }
         if was < 1.0 && k.part >= 1.0 && s.settings.sound > 0.0 && !s.headless && k.lit > 0.5 { if is_write(k.been[k.been.len() - 1].kind) { DesktopSys.play_pulse(0.2 + 0.6 * (k.slot % 5).to_f64() / 5.0, 0.25) } }
@@ -457,7 +461,11 @@ priv fn App.attention(mut s: App, t: Tree) -> Vec<Spot> {
 priv fn App.steer(mut s: App, t: Tree, ms: f64) {
     if !s.watch.on || !s.watch.view || s.flying || s.pressed || s.zoom_left != 0.0 { return }
     let recaps = s.recaps()
+    // Cells may still be on their way, and it's about where they'll be.
+    let now = s.graph.tops.clone()
+    if s.turn < 1.0 { s.graph.tops = s.settled() }
     let spots: Vec<Spot> = if recaps { [] } else { s.attention(t) }
+    s.graph.tops = move now
     let whole: Option<Camera> = if recaps { s.recap_view() } else { .None }
     if spots.len() == 0 && whole is .None { return }
     let need = area_of(spots)
@@ -686,9 +694,12 @@ pub fn lanes_in(wide: f32, many: u64) -> (u64, f32) {
 }
 
 /// The sessions in the line below, each always at its place. When there's no room for all, the ones that are done go first.
+/// Whether a session has a lane. With a view open, only those that worked in it do.
+priv fn Watch.has_lane(w: Watch, k: Track) -> bool { k.top() && k.here && (!w.apart || w.ours.contains(k.r.key)) }
+
 pub fn Watch.lanes(w: Watch, most: u64) -> Vec<u64> {
     let all: Vec<u64> = []
-    for i in 0..w.tracks.len() { if w.tracks[i].top() && w.tracks[i].here { all.push(i) } }
+    for i in 0..w.tracks.len() { if w.has_lane(w.tracks[i]) { all.push(i) } }
     if all.len() > most {
         all.sort_by_key({ i => (match w.tracks[i].r.doing { .Asking => 0i64, .Finished => 2i64, _ => 1i64 }) * 1000 + w.tracks[i].slot.to_i64() })
         all.truncate(most)
@@ -706,7 +717,7 @@ priv fn draw_watch(s: App, mut v: ui.View<Msg>) {
     let (left, wide) = s.ruler_at()
     let around = v.style(ui.Style { fade_enter: true, fade_exit: true, pad: ui.Insets { left, bottom: 14.0 } })
     let many: u64 = 0
-    for k in s.watch.tracks { if k.top() && k.here { many += 1 } }
+    for k in s.watch.tracks { if s.watch.has_lane(k) { many += 1 } }
     let room = wide - SET_ROOM
     let (fit, each) = lanes_in(room, many)
     let one = s.one_key()
@@ -774,7 +785,7 @@ priv fn App.place_of(s: App, k: Track) -> str {
 pub fn App.watch_goals(s: App) -> Vec<Goal> {
     let out: Vec<Goal> = [Goal { name: if s.watch.on { "Stop following" } else { "Follow live" }, about: if s.watch.on { "" } else { live_text(s.at_work()) }, icon: "live", go: .Watch }]
     if std.text.trim(s.query) == "" || s.watch.on { return out }
-    for b in s.briefs { if out.len() < 6 && s.is_live(b) { out.push(Goal { name: "Follow ${shorter(b.title, 60)}", about: "", icon: "live", go: .WatchOnly(b.key) }) } }
+    for b in s.briefs { if out.len() < 6 && s.counts(b.key) && s.is_live(b) { out.push(Goal { name: "Follow ${shorter(b.title, 60)}", about: "", icon: "live", go: .WatchOnly(b.key) }) } }
     out
 }
 
@@ -782,7 +793,7 @@ priv fn live_text(n: u64) -> str { if n == 0 { "" } else if n == 1 { "1 session 
 
 /// Whether something happened in a session just now.
 pub fn App.is_live(s: App, b: Brief) -> bool { !b.inner && b.title != "" && s.now_s * 1000 - b.ended < OVER_MS }
-pub fn App.at_work(s: App) -> u64 { let n: u64 = 0; for b in s.briefs { if s.is_live(b) { n += 1 } }; n }
+pub fn App.at_work(s: App) -> u64 { let n: u64 = 0; for b in s.briefs { if s.counts(b.key) && s.is_live(b) { n += 1 } }; n }
 
 /// Follows for `lasts` milliseconds as a window does, and says how long the work for a frame takes and how
 /// old what's shown is when it arrives. For images of it, and for measuring.

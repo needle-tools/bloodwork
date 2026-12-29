@@ -253,6 +253,27 @@ pub fn only_these(full: Projects, some: Vec<u64>, name: str) -> Projects {
     alone(full, move nodes, name.clone())
 }
 
+/// Some projects, by place in the list, still in their clusters.
+pub fn only_within(full: Projects, some: Vec<u64>) -> Projects {
+    if some.len() == 0 { return Projects {} }
+    let kept: Vec<bool> = Vec.filled(full.list.len(), false)
+    for i in some { kept[i] = true }
+    let radii: Vec<f64> = Vec.filled(full.list.len(), 30.0f64)
+    for g in full.groups { for n in g.nodes { radii[n.ix] = n.r } }
+    let clusters: Vec<Cluster> = []
+    for c in full.clusters {
+        let k = c.clone()
+        k.members = c.members.filter({ i => kept[i] })
+        k.anchors = c.anchors.filter({ i => kept[i] })
+        if k.members.len() > 0 { clusters.push(move k) }
+    }
+    if clusters.len() == 0 { return Projects {} }
+    let ties: Vec<Tie> = []
+    for l in full.links { if kept[l.user.to_u64()] && kept[l.used.to_u64()] { ties.push(Tie { a: l.user.to_u64(), b: l.used.to_u64(), weight: l.weight, cost: l.cost }) } }
+    let groups = arrange_clusters(clusters, radii, ties)
+    gather(full, move clusters, move groups)
+}
+
 /// A map with a single cluster.
 priv fn alone(full: Projects, move nodes: Vec<Node>, move name: str) -> Projects {
     let (x0, x1, y0, y1) = (std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY)

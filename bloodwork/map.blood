@@ -193,6 +193,8 @@ pub struct Tile {
 pub struct DiskMap {
     /// The outermost cells. When empty, that's the root folder on its own.
     pub tops: Vec<Kid> = []
+    /// There's nothing but the outermost cells, even when there are none.
+    pub bounded: bool = false
     /// Half the width and height of everything.
     pub half: Pt = Pt { x: 1.0, y: 1.0 }
     /// What the panels cover on each side. The view is centred in what's left.
@@ -396,6 +398,25 @@ priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, page: u64, version: u64
     true
 }
 
+/// Makes some folders the outermost cells. They only change places when their sizes really changed.
+pub fn DiskMap.seat(mut m: DiskMap, t: Tree, ids: Vec<u32>) {
+    let now: Vec<(u32, i64)> = []
+    for id in ids {
+        // One that's in another of them is there already.
+        let up = t.dirs[id.to_u64()].up
+        while up != NONE && !ids.contains(up) { up = t.dirs[up.to_u64()].up }
+        let w = counted(t, id, m.only)
+        if up == NONE && w > 0 { now.push((id, w)) }
+    }
+    now.sort_by_key({ k => -k.1 })
+    if now.len() > 0 && still_fits(Nest { kids: m.tops.clone(), rest: 0, checked: 0 }, now) { return }
+    let bytes: Vec<i64> = []
+    for k in now { bytes.push(k.1) }
+    let spots: Vec<Spot> = if now.len() == 1 { [Spot { x: 0.0, y: 0.0, r: 1.0 }].to_vec() } else { pack(folder_radii(bytes)) }
+    m.tops = []
+    for i in 0..now.len() { let up = t.dirs[now[i].0.to_u64()].up; m.tops.push(Kid { id: now[i].0, weight: now[i].1, spot: spots[i], look: folder_look(t, if up == NONE { 0u32 } else { up }, now[i].0) }) }
+}
+
 /// Folders packed into a shared cell of `id`, the one that opens to part `page`.
 pub fn DiskMap.rest_of(m: DiskMap, id: u32, page: u32) -> u64 {
     if m.nest_on(id, std.num.max(page, 1u32).to_u64() - 1) is .Some(k) { m.nests[k].rest } else { 0 }
@@ -420,7 +441,7 @@ pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
         if r < MIN_RADIUS || x + r < 0.0 || y + r < 0.0 || x - r > m.w || y - r > m.h { continue }
         m.cells.push(Drawn { id: k.id, up: NONE, weight: k.weight, depth: 0u32, x, y, r, open: 0.0, alpha: k.there, look: k.look, top: i })
     }
-    if m.tops.len() == 0 { m.cells.push(Drawn {
+    if m.tops.len() == 0 && !m.bounded { m.cells.push(Drawn {
         id: 0u32, up: NONE, weight: t.dirs[0].total, depth: 0u32
         x: m.cx() - c.x * c.zoom, y: m.cy() - c.y * c.zoom, r: c.zoom, open: 1.0, alpha: 1.0, look: Look { tint: 0x243447, phase: 1.0 }
     }) }
@@ -586,7 +607,7 @@ pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
         }
         if skip > 0 { break }
     }
-    if m.tops.len() > 0 && skip == 0 { return m.home() }
+    if (m.tops.len() > 0 || m.bounded) && skip == 0 { return m.home() }
     for k in skip..chain.len() {
         let kid = chain[chain.len() - 1 - k]
         let page: u64 = 0
@@ -646,7 +667,7 @@ pub fn DiskMap.where_is(mut m: DiskMap, t: Tree, folder: u32, name: str) -> Opti
         for top in m.tops { if top.id == chain[chain.len() - 1 - k] { here = top.spot; up = top.id; skip = k + 1; within = 0.96 } }
         if skip > 0 { break }
     }
-    if m.tops.len() > 0 && skip == 0 { return .None }
+    if (m.tops.len() > 0 || m.bounded) && skip == 0 { return .None }
     for k in skip..chain.len() {
         let kid = chain[chain.len() - 1 - k]
         let .Some(next) = m.step_to(here, up, kid, within) else { return .None }

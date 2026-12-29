@@ -1,0 +1,201 @@
+namespace bloodwork
+
+/// Two clusters of projects in three folders, and what three sessions did in them.
+priv fn studio() -> App needs { DesktopSys } {
+    let s = App { mode: .Projects, home: "/Users/ada" }
+    s.resize(1200.0, 800.0)
+    let full = Projects {}
+    let names: [str; 6] = ["/work/shop/web", "/work/shop/api", "/work/shop", "/play/game", "/play/tune", "/attic/old"]
+    let (g, h) = (Group { cluster: 0, x: 0.0, y: 0.0, w: 700.0, h: 300.0, nodes: [] }, Group { cluster: 1, x: 900.0, y: 0.0, w: 700.0, h: 300.0, nodes: [] })
+    for i in 0..6 {
+        full.list.push(Project { id: (i + 1).to_u32(), path: names[i].clone(), name: name_part(names[i]), of: i, phase: i.to_f64() })
+        let n = Node { ix: i, x: (i % 3).to_f64() * 200.0 + (if i < 3 { 0.0 } else { 900.0 }) - 200.0, y: 0.0, r: 40.0 }
+        if i < 3 { g.nodes.push(n) } else { h.nodes.push(n) }
+    }
+    full.clusters = [Cluster { name: "shop", members: [0, 1, 2] }, Cluster { name: "play", members: [3, 4, 5] }]
+    full.groups.push(move g); full.groups.push(move h)
+    full.lay_out()
+    s.full = move full
+    for i in 0..6 { s.by_id.insert((i + 1).to_u32(), i) }
+    s.now_s = 1_000_000
+    s.rescope(.All, true)
+    s
+}
+
+priv fn there(s: App) -> str {
+    let all = s.projects.list.map({ p => p.name.clone() })
+    all.sort_by({ a, b => a.cmp(b) })
+    std.text.join(all, " ")
+}
+
+test "views are written and read again" {
+    let all: Vec<Sight> = [
+        Sight { id: 2, name: "Day job", folders: ["/work/shop", "/Users/ada/My Notes"], mode: .Projects }
+        Sight { id: 5, name: "Films", folders: ["/srv/films"], mode: .Disk }
+    ]
+    assert read_sights(sights_text(all)) == all
+    all[0].gone = true
+    assert read_sights(sights_text(all)).len() == 1
+    // What makes no sense is left out.
+    assert read_sights("in /lost\nview x projects A\nin /a\nview 3 sideways B\nin /b\nview 4 disk Empty\n").len() == 0
+}
+
+test "a view has the projects in its folders, or the one its folder is in" {
+    provide { DesktopSys } {
+        let s = studio()
+        assert projects_in(s.full, ["/play"]) == [3u64, 4u64]
+        assert projects_in(s.full, ["/work/shop/web/src"]) == [0u64]
+        assert projects_in(s.full, ["/wor"]).len() == 0
+        assert projects_in(s.full, ["/play", "/play/tune"]) == [3u64, 4u64]
+    }
+}
+
+test "the map of projects has only those of the open view, in their clusters" {
+    provide { DesktopSys } {
+        let s = studio()
+        let id = s.prefs.add_sight("/work", .Projects, s.home)
+        let more = s.prefs.add_sight("/play", .Projects, s.home)
+        let _ = s.prefs.turn_sight(.ViewIn(id, "/play/game"))
+        s.open_view(id, .Projects)
+        assert there(s) == "api game shop web" && s.projects.clusters.len() == 2 && s.sight_name() == "work"
+        s.open_view(more, .Projects)
+        assert there(s) == "game tune"
+        s.open_view(0, .Projects)
+        assert there(s) == "api game old shop tune web"
+    }
+}
+
+test "every view is left where it was" {
+    provide { DesktopSys } {
+        let s = studio()
+        let id = s.prefs.add_sight("/work", .Projects, s.home)
+        s.graph.zoom_at(500.0, 300.0, 3.0)
+        let was = s.graph.cam
+        s.open_view(id, .Projects)
+        assert s.graph.at_home()
+        s.open_view(0, .Projects)
+        assert s.graph.cam.zoom == was.zoom && s.graph.cam.x == was.x
+    }
+}
+
+test "going to a project outside of the view leaves it" {
+    provide { DesktopSys } {
+        let s = studio()
+        let id = s.prefs.add_sight("/work", .Projects, s.home)
+        let t = Tree.new("/")
+        s.open_view(id, .Projects)
+        s.reach(t, 1u32)
+        assert s.on_graph == id
+        s.reach(t, 4u32)
+        assert s.on_graph == 0 && there(s) == "api game old shop tune web"
+    }
+}
+
+test "whoever looks for a cell that's still moving looks where it will be" {
+    provide { DesktopSys } {
+        let s = studio()
+        let id = s.prefs.add_sight("/play", .Projects, s.home)
+        s.shown = true
+        s.open_view(id, .Projects)
+        assert s.turn < 1.0
+        s.arrange_now(1_000_000, 16.0)
+        let there = s.settled()
+        assert there.len() == 2 && there[0].spot.x == s.projects.spots[0].spot.x && there[0].spot.x != s.graph.tops[0].spot.x
+        s.clock = s.turned_at + 10_000_000_000
+        s.arrange_now(1_000_000, 16.0)
+        assert std.f64.abs(s.graph.tops[0].spot.x - there[0].spot.x) < 0.001
+    }
+}
+
+test "a view that's taken away in the settings closes" {
+    provide { DesktopSys } {
+        let s = studio()
+        let id = s.prefs.add_sight("/work", .Projects, s.home)
+        s.open_view(id, .Projects)
+        assert s.prefs.turn(.ViewGone(id), s.home) == .Views
+        s.sights_changed()
+        assert s.on_graph == 0 && s.projects.list.len() == 6
+        // The same click brings it back, until the settings close.
+        assert s.prefs.turn(.ViewGone(id), s.home) == .Views && s.prefs.sight_at(id) is .Some(_)
+        let _ = s.prefs.turn(.ViewGone(id), s.home)
+        let _ = s.prefs.turn(.Shut, s.home)
+        assert s.prefs.views.len() == 0
+    }
+}
+
+test "sessions are those that worked in the open view" {
+    provide { DesktopSys } {
+        let s = studio()
+        let id = s.prefs.add_sight("/play", .Projects, s.home)
+        s.briefs = [
+            Brief { title: "Bake bread", key: 11, ended: 1_000_000_000, at: [("/work/shop", 5)] }
+            Brief { title: "Water plants", key: 12, ended: 999_990_000, at: [("/work/shop", 1)], kids: [2] }
+            Brief { title: "Helper", key: 13, ended: 999_990_000, inner: true, at: [("/play/tune", 3)] }
+        ]
+        let study = Mutex.new(Study { briefs: s.briefs.clone(), sessions: [Session { places: ["/work/shop/a.ts"] }, Session { places: ["/work/shop/b.ts"] }, Session { places: ["/play/tune/c.ts"] }] })
+        s.know_ours(study)
+        assert s.crew_list() == [0u64, 1u64] && s.at_work() == 2
+        s.open_view(id, .Projects)
+        s.know_ours(study)
+        // One that had a helper work there counts.
+        assert s.crew_list() == [1u64] && s.at_work() == 1
+        assert s.watch.follows(12) && !s.watch.follows(11)
+        s.watch.tracks = [Track { r: Runner { key: 11, root: 11 } }, Track { r: Runner { key: 12, root: 12 } }]
+        assert s.watch.lanes(9) == [1u64]
+        s.watch.only = [11]
+        assert s.watch.follows(11)
+        s.watch.only = []
+        s.open_view(0, .Projects)
+        s.know_ours(study)
+        assert s.crew_list().len() == 2 && s.watch.follows(11)
+        let _ = Mutex.into_inner(move study)
+    }
+}
+
+test "the disk map has the folders of a view and nothing around them" {
+    provide { DesktopSys } {
+        let s = App { mode: .Disk, home: "/Users/ada" }
+        s.resize(1200.0, 800.0)
+        let t = Tree.new("/data")
+        let more: Vec<u32> = []
+        let _ = t.merge(listing(0u32, true, 0, 0u32, ["films", "music", "other"]), mut more)
+        let (films, music, other) = (t.child(0u32, "films"), t.child(0u32, "music"), t.child(0u32, "other"))
+        let _ = t.merge(listing(films, true, 6_000_000, 1u32, []), mut more)
+        let _ = t.merge(listing(other, true, 9_000_000, 1u32, []), mut more)
+        let _ = t.merge(listing(music, true, 0, 0u32, ["live"]), mut more)
+        let _ = t.merge(listing(t.child(music, "live"), true, 3_000_000, 1u32, []), mut more)
+        let id = s.prefs.add_sight("/data/films", .Disk, s.home)
+        s.open_view(id, .Disk)
+        s.seat_sight(t, 1)
+        s.disk.layout(t, 1)
+        assert s.disk.tops.len() == 1 && s.disk.cells[0].id == films && !s.disk.cells.any({ d => d.id == other || d.id == 0u32 })
+        assert s.disk.where_is(t, films, "") is .Some(_) && s.disk.where_is(t, other, "") is .None
+        // Another folder joins, and one inside of it is there already.
+        let _ = s.prefs.turn_sight(.ViewIn(id, "/data/music")); let _ = s.prefs.turn_sight(.ViewIn(id, "/data/music/live"))
+        s.sights_changed()
+        s.seat_sight(t, 1)
+        assert s.disk.tops.len() == 2 && s.tell_sight(t).size == size_text(9_000_000i64)
+        // Without anything measured in it, the map is empty and not the whole disk.
+        let none = s.prefs.add_sight("/elsewhere", .Disk, s.home)
+        s.open_view(none, .Disk)
+        s.seat_sight(t, 1)
+        s.disk.layout(t, 1)
+        assert s.disk.cells.len() == 0 && s.void_text() == "Not measured"
+        s.open_view(0, .Disk)
+        s.disk.layout(t, 1)
+        assert s.disk.cells[0].id == 0u32
+    }
+}
+
+test "what grew is told only for the folders of a view" {
+    let all: Vec<Moved> = [Moved { rows: [("/work/a", 5i64), ("/play/b", 7i64)], notes: ["one", "two"], mapped: [true, false] }, Moved { rows: [("/work/a", 1i64)] }]
+    let some = moves_in(all, ["/play"])
+    assert some.len() == 1 && some[0].rows == [("/play/b", 7i64)] && some[0].notes == ["two"] && some[0].mapped == [false]
+}
+
+test "names go before the maps change places and come after that" {
+    assert names_at(0.0) == (1.0, 0.0) && names_at(620.0) == (0.0, 1.0)
+    // Around the middle, where one map becomes the other, there are none.
+    let (old, new) = names_at(300.0)
+    assert old == 0.0 && new == 0.0
+}

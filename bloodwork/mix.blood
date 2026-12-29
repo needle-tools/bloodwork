@@ -278,6 +278,8 @@ priv fn App.mix_repos(s: App, from: i64, study: Mutex<Study>) -> Vec<Past_> {
         for i in 0..std.num.min(u.roots.len(), u.git.len()) { if u.git[i].last() >= since { some.push((u.roots[i].clone(), u.git[i].last())) } }
         some
     }
+    let folders = s.folders_now()
+    if folders.len() > 0 { let ours = projects_in(s.full, folders).map({ i => s.full.list[i].path.clone() }); all = all.filter({ a => ours.contains(a.0) }) }
     all.sort_by_key({ a => -a.1 })
     for a in all { if out.len() < MOST_REPOS && !out.any({ q => q.root == a.0 }) { out.push(Past_ { root: a.0.clone(), since }) } }
     out
@@ -314,7 +316,7 @@ priv fn App.build_mix(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs 
         let seen: Vec<bool> = Vec.filled(n, false)
         for i in 0..n {
             let b = u.briefs[i]
-            if seen[i] || b.inner || !(all || s.mix.sources.contains(.Session(b.key))) { continue }
+            if seen[i] || b.inner || !(all && s.counts(b.key) || s.mix.sources.contains(.Session(b.key))) { continue }
             seen[i] = true
             // One that still runs may have done more since it was looked at.
             if b.began >= r.until || b.ended < r.from { continue }
@@ -326,7 +328,7 @@ priv fn App.build_mix(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs 
         let .Some(i) = s.mix.pasts.find_index({ q => q.root == p.root && q.branch == p.branch && q.read >= 0 && (q.since == 0 || (p.since != 0 && q.since <= p.since)) }) else { continue }
         r.add_history(s.mix.pasts[i].history, p.root, s.mix.pasts[i].since == 0)
     }
-    if s.mix.sources.contains(.Disk) { r.add_moves(s.mix.moves, level) }
+    if s.mix.sources.contains(.Disk) { let folders = s.folders_now(); r.add_moves(if folders.len() > 0 { moves_in(s.mix.moves, folders) } else { s.mix.moves.clone() }, level) }
     r.order()
     r.find_chapters()
     r.time = s.mix.time
@@ -337,6 +339,23 @@ priv fn App.build_mix(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs 
     if s.mix.sources.len() == 1 && s.mix.sources[0] == .Disk { s.turn_to(.Disk) }
     s.start(move r, live)
     s.reel.ask_chapters(study)
+}
+
+/// What grew and shrank in some folders. Something above them has all of it, and more.
+pub fn moves_in(all: Vec<Moved>, folders: Vec<str>) -> Vec<Moved> {
+    let out: Vec<Moved> = []
+    for m in all {
+        let k = m.clone()
+        k.rows.clear(); k.notes.clear(); k.mapped.clear()
+        for i in 0..m.rows.len() {
+            if !covers(folders, m.rows[i].0) { continue }
+            k.rows.push(m.rows[i].clone())
+            if i < m.notes.len() { k.notes.push(m.notes[i].clone()) }
+            if i < m.mapped.len() { k.mapped.push(m.mapped[i]) }
+        }
+        if k.rows.len() > 0 { out.push(move k) }
+    }
+    out
 }
 
 /// Whether it's what happened in the time that the list of sessions is about.

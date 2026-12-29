@@ -2,14 +2,14 @@
 namespace bloodwork
 
 @derive(Copy, Eq)
-pub enum Drawer { General, Map, Places, Rules, Terminal, Menu }
+pub enum Drawer { General, Map, Views, Places, Rules, Terminal, Menu }
 
-pub const DRAWERS: [Drawer; 6] = [.General, .Map, .Places, .Rules, .Terminal, .Menu]
+pub const DRAWERS: [Drawer; 7] = [.General, .Map, .Views, .Places, .Rules, .Terminal, .Menu]
 
 pub fn Drawer.name(p: Drawer) -> str {
-    match p { .General => "General", .Map => "Map", .Places => "Disks & Folders", .Rules => "Rules", .Terminal => "Command Line", .Menu => if on_windows() { "Notification Area" } else { "Menu Bar" } }
+    match p { .General => "General", .Map => "Map", .Views => "Views", .Places => "Disks & Folders", .Rules => "Rules", .Terminal => "Command Line", .Menu => if on_windows() { "Notification Area" } else { "Menu Bar" } }
 }
-pub fn Drawer.icon(p: Drawer) -> str { match p { .General => "overview", .Map => "theme", .Places => "disk", .Rules => "filter", .Terminal => "run", .Menu => "maponly" } }
+pub fn Drawer.icon(p: Drawer) -> str { match p { .General => "overview", .Map => "theme", .Views => "layers", .Places => "disk", .Rules => "filter", .Terminal => "run", .Menu => "maponly" } }
 
 /// Something done in the settings.
 @derive(Eq)
@@ -31,6 +31,15 @@ pub enum Turn {
     ChooseRule
     Typed(str)
     Power(Power)
+    /// A view by its number: a new one, its name, how it's shown, a folder more or less, and off the list.
+    NewView
+    SaveView(str)
+    ViewName(u64, str)
+    ViewAs(u64, Mode)
+    ViewMore(u64)
+    ViewIn(u64, str)
+    ViewOut(u64, str)
+    ViewGone(u64)
     /// What the menu shows.
     Free
     Changes
@@ -41,7 +50,7 @@ pub enum Turn {
 
 /// What has to follow a turn.
 @derive(Copy, Eq)
-pub enum After { Nothing, Places, Rules, Allowed }
+pub enum After { Nothing, Places, Rules, Allowed, Views }
 
 /// What a chosen place looks like right now.
 @derive(Eq)
@@ -56,6 +65,7 @@ pub struct Prefs {
     pub pane: Drawer = .General
     pub cover: Cover = Cover {}
     pub allow: Allow = Allow {}
+    pub views: Vec<Sight> = []
     pub volumes: Vec<Volume> = []
     /// What's typed for a new rule.
     pub typed: str = ""
@@ -73,7 +83,7 @@ pub struct Prefs {
 
 /// Settings as they were left. Without any, it's the one folder from before.
 pub fn read_prefs(dir: str, home: str) -> Prefs needs { DiskSys, std.sys.Fs } {
-    let p = Prefs { cover: read_cover(dir), allow: read_allow(dir), volumes: volumes() }
+    let p = Prefs { cover: read_cover(dir), allow: read_allow(dir), views: read_sights(try { std.sys.Fs.read_text("$dir/views.txt")? } catch { _ => "" }), volumes: volumes() }
     if p.sites().len() == 0 { p.only(old_root(dir, home)) }
     p
 }
@@ -82,6 +92,7 @@ pub fn Prefs.write(p: Prefs, dir: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.write_atomic("$dir/cover.txt", std.bytes.of_str(p.cover.text()))?
         std.sys.Fs.write_atomic("$dir/terminal.txt", std.bytes.of_str(p.allow.text()))?
+        std.sys.Fs.write_atomic("$dir/views.txt", std.bytes.of_str(sights_text(p.views)))?
         true
     } catch { std.sys.IoError { .. } => false }
 }
@@ -153,6 +164,7 @@ pub fn Prefs.turn(mut p: Prefs, t: Turn, home: str) -> After {
         .Shut => {
             p.open = false
             p.typed = ""
+            p.views = p.views.filter({ a => !a.gone })
             p.cover.spots = p.cover.spots.filter({ s => !s.gone })
             // How much each rule hides goes by its line.
             if p.cover.rules.any({ r => r.gone }) { p.cover.rules = p.cover.rules.filter({ r => !r.gone }); return .Rules }
@@ -191,7 +203,7 @@ pub fn Prefs.turn(mut p: Prefs, t: Turn, home: str) -> After {
             .Rules
         }
         .Power(which) => { p.allow.flip(which); .Allowed }
-        _ => .Nothing
+        _ => if p.turn_sight(t) { .Views } else { .Nothing }
     }
 }
 
@@ -243,6 +255,9 @@ pub fn App.set(mut s: App, t: Turn, live: Mutex<Live>) needs { DiskSys, DesktopS
     let after = match t {
         .ChooseSpot => { let path = ask_folder(); if path == "" { return }; s.prefs.volumes = volumes(); s.prefs.turn(.AddSpot(path), s.home) }
         .ChooseRule => { let path = ask_folder(); if path == "" { return }; s.prefs.turn(.AddRule(folder_text(plain_site(path), s.home), false), s.home) }
+        .NewView => { let path = ask_folder(); if path == "" { return }; let mode = s.mode_for(path); let _ = s.prefs.add_sight(path, mode, s.home); After.Views }
+        .SaveView(path) => { let mode = s.mode_for(path); let id = s.prefs.add_sight(path, mode, s.home); s.open_view(id, mode); s.prefs.save = true; s.say("View added"); After.Nothing }
+        .ViewMore(id) => { let path = ask_folder(); if path == "" { return }; s.prefs.turn(.ViewIn(id, path), s.home) }
         _ => s.prefs.turn(t.clone(), s.home)
     }
     match t {
@@ -272,6 +287,7 @@ pub fn App.set(mut s: App, t: Turn, live: Mutex<Live>) needs { DiskSys, DesktopS
             if s.shot == "" { let sieve = Sieve.of(s.prefs.cover.rules, s.home); live.with { mut l => l.orders.sift = .Some(sieve.clone()) }; EventSys.poke() }
         }
         .Allowed => s.prefs.save = true
+        .Views => s.sights_changed()
     }
     live.with { mut l => s.prefs.look(l, now) }
     s.redraw = true

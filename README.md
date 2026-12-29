@@ -75,6 +75,12 @@ Play a project's commits by branch, year or month. Marks above the timeline are 
 
 Replay sessions, the commits of several repositories and disk growth together, in the order they happened. Press the layers button in a replay to add something or leave it out, and choose the time. In Disk mode, History shows how the disk filled up: how much each place grew or shrank, and how full the disk was.
 
+### Your own views
+
+Make a view of the folders you care about, such as your work repositories, or Downloads and Movies. Each one is a tab next to Projects and Disk, and shows its folders as either. The sessions, replays and search are then only about those folders.
+
+Add one under Settings > Views, or right-click a folder and pick "Save as View". Going to something outside of a view leaves it.
+
 ### Search
 
 ⌘K searches projects, packages, agent transcripts and every file on the disk, including those git ignores. Narrow files down with the buttons, or write it:
@@ -119,6 +125,7 @@ Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, yo
 | + − | Zoom |
 | ⌘F, / | Search |
 | ⌘1 ⌘2 | Projects, Disk |
+| ⌘3 … ⌘9 | Your own views |
 | ⌘B ⌘I | List, details |
 | L | Follow live sessions, or stop |
 | [ and ] | To the round before, or the next one |

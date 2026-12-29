@@ -25,6 +25,7 @@ typedef struct { float low[2], high[2], mid[2], span[2]; uint32_t first, count, 
 typedef struct { float v[4]; } Quad;
 _Static_assert(sizeof(Cell) == 64 && sizeof(Wire) == 80 && sizeof(Mark) == 32 && sizeof(Tile) == 48, "layout shared with Blood and the shader");
 
+enum { TURN_NS = 620000000 };      // from one specimen to the next, and into focus again
 enum { FRAME = 64 };              // bytes of `Frame` in the shader
 enum { CELLS, WIRES, MARKS, SHAPES, KERNELS, TILES, IDS, LISTS };
 static const uint32_t SIZE[LISTS] = { sizeof(Cell), sizeof(Wire), sizeof(Mark), sizeof(Quad), sizeof(Quad), sizeof(Tile), 4 };
@@ -38,18 +39,19 @@ static struct {
     WGPUTextureFormat format;
     WGPUQueue queue;
     WGPUBuffer frame, below, glass;   // the picture's settings, and those of what's out of focus
-    float panes[28];            // how much of the picture from before is left, the panels, and slips of glass
+    float panes[28];            // how far the objective is turned, the panels, and slips of glass
     float away;                 // how far everything is out of focus
-    bool hold;                  // keep the picture that's there for the next ones to fade over
+    int hold;                   // keep the picture that's there for the next ones: 1 to fade, 2 to focus again
     uint64_t held;              // when that was, or 0
+    bool deep;                  // it was to focus again
+    float turned, from;         // how far it's turned from focus now, and how far it was when that began
     WGPUBindGroupLayout layout, blur_layout, show_layout;
     // The picture, and two small soft copies that are made from each other.
-    WGPUBindGroup group, below_group, blur_group[3], sunk_group[2], show_group;
+    WGPUBindGroup group, below_group, blur_group[3], sunk_group[2], left_group, show_group;
     WGPUTextureView specimen, tissue, icons, scene, prior, soft[3], sunk[2];
     WGPUTexture scene_of, prior_of;
-    bool prior_whole;
     WGPUSampler around, flat;
-    WGPURenderPipeline ground, tile, cell, wire, mark, down, across, along, show, print, bokeh, compose;
+    WGPURenderPipeline ground, tile, cell, wire, mark, down, across, along, show, print, bokeh, compose, left;
     uint32_t w, h;
     float scale;
     float shut, wide;           // while the first picture arrives: the lamp, and the width of the blur
@@ -184,9 +186,10 @@ static void make_pictures(WGPUQueue queue) {
 
 // Each pipeline takes a while, so all of them are made at the same time.
 typedef struct { WGPURenderPipeline *out; WGPUShaderModule module; WGPUPipelineLayout layout; const char *vs, *fs; WGPUPrimitiveTopology shape; WGPUTextureFormat format; bool ready; } Making;
-static struct { Making of[16]; uint32_t count; } K;
+static struct { Making of[24]; uint32_t count; } K;
 static void pipeline(WGPURenderPipeline *out, WGPUShaderModule module, WGPUPipelineLayout layout, const char *vs, const char *fs,
                      WGPUPrimitiveTopology shape, WGPUTextureFormat format, bool ready) {
+    if (K.count == sizeof K.of / sizeof *K.of) abort();
     wgpuShaderModuleAddRef(module);
     wgpuPipelineLayoutAddRef(layout);
     K.of[K.count++] = (Making){ out, module, layout, vs, fs, shape, format, ready };
@@ -245,6 +248,7 @@ static void drop_scene(void) {
     if (!M.scene) return;
     wgpuTextureViewRelease(M.scene); wgpuTextureViewRelease(M.soft[0]); wgpuTextureViewRelease(M.soft[1]); wgpuTextureViewRelease(M.soft[2]);
     for (int i = 0; i < 3; i++) wgpuBindGroupRelease(M.blur_group[i]);
+    wgpuBindGroupRelease(M.show_group);
     fit_sunk(false);
     drop_prior();
     wgpuTextureRelease(M.scene_of);
@@ -265,7 +269,7 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
         wgpuRenderPipelineRelease(M.ground); wgpuRenderPipelineRelease(M.tile); wgpuRenderPipelineRelease(M.cell);
         wgpuRenderPipelineRelease(M.wire); wgpuRenderPipelineRelease(M.mark); wgpuRenderPipelineRelease(M.show);
         wgpuRenderPipelineRelease(M.down); wgpuRenderPipelineRelease(M.across); wgpuRenderPipelineRelease(M.along); wgpuRenderPipelineRelease(M.print);
-        wgpuRenderPipelineRelease(M.bokeh); wgpuRenderPipelineRelease(M.compose); wgpuBufferRelease(M.below);
+        wgpuRenderPipelineRelease(M.bokeh); wgpuRenderPipelineRelease(M.compose); wgpuRenderPipelineRelease(M.left); wgpuBufferRelease(M.below);
         wgpuBindGroupLayoutRelease(M.blur_layout); wgpuBufferRelease(M.glass);
         wgpuBindGroupLayoutRelease(M.layout); wgpuBindGroupLayoutRelease(M.show_layout); wgpuBufferRelease(M.frame);
         wgpuTextureViewRelease(M.specimen); wgpuTextureViewRelease(M.tissue); wgpuTextureViewRelease(M.icons);
@@ -293,8 +297,8 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     ld.entryCount = 13; ld.entries = e;
     M.layout = wgpuDeviceCreateBindGroupLayout(device, &ld);
-    WGPUBindGroupLayoutEntry s[5];
-    for (uint32_t i = 0; i < 5; i++) {
+    WGPUBindGroupLayoutEntry s[4];
+    for (uint32_t i = 0; i < 4; i++) {
         s[i] = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         s[i].binding = i; s[i].visibility = WGPUShaderStage_Fragment;
         if (i == 2) s[i].buffer.type = WGPUBufferBindingType_Uniform;
@@ -303,7 +307,7 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     ld.entries = s;
     ld.entryCount = 1;
     M.blur_layout = wgpuDeviceCreateBindGroupLayout(device, &ld);
-    ld.entryCount = 5;
+    ld.entryCount = 4;
     M.show_layout = wgpuDeviceCreateBindGroupLayout(device, &ld);
     WGPUBindGroupLayout both[2] = { M.layout, M.blur_layout };
     WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
@@ -326,6 +330,7 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     pipeline(&M.along, module, blur, "full_v", "along_f", WGPUPrimitiveTopology_TriangleList, deep, false);
     pipeline(&M.bokeh, module, blur, "full_v", "bokeh_f", WGPUPrimitiveTopology_TriangleList, deep, true);
     pipeline(&M.compose, module, blur, "full_v", "below_f", WGPUPrimitiveTopology_TriangleList, deep, true);
+    pipeline(&M.left, module, blur, "full_v", "left_f", WGPUPrimitiveTopology_TriangleList, deep, false);
     wgpuPipelineLayoutRelease(blur);
     wgpuPipelineLayoutRelease(layout);
     wgpuPipelineLayoutRelease(show);
@@ -399,26 +404,21 @@ static void fit_sunk(bool there) {
     }
 }
 
-// The picture from before only needs room while it fades out.
-static void fit_prior(bool whole) {
-    if (M.prior) {
-        if (M.prior_whole == whole) return;
-        wgpuBindGroupRelease(M.show_group); wgpuTextureViewRelease(M.prior); wgpuTextureRelease(M.prior_of);
-    }
-    M.prior_whole = whole;
-    M.prior = target_of(whole ? M.w : 1, whole ? M.h : 1, &M.prior_of);
-    WGPUBindGroupEntry e[5];
-    for (uint32_t i = 0; i < 5; i++) { e[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT; e[i].binding = i; }
-    e[0].textureView = M.scene; e[1].textureView = M.soft[0]; e[2].buffer = M.glass; e[2].size = sizeof M.panes;
-    e[3].textureView = M.prior; e[4].textureView = M.soft[2];
+// The picture from before only needs room while some of it is left.
+static void fit_prior(bool there) {
+    if (there == (M.prior != NULL)) return;
+    if (!there) { drop_prior(); return; }
+    M.prior = target_of(M.w, M.h, &M.prior_of);
+    WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+    e.textureView = M.prior;
     WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    gd.layout = M.show_layout; gd.entryCount = 5; gd.entries = e;
-    M.show_group = wgpuDeviceCreateBindGroup(M.device, &gd);
+    gd.layout = M.blur_layout; gd.entryCount = 1; gd.entries = &e;
+    M.left_group = wgpuDeviceCreateBindGroup(M.device, &gd);
 }
 
 static void drop_prior(void) {
     if (!M.prior) return;
-    wgpuBindGroupRelease(M.show_group); wgpuTextureViewRelease(M.prior); wgpuTextureRelease(M.prior_of);
+    wgpuBindGroupRelease(M.left_group); wgpuTextureViewRelease(M.prior); wgpuTextureRelease(M.prior_of);
     M.prior = NULL;
 }
 
@@ -427,14 +427,16 @@ static void fit_scene(uint32_t width, uint32_t height) {
     drop_scene();
     M.w = width; M.h = height; M.dirty = true;
     M.scene = target_of(width, height, &M.scene_of);
-    M.hold = false; M.held = 0;
+    M.hold = 0; M.held = 0; M.turned = 0;
     for (int i = 0; i < 3; i++) M.soft[i] = target_of(width / 4 + 1, height / 4 + 1, NULL);
     WGPUBindGroupEntry e[5];
     for (uint32_t i = 0; i < 5; i++) { e[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT; e[i].binding = i; }
     WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     gd.layout = M.blur_layout; gd.entryCount = 1; gd.entries = e;
     for (int i = 0; i < 3; i++) { e[0].textureView = i == 0 ? M.scene : i == 1 ? M.soft[2] : M.soft[1]; M.blur_group[i] = wgpuDeviceCreateBindGroup(M.device, &gd); }
-    fit_prior(false);
+    e[0].textureView = M.scene; e[1].textureView = M.soft[0]; e[2].buffer = M.glass; e[2].size = sizeof M.panes; e[3].textureView = M.soft[2];
+    gd.layout = M.show_layout; gd.entryCount = 4;
+    M.show_group = wgpuDeviceCreateBindGroup(M.device, &gd);
 }
 
 typedef struct { WGPURenderPipeline line; uint32_t corners, count, first; } Step;
@@ -514,6 +516,19 @@ static bool time_gpu(uint64_t since) {
     return false;
 }
 
+static float eased(float from, float to, float x) {
+    const float t = x <= from ? 0 : x >= to ? 1 : (x - from) / (to - from);
+    return t * t * (3 - 2 * t);
+}
+
+// How much of the picture from before is left `part` of the way, and how far out of focus everything is.
+// When another specimen comes under the objective, that happens where neither of them can be made out.
+static float left_at(float part) { return M.deep ? 1 - eased(0.32f, 0.56f, part) : 1 - eased(0, 1, part); }
+static float turned_at(float part) {
+    if (!M.deep) return fmaxf(2.2f * part * (1 - part), M.from * (1 - eased(0, 1, part)));
+    return part < 0.4f ? M.from + (1 - M.from) * eased(0, 0.36f, part) : 1 - eased(0.48f, 1, part);
+}
+
 static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEncoder pass, WGPUTextureFormat format,
                  uint32_t width, uint32_t height, float scale) {
     (void)ctx;
@@ -529,19 +544,21 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         float frame[FRAME / 4] = { (float)width / scale, (float)height / scale, scale,
             format == WGPUTextureFormat_BGRA8UnormSrgb || format == WGPUTextureFormat_RGBA8UnormSrgb,
             M.map_w, M.map_h, M.zoom, M.detail, M.optics, M.rims, M.grown, 0, blur_to, M.shut };
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        // While it still goes out of focus, a fade has nothing to add.
+        if (M.hold == 1 && M.held && M.deep && now - M.held < TURN_NS / 2) M.hold = 0;
+        const bool hold = M.hold != 0;
+        if (hold) { M.deep = M.hold == 2; M.from = M.turned; M.held = now; M.hold = 0; }
+        const float part = M.held ? (float)(now - M.held) / (M.deep ? (float)TURN_NS : 3.0e8f) : 1.0f;
+        if (part >= 1.0f) M.held = 0;
+        const float left = part >= 1.0f ? 0.0f : left_at(part);
+        M.turned = part >= 1.0f ? 0.0f : turned_at(part);
+        fit_prior(left > 0.0f);
+        M.panes[0] = M.turned; M.panes[1] = M.away;
+        frame[2] = scale; frame[11] = 0; frame[14] = left;
         wgpuQueueWriteBuffer(queue, M.frame, 0, frame, sizeof frame);
         frame[2] = scale * 0.5f; frame[11] = 1;
         wgpuQueueWriteBuffer(queue, M.below, 0, frame, sizeof frame);
-        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        const bool hold = M.hold;
-        if (hold) { M.held = now; M.hold = false; }
-        const float part = M.held ? (float)(now - M.held) / 3.0e8f : 1.0f;
-        if (part >= 1.0f) M.held = 0;
-        fit_prior(part < 1.0f);
-        M.panes[0] = part >= 1.0f ? 0.0f : 1.0f - part * part * (3.0f - 2.0f * part);
-        // Going over to the other map loses focus and finds it again.
-        const float blur = part >= 1.0f ? 0.0f : 2.2f * part * (1.0f - part);
-        M.panes[1] = M.away > blur ? M.away : blur;
         wgpuQueueWriteBuffer(queue, M.glass, 0, M.panes, sizeof M.panes);
         M.scale = scale;
         upload(queue);
@@ -579,6 +596,11 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         if (sunk) { wgpuRenderPassEncoderSetBindGroup(p, 1, M.sunk_group[1], 0, NULL); run(p, &compose, 1); }
         run(p, things, many);
         pages_draw(p, false);
+        if (left > 0.0f) {
+            wgpuRenderPassEncoderSetBindGroup(p, 0, M.group, 0, NULL);
+            wgpuRenderPassEncoderSetBindGroup(p, 1, M.left_group, 0, NULL);
+            run(p, &(Step){ M.left, 3, 1, 0 }, 1);
+        }
         wgpuRenderPassEncoderEnd(p);
         wgpuRenderPassEncoderRelease(p);
         fill(encoder, M.soft[2], M.down, M.group, M.blur_group[0]);
@@ -663,8 +685,9 @@ void bloodwork_map_focus(float away, float captions, float low) { M.away = away;
 
 void bloodwork_map_lamp(float shut, float wide, bool on) { M.shut = on ? shut : 0; M.wide = on ? wide : 0; M.dirty = true; }
 
-// The picture that's there now fades out over the next ones.
-void bloodwork_map_hold(void) { if (M.scene) M.hold = true; }
+// The picture that's there now makes room for the next ones: it fades, or goes out of focus and they come
+// into it.
+void bloodwork_map_hold(bool deep) { if (M.scene) { if (deep) M.hold = 2; else if (!M.hold) M.hold = 1; M.dirty = true; } }
 
 static void copied(WGPUMapAsyncStatus status, WGPUStringView message, void *ok, void *unused) {
     (void)message; (void)unused;

@@ -4,8 +4,8 @@ struct Frame { size: vec2f, scale: f32, srgb: f32, map: vec2f, zoom: f32, detail
   optics: f32, rims: f32, grown: f32,
   // 1 while drawing what's out of focus, and how wide a point gets there.
   below: f32, blur: f32,
-  // How far the lamp's iris is still shut.
-  shut: f32, pad1: f32, pad2: f32 }
+  // How far the lamp's iris is still shut, and how much of the picture from before is left.
+  shut: f32, left: f32, pad: f32 }
 struct Cell { at: vec2f, r: f32, open: f32, phase: f32, turn: f32, base: f32, alpha: f32, fill: u32, flags: u32,
   port: u32, ports: u32, blob: u32, blobs: u32, heat: f32, git: u32 }
 struct Wire { a: vec2f, b: vec2f, c: vec2f, d: vec2f, bow: vec2f, width: f32, alpha: f32, tint0: u32, tint1: u32, glow: f32, grow: f32,
@@ -13,7 +13,7 @@ struct Wire { a: vec2f, b: vec2f, c: vec2f, d: vec2f, bow: vec2f, width: f32, al
   begin: f32, span: f32, whole: f32, pad: f32 }
 struct Mark { at: vec2f, size: f32, alpha: f32, icon: u32, tint: u32, wide: f32, sunk: f32 }
 struct Tile { low: vec2f, high: vec2f, mid: vec2f, span: vec2f, first: u32, count: u32, tint: u32, pad: u32 }
-// How much of the picture from before is left, how far all of it is out of focus, and whether there are
+// How far the objective is turned away from focus, how far all of it is out of focus, and whether there are
 // captions at the top and bottom. Then the width of each panel and how much of it is there.
 // Then slips of glass: where one is and its size, how much of it is there and how round its corners are.
 struct Glass { mix_: vec4f, side: vec4f, card: vec4f, card_: vec4f, sheet: vec4f, tip: vec4f, both: vec4f }
@@ -33,8 +33,7 @@ struct Glass { mix_: vec4f, side: vec4f, card: vec4f, card_: vec4f, sheet: vec4f
 @group(1) @binding(0) var scene: texture_2d<f32>;
 @group(1) @binding(1) var soft_: texture_2d<f32>;
 @group(1) @binding(2) var<uniform> glass: Glass;
-@group(1) @binding(3) var prior: texture_2d<f32>;
-@group(1) @binding(4) var rough: texture_2d<f32>;
+@group(1) @binding(3) var rough: texture_2d<f32>;
 
 fn light(v: vec3f) -> vec3f { return select(pow((v + 0.055) / 1.055, vec3f(2.4)), v / 12.92, v <= vec3f(0.04045)); }
 fn shown(v: vec3f) -> vec3f { return select(1.055 * pow(max(v, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3f(0.0031308)); }
@@ -302,6 +301,10 @@ struct MarkOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @locatio
   var c = vec3f(0.0);
   for (var k = 0u; k < 4u; k++) { c += textureSampleLevel(scene, flat_, (p + vec2f(f32(k & 1u), f32(k >> 1u)) * 2.0 - 1.0) / size, 0.0).rgb; }
   return vec4f(c * 0.25, 1.0); }
+// What's left of the picture from before, over the one that takes its place. Everything after this step
+// sees both, so they go out of focus as one.
+@fragment fn left_f(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  return vec4f(textureLoad(scene, vec2i(at.xy), 0).rgb, frame.left); }
 fn smear(at: vec2f, way: vec2f) -> vec4f {
   let size = vec2f(textureDimensions(scene));
   var c = vec3f(0.0); var sum = 0.0;
@@ -340,10 +343,13 @@ fn ring(t: f32) -> vec3f {
 fn defocused(at: vec2f, r: f32) -> vec3f {
   let size = vec2f(textureDimensions(scene)); let reach = r * frame.scale;
   let start = fract(52.9829189 * fract(dot(floor(at), vec2f(0.06711056, 0.00583715)))) * 0.7;
+  // A wide disc needs more points, or they show as rings.
+  let n = i32(clamp(r * r * 0.13, 36.0, 110.0)); let even = 0.45 * steps(17.0, 28.0, r);
   var c = vec3f(0.0); var sum = vec3f(0.0);
-  for (var k = 0; k < 36; k++) {
-    let t = sqrt((f32(k) + 0.5) / 36.0); let a = f32(k) * 2.39996323 + start;
-    let s = textureSampleLevel(rough, flat_, (at + vec2f(cos(a), sin(a)) * t * reach) / size, 0.0).rgb;
+  for (var k = 0; k < n; k++) {
+    let t = sqrt((f32(k) + 0.5) / f32(n)); let a = f32(k) * 2.39996323 + start;
+    let p = (at + vec2f(cos(a), sin(a)) * t * reach) / size;
+    let s = mix(textureSampleLevel(rough, flat_, p, 0.0).rgb, textureSampleLevel(soft_, flat_, p, 0.0).rgb, even);
     let w = ring(t) * (1.0 + 3.0 * dot(s, vec3f(0.2126, 0.7152, 0.0722)));
     c += s * w; sum += w;
   }
@@ -368,7 +374,6 @@ fn off_slip(p: vec2f, slip: vec4f, round: f32) -> f32 {
 @fragment fn show_f(@builtin(position) at: vec4f) -> @location(0) vec4f {
   let spread = textureSampleLevel(soft_, flat_, at.xy / vec2f(textureDimensions(scene)), 0.0).rgb;
   var raw = textureLoad(scene, vec2i(at.xy), 0).rgb;
-  if (glass.mix_.x > 0.0) { raw = mix(raw, textureLoad(prior, vec2i(at.xy), 0).rgb, glass.mix_.x); }
   // Panels and captions are in another plane than the specimen. The closer to them, the further it is
   // out of focus, and the less light it gets.
   let p = at.xy / frame.scale; let chrome = glass.mix_.z;
@@ -377,7 +382,7 @@ fn off_slip(p: vec2f, slip: vec4f, round: f32) -> f32 {
   // With a question over the controls it reaches higher.
   let tall = 84.0 * max(glass.mix_.w - 1.0, 0.0);
   let ends = max(chrome * max(0.62 * (1.0 - steps(26.0, 96.0, p.y)), 0.52 * (1.0 - steps(14.0, 58.0, below))), 0.86 * min(glass.mix_.w, 1.0) * (1.0 - steps(62.0 + tall * 0.7, 128.0 + tall, below)));
-  let away = max(max(side, ends), glass.mix_.y);
+  let away = max(max(side, ends), max(glass.mix_.x, glass.mix_.y));
   let sheet_edge = off_slip(p, glass.sheet, glass.both.y); let tip_edge = off_slip(p, glass.tip, glass.both.w);
   let sheet = glass.both.x * (1.0 - smoothstep(-0.6, 0.6, sheet_edge)); let tip = glass.both.z * (1.0 - smoothstep(-0.6, 0.6, tip_edge));
   // One blur, a stronger one where a sheet lies on top.

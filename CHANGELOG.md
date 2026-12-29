@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Make your own views next to Projects and Disk, such as your work repositories or your Downloads folder. The map, sessions, replays and search then stay within their folders. Add one under Settings > Views, or right-click a folder and pick "Save as View".
+- Added ⌘3 to ⌘9 to switch between your views.
+
+### Improved
+
+- Switching between Projects and Disk now works like refocusing a microscope: the map blurs, changes while it's out of focus, and sharpens again.
+
+### Fixed
+
+- Fixed the camera flying past the projects when starting to follow live sessions.
+
 ## 1.3.0 – 2026-12-28 – Live cells
 
 ### Added

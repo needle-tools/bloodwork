@@ -65,6 +65,7 @@ pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: 
     let out = Sought { query: query.clone(), early: !t.shelf.on || t.nameless() * 20 > t.live }
     let w = Wish.read(query, now, home)
     if !w.any() { return out }
+    w.within = l.within.clone()
     let h = t.hunt(w, if light { 0 } else if w.filters > 0 { LISTED } else { 6 }, light, l, now)
     out.nearly = h.nearly; out.count = h.count; out.bytes = h.bytes; out.dir_count = h.dir_count
     for c in h.hits {
@@ -116,7 +117,7 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
     let calm_at: u64 = 0
     loop {
         EventSys.await_words()
-        let (stop, words, light) = study.with { mut s => (s.stop, std.mem.take(mut s.wanted), std.mem.replace(mut s.light, false)) }
+        let (stop, words, light, within) = study.with { mut s => (s.stop, std.mem.take(mut s.wanted), std.mem.replace(mut s.light, false), s.within.clone()) }
         if stop { return }
         if words == "" { continue }
         let now = std.perf.now_ns()
@@ -127,6 +128,7 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
             // Which folders are full of other people's files, and which projects are in use, hardly changes.
             if stale { known = uses.clone() }
             if lay.calm.len() != l.index.tree.dirs.len() || stale { lay = l.index.tree.lay(known, today); calm_at = now }
+            lay.within = within.clone()
             l.index.tree.seek_files(words, lay, today, home, light)
         }
         study.with { mut s => s.sought = .Some(found.clone()) }
@@ -220,6 +222,7 @@ pub fn App.sift(mut s: App, move by: Option<Sifter>) {
     s.disk.sift(only.clone())
     s.graph.sift(move only)
     s.sifter = move by
+    s.seated = 0
     s.refit = true
 }
 

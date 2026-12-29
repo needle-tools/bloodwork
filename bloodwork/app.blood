@@ -36,6 +36,10 @@ pub enum Msg {
     Recap
     Wheel { x: f32, y: f32, dx: f32, dy: f32, zoom: bool }
     Show(Mode)
+    /// A view by its number, one by its place among the tabs, and whether a search is about all or only the open one.
+    ShowView(u64)
+    ShowTab(u64)
+    Abroad
     GoTo(u32)
     Out
     Reveal
@@ -318,6 +322,21 @@ pub struct App {
     projects: Projects = Projects {}
     full: Projects = Projects {}
     scope_: Scope_ = .All
+    /// The view that each map shows, or 0 for all of it, and where the others were left.
+    on_graph: u64 = 0
+    on_disk: u64 = 0
+    cams: Map<u64, Camera> = Map.new<u64, Camera>()
+    /// At which state of the index the folders of the view were put on the disk map, and 1. 0 to do it again.
+    seated: u64 = 0
+    sight_round: u64 = 0
+    /// The sessions that worked in the open view, and what that was found out from.
+    ours: Map<u64, bool> = Map.new<u64, bool>()
+    ours_at: u64 = 0
+    /// Looks everywhere although a view is open.
+    abroad: bool = false
+    /// The names of the map before while it goes out of focus, and since when that is.
+    leaving: Vec<Label> = []
+    swapped_at: u64 = 0
     by_id: Map<u32, u64> = Map.new<u32, u64>()
     /// Where cells were before the map changed, how far they've moved, and what filters leave.
     came_from: Vec<Spot> = []
@@ -1088,13 +1107,13 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
     if s.selected == 0u32 && s.heap != "" { for h in s.heaps { if h.kind == s.heap { return s.describe_heap(t, h) } } }
     if s.sums_up() { return s.describe_lately() }
     if s.mode == .Projects && project is .None && s.selected == 0u32 {
-        p.title = if s.scope_ == .Crew { s.crew_name() } else if s.scope_ is .Around(k) { "Around ${s.full.list[k].name}" } else { "Projects" }
+        p.title = if s.scope_ == .Crew { s.crew_name() } else if s.scope_ is .Around(k) { "Around ${s.full.list[k].name}" } else if s.on_graph != 0 { s.sight_name() } else { "Projects" }
         p.size = count_text(s.projects.list.len())
         p.facts = "${count_text(s.projects.links.len())} dependencies, ${count_text(s.projects.clusters.len())} clusters"
         let big: Vec<(u64, i64)> = []
         for i in 0..s.projects.list.len() { big.push((i, s.projects.list[i].bytes)) }
         big.sort_by_key({ k => -k.1 })
-        if s.scope_ == .All { s.tell_heaps(mut p) }
+        if s.scope_ == .All && s.on_graph == 0 { s.tell_heaps(mut p) }
         let from = p.rows.len()
         if big.len() > 0 { p.heads.push((from, "Largest")) }
         for k in big {
@@ -1105,6 +1124,7 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         return p
     }
     let id = if s.selected.to_u64() < t.dirs.len() && !t.is_free(s.selected) { s.selected } else { 0u32 }
+    if id == 0u32 && s.mode == .Disk && s.on_disk != 0 { return s.tell_sight(t) }
     let d = t.dirs[id.to_u64()]
     p.path = path_str(t, id)
     p.title = if id == 0u32 { p.path.clone() } else { std.text.from_utf8_lossy(t.name(id)) }
@@ -1323,6 +1343,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         if s.scope_ == .Crew { s.rescope(.Crew, home) } else { s.rescope(.All, home || s.scope_ != .All) }
     }
     s.tell_study(mut l, study)
+    s.seat_sight(l.index.tree, l.version)
     s.refit_view(l.index.tree, l.version)
     let now_ = std.perf.now_ns()
     // After a rest the first step is a short one, or whatever starts now would start with a jump.
@@ -1336,6 +1357,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.make_room()
     if s.flying { s.fly() }
     s.zoom_on(ms)
+    s.know_ours(study)
     s.crew_up()
     s.play_on(l.index.tree, l.version, ms)
     if s.caught_up { s.caught_up = false; s.back_live(study) }
@@ -1343,8 +1365,10 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if !s.framed { s.framed = true; s.fit() }
     if s.waiting && l.phase != .Scanning { s.waiting = false; s.turn_to(.Projects); s.selected = 0u32; s.listed += 1 }
     if !s.asked && l.phase != .Scanning { s.asked = true; s.sized = s.settings.size; l.orders.projects = true; l.orders.size = s.sized; EventSys.poke() }
+    s.seat_sight(l.index.tree, l.version)
     if s.mode == .Disk { s.disk.layout(l.index.tree, l.version) }
     else if s.graph.tops.len() > 0 { s.arrange_now(s.now_s, ms); s.graph.layout(l.index.tree, l.version) }
+    else { s.graph.cells.clear() }
     s.hold_page(l.index.tree, l.version)
     if s.map().moving { s.fading = true }
     s.follow(l.index.tree)
@@ -1402,6 +1426,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         for l in mut s.labels { l.alpha *= 1.0 - much * (1.0 - beside_card(lens, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 })) }
         for g in mut s.watch.tags { g.alpha *= 1.0 - much * (1.0 - beside_card(lens, g.x, g.y, g.w, 18.0)) }
     }
+    s.turn_names()
     s.glaze(ms)
     s.pile_up(l.index.tree, l.version)
     s.still = !s.fading && !s.flying && s.grown >= 1.0 && s.turn >= 1.0
@@ -1571,21 +1596,16 @@ priv fn App.zoom_on(mut s: App, ms: f64) {
 }
 
 /// Goes over to the other map. The picture from before fades out over it.
+/// Goes over to all projects or the whole disk, unless that map is up, with or without a view.
 pub fn App.turn_to(mut s: App, mode: Mode) needs { DesktopSys } {
-    if mode == s.mode { return }
-    s.mode = mode
-    s.held = Held {}
-    s.wire = .None; s.tied = .None; s.tie = 0
-    s.zoom_left = 0.0
-    s.names = Fader {}; s.hot = Fader {}; s.chosen_ = Fader {}
-    s.linger()
+    if mode != s.mode { s.open_view(0, mode) }
 }
 
 /// Keeps the last picture for a moment and fades it out.
 pub fn App.linger(mut s: App) needs { DesktopSys } {
     if s.headless || !s.shown { return }
-    DesktopSys.hold_picture()
-    s.mix_until = std.perf.now_ns() + 340_000_000
+    DesktopSys.hold_picture(false)
+    s.mix_until = std.num.max(s.mix_until, std.perf.now_ns() + 340_000_000)
     s.fading = true
 }
 
@@ -1684,10 +1704,10 @@ priv fn App.hum(mut s: App) needs { DesktopSys } {
 
 /// What a step may change that can be heard.
 @derive(Copy, Eq)
-pub struct Ear { picked: u32, file: u64, cluster: u64, scope_: Scope_, mode: Mode, jump: bool, reader: bool, kept: u64, hover: u32, hover_leaf: u32 }
+pub struct Ear { picked: u32, file: u64, cluster: u64, scope_: Scope_, mode: Mode, sight: u64 = 0, jump: bool, reader: bool, kept: u64, hover: u32, hover_leaf: u32 }
 
 pub fn App.ear(s: App) -> Ear {
-    Ear { picked: s.selected, file: if s.has_file() { s.file.len() + seed_bits(s.file) } else { 0 }, cluster: if s.cluster is .Some(c) { c + 1 } else { 0 }, scope_: s.scope_, mode: s.mode, jump: s.jump, reader: s.reader.open, kept: s.kept, hover: s.hover, hover_leaf: s.hover_leaf }
+    Ear { picked: s.selected, file: if s.has_file() { s.file.len() + seed_bits(s.file) } else { 0 }, cluster: if s.cluster is .Some(c) { c + 1 } else { 0 }, scope_: s.scope_, mode: s.mode, sight: s.sight_id(), jump: s.jump, reader: s.reader.open, kept: s.kept, hover: s.hover, hover_leaf: s.hover_leaf }
 }
 
 priv fn seed_bits(name: str) -> u64 { (seed_of(std.bytes.of_str(name)) * 1_000_000.0).to_u64() }
@@ -1696,6 +1716,7 @@ priv fn seed_bits(name: str) -> u64 { (seed_of(std.bytes.of_str(name)) * 1_000_0
 pub fn cue_for(a: Ear, b: Ear, pressed: bool) -> Option<u32> {
     if a.jump != b.jump { return .Some(if b.jump { 11u32 } else { 1u32 }) }
     if a.reader != b.reader { return .Some(if b.reader { 2u32 } else { 1u32 }) }
+    if a.sight != b.sight { return .Some(12u32) }
     if a.mode != b.mode || a.scope_ != b.scope_ { return .Some(if b.scope_ == .All && a.mode == b.mode { 1u32 } else { 12u32 }) }
     if a.file != b.file && b.file != 0 { return .Some(2u32) }
     if a.picked != b.picked { return .Some(if b.picked == 0u32 { 1u32 } else { 0u32 }) }
@@ -1708,7 +1729,7 @@ pub fn App.answer(s: App, a: Ear, pressed: bool) needs { DesktopSys } {
     if s.settings.sound <= 0.0 { return }
     let b = s.ear()
     if cue_for(a, b, pressed) is .Some(c) { DesktopSys.play(c) }
-    if a.kept != b.kept && a.scope_ == b.scope_ && a.mode == b.mode { DesktopSys.play_crowd(if b.kept > a.kept { (b.kept - a.kept).to_u32() } else { 0u32 }, if a.kept > b.kept { (a.kept - b.kept).to_u32() } else { 0u32 }) }
+    if a.kept != b.kept && a.scope_ == b.scope_ && a.mode == b.mode && a.sight == b.sight { DesktopSys.play_crowd(if b.kept > a.kept { (b.kept - a.kept).to_u32() } else { 0u32 }, if a.kept > b.kept { (a.kept - b.kept).to_u32() } else { 0u32 }) }
     if (a.hover != b.hover || a.hover_leaf != b.hover_leaf) && b.hover != NONE && b.hover != 0u32 && !s.pressed { DesktopSys.play_pulse((s.px / s.w).to_f64(), (s.py / s.h).to_f64()) }
 }
 
@@ -1739,7 +1760,7 @@ pub fn App.locate_at(mut s: App, t: Tree, folder: u32) -> Option<u64> {
     let at = folder
     while at != 0u32 && at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
         steps.push((at, if s.seat_title(t, at) is .Some(k) { k.0 } else { std.text.from_utf8_lossy(t.name(at)) }))
-        if s.mode == .Projects { if s.project_of(at) is .Some(p) { picked = .Some(p); break } }
+        if s.mode == .Projects { if s.project_of(at) is .Some(p) { picked = .Some(p); break } } else if s.is_top(at) { break }
         at = t.dirs[at.to_u64()].up
     }
     s.crumbs.clear()
@@ -1821,6 +1842,7 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
         orders.push(Goal { name: "History of ${s.full.list[i].name}", about: "", icon: "clock", go: .Tell(.Past(i)) })
         orders.push(Goal { name: "Files of ${s.full.list[i].name}", about: "", icon: "file", go: .Browse_(i) })
     }
+    for a in s.prefs.views { if !a.gone && a.id != s.sight_id() { orders.push(Goal { name: a.title(), about: "View", icon: if a.mode == .Disk { "disk" } else { "overview" }, go: .ShowView(a.id) }) } }
     for g in s.watch_goals() { orders.push(g.clone()) }
     for g in mix_goals() { orders.push(g.clone()) }
     if s.scope_ != .All { orders.push(Goal { name: "Show all projects", about: "", icon: "overview", go: .ShowAll }) }
@@ -1836,6 +1858,11 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     s.found.clear()
     let query = std.text.trim(s.query).clone()
     if query == "" { s.quotes.clear(); s.offer("Commands", orders, "", 16); s.chosen = 0; return }
+    // With a view open it's about what's in there.
+    let folders = s.seeks_in()
+    let ours: Vec<bool> = Vec.filled(s.full.list.len(), folders.len() == 0)
+    if folders.len() > 0 { for i in projects_in(s.full, folders) { ours[i] = true } }
+    study.with { mut u => u.within = folders.clone() }
     let projects: Vec<Goal> = []
     let used = study.with { mut u => u.uses() }.map({ u => u.1 })
     for i in 0..s.full.list.len() { let p = s.full.list[i]; let when = if i < used.len() && used[i] > 0 { ", ${ago_text(used[i], s.now_s)}" } else { "" }; projects.push(Goal { name: p.name.clone(), about: "${kind_word(p)}${size_text(p.bytes)}$when", icon: if kind_icon(p) == "" { host_icon(p) } else { kind_icon(p) }, go: .GoTo(p.id) }) }
@@ -1845,10 +1872,12 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
         if k.users > 1 || k.name == query { packages.push(Goal { name: k.name.clone(), about: "${k.versions.len()} ${if k.versions.len() == 1 { "version" } else { "versions" }}, ${k.users} projects", icon: "package", go: .Package(i) }) }
     }
     let clusters: Vec<Goal> = []
-    if s.scope_ == .All { for i in 0..s.full.clusters.len() { clusters.push(Goal { name: s.full.clusters[i].name.clone(), about: "${s.full.clusters[i].members.len()} projects", icon: "overview", go: .Cluster(i) }) } }
+    if s.scope_ == .All { for i in 0..s.projects.clusters.len() { clusters.push(Goal { name: s.projects.clusters[i].name.clone(), about: "${s.projects.clusters[i].members.len()} projects", icon: "overview", go: .Cluster(i) }) } }
     if s.reel.what is .Past(_) { s.offer("Commits", s.commit_goals(), query, 6) }
     if s.reel.what is .Past(_) { for g in s.past_goals(query) { if !s.found.any({ f => f.go == g.go }) { s.found.push(g.clone()) } } }
-    s.offer_used("Projects", projects, query, 5, used)
+    let (theirs, their_use): (Vec<Goal>, Vec<i64>) = ([], [])
+    for i in 0..projects.len() { if ours[i] { theirs.push(projects[i].clone()); their_use.push(if i < used.len() { used[i] } else { 0 }) } }
+    s.offer_used("Projects", theirs, query, 5, their_use)
     s.offer("Packages", packages, query, 3)
     s.offer("Clusters", clusters, query, 2)
     s.offer("Commands", orders, query, 2)
@@ -1856,7 +1885,7 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     let alike = study.with { mut t =>
         t.wanted = query.clone(); t.light = false
         let b: Vec<Goal> = []
-        for h in t.mean(ask, here, 5) { b.push(file_goal(s.full, t.files, h)) }
+        for h in t.mean(ask, here, if folders.len() == 0 { 5 } else { 40 }) { if b.len() < 5 && ours[h.project.to_u64()] { b.push(file_goal(s.full, t.files, h)) } }
         b
     }
     EventSys.beckon()
@@ -1866,7 +1895,7 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     // Projects whose own words are about it, even when their name isn't.
     let near: Vec<Hit> = []
     if ask.scale > 0.0 { for i in 0..s.full.vectors.scales.len() {
-        if s.full.vectors.scales[i] == 0.0 { continue }
+        if s.full.vectors.scales[i] == 0.0 || i >= ours.len() || !ours[i] { continue }
         let k = s.full.vectors.near(ask, i)
         if k > 0.32 { put_hit(mut near, Hit { project: i.to_u32(), file: 0u32, score: k }, 4) }
     } }
@@ -1970,8 +1999,9 @@ pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
 }
 
 /// Selects a folder and flies to it. For a hidden one that's the folder it's in.
-pub fn App.go(mut s: App, t: Tree, to_: u32, version: u64) {
+pub fn App.go(mut s: App, t: Tree, to_: u32, version: u64) needs { DesktopSys } {
     let id = t.in_sight(to_)
+    s.reach(t, id)
     s.selected = id
     s.shut = .None; s.trail.clear()
     s.tied = .None
@@ -2297,18 +2327,19 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 if s.mode == .Disk { s.disk.pan(-dx.to_f64(), -dy.to_f64()) } else { s.graph.pan(-dx.to_f64(), -dy.to_f64()) }
             }
         }
-        .Show(mode) => { s.waiting = false; s.heap = ""; if mode == .Disk { s.filters_open = false }; s.reader.open = false; s.jump = false; s.cluster = .None; s.turn_to(mode); s.selected = 0u32; s.hover = NONE; s.flying = false }
+        .Show(mode) => { s.waiting = false; s.heap = ""; if mode == .Disk { s.filters_open = false }; s.reader.open = false; s.jump = false; s.cluster = .None; s.open_view(0, mode); s.selected = 0u32; s.hover = NONE; s.flying = false }
+        .ShowView(id) => { if s.prefs.sight_at(id) is .Some(i) { let mode = s.prefs.views[i].mode; s.waiting = false; s.heap = ""; if mode == .Disk { s.filters_open = false }; s.reader.open = false; s.jump = false; s.open_view(id, mode) } }
+        .ShowTab(i) => { let there = s.prefs.views.filter({ a => !a.gone }); if i < there.len() { s.on(.ShowView(there[i].id), live, study, model); return } }
+        .Abroad => { s.abroad = !s.abroad; s.sought = Sought {}; s.chosen = 0; s.seek(study, model) }
         .GoTo(id) => {
             // Found by a search, it has nothing to do with what was played.
             if s.jump && s.reel.what != .Nothing { s.untell() }
             s.jump = false; s.reader.open = false; s.listed += 1
-            // A project that isn't on this map brings back the map of all of them.
-            if s.mode == .Projects && s.scope_ != .All && s.whole_of(id) is .Some(_) && s.project_of(id) is .None { s.widen(); s.rescope(.All, true); s.turn = 1.0 }
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
         .Out => if s.live_leave() {} else if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
-            // Leaving a project's own cell goes back to all of them.
-            let top = s.mode == .Projects && s.project_of(s.selected) is .Some(_)
+            // Leaving an outermost cell goes back to all of them.
+            let top = s.is_top(s.selected)
             s.go(l.index.tree, if top || up == NONE { 0u32 } else { up }, l.version)
         } }
         .Reveal => { DesktopSys.show_in_finder(std.bytes.of_str(s.panel.path)); return }
@@ -2356,7 +2387,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.sized != s.settings.size { s.asked = false }
         }
         .TurnJump => { if s.jump { s.on(.CloseJump, live, study, model) } else { s.on(.OpenJump, live, study, model) }; return }
-        .OpenJump => { s.jump = true; s.theme = false; s.query = ""; s.chosen = 0; s.seek(study, model) }
+        .OpenJump => { s.jump = true; s.abroad = false; s.theme = false; s.query = ""; s.chosen = 0; s.seek(study, model) }
         .CloseJump => { s.jump = false; s.next = .None; s.entered = false }
         .Settled => { if s.next is .Some(_) { let _was = s.unhold() }; if s.entered { s.pick(0, live, study, model); return } }
         .Query(q) => { s.query = q.clone(); s.chosen = 0; s.seek(study, model) }

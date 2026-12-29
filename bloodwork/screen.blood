@@ -152,7 +152,7 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
             let last = quiet(mut v, true)
             v.row("home", ui.Box { w: .Hug, h: .Fixed(28.0), style: if here || s.scope_ != .All { step } else { last }, align: .Center }) { mut v =>
                 v.on_click(.Everything)
-                v.text("t", if s.mode == .Disk { "Disk" } else { "All projects" }, words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+                v.text("t", if s.sight_id() != 0 { s.sight_name() } else if s.mode == .Disk { "Disk" } else { "All projects" }, words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
             }
             if s.mode == .Projects && s.scope_ != .All {
                 v.row("scope", ui.Box { w: .Hug, h: .Fixed(28.0), style: last, align: .Center, gap: 6.0 }) { mut v =>
@@ -179,8 +179,9 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
             v.spacer("push", .Fill, .Fixed(1.0))
             let disk = s.mode == .Disk
             if !disk && s.filters.count() > 0 { caption(mut v, "kept", "${count_text(s.kept)} shown"); v.spacer("gap0", .Fixed(8.0), .Fixed(1.0)) }
-            tool(mut v, "projects", "overview", "Projects", !disk, TEXT, .Show(.Projects))
-            tool(mut v, "disk", "disk", "Disk", disk, TEXT, .Show(.Disk))
+            tool(mut v, "projects", "overview", "Projects", !disk && s.on_graph == 0, TEXT, .Show(.Projects))
+            tool(mut v, "disk", "disk", "Disk", disk && s.on_disk == 0, TEXT, .Show(.Disk))
+            draw_sights(s, mut v)
             v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
             tool(mut v, "live", "live", "", s.watch.on, if s.watch.on { KEPT_ } else { TEXT }, .Watch)
             tool(mut v, "find", "search", "", s.jump, TEXT, .TurnJump)
@@ -194,6 +195,20 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
         }
         if s.filters_open { v.row("sieve", ui.Box { justify: .End, pad: ui.Insets { right } }) { mut v => draw_filters(s, mut v) } }
     }
+}
+
+/// The user's own views, as many as there's room for. The rest are in the search.
+priv fn draw_sights(s: App, mut v: ui.View<Msg>) {
+    let room = s.w - 720.0
+    let left: u64 = 0
+    for a in s.prefs.views {
+        if a.gone { continue }
+        let name = shorter(a.title(), 22)
+        room -= v.measure_text(name, ui.Font.sized(11.5, ui.FACE_REGULAR)) + 36.0
+        if room < 0.0 && s.sight_id() != a.id { left += 1; continue }
+        tool(mut v, "view${a.id}", if a.mode == .Disk { "disk" } else { "overview" }, name, s.sight_id() == a.id, TEXT, .ShowView(a.id))
+    }
+    if left > 0 { tool(mut v, "views-more", "", "+$left", false, MUTED, .OpenJump) }
 }
 
 priv fn slide(mut v: ui.View<Msg>, key: str, label: str, shown: str, value: f64, most: f32, step: f32, width: f32, change: |f32| -> Msg) {
@@ -318,7 +333,7 @@ priv fn App.found_h(s: App) -> f32 {
 /// Where the search is in the window.
 pub fn App.jump_box(s: App) -> Quad {
     let w = std.f32.min(640.0, s.w - 40.0)
-    let rows = chip_rows(filter_chips(s.query), w - 16.0).len().to_f32()
+    let rows = chip_rows(s.chips(), w - 16.0).len().to_f32()
     let h = 16.0 + 40.0 + 2.0 + rows * 22.0 + (rows - 1.0) * 5.0 + 2.0 + s.found_h() + (if s.found.len() == 0 { 38.0 } else { 0.0 })
     Quad { a: (s.w - w) / 2.0, b: std.f32.max(60.0, s.h * 0.1), c: w, d: h }
 }
@@ -343,7 +358,7 @@ priv fn draw_jump(s: App, mut v: ui.View<Msg>) {
                 // The window doesn't get keys while someone types.
                 v.on_key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .TurnJump)
                 v.on_key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .TurnJump)
-                chips_in(mut v, "filters", filter_chips(s.query), box.c - 16.0)
+                chips_in(mut v, "filters", s.chips(), box.c - 16.0)
                 v.scroll("found", ui.Box { h: .Fixed(s.found_h()) }) { mut v => v.col("all", ui.Box { snap: true }) { mut v => for i in 0..s.found.len() {
                     let f = s.found[i]
                     if f.head != "" { v.row_at("head", i, ui.Box { h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", f.head, words(mut v, 10.0, ui.FACE_MONO, MUTED)) } }
@@ -495,9 +510,10 @@ pub fn draw_app(s: App, mut v: ui.View<Msg>) {
         v.stack("top", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { opacity: (1.0 - 0.7 * s.covered_).to_f32() }) }) { mut v => draw_tools(s, mut v) }
         draw_card(s, mut v)
         draw_toast(s, mut v)
-        if s.mode == .Projects && s.graph.tops.len() == 0 {
+        let void = s.void_text()
+        if void != "" {
             v.col("wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                v.text("t", if s.busy { "Scanning" } else { "Reading projects" }, words(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+                v.text("t", void, words(mut v, 12.0, ui.FACE_REGULAR, MUTED))
             }
         }
         if s.reader.open { draw_reader(s, mut v) }
@@ -543,6 +559,8 @@ priv fn draw_keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: '/' }, ui.Mods { shift: true }, .OpenJump)
     v.key(.Char { ch: '1' }, cmd, .Show(.Projects))
     v.key(.Char { ch: '2' }, cmd, .Show(.Disk))
+    let tabs: [u32; 7] = ['3', '4', '5', '6', '7', '8', '9']
+    for i in 0..7 { v.key(.Char { ch: tabs[i] }, cmd, .ShowTab(i)) }
     v.key(.Char { ch: 'b' }, cmd, .Browse)
     v.key(.Char { ch: 'i' }, cmd, .Peek)
     v.key(.Char { ch: ',' }, cmd, .Theme)
@@ -676,6 +694,8 @@ pub fn run_app(args: Vec<str>) -> u8
         // For images: one of the settings, by its place in the list.
         if args[i] == "--settings" && i + 1 < args.len() { s.mode = .Disk; s.prefs.open = true; s.prefs.pane = DRAWERS[(args[i + 1].parse_u64() ?? 0) % DRAWERS.len()] }
         if args[i] == "--projects" { s.mode = .Projects; chosen = true }
+        // For images: a view by its number.
+        if args[i] == "--view" && i + 1 < args.len() { let id = args[i + 1].parse_u64() ?? 0; if s.prefs.sight_at(id) is .Some(k) { s.mode = s.prefs.views[k].mode; chosen = true; if s.mode == .Disk { s.on_disk = id; s.disk.bounded = true } else { s.on_graph = id } } }
         if args[i] == "--disk" { s.mode = .Disk; chosen = true }
         if args[i] == "--select" && i + 1 < args.len() { select = args[i + 1].clone() }
         // For images: where the pointer is.
@@ -989,7 +1009,7 @@ pub fn run_app(args: Vec<str>) -> u8
         if s.next_root != "" || s.next_shot != "" {
             if s.next_root != "" { sites = s.prefs.sites(); stand_in = false }
             let shot = if s.next_root != "" || s.next_shot == "-" { "" } else { s.next_shot.clone() }
-            s = App { w: s.w, h: s.h, shown: s.shown, kept_out: s.kept_out, mode: s.mode, settings: s.settings, browse: s.browse, map_only: s.map_only, shot, home: s.home, prefs: std.mem.replace(mut s.prefs, Prefs {}) }
+            s = App { w: s.w, h: s.h, shown: s.shown, kept_out: s.kept_out, mode: s.mode, on_graph: s.on_graph, on_disk: s.on_disk, settings: s.settings, browse: s.browse, map_only: s.map_only, shot, home: s.home, prefs: std.mem.replace(mut s.prefs, Prefs {}) }
             s.resize(s.w, s.h)
         }
     }

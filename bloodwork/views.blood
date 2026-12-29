@@ -1,0 +1,265 @@
+/// Views: tabs that show only some folders, as projects or as the disk. The map, the sessions, what's replayed
+/// and what's searched are about those folders while one is open.
+namespace bloodwork
+
+@derive(Eq)
+pub struct Sight {
+    /// Its number, which stays when others come and go. 0 is none.
+    pub id: u64
+    pub name: str
+    pub folders: Vec<str> = []
+    pub mode: Mode = .Projects
+    /// Taken away. It keeps its line until the settings close.
+    pub gone: bool = false
+}
+
+pub fn sights_text(all: Vec<Sight>) -> str {
+    let out = ""
+    for a in all {
+        if a.gone { continue }
+        out = "${out}view ${a.id} ${if a.mode == .Disk { "disk" } else { "projects" }} ${a.name.replace("\n", " ")}\n"
+        for f in a.folders { out = "${out}in $f\n" }
+    }
+    out
+}
+
+pub fn read_sights(text: str) -> Vec<Sight> {
+    let out: Vec<Sight> = []
+    for line in text.split("\n") {
+        let (kind, rest) = cut_word(line)
+        if kind == "in" { if rest != "" && out.len() > 0 { let n = out.len() - 1; if !out[n].folders.contains(rest) { out[n].folders.push(rest) } }; continue }
+        if kind != "view" { continue }
+        let (number, more) = cut_word(rest)
+        let (how, name) = cut_word(more)
+        let id = number.parse_u64() ?? 0
+        if id == 0 || (how != "disk" && how != "projects") || out.any({ o => o.id == id }) { continue }
+        out.push(Sight { id, name, mode: if how == "disk" { .Disk } else { .Projects } })
+    }
+    out.filter({ o => o.folders.len() > 0 })
+}
+
+/// Whether a path is one of some folders, or below one.
+pub fn covers(folders: Vec<str>, path: str) -> bool { folders.any({ f => path == f || is_below(path, f) }) }
+
+/// The projects in some folders, by place in the list. A folder without any stands for the project it's in.
+pub fn projects_in(full: Projects, folders: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in folders {
+        let (any, home, deep) = (false, NOWHERE, 0u64)
+        for i in 0..full.list.len() {
+            let p = full.list[i].path
+            if p == f || is_below(p, f) { any = true; if !out.contains(i) { out.push(i) } }
+            else if is_below(f, p) && p.len() > deep { home = i; deep = p.len() }
+        }
+        if !any && home != NOWHERE && !out.contains(home) { out.push(home) }
+    }
+    out
+}
+
+pub fn Prefs.sight_at(p: Prefs, id: u64) -> Option<u64> { if id == 0 { .None } else { p.views.find_index({ a => a.id == id && !a.gone }) } }
+
+/// Adds a view of a folder and gives its number.
+pub fn Prefs.add_sight(mut p: Prefs, path: str, mode: Mode, home: str) -> u64 {
+    let at = plain_site(path)
+    let id: u64 = 1
+    for a in p.views { id = std.num.max(id, a.id + 1) }
+    p.views.push(Sight { id, name: if at == home { "Home" } else { name_part(at) }, folders: [at], mode })
+    id
+}
+
+/// Does what a click on a view in the settings says. True when that changed one.
+pub fn Prefs.turn_sight(mut p: Prefs, t: Turn) -> bool {
+    match t {
+        .ViewName(id, name) => { for a in mut p.views { if a.id == id { a.name = name.clone(); return true } } }
+        .ViewAs(id, mode) => { for a in mut p.views { if a.id == id && a.mode != mode { a.mode = mode; return true } } }
+        .ViewIn(id, path) => { let at = plain_site(path); for a in mut p.views { if a.id == id && !a.folders.contains(at) { a.folders.push(at); return true } } }
+        .ViewOut(id, path) => {
+            for i in 0..p.views.len() {
+                if p.views[i].id != id || p.views[i].folders.len() < 2 { continue }
+                let left: Vec<str> = []
+                for f in p.views[i].folders { if f != path { left.push(f.clone()) } }
+                p.views[i].folders = move left
+                return true
+            }
+        }
+        .ViewGone(id) => { for a in mut p.views { if a.id == id { a.gone = !a.gone; return true } } }
+        _ => {}
+    }
+    false
+}
+
+pub fn Sight.title(a: Sight) -> str { let t = std.text.trim(a.name).clone(); if t == "" { name_part(a.folders[0]) } else { t } }
+
+/// The view that's open, or 0.
+pub fn App.sight_id(s: App) -> u64 { if s.mode == .Disk { s.on_disk } else { s.on_graph } }
+
+pub fn App.folders_of(s: App, id: u64) -> Vec<str> { if s.prefs.sight_at(id) is .Some(i) { s.prefs.views[i].folders.clone() } else { [] } }
+/// The folders that everything is about, or none for all.
+pub fn App.folders_now(s: App) -> Vec<str> { s.folders_of(s.sight_id()) }
+/// The name of what's open, or nothing for all projects and the whole disk.
+pub fn App.sight_name(s: App) -> str { if s.prefs.sight_at(s.sight_id()) is .Some(i) { s.prefs.views[i].title() } else { "" } }
+
+/// Whether the open view has a session.
+pub fn App.counts(s: App, key: u64) -> bool { s.sight_id() == 0 || (s.ours.get(key) ?? false) }
+
+/// The outermost cell of the map: a project, or a folder of a view.
+pub fn App.is_top(s: App, id: u32) -> bool { if s.mode == .Projects { s.project_of(id) is .Some(_) } else { s.disk.tops.any({ k => k.id == id }) } }
+
+priv fn cam_key(id: u64, mode: Mode) -> u64 { id * 2 + (if mode == .Disk { 1 } else { 0 }) }
+
+/// Opens a view, or all projects or the whole disk with 0. Each is left as it was.
+pub fn App.open_view(mut s: App, id: u64, mode: Mode) needs { DesktopSys } {
+    let other = mode != s.mode
+    let was = if mode == .Disk { s.on_disk } else { s.on_graph }
+    if !other && was == id { return }
+    if other || mode == .Disk { s.refocus() }
+    if was != id {
+        s.cams.insert(cam_key(was, mode), if mode == .Disk { s.disk.cam } else { s.graph.cam })
+        let from: Option<Camera> = try { .Some(s.cams.get(cam_key(id, mode))?) } catch { std.NotFound { .. } => .None }
+        if mode == .Disk {
+            s.on_disk = id; s.seated = 0
+            s.disk.tops = []; s.disk.bounded = id != 0
+            s.disk.cam = from ?? s.disk.home()
+        } else {
+            // While the disk is still up, nothing has to move over from there.
+            s.on_graph = id
+            s.wide = .None
+            s.stay = from
+            s.rescope(.All, true)
+        }
+    }
+    s.mode = mode
+    s.flying = false
+    s.held = Held {}
+    s.wire = .None; s.tied = .None; s.tie = 0
+    s.zoom_left = 0.0
+    s.selected = 0u32; s.file = ""; s.hover = NONE; s.cluster = .None
+    s.trail.clear()
+    s.names = Fader {}; s.hot = Fader {}; s.chosen_ = Fader {}
+    s.ours_at = u64.MAX
+    s.listed += 1
+}
+
+/// Turns the objective away until nothing can be made out, and back onto whatever is there by then.
+priv fn App.refocus(mut s: App) needs { DesktopSys } {
+    if s.headless || !s.shown { return }
+    DesktopSys.hold_picture(true)
+    s.mix_until = std.perf.now_ns() + 720_000_000
+    s.leaving = s.labels.clone()
+    s.swapped_at = s.clock
+    s.fading = true
+}
+
+/// What an empty map says, or nothing.
+pub fn App.void_text(s: App) -> str {
+    if s.mode == .Disk { return if s.on_disk != 0 && s.seated != 0 && s.disk.tops.len() == 0 { if s.sifter.is_some() { "Nothing here" } else { "Not measured" } } else { "" } }
+    if s.graph.tops.len() > 0 { return "" }
+    if s.on_graph != 0 && s.full.list.len() > 0 { return "No projects here" }
+    if s.busy { "Scanning" } else { "Reading projects" }
+}
+
+/// How long it takes from one map to the other, as in `native/map.c`.
+priv const TURN_MS: f64 = 620.0
+
+/// How much of the names of the map before is there, and of those of the one that comes.
+pub fn names_at(ms: f64) -> (f64, f64) { let part = ms / TURN_MS; (1.0 - smooth(part / 0.3), smooth((part - 0.6) / 0.4)) }
+
+/// Names go out of focus with their map.
+pub fn App.turn_names(mut s: App) {
+    if s.swapped_at == 0 { return }
+    let ms = (s.clock - s.swapped_at).to_f64() / 1_000_000.0
+    if ms >= TURN_MS { s.swapped_at = 0; s.leaving = []; return }
+    let (old, new) = names_at(ms)
+    for l in mut s.labels { l.alpha *= new.to_f32() }
+    if old > 0.012 { for l in s.leaving { let k = l.clone(); k.alpha *= old.to_f32(); k.key = k.key ^ 0x5A5A_0000_0000_5A5Au64; s.labels.push(move k) } }
+    s.fading = true
+}
+
+/// Puts the folders of the open view on the disk map, and keeps them up to date.
+pub fn App.seat_sight(mut s: App, t: Tree, version: u64) {
+    if s.mode != .Disk || s.on_disk == 0 || s.seated == version + 1 { return }
+    s.seated = version + 1
+    let ids: Vec<u32> = []
+    for f in s.folders_of(s.on_disk) { let (id, whole) = t.on_map(std.bytes.of_str(f)); if whole && id != NONE && !ids.contains(id) { ids.push(id) } }
+    s.disk.seat(t, ids)
+}
+
+/// Makes sure the open view has folder `id`. Whoever goes to a place outside of it leaves it.
+pub fn App.reach(mut s: App, t: Tree, id: u32) needs { DesktopSys } {
+    if id == 0u32 || id == NONE { return }
+    if s.mode == .Projects { if s.whole_of(id) is .Some(i) { if s.project_of(id) is .None {
+        s.widen()
+        if s.on_graph != 0 && !projects_in(s.full, s.folders_of(s.on_graph)).contains(i) { s.open_view(0, .Projects) } else { s.rescope(.All, true) }
+        s.turn = 1.0
+    } }; return }
+    if s.on_disk == 0 || covers(s.folders_of(s.on_disk), path_str(t, id)) { return }
+    s.open_view(0, .Disk)
+}
+
+/// Finds out which sessions the open view has, after either of them changed.
+pub fn App.know_ours(mut s: App, study: Mutex<Study>) {
+    let folders = s.folders_now()
+    s.watch.apart = folders.len() > 0
+    if folders.len() == 0 { if s.ours_at != 0 { s.ours_at = 0; s.listed += 1 }; return }
+    let now = s.told_of * 1_000_000 + s.sight_id() * 1000 + s.sight_round % 1000 + 1
+    if s.ours_at == now { return }
+    s.ours_at = now
+    let ours = Map.new<u64, bool>()
+    let tops: Vec<u64> = []
+    study.with { mut u =>
+        let n = std.num.min(u.sessions.len(), u.briefs.len())
+        let there: Vec<bool> = []
+        for i in 0..n { there.push(folders.any({ f => u.sessions[i].was_in(f) })) }
+        for i in 0..n { if there[i] || u.briefs[i].kids.any({ k => k < n && there[k] }) { ours.insert(u.briefs[i].key, true); if !u.briefs[i].inner { tops.push(u.briefs[i].key) } } }
+    }
+    s.ours = move ours
+    s.watch.ours = move tops
+    s.watch.told += 1
+    s.listed += 1
+}
+
+/// A view was made, changed or taken away in the settings.
+pub fn App.sights_changed(mut s: App) needs { DesktopSys } {
+    s.prefs.save = true
+    s.sight_round += 1
+    s.listed += 1
+    let id = s.sight_id()
+    if id != 0 { match s.prefs.sight_at(id) {
+        .None => { let mode = s.mode; s.open_view(0, mode); return }
+        .Some(i) => { let mode = s.prefs.views[i].mode; if mode != s.mode { s.open_view(id, mode); return } }
+    } }
+    s.seated = 0
+    if s.on_graph != 0 && s.scope_ == .All { s.rescope(.All, true) }
+}
+
+/// Whether there are projects in a folder, so that a view of it shows them.
+pub fn App.mode_for(s: App, path: str) -> Mode { let at = plain_site(path); if s.full.list.any({ p => p.path == at || is_below(p.path, at) }) { .Projects } else { .Disk } }
+
+/// What the details say about an open view of the disk.
+pub fn App.tell_sight(s: App, t: Tree) -> Panel {
+    let p = Panel { title: s.sight_name() }
+    let sum: i64 = 0
+    for k in s.disk.tops { sum += k.weight }
+    p.size = size_text(sum)
+    p.facts = if s.disk.tops.len() == 1 { "1 folder" } else { "${s.disk.tops.len()} folders" }
+    p.heads.push((0, "Inside"))
+    let all: Vec<(u32, i64)> = []
+    // Of a single folder, what's in it says more.
+    if s.disk.tops.len() == 1 { for k in subfolders(t, s.disk.tops[0].id, s.disk.only) { all.push(k) } } else { for k in s.disk.tops { all.push((k.id, k.weight)) } }
+    for k in all {
+        if p.rows.len() >= 18 { break }
+        p.rows.push(Row { name: std.text.from_utf8_lossy(t.name(k.0)), value: size_text(k.1), share: share(k.1, all[0].1), color: 0x7dd7edu32, go: .Some(.GoTo(k.0)) })
+    }
+    p
+}
+
+/// Where someone looks for something: the open view, unless they asked for everything.
+pub fn App.seeks_in(s: App) -> Vec<str> { if s.abroad { [] } else { s.folders_now() } }
+
+/// The buttons below the search. With a view open the first one says whether it's only about that.
+pub fn App.chips(s: App) -> Vec<(str, bool, Msg)> {
+    let out: Vec<(str, bool, Msg)> = []
+    if s.sight_id() != 0 { out.push(("In ${shorter(s.sight_name(), 24)}", !s.abroad, .Abroad)) }
+    for c in filter_chips(s.query) { out.push(c.clone()) }
+    out
+}
