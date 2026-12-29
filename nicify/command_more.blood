@@ -149,7 +149,7 @@ priv fn runner_did(words: [str], name: str) -> Option<Did> {
     let rest = plain_words(words, "-C -o -f -j --filter --cwd --dir --release --target")
     let k: u64 = if among(word_at(rest, 0), "run task") && rest.len() > 1 && !like_path(rest[1]) { 1 } else { 0 }
     let verb = word_at(rest, k)
-    let about = rest.slice(std.num.min(k + 1, rest.len()), rest.len())
+    let about = elsewhere(rest.slice(std.num.min(k + 1, rest.len()), rest.len()))
     let label = capital(name)
     if verb.starts_with("test") || among(verb, "nextest e2e bench") { return .Some(.Test { runner: label, targets: about, check: false }) }
     if verb.starts_with("build") || verb.starts_with("typecheck") || verb.starts_with("lint") || among(verb, "check compile clippy bundle vet fmt format") || (verb == "" && among(name, "make just gradle gradlew rake")) {
@@ -161,6 +161,9 @@ priv fn runner_did(words: [str], name: str) -> Option<Did> {
     if name == "blood" && verb == "pkg" { return does(.Install, "Manage Blood packages:", about) }
     .None
 }
+
+/// Without the folder one is in, which says nothing.
+priv fn elsewhere(all: Vec<str>) -> Vec<str> { all.filter({ w => !among(w, ". ./ ./...") }) }
 
 /// Paths and names, without where the output goes.
 priv fn subjects(words: [str], takes: str) -> Vec<str> { let out = plain_words(words, takes); out.retain({ w => w != "-" && !has_pipe_or_arrow(w) && !among(w, "&") }); out }
@@ -235,7 +238,7 @@ priv fn tool_did(words: [str]) -> Option<Did> {
             let about = on.slice(std.num.min(1, on.len()), on.len())
             if among(first, "install upgrade update add reinstall") { does(.Install, if about.len() == 0 { "Install packages with $name" } else { "Install" }, about) } else { does(.Look, with_word(with_word("Check $name", first), joined(about, 0)), []) }
         }
-        "tsc" | "svelte-check" | "eslint" | "biome" | "clippy-driver" | "ruff" | "mypy" | "pyright" | "shellcheck" | "prettier" => does(.Build, if on.len() == 0 { "Check with $name" } else { "Check" }, on)
+        "tsc" | "svelte-check" | "eslint" | "biome" | "clippy-driver" | "ruff" | "mypy" | "pyright" | "shellcheck" | "prettier" => { let of = elsewhere(on); does(.Build, if of.len() == 0 { "Check with $name" } else { "Check" }, of) }
         "ninja" | "xcodebuild" | "gcc" | "g++" | "cc" | "clang" | "clang++" | "rustc" | "webpack" | "rollup" | "esbuild" | "vite" | "msbuild" | "javac" | "ld" | "emcc" | "wasm-pack" | "swiftc" => {
             if name == "vite" && first != "build" { return does(.Run, with_word("Run vite", first), []) }
             let files = subjects(words, "-o -framework -I -L -l -target -scheme -configuration -project -workspace -destination")
