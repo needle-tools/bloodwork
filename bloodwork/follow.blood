@@ -119,10 +119,10 @@ pub fn asks_back(text: str) -> bool {
 /// A question with its answers to choose from.
 pub fn asked_in(line: [u8], input: u64) -> str {
     let at = input
-    if field(line, input, b"questions") is .Some(q) { let all = values(line, q); if all.len() > 0 { at = all[0] } }
+    if nicify.line_field(line, input, b"questions") is .Some(q) { let all = nicify.line_values(line, q); if all.len() > 0 { at = all[0] } }
     let names: Vec<str> = []
-    if field(line, at, b"options") is .Some(o) { for x in values(line, o) { let n = string_in(line, x, b"label", 60); if n != "" { names.push(n) } } }
-    let q = shorter(string_in(line, at, b"question", 400), 120)
+    if nicify.line_field(line, at, b"options") is .Some(o) { for x in nicify.line_values(line, o) { let n = nicify.line_text_in(line, x, b"label", 60); if n != "" { names.push(n) } } }
+    let q = shorter(nicify.line_text_in(line, at, b"question", 400), 120)
     if names.len() > 0 { "$q ${std.text.join(names, " / ")}" } else { q }
 }
 
@@ -143,18 +143,18 @@ pub fn question_in(text: str) -> str {
 
 /// What someone sees of a tool that Claude uses.
 priv fn tool_words(line: [u8], name: str, input: u64) -> (Doing, str, bool) {
-    let path = string_in(line, input, b"file_path", 4000)
-    if path == "" { path = string_in(line, input, b"notebook_path", 4000) }
+    let path = nicify.line_text_in(line, input, b"file_path", 4000)
+    if path == "" { path = nicify.line_text_in(line, input, b"notebook_path", 4000) }
     if name == "Read" { return (.Reading, "Reading ${name_part(path)}", true) }
     if name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit" { return (.Changing, "Changing ${name_part(path)}", true) }
-    if name == "Grep" || name == "Glob" { return (.Reading, "Looking for ${shorter(string_in(line, input, b"pattern", 200), 30)}", true) }
+    if name == "Grep" || name == "Glob" { return (.Reading, "Looking for ${shorter(nicify.line_text_in(line, input, b"pattern", 200), 30)}", true) }
     if name == "AskUserQuestion" { return (.Asking, asked_in(line, input), false) }
     if name == "ExitPlanMode" { return (.Asking, "Is this plan right?", false) }
     if name == "WebSearch" || name == "WebFetch" { return (.Reading, "Looking on the web", false) }
-    if name == "Task" || name == "Agent" { return (.Running, "Handing over: ${shorter(string_in(line, input, b"description", 200), 40)}", false) }
+    if name == "Task" || name == "Agent" { return (.Running, "Handing over: ${shorter(nicify.line_text_in(line, input, b"description", 200), 40)}", false) }
     if name == "Bash" {
-        let command = string_in(line, input, b"command", 4000)
-        let about = string_in(line, input, b"description", 200)
+        let command = nicify.line_text_in(line, input, b"command", 4000)
+        let about = nicify.line_text_in(line, input, b"description", 200)
         // Its own words say more than one part of a long command.
         return (.Running, if about != "" && (command.char_count() > 60 || std.text.trim(command).contains("\n")) { shorter(about, 60) } else { command_told(command).1 }, false)
     }
@@ -163,31 +163,31 @@ priv fn tool_words(line: [u8], name: str, input: u64) -> (Doing, str, bool) {
 
 /// Takes in one line of a Claude transcript.
 priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
-    let .Some(t) = field(line, 0, b"type") else { return }
-    let (mine, theirs) = (says(line, t, b"user"), says(line, t, b"assistant"))
+    let .Some(t) = nicify.line_field(line, 0, b"type") else { return }
+    let (mine, theirs) = (nicify.line_says(line, t, b"user"), nicify.line_says(line, t, b"assistant"))
     let at = time_in(line)
-    if says(line, t, b"system") {
-        if field(line, 0, b"subtype") is .Some(k) { if says(line, k, b"turn_duration") && a.doing != .Asking { a.end_all(at); a.tools.clear(); a.now(.Finished, "", at) } }
+    if nicify.line_says(line, t, b"system") {
+        if nicify.line_field(line, 0, b"subtype") is .Some(k) { if nicify.line_says(line, k, b"turn_duration") && a.doing != .Asking { a.end_all(at); a.tools.clear(); a.now(.Finished, "", at) } }
         return
     }
     if !mine && !theirs { return }
-    let .Some(m) = field(line, 0, b"message") else { return }
-    let .Some(c) = field(line, m, b"content") else { return }
+    let .Some(m) = nicify.line_field(line, 0, b"message") else { return }
+    let .Some(c) = nicify.line_field(line, m, b"content") else { return }
     if mine {
         if line[c] == '"' {
-            if field(line, 0, b"isMeta") is .Some(k) { if line[k] == 't' { return } }
-            a.told_to(text_at(line, c, 400), at)
+            if nicify.line_field(line, 0, b"isMeta") is .Some(k) { if line[k] == 't' { return } }
+            a.told_to(nicify.line_text(line, c, 400), at)
             return
         }
-        for v in values(line, c) {
-            let .Some(k) = field(line, v, b"type") else { continue }
-            if says(line, k, b"text") { a.told_to(string_in(line, v, b"text", 400), at); continue }
-            if !says(line, k, b"tool_result") { continue }
-            let .Some(id) = field(line, v, b"tool_use_id") else { continue }
-            let mark = mark_of(line[id..string_end(line, id)])
+        for v in nicify.line_values(line, c) {
+            let .Some(k) = nicify.line_field(line, v, b"type") else { continue }
+            if nicify.line_says(line, k, b"text") { a.told_to(nicify.line_text_in(line, v, b"text", 400), at); continue }
+            if !nicify.line_says(line, k, b"tool_result") { continue }
+            let .Some(id) = nicify.line_field(line, v, b"tool_use_id") else { continue }
+            let mark = mark_of(line[id..nicify.line_string_end(line, id)])
             a.tools = a.tools.filter({ p => p.id != mark })
             if change_told(line) is .Some(c) { for d in mut a.deeds { if d.id == mark { d.act = c.0; d.plus = c.1; d.minus = c.2 } } }
-            a.end(mark, at, if field(line, v, b"is_error") is .Some(e) { line[e] == 't' } else { false })
+            a.end(mark, at, if nicify.line_field(line, v, b"is_error") is .Some(e) { line[e] == 't' } else { false })
             if a.uses.any({ u => u.0 == mark }) { a.tell(mark, result_in(line, v)) }
             a.saw(mark, line, v)
             // What it did last stays readable while it thinks about the answer.
@@ -197,21 +197,21 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
         return
     }
     let said: str = ""
-    for v in values(line, c) {
-        let .Some(k) = field(line, v, b"type") else { continue }
-        if says(line, k, b"text") { said = string_in(line, v, b"text", 60_000); a.tells(v, said, at) }
+    for v in nicify.line_values(line, c) {
+        let .Some(k) = nicify.line_field(line, v, b"type") else { continue }
+        if nicify.line_says(line, k, b"text") { said = nicify.line_text_in(line, v, b"text", 60_000); a.tells(v, said, at) }
         // Notes on how far it is. Other thoughts aren't meant for anyone.
-        if says(line, k, b"thinking") && string_in(line, 0, b"thinkingDisplay", 20) == "updates" { a.tells(v, string_in(line, v, b"thinking", 60_000), at) }
-        if !says(line, k, b"tool_use") { continue }
-        let .Some(input) = field(line, v, b"input") else { continue }
-        let .Some(id) = field(line, v, b"id") else { continue }
-        let (doing, what, quick) = tool_words(line, string_in(line, v, b"name", 100), input)
+        if nicify.line_says(line, k, b"thinking") && nicify.line_text_in(line, 0, b"thinkingDisplay", 20) == "updates" { a.tells(v, nicify.line_text_in(line, v, b"thinking", 60_000), at) }
+        if !nicify.line_says(line, k, b"tool_use") { continue }
+        let .Some(input) = nicify.line_field(line, v, b"input") else { continue }
+        let .Some(id) = nicify.line_field(line, v, b"id") else { continue }
+        let (doing, what, quick) = tool_words(line, nicify.line_text_in(line, v, b"name", 100), input)
         a.now(doing, what, at)
         if doing != .Asking {
-            let mark = mark_of(line[id..string_end(line, id)])
-            let name = string_in(line, v, b"name", 100)
+            let mark = mark_of(line[id..nicify.line_string_end(line, id)])
+            let name = nicify.line_text_in(line, v, b"name", 100)
             // What a helper reports is the last thing it says.
-            if name == "SubagentHandback" { a.tells(input, string_in(line, input, b"message", 60_000), at); a.now(.Finished, "", at); continue }
+            if name == "SubagentHandback" { a.tells(input, nicify.line_text_in(line, input, b"message", 60_000), at); a.now(.Finished, "", at); continue }
             let u = if a.ready.remove(mark) is .Some(r) { r } else { use_of(line, name, input, "") }
             let d = deed_with(line, name, input, a.s.cwd, u)
             d.id = mark; d.began = at
@@ -219,9 +219,9 @@ priv fn Tail.hear_claude(mut a: Tail, line: [u8]) {
             a.keep(d.id, move u)
             a.begin(move d)
         }
-        if a.tools.len() < 64 { a.tools.push(Pending { id: mark_of(line[id..string_end(line, id)]), doing, what, at, quick }) }
+        if a.tools.len() < 64 { a.tools.push(Pending { id: mark_of(line[id..nicify.line_string_end(line, id)]), doing, what, at, quick }) }
     }
-    if string_in(line, m, b"stop_reason", 40) == "end_turn" && a.tools.len() == 0 && (said != "" || a.doing != .Asking) { a.ends(said, at) }
+    if nicify.line_text_in(line, m, b"stop_reason", 40) == "end_turn" && a.tools.len() == 0 && (said != "" || a.doing != .Asking) { a.ends(said, at) }
     a.heard = std.num.max(a.heard, at)
 }
 
@@ -256,16 +256,16 @@ fn uses_in(raw: [u8], lanes: u64) -> Vec<(u64, nicify.Use)> needs { std.tasks.Ta
 
 priv fn uses_of_line(line: [u8], mut out: Vec<(u64, nicify.Use)>) {
     if line.len() < 3 || line[0] != '{' { return }
-    let .Some(t) = field(line, 0, b"type") else { return }
-    if !says(line, t, b"assistant") { return }
-    let .Some(m) = field(line, 0, b"message") else { return }
-    let .Some(c) = field(line, m, b"content") else { return }
-    for v in values(line, c) {
-        let .Some(k) = field(line, v, b"type") else { continue }
-        if !says(line, k, b"tool_use") { continue }
-        let .Some(input) = field(line, v, b"input") else { continue }
-        let .Some(id) = field(line, v, b"id") else { continue }
-        out.push((mark_of(line[id..string_end(line, id)]), use_of(line, string_in(line, v, b"name", 100), input, "")))
+    let .Some(t) = nicify.line_field(line, 0, b"type") else { return }
+    if !nicify.line_says(line, t, b"assistant") { return }
+    let .Some(m) = nicify.line_field(line, 0, b"message") else { return }
+    let .Some(c) = nicify.line_field(line, m, b"content") else { return }
+    for v in nicify.line_values(line, c) {
+        let .Some(k) = nicify.line_field(line, v, b"type") else { continue }
+        if !nicify.line_says(line, k, b"tool_use") { continue }
+        let .Some(input) = nicify.line_field(line, v, b"input") else { continue }
+        let .Some(id) = nicify.line_field(line, v, b"id") else { continue }
+        out.push((mark_of(line[id..nicify.line_string_end(line, id)]), use_of(line, nicify.line_text_in(line, v, b"name", 100), input, "")))
     }
 }
 
@@ -279,25 +279,25 @@ priv fn Tail.told_to(mut a: Tail, text: str, at: i64) {
 
 /// Takes in one line of a Codex transcript. Its commands are written down once they're done.
 priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
-    let .Some(p) = field(line, 0, b"payload") else { return }
-    let .Some(t) = field(line, p, b"type") else { return }
+    let .Some(p) = nicify.line_field(line, 0, b"payload") else { return }
+    let .Some(t) = nicify.line_field(line, p, b"type") else { return }
     let at = time_in(line)
-    if says(line, t, b"message") {
-        let .Some(role) = field(line, p, b"role") else { return }
-        if says(line, role, b"assistant") { if field(line, p, b"content") is .Some(c) { for v in values(line, c) { a.tells(v, string_in(line, v, b"text", 60_000), at) } } }
+    if nicify.line_says(line, t, b"message") {
+        let .Some(role) = nicify.line_field(line, p, b"role") else { return }
+        if nicify.line_says(line, role, b"assistant") { if nicify.line_field(line, p, b"content") is .Some(c) { for v in nicify.line_values(line, c) { a.tells(v, nicify.line_text_in(line, v, b"text", 60_000), at) } } }
         return
     }
-    if says(line, t, b"task_started") { a.now(.Thinking, "", at); return }
-    if says(line, t, b"turn_aborted") { a.end_all(at); a.now(.Finished, "", at); return }
-    if says(line, t, b"task_complete") { a.end_all(at); a.ends(string_in(line, p, b"last_agent_message", 60_000), at); return }
-    if says(line, t, b"function_call") || says(line, t, b"custom_tool_call") {
-        let name = string_in(line, p, b"name", 100)
-        if !name.starts_with("request_user_input") { if field(line, p, b"call_id") is .Some(id) {
-            let given = std.bytes.of_str(string_in(line, p, b"arguments", 40_000))
-            let space = string_in(line, p, b"namespace", 100)
-            let u = if field(line, p, b"input") is .Some(i) { used_after(line, name, i, space, mut a.kept) } else { nicify.tool(name, std.text.from_utf8_lossy(given), space) }
+    if nicify.line_says(line, t, b"task_started") { a.now(.Thinking, "", at); return }
+    if nicify.line_says(line, t, b"turn_aborted") { a.end_all(at); a.now(.Finished, "", at); return }
+    if nicify.line_says(line, t, b"task_complete") { a.end_all(at); a.ends(nicify.line_text_in(line, p, b"last_agent_message", 60_000), at); return }
+    if nicify.line_says(line, t, b"function_call") || nicify.line_says(line, t, b"custom_tool_call") {
+        let name = nicify.line_text_in(line, p, b"name", 100)
+        if !name.starts_with("request_user_input") { if nicify.line_field(line, p, b"call_id") is .Some(id) {
+            let given = std.bytes.of_str(nicify.line_text_in(line, p, b"arguments", 40_000))
+            let space = nicify.line_text_in(line, p, b"namespace", 100)
+            let u = if nicify.line_field(line, p, b"input") is .Some(i) { used_after(line, name, i, space, mut a.kept) } else { nicify.tool(name, std.text.from_utf8_lossy(given), space) }
             let d = if given.len() > 1 && given[0] == '{' { deed_of(given, name, 0, a.s.cwd) } else { deed_as(u, a.s.cwd) }
-            d.id = mark_of(line[id..string_end(line, id)]); d.began = at; d.script = given.len() == 0
+            d.id = mark_of(line[id..nicify.line_string_end(line, id)]); d.began = at; d.script = given.len() == 0
             a.name_elements(mut d, mut u)
             a.keep(d.id, move u)
             a.begin(move d)
@@ -305,54 +305,54 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
         if name.starts_with("request_user_input") { a.now(.Asking, "", at) } else { a.doing = .Running; a.heard = std.num.max(a.heard, at) }
         return
     }
-    if says(line, t, b"function_call_output") || says(line, t, b"custom_tool_call_output") { if field(line, p, b"call_id") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, false); a.tell(mark, texts_in(line, p, b"output")); a.saw(mark, line, p) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
-    if !says(line, t, b"item_completed") { return }
-    let .Some(i) = field(line, p, b"item") else { return }
-    let .Some(k) = field(line, i, b"type") else { return }
-    if says(line, k, b"UserMessage") { a.now(.Thinking, "", at); return }
-    if says(line, k, b"FileChange") { a.codex_changes(line, i, at) }
-    if says(line, k, b"CommandExecution") { if field(line, i, b"command") is .Some(c) { let what = a.codex_ran(line, i, c, at); if what != "" { a.now(.Running, what, at) } } }
+    if nicify.line_says(line, t, b"function_call_output") || nicify.line_says(line, t, b"custom_tool_call_output") { if nicify.line_field(line, p, b"call_id") is .Some(id) { let mark = mark_of(line[id..nicify.line_string_end(line, id)]); a.end(mark, at, false); a.tell(mark, texts_in(line, p, b"output")); a.saw(mark, line, p) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
+    if !nicify.line_says(line, t, b"item_completed") { return }
+    let .Some(i) = nicify.line_field(line, p, b"item") else { return }
+    let .Some(k) = nicify.line_field(line, i, b"type") else { return }
+    if nicify.line_says(line, k, b"UserMessage") { a.now(.Thinking, "", at); return }
+    if nicify.line_says(line, k, b"FileChange") { a.codex_changes(line, i, at) }
+    if nicify.line_says(line, k, b"CommandExecution") { if nicify.line_field(line, i, b"command") is .Some(c) { let what = a.codex_ran(line, i, c, at); if what != "" { a.now(.Running, what, at) } } }
 }
 
 /// The files that Codex changed, with how much.
 priv fn Tail.codex_changes(mut a: Tail, line: [u8], item: u64, at: i64) {
-    let .Some(c) = field(line, item, b"changes") else { return }
+    let .Some(c) = nicify.line_field(line, item, b"changes") else { return }
     if line[c] != '{' { return }
-    let bad = if field(line, item, b"status") is .Some(v) { !says(line, v, b"completed") } else { false }
+    let bad = if nicify.line_field(line, item, b"status") is .Some(v) { !nicify.line_says(line, v, b"completed") } else { false }
     let k = c + 1
     loop {
-        let .Some((x, y)) = next_field(line, mut k) else { break }
-        let path = full_path(plain_text(line, x, y, 4000), a.s.cwd)
-        let patch = string_in(line, k, b"unified_diff", 400_000)
-        let kind = string_in(line, k, b"type", 20)
+        let .Some((x, y)) = nicify.line_next(line, mut k) else { break }
+        let path = full_path(nicify.line_plain(line, x, y, 4000), a.s.cwd)
+        let patch = nicify.line_text_in(line, k, b"unified_diff", 400_000)
+        let kind = nicify.line_text_in(line, k, b"type", 20)
         let act: Act = if kind == "add" { .New } else if kind == "delete" { .Gone } else { .Edit }
-        let whole = lines_changed("", string_in(line, k, b"content", 400_000)).0
+        let whole = lines_changed("", nicify.line_text_in(line, k, b"content", 400_000)).0
         let (plus, minus) = if patch != "" { patch_lines(patch) } else if act == .Gone { (0u64, whole) } else { (whole, 0u64) }
         // A file can be changed several times in a moment.
         let mark = mark_of(std.bytes.of_str("$path $at"))
         a.begin(Deed { id: mark, act, what: name_part(path), path, plus, minus, began: at, ended: at + 1, bad })
-        k = value_end(line, k)
+        k = nicify.line_value_end(line, k)
     }
 }
 
 /// A command of Codex that's done, with what it printed. It says what the tool that's still open is doing, if nothing
 /// did. It gives what the command does.
 priv fn Tail.codex_ran(mut a: Tail, line: [u8], item: u64, c: u64, at: i64) -> str {
-    let all = values(line, c)
+    let all = nicify.line_values(line, c)
     if all.len() == 0 { return "" }
     let from = all[all.len() - 1]
-    let u = nicify.tool("Bash", "{\"command\":${std.text.from_utf8_lossy(line[from..value_end(line, from)])}}", "")
+    let u = nicify.tool("Bash", "{\"command\":${std.text.from_utf8_lossy(line[from..nicify.line_value_end(line, from)])}}", "")
     let d = deed_as(u, a.s.cwd)
     let what = d.what.clone()
-    let result = string_in(line, item, b"aggregated_output", MOST_RESULT)
+    let result = nicify.line_text_in(line, item, b"aggregated_output", MOST_RESULT)
     let (note, failed) = went(u, result)
     d.note = note; d.out = printed(result)
-    let bad = if field(line, item, b"exit_code") is .Some(v) { line[v] != '0' && line[v] != 'n' } else { false }
+    let bad = if nicify.line_field(line, item, b"exit_code") is .Some(v) { line[v] != '0' && line[v] != 'n' } else { false }
     d.bad = bad || failed
     let took: i64 = 0
-    if field(line, item, b"duration") is .Some(t) { if line[t] == '{' {
-        if field(line, t, b"secs") is .Some(x) { took += whole_at(line, x) * 1000 }
-        if field(line, t, b"nanos") is .Some(x) { took += whole_at(line, x) / 1_000_000 }
+    if nicify.line_field(line, item, b"duration") is .Some(t) { if line[t] == '{' {
+        if nicify.line_field(line, t, b"secs") is .Some(x) { took += whole_at(line, x) * 1000 }
+        if nicify.line_field(line, t, b"nanos") is .Some(x) { took += whole_at(line, x) / 1_000_000 }
     } }
     let i = a.deeds.find_index({ x => x.ended == 0 && (x.what == "" || x.script) }) ?? NOWHERE
     if i == NOWHERE { i = a.deeds.find_index({ x => x.what == what && x.out == "" && (x.ended == 0 || at - x.ended < 2000) }) ?? NOWHERE }
@@ -369,61 +369,61 @@ priv fn Tail.codex_ran(mut a: Tail, line: [u8], item: u64, c: u64, at: i64) -> s
 
 /// What someone sees of a tool of the agents that name their tools in lower case.
 priv fn small_words(line: [u8], tool: str, input: u64) -> (Doing, str) {
-    let path = string_in(line, input, b"filePath", 4000)
-    if path == "" { path = string_in(line, input, b"path", 4000) }
+    let path = nicify.line_text_in(line, input, b"filePath", 4000)
+    if path == "" { path = nicify.line_text_in(line, input, b"path", 4000) }
     if tool == "read" || tool == "list" || tool == "ls" { return (.Reading, "Reading ${name_part(path)}") }
     if tool == "edit" || tool == "write" || tool == "multiedit" { return (.Changing, "Changing ${name_part(path)}") }
     if tool == "apply_patch" || tool == "patch" { return (.Changing, "Changing files") }
-    if tool == "grep" || tool == "glob" || tool == "find" { return (.Reading, "Looking for ${shorter(string_in(line, input, b"pattern", 200), 30)}") }
+    if tool == "grep" || tool == "glob" || tool == "find" { return (.Reading, "Looking for ${shorter(nicify.line_text_in(line, input, b"pattern", 200), 30)}") }
     if tool == "webfetch" || tool == "websearch" { return (.Reading, "Looking on the web") }
     if tool == "question" { return (.Asking, "") }
-    if tool == "task" { return (.Running, "Handing over: ${shorter(string_in(line, input, b"description", 200), 40)}") }
-    if tool == "bash" { return (.Running, command_told(string_in(line, input, b"command", 4000)).1) }
+    if tool == "task" { return (.Running, "Handing over: ${shorter(nicify.line_text_in(line, input, b"description", 200), 40)}") }
+    if tool == "bash" { return (.Running, command_told(nicify.line_text_in(line, input, b"command", 4000)).1) }
     (.Running, "Working")
 }
 
 /// Takes in one line of a pi transcript.
 priv fn Tail.hear_pi(mut a: Tail, line: [u8]) {
-    let .Some(m) = field(line, 0, b"message") else { return }
-    let .Some(role) = field(line, m, b"role") else { return }
+    let .Some(m) = nicify.line_field(line, 0, b"message") else { return }
+    let .Some(role) = nicify.line_field(line, m, b"role") else { return }
     let at = time_in(line)
-    if says(line, role, b"user") { a.end_all(at); a.now(.Thinking, "", at); return }
-    if says(line, role, b"toolResult") {
-        let bad = if field(line, m, b"isError") is .Some(e) { line[e] == 't' } else { false }
-        if field(line, m, b"toolCallId") is .Some(id) { let mark = mark_of(line[id..string_end(line, id)]); a.end(mark, at, bad); a.gives(mark, result_in(line, m)); a.saw(mark, line, m) }
+    if nicify.line_says(line, role, b"user") { a.end_all(at); a.now(.Thinking, "", at); return }
+    if nicify.line_says(line, role, b"toolResult") {
+        let bad = if nicify.line_field(line, m, b"isError") is .Some(e) { line[e] == 't' } else { false }
+        if nicify.line_field(line, m, b"toolCallId") is .Some(id) { let mark = mark_of(line[id..nicify.line_string_end(line, id)]); a.end(mark, at, bad); a.gives(mark, result_in(line, m)); a.saw(mark, line, m) }
         a.doing = .Thinking; a.since = at; a.heard = std.num.max(a.heard, at); return }
-    if !says(line, role, b"assistant") { return }
+    if !nicify.line_says(line, role, b"assistant") { return }
     let said: str = ""
-    if field(line, m, b"content") is .Some(c) { for v in values(line, c) {
-        let .Some(t) = field(line, v, b"type") else { continue }
-        if says(line, t, b"text") { said = string_in(line, v, b"text", 60_000); a.tells(v, said, at) }
-        if !says(line, t, b"toolCall") { continue }
-        if field(line, v, b"arguments") is .Some(i) { let w = small_words(line, string_in(line, v, b"name", 40), i); a.now(w.0, w.1, at)
-            let d = deed_of(line, string_in(line, v, b"name", 100), i, a.s.cwd)
-            d.id = if field(line, v, b"id") is .Some(id) { mark_of(line[id..string_end(line, id)]) } else { 0 }
+    if nicify.line_field(line, m, b"content") is .Some(c) { for v in nicify.line_values(line, c) {
+        let .Some(t) = nicify.line_field(line, v, b"type") else { continue }
+        if nicify.line_says(line, t, b"text") { said = nicify.line_text_in(line, v, b"text", 60_000); a.tells(v, said, at) }
+        if !nicify.line_says(line, t, b"toolCall") { continue }
+        if nicify.line_field(line, v, b"arguments") is .Some(i) { let w = small_words(line, nicify.line_text_in(line, v, b"name", 40), i); a.now(w.0, w.1, at)
+            let d = deed_of(line, nicify.line_text_in(line, v, b"name", 100), i, a.s.cwd)
+            d.id = if nicify.line_field(line, v, b"id") is .Some(id) { mark_of(line[id..nicify.line_string_end(line, id)]) } else { 0 }
             d.began = at
             a.begin(move d) }
     } }
-    if string_in(line, m, b"stopReason", 40) != "toolUse" { a.ends(said, at) }
+    if nicify.line_text_in(line, m, b"stopReason", 40) != "toolUse" { a.ends(said, at) }
 }
 
 /// Takes in one line of our copy of an opencode session.
 priv fn Tail.hear_open(mut a: Tail, line: [u8]) {
-    let .Some(k) = field(line, 0, b"type") else { return }
-    if says(line, k, b"session") { a.shells = string_in(line, 0, b"shells", 4000); return }
-    if says(line, k, b"so-far") {
-        let .Some(id) = field(line, 0, b"id") else { return }
-        let mark = mark_of(line[id..string_end(line, id)])
-        for d in mut a.deeds { if d.id == mark && d.ended == 0 { d.out = string_in(line, 0, b"text", 4000) } }
+    let .Some(k) = nicify.line_field(line, 0, b"type") else { return }
+    if nicify.line_says(line, k, b"session") { a.shells = nicify.line_text_in(line, 0, b"shells", 4000); return }
+    if nicify.line_says(line, k, b"so-far") {
+        let .Some(id) = nicify.line_field(line, 0, b"id") else { return }
+        let mark = mark_of(line[id..nicify.line_string_end(line, id)])
+        for d in mut a.deeds { if d.id == mark && d.ended == 0 { d.out = nicify.line_text_in(line, 0, b"text", 4000) } }
         return
     }
-    if !says(line, k, b"state") { a.hear_claude(line) }
+    if !nicify.line_says(line, k, b"state") { a.hear_claude(line) }
 }
 
 /// Which copy it is. One that was made anew has everything in other places.
 priv fn made_in(raw: [u8]) -> i64 {
     let end = std.bytes.find_byte(raw, 0, raw.len(), 10)
-    if field(raw[0..end], 0, b"made") is .Some(v) { whole_at(raw[0..end], v) } else { 0i64 }
+    if nicify.line_field(raw[0..end], 0, b"made") is .Some(v) { whole_at(raw[0..end], v) } else { 0i64 }
 }
 
 /// Finds the files that opencode's commands print to, and notices when one isn't allowed to run yet.
@@ -451,9 +451,9 @@ pub fn find_shells(mut open: Vec<Tail>, now: i64) needs { std.sys.Fs } {
 priv const HELD_MS: i64 = 1200
 
 priv fn time_in(line: [u8]) -> i64 {
-    let .Some(t) = field(line, 0, b"timestamp") else { return 0 }
-    let e = string_end(line, t)
-    if e > t + 1 { time_of(line[(t + 1)..(e - 1)]) } else { 0 }
+    let .Some(t) = nicify.line_field(line, 0, b"timestamp") else { return 0 }
+    let e = nicify.line_string_end(line, t)
+    if e > t + 1 { nicify.time_in_line(line[(t + 1)..(e - 1)]) } else { 0 }
 }
 
 /// Reads what was added. `raw` is the whole file. Gives where it has been since.
@@ -569,10 +569,10 @@ pub fn busy_sessions(claude: str, there: |i32| -> bool) -> Vec<str> needs { std.
     for e in all {
         if e.kind != .File || !e.name.ends_with(".json") { continue }
         let raw: Vec<u8> = try { std.sys.Fs.read("$claude/sessions/${e.name}")? } catch { std.sys.IoError { .. } => [] }
-        let .Some(k) = field(raw, 0, b"status") else { continue }
-        if !says(raw, k, b"busy") { continue }
+        let .Some(k) = nicify.line_field(raw, 0, b"status") else { continue }
+        if !nicify.line_says(raw, k, b"busy") { continue }
         let pid = std.num.parse_i32(e.name[0..(e.name.len() - 5)]) ?? 0
-        let id = string_in(raw, 0, b"sessionId", 80)
+        let id = nicify.line_text_in(raw, 0, b"sessionId", 80)
         if id != "" && pid > 0 && there(pid) { out.push(id) }
     }
     out

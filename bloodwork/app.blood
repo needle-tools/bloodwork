@@ -762,6 +762,13 @@ priv fn list_color(p: Project) -> u32 { if p.mine { MINE } else { 0x7dd7edu32 } 
 priv fn growth_of(t: Tree, id: u32) -> i64 { t.dirs[id.to_u64()].total - t.dirs[id.to_u64()].base }
 
 pub fn App.map(s: App) -> view DiskMap { if s.mode == .Disk { s.disk } else { s.graph } }
+pub fn App.set_cam(mut s: App, to: Camera) { if s.mode == .Disk { s.disk.cam = to } else { s.graph.cam = to } }
+pub fn App.zoom_by(mut s: App, x: f64, y: f64, by: f64) { if s.mode == .Disk { s.disk.zoom_at(x, y, by) } else { s.graph.zoom_at(x, y, by) } }
+pub fn App.pan_by(mut s: App, dx: f64, dy: f64) { if s.mode == .Disk { s.disk.pan(dx, dy) } else { s.graph.pan(dx, dy) } }
+/// The view that shows folder `id` whole, or everything for the top one.
+pub fn App.view_on(mut s: App, t: Tree, id: u32, version: u64) -> Camera { if id == 0u32 { s.map().home() } else if s.mode == .Disk { s.disk.frame(t, id, version) } else { s.graph.frame(t, id, version) } }
+pub fn App.spot_of(mut s: App, t: Tree, folder: u32, name: str) -> Option<Spot> { if s.mode == .Disk { s.disk.where_is(t, folder, name) } else { s.graph.where_is(t, folder, name) } }
+pub fn App.make_place(mut s: App, t: Tree, folder: u32, version: u64) { if s.mode == .Disk { s.disk.prepare(t, folder, version) } else { s.graph.prepare(t, folder, version) } }
 
 /// A project's place in the full list.
 pub fn App.whole_of(s: App, id: u32) -> Option<u64> { let k = s.by_id.get(id) ?? NOWHERE; if k == NOWHERE { .None } else { .Some(k) } }
@@ -1627,7 +1634,7 @@ pub fn App.rearrange(mut s: App) {
     let home = s.map().at_home()
     s.make_room()
     let along = s.watch.view
-    if home { s.fly_to(if s.mode == .Disk { s.disk.home() } else { s.graph.home() }); s.watch.view = along }
+    if home { s.fly_to(s.map().home()); s.watch.view = along }
 }
 
 /// Lets the wheel's zoom arrive over a few frames.
@@ -1639,7 +1646,7 @@ priv fn App.zoom_on(mut s: App, ms: f64) {
     let by = std.f64.exp(step)
     let most = s.closest(s.zoom_x, s.zoom_y) / s.map().cam.zoom
     if by > 1.0 && by > most { by = std.f64.max(1.0, most); s.zoom_left = 0.0 }
-    if s.mode == .Disk { s.disk.zoom_at(s.zoom_x, s.zoom_y, by) } else { s.graph.zoom_at(s.zoom_x, s.zoom_y, by) }
+    s.zoom_by(s.zoom_x, s.zoom_y, by)
     if s.zoom_left != 0.0 { s.fading = true }
 }
 
@@ -2056,7 +2063,7 @@ pub fn App.go(mut s: App, t: Tree, to_: u32, version: u64) needs { DesktopSys } 
     s.file = ""
     s.cluster = .None
     s.make_room()
-    let to = if id == 0u32 { s.map().home() } else if s.mode == .Disk { s.disk.frame(t, id, version) } else { s.graph.frame(t, id, version) }
+    let to = s.view_on(t, id, version)
     s.fly_to(to)
 }
 
@@ -2066,7 +2073,7 @@ pub fn App.fly_to(mut s: App, to: Camera) {
     s.watch.view = false
     s.zoom_left = 0.0
     s.began = s.clock
-    s.from = if s.mode == .Disk { s.disk.cam } else { s.graph.cam }
+    s.from = s.map().cam
     s.to = to
     let ratio = s.to.zoom / s.from.zoom
     let times = std.f64.abs(std.f64.ln(ratio))
@@ -2077,7 +2084,7 @@ pub fn App.fly_to(mut s: App, to: Camera) {
 pub fn App.fly(mut s: App) {
     let part = std.f64.min(1.0, (s.clock - s.began).to_f64() / s.flight_ns.to_f64())
     let cam = s.from.towards(s.to, part)
-    if s.mode == .Disk { s.disk.cam = cam } else { s.graph.cam = cam }
+    s.set_cam(cam)
     if part >= 1.0 { s.flying = false }
 }
 
@@ -2312,7 +2319,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                     s.reel.follow = false; s.watch.view = false
                     let dx = (x - s.px).to_f64()
                     let dy = (y - s.py).to_f64()
-                    if s.mode == .Disk { s.disk.pan(dx, dy) } else { s.graph.pan(dx, dy) }
+                    s.pan_by(dx, dy)
                 }
                 s.px = x; s.py = y
             } else {
@@ -2428,7 +2435,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 s.zoom_left = std.f64.max(-3.0, std.f64.min(3.0, s.zoom_left - dy.to_f64() / 140.0))
                 s.zoom_x = px; s.zoom_y = py
             } else {
-                if s.mode == .Disk { s.disk.pan(-dx.to_f64(), -dy.to_f64()) } else { s.graph.pan(-dx.to_f64(), -dy.to_f64()) }
+                s.pan_by(-dx.to_f64(), -dy.to_f64())
             }
         }
         .Show(mode) => { s.waiting = false; s.heap = ""; if mode == .Disk { s.filters_open = false }; s.reader.open = false; s.jump = false; s.cluster = .None; s.open_view(0, mode); s.selected = 0u32; s.hover = NONE; s.flying = false }
@@ -2653,7 +2660,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .OpenShot => { s.jump = false; s.choose_shot(); return }
         .LeaveShot => { s.next_shot = "-"; return }
         .Hush => { s.toast = ""; s.toast_until = 0; return }
-        .Everything => { s.heap = ""; s.selected = 0u32; s.cluster = .None; s.listed += 1; s.make_room(); s.fly_to(if s.mode == .Disk { s.disk.home() } else { s.graph.home() }) }
+        .Everything => { s.heap = ""; s.selected = 0u32; s.cluster = .None; s.listed += 1; s.make_room(); s.fly_to(s.map().home()) }
     }
     s.refresh(live, study)
 }
@@ -2754,7 +2761,7 @@ priv fn App.open_picked(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
     s.reel.cursor = s.reel.aim
     live.with { mut l =>
         let id = s.last_project(l.index.tree)
-        if id != NONE { s.fly_to(if s.mode == .Disk { s.disk.frame(l.index.tree, id, l.version) } else { s.graph.frame(l.index.tree, id, l.version) }) }
+        if id != NONE { s.fly_to(s.view_on(l.index.tree, id, l.version)) }
     }
 }
 

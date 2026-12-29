@@ -42,7 +42,7 @@ priv fn plain_id(id: str) -> bool {
     id.len() > 0 && id.len() < 100
 }
 
-priv fn whole_in(raw: [u8], at: u64, name: [u8]) -> i64 { if field(raw, at, name) is .Some(v) { whole_at(raw, v) } else { 0i64 } }
+priv fn whole_in(raw: [u8], at: u64, name: [u8]) -> i64 { if nicify.line_field(raw, at, name) is .Some(v) { whole_at(raw, v) } else { 0i64 } }
 
 /// Which sessions there are. Since version 2 they're in tables of their own, where the older ones were copied to
 /// without everything that their tools gave back.
@@ -83,9 +83,9 @@ priv fn last_state(raw: [u8]) -> (str, bool, i64) {
     if raw.len() < 2 || !std.bytes.starts_with(raw, std.bytes.of_str("{\"type\":\"session\",\"v\":$OPEN_FORM,")) { return ("", false, 0) }
     let from = (std.bytes.rfind_byte(raw[0..(raw.len() - 1)], 10) ?? 0) + 1
     let line = raw[from..raw.len()]
-    let .Some(k) = field(line, 0, b"type") else { return ("", false, 0) }
-    if !says(line, k, b"state") { return ("", false, 0) }
-    let busy = if field(line, 0, b"busy") is .Some(v) { line[v] == 't' } else { false }
+    let .Some(k) = nicify.line_field(line, 0, b"type") else { return ("", false, 0) }
+    if !nicify.line_says(line, k, b"state") { return ("", false, 0) }
+    let busy = if nicify.line_field(line, 0, b"busy") is .Some(v) { line[v] == 't' } else { false }
     let at = whole_in(line, 0, b"stamp")
     ("$at", busy, at)
 }
@@ -142,12 +142,12 @@ priv fn copy_one(homes: Homes, mut c: OpenCopies, id: str, stamp: str, busy: boo
     let end = std.bytes.find_byte(rows, 0, rows.len(), 10)
     if end >= rows.len() { return true }
     let head = rows[0..end]
-    let t = Telling { id: id.clone(), cwd: if field(head, 0, b"cwd") is .Some(v) { head[v..value_end(head, v)].to_vec() } else { [34u8, 34u8] }, told: std.mem.take(mut o.told) }
+    let t = Telling { id: id.clone(), cwd: if nicify.line_field(head, 0, b"cwd") is .Some(v) { head[v..nicify.line_value_end(head, v)].to_vec() } else { [34u8, 34u8] }, told: std.mem.take(mut o.told) }
     if anew || o.head != head.to_vec() {
         t.b.push_str("{\"type\":\"session\",\"v\":$OPEN_FORM,")
         // One that's made anew has other places in it.
         if anew { t.b.push_str("\"made\":${std.perf.now_ns()},") }
-        if form != "old" { t.b.push_str("\"shells\":${std.json.encode("${data_beside(homes.opencode)}/shell/${string_in(head, 0, b"project", 200)}")},") }
+        if form != "old" { t.b.push_str("\"shells\":${std.json.encode("${data_beside(homes.opencode)}/shell/${nicify.line_text_in(head, 0, b"project", 200)}")},") }
         t.b.push_bytes(head[1..head.len()])
         t.b.push_str("\n")
         o.head = head.to_vec()
@@ -204,22 +204,22 @@ priv fn padded_to(n: i64, many: u64) -> str { let t = "$n"; while t.len() < many
 
 /// Tells what's new in a message. `row` has all that's known of it.
 priv fn Telling.message(mut t: Telling, row: [u8]) {
-    let id = string_in(row, 0, b"id", 100)
-    let (.Some(kind), .Some(d)) = (field(row, 0, b"type"), field(row, 0, b"data")) else { return }
+    let id = nicify.line_text_in(row, 0, b"id", 100)
+    let (.Some(kind), .Some(d)) = (nicify.line_field(row, 0, b"type"), nicify.line_field(row, 0, b"data")) else { return }
     let at = whole_in(row, 0, b"at")
     // Before 2.4 the parts were in the message itself.
-    let parts: Vec<u64> = if field(row, 0, b"parts") is .Some(p) { values(row, p) } else { [] }
-    if parts.len() == 0 { if field(row, d, b"content") is .Some(p) { parts = values(row, p) } }
-    if says(row, kind, b"user") { t.asked(row, d, parts, id, at) }
-    else if says(row, kind, b"synthetic") { if t.fresh(id) { t.open("user", at, id); t.b.push_str(",\"isMeta\":true"); t.words("user", row, d, b"text") } }
-    else if says(row, kind, b"assistant") { t.answer(row, d, parts, id, at) }
-    else if says(row, kind, b"compaction") {
-        if field(row, d, b"status") is .Some(s) { if !says(row, s, b"completed") { return } }
-        if t.fresh(id) { t.summed(at, id); if field(row, d, b"summary").is_some() { t.open("user", at, "$id-s"); t.b.push_str(",\"isCompactSummary\":true"); t.words("user", row, d, b"summary") } }
+    let parts: Vec<u64> = if nicify.line_field(row, 0, b"parts") is .Some(p) { nicify.line_values(row, p) } else { [] }
+    if parts.len() == 0 { if nicify.line_field(row, d, b"content") is .Some(p) { parts = nicify.line_values(row, p) } }
+    if nicify.line_says(row, kind, b"user") { t.asked(row, d, parts, id, at) }
+    else if nicify.line_says(row, kind, b"synthetic") { if t.fresh(id) { t.open("user", at, id); t.b.push_str(",\"isMeta\":true"); t.words("user", row, d, b"text") } }
+    else if nicify.line_says(row, kind, b"assistant") { t.answer(row, d, parts, id, at) }
+    else if nicify.line_says(row, kind, b"compaction") {
+        if nicify.line_field(row, d, b"status") is .Some(s) { if !nicify.line_says(row, s, b"completed") { return } }
+        if t.fresh(id) { t.summed(at, id); if nicify.line_field(row, d, b"summary").is_some() { t.open("user", at, "$id-s"); t.b.push_str(",\"isCompactSummary\":true"); t.words("user", row, d, b"summary") } }
     }
-    else if says(row, kind, b"idle") { if t.fresh(id) {
-        if field(row, d, b"error") is .Some(e) { t.went_wrong(row, e, at, "$id-e") }
-        if string_in(row, d, b"outcome", 40) == "interrupted" { t.stopped(at, id) }
+    else if nicify.line_says(row, kind, b"idle") { if t.fresh(id) {
+        if nicify.line_field(row, d, b"error") is .Some(e) { t.went_wrong(row, e, at, "$id-e") }
+        if nicify.line_text_in(row, d, b"outcome", 40) == "interrupted" { t.stopped(at, id) }
         t.rests(at, id)
     } }
 }
@@ -227,15 +227,15 @@ priv fn Telling.message(mut t: Telling, row: [u8]) {
 /// Ends a line with the words of a field.
 priv fn Telling.words(mut t: Telling, role: str, row: [u8], at: u64, name: [u8]) {
     t.b.push_str(",\"message\":{\"role\":\"$role\",\"content\":[{\"type\":\"text\",\"text\":")
-    if field(row, at, name) is .Some(v) { t.b.push_bytes(row[v..value_end(row, v)]) } else { t.b.push_str("\"\"") }
+    if nicify.line_field(row, at, name) is .Some(v) { t.b.push_bytes(row[v..nicify.line_value_end(row, v)]) } else { t.b.push_str("\"\"") }
     t.b.push_str("}]}}\n")
 }
 priv fn Telling.summed(mut t: Telling, at: i64, id: str) { t.open("system", at, id); t.b.push_str(",\"subtype\":\"compact_boundary\"}\n") }
 priv fn Telling.rests(mut t: Telling, at: i64, id: str) { t.open("system", at, "$id-r"); t.b.push_str(",\"subtype\":\"turn_duration\"}\n") }
 priv fn Telling.stopped(mut t: Telling, at: i64, id: str) { t.open("user", at, "$id-i"); t.b.push_str(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}]}}\n") }
 priv fn Telling.went_wrong(mut t: Telling, row: [u8], e: u64, at: i64, id: str) {
-    let what = string_in(row, e, b"message", 2000)
-    if what == "" { if field(row, e, b"data") is .Some(x) { what = string_in(row, x, b"message", 2000) } }
+    let what = nicify.line_text_in(row, e, b"message", 2000)
+    if what == "" { if nicify.line_field(row, e, b"data") is .Some(x) { what = nicify.line_text_in(row, x, b"message", 2000) } }
     if what == "" { return }
     t.open("assistant", at, id)
     t.b.push_str(",\"isApiErrorMessage\":true,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(what)}}]}}\n")
@@ -244,7 +244,7 @@ priv fn Telling.went_wrong(mut t: Telling, row: [u8], e: u64, at: i64, id: str) 
 /// A picture as Claude writes it, from an address that has all of it. False when it's something else.
 priv fn Telling.picture(mut t: Telling, row: [u8], v: u64) -> bool {
     if !std.bytes.starts_with(row[v..row.len()], b"\"data:image/") { return false }
-    let end = string_end(row, v) - 1
+    let end = nicify.line_string_end(row, v) - 1
     let to = std.bytes.find(row, v, std.num.min(end, v + 100), b";base64,")
     if to >= std.num.min(end, v + 100) { return false }
     t.b.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"")
@@ -257,20 +257,20 @@ priv fn Telling.picture(mut t: Telling, row: [u8], v: u64) -> bool {
 
 priv fn Telling.asked(mut t: Telling, row: [u8], d: u64, parts: Vec<u64>, id: str, at: i64) {
     let (texts, files): (Vec<u64>, Vec<u64>) = ([], [])
-    if field(row, d, b"text") is .Some(v) { texts.push(v) }
-    if field(row, d, b"files") is .Some(all) { for f in values(row, all) { for name in ["uri", "url"] { if field(row, f, std.bytes.of_str(name)) is .Some(v) { files.push(v) } } } }
+    if nicify.line_field(row, d, b"text") is .Some(v) { texts.push(v) }
+    if nicify.line_field(row, d, b"files") is .Some(all) { for f in nicify.line_values(row, all) { for name in ["uri", "url"] { if nicify.line_field(row, f, std.bytes.of_str(name)) is .Some(v) { files.push(v) } } } }
     for p in parts {
-        let .Some(k) = field(row, p, b"type") else { continue }
-        if says(row, k, b"compaction") { if t.fresh("$id-c") { t.summed(at, "$id-c") }; continue }
-        if field(row, p, b"synthetic") is .Some(s) { if row[s] == 't' { continue } }
-        if says(row, k, b"text") { if field(row, p, b"text") is .Some(v) { texts.push(v) } }
-        if says(row, k, b"file") { if field(row, p, b"url") is .Some(v) { files.push(v) } }
+        let .Some(k) = nicify.line_field(row, p, b"type") else { continue }
+        if nicify.line_says(row, k, b"compaction") { if t.fresh("$id-c") { t.summed(at, "$id-c") }; continue }
+        if nicify.line_field(row, p, b"synthetic") is .Some(s) { if row[s] == 't' { continue } }
+        if nicify.line_says(row, k, b"text") { if nicify.line_field(row, p, b"text") is .Some(v) { texts.push(v) } }
+        if nicify.line_says(row, k, b"file") { if nicify.line_field(row, p, b"url") is .Some(v) { files.push(v) } }
     }
     if texts.len() + files.len() == 0 || !t.fresh(id) { return }
     t.open("user", at, id)
     t.b.push_str(",\"message\":{\"role\":\"user\",\"content\":[")
     let first = true
-    for v in texts { if !first { t.b.push_str(",") }; first = false; t.b.push_str("{\"type\":\"text\",\"text\":"); t.b.push_bytes(row[v..value_end(row, v)]); t.b.push_str("}") }
+    for v in texts { if !first { t.b.push_str(",") }; first = false; t.b.push_str("{\"type\":\"text\",\"text\":"); t.b.push_bytes(row[v..nicify.line_value_end(row, v)]); t.b.push_str("}") }
     for v in files {
         if !std.bytes.starts_with(row[v..row.len()], b"\"data:image/") { continue }
         if !first { t.b.push_str(",") }
@@ -280,25 +280,25 @@ priv fn Telling.asked(mut t: Telling, row: [u8], d: u64, parts: Vec<u64>, id: st
 }
 
 priv fn Telling.answer(mut t: Telling, row: [u8], d: u64, parts: Vec<u64>, id: str, at: i64) {
-    let time = field(row, d, b"time")
+    let time = nicify.line_field(row, d, b"time")
     let (done, streamed): (i64, i64) = if time is .Some(x) { (whole_in(row, x, b"completed"), whole_in(row, x, b"streamed")) } else { (0i64, 0i64) }
-    let wrong = field(row, d, b"error")
+    let wrong = nicify.line_field(row, d, b"error")
     let over = done > 0 || wrong.is_some()
     let last = at
-    let finish = string_in(row, d, b"finish", 40)
+    let finish = nicify.line_text_in(row, d, b"finish", 40)
     let stops = finish != "tool-calls" && finish != ""
     for i in 0..parts.len() {
         let p = parts[i]
-        let .Some(k) = field(row, p, b"type") else { continue }
-        if says(row, k, b"tool") { last = std.num.max(last, t.tool(row, p, "$id-$i")); continue }
-        let thought = says(row, k, b"reasoning")
+        let .Some(k) = nicify.line_field(row, p, b"type") else { continue }
+        if nicify.line_says(row, k, b"tool") { last = std.num.max(last, t.tool(row, p, "$id-$i")); continue }
+        let thought = nicify.line_says(row, k, b"reasoning")
         // It's still being written, as long as nothing comes after it.
-        if (!thought && !says(row, k, b"text")) || (i + 1 == parts.len() && !over) { continue }
-        let .Some(v) = field(row, p, b"text") else { continue }
-        if value_end(row, v) <= v + 2 || !t.fresh("$id-$i") { continue }
+        if (!thought && !nicify.line_says(row, k, b"text")) || (i + 1 == parts.len() && !over) { continue }
+        let .Some(v) = nicify.line_field(row, p, b"text") else { continue }
+        if nicify.line_value_end(row, v) <= v + 2 || !t.fresh("$id-$i") { continue }
         t.open("assistant", last, "$id-$i")
         t.b.push_str(",\"message\":{\"id\":\"$id\",\"role\":\"assistant\",\"content\":[{\"type\":\"${if thought { "thinking\",\"thinking" } else { "text\",\"text" }}\":")
-        t.b.push_bytes(row[v..value_end(row, v)])
+        t.b.push_bytes(row[v..nicify.line_value_end(row, v)])
         t.b.push_str(if i + 1 == parts.len() && stops && wrong.is_none() { "}],\"stop_reason\":\"end_turn\"}}\n" } else { "}]}}\n" })
     }
     if !over || !t.fresh("$id-end") { return }
@@ -306,10 +306,10 @@ priv fn Telling.answer(mut t: Telling, row: [u8], d: u64, parts: Vec<u64>, id: s
     t.open("assistant", end, "$id-end")
     t.spent(row, d, id, stops && wrong.is_none())
     // The older ones don't say that they rest.
-    let new = field(row, 0, b"seq").is_some() || field(row, d, b"model").is_some()
+    let new = nicify.line_field(row, 0, b"seq").is_some() || nicify.line_field(row, d, b"model").is_some()
     if new { return }
     if wrong is .Some(e) {
-        if string_in(row, e, b"name", 60) == "MessageAbortedError" { t.stopped(end, id) } else { t.went_wrong(row, e, end, "$id-e") }
+        if nicify.line_text_in(row, e, b"name", 60) == "MessageAbortedError" { t.stopped(end, id) } else { t.went_wrong(row, e, end, "$id-e") }
         t.rests(end, id)
     }
     else if stops { t.rests(end, id) }
@@ -317,16 +317,16 @@ priv fn Telling.answer(mut t: Telling, row: [u8], d: u64, parts: Vec<u64>, id: s
 
 /// Ends the line that says what an answer took.
 priv fn Telling.spent(mut t: Telling, row: [u8], d: u64, id: str, ends: bool) {
-    let model = string_in(row, d, b"modelID", 200)
-    if model == "" { if field(row, d, b"model") is .Some(m) { model = string_in(row, m, b"id", 200) } }
+    let model = nicify.line_text_in(row, d, b"modelID", 200)
+    if model == "" { if nicify.line_field(row, d, b"model") is .Some(m) { model = nicify.line_text_in(row, m, b"id", 200) } }
     // What's free at one place, or paid by the month, has a price elsewhere.
-    if field(row, d, b"cost") is .Some(v) {
-        let end = value_end(row, v)
+    if nicify.line_field(row, d, b"cost") is .Some(v) {
+        let end = nicify.line_value_end(row, v)
         if row[v] != '0' || end > v + 1 || model.ends_with("-free") { t.b.push_str(",\"costUSD\":"); t.b.push_bytes(row[v..end]) }
     }
     t.b.push_str(",\"message\":{\"id\":\"$id\",\"role\":\"assistant\",\"model\":${std.json.encode(model)},\"content\":[],\"stop_reason\":\"${if ends { "end_turn" } else { "tool_use" }}\"")
-    if field(row, d, b"tokens") is .Some(k) {
-        let (read, wrote): (i64, i64) = if field(row, k, b"cache") is .Some(c) { (whole_in(row, c, b"read"), whole_in(row, c, b"write")) } else { (0i64, 0i64) }
+    if nicify.line_field(row, d, b"tokens") is .Some(k) {
+        let (read, wrote): (i64, i64) = if nicify.line_field(row, k, b"cache") is .Some(c) { (whole_in(row, c, b"read"), whole_in(row, c, b"write")) } else { (0i64, 0i64) }
         let thought = whole_in(row, k, b"reasoning")
         t.b.push_str(",\"usage\":{\"input_tokens\":${whole_in(row, k, b"input")},\"cache_read_input_tokens\":$read,\"cache_creation_input_tokens\":$wrote,\"output_tokens\":${whole_in(row, k, b"output") + thought},\"output_tokens_details\":{\"thinking_tokens\":$thought}}")
     }
@@ -362,20 +362,20 @@ priv fn claude_names(tool: str) -> (str, Vec<(str, str)>) {
 
 /// Tells that a tool was used, and what came back. Gives when that was.
 priv fn Telling.tool(mut t: Telling, row: [u8], p: u64, key: str) -> i64 {
-    let .Some(s) = field(row, p, b"state") else { return 0 }
-    let status = string_in(row, s, b"status", 40)
-    let .Some(input) = field(row, s, b"input") else { return 0 }
+    let .Some(s) = nicify.line_field(row, p, b"state") else { return 0 }
+    let status = nicify.line_text_in(row, s, b"status", 40)
+    let .Some(input) = nicify.line_field(row, s, b"input") else { return 0 }
     // What it's asked is still being written.
     if status == "pending" || status == "streaming" || row[input] != '{' { return 0 }
     let (began, ended): (i64, i64) = (0, 0)
-    for from in [p, s] { if field(row, from, b"time") is .Some(x) {
+    for from in [p, s] { if nicify.line_field(row, from, b"time") is .Some(x) {
         for name in ["created", "start", "ran"] { let n = whole_in(row, x, std.bytes.of_str(name)); if n > 0 { began = n } }
         for name in ["completed", "end"] { let n = whole_in(row, x, std.bytes.of_str(name)); if n > 0 { ended = n } }
     } }
-    let id = string_in(row, p, b"callID", 200)
-    if id == "" { id = string_in(row, p, b"id", 200) }
-    let name = string_in(row, p, b"tool", 100)
-    if name == "" { name = string_in(row, p, b"name", 100) }
+    let id = nicify.line_text_in(row, p, b"callID", 200)
+    if id == "" { id = nicify.line_text_in(row, p, b"id", 200) }
+    let name = nicify.line_text_in(row, p, b"tool", 100)
+    if name == "" { name = nicify.line_text_in(row, p, b"name", 100) }
     // Some models count their calls from the start in every answer.
     id = "$key-$id"
     let bad = status == "error"
@@ -383,7 +383,7 @@ priv fn Telling.tool(mut t: Telling, row: [u8], p: u64, key: str) -> i64 {
     if name == "apply_patch" || name == "patch" { if t.patched(row, input, id, began, ended, bad, done) { return if done { ended } else { began } } }
     if t.fresh("$id-use") { t.use_line(row, input, name, id, began) }
     // Versions before 2 write down what a command printed so far, and have no file for it.
-    if !done { if field(row, s, b"metadata") is .Some(m) { let out = string_in(row, m, b"output", 4_000_000); if out != "" && t.fresh("$id-${out.len()}") { t.b.push_str("{\"type\":\"so-far\",\"id\":${std.json.encode(id)},\"text\":${std.json.encode(tail_of(out, 2000))}}\n") } } }
+    if !done { if nicify.line_field(row, s, b"metadata") is .Some(m) { let out = nicify.line_text_in(row, m, b"output", 4_000_000); if out != "" && t.fresh("$id-${out.len()}") { t.b.push_str("{\"type\":\"so-far\",\"id\":${std.json.encode(id)},\"text\":${std.json.encode(tail_of(out, 2000))}}\n") } } }
     if !done || !t.fresh("$id-did") { return if done { ended } else { began } }
     t.result_line(row, p, s, input, name, id, ended, bad)
     ended
@@ -393,17 +393,17 @@ priv fn Telling.use_line(mut t: Telling, row: [u8], input: u64, name: str, id: s
     let (told, names) = claude_names(name)
     // A command can have a folder of its own.
     let cwd = t.cwd.clone()
-    if told == "Bash" { if field(row, input, b"workdir") is .Some(w) { if value_end(row, w) > w + 2 && row[w] == '"' { t.cwd = row[w..value_end(row, w)].to_vec() } } }
+    if told == "Bash" { if nicify.line_field(row, input, b"workdir") is .Some(w) { if nicify.line_value_end(row, w) > w + 2 && row[w] == '"' { t.cwd = row[w..nicify.line_value_end(row, w)].to_vec() } } }
     t.open("assistant", at, "$id-u")
     t.cwd = move cwd
     t.b.push_str(",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(told)},\"input\":")
-    if names.len() == 0 { t.b.push_bytes(row[input..value_end(row, input)]) }
+    if names.len() == 0 { t.b.push_bytes(row[input..nicify.line_value_end(row, input)]) }
     else {
         let first = true
         t.b.push_str("{")
-        for n in names { if field(row, input, std.bytes.of_str(n.0)) is .Some(v) {
+        for n in names { if nicify.line_field(row, input, std.bytes.of_str(n.0)) is .Some(v) {
             t.b.push_str("${if first { "" } else { "," }}\"${n.1}\":")
-            t.b.push_bytes(row[v..value_end(row, v)])
+            t.b.push_bytes(row[v..nicify.line_value_end(row, v)])
             first = false
         } }
         t.b.push_str("}")
@@ -430,17 +430,17 @@ priv fn ends_of(text: str) -> str {
 
 priv fn Telling.result_line(mut t: Telling, row: [u8], p: u64, s: u64, input: u64, name: str, id: str, at: i64, failed: bool) {
     let (said, pictures): (Vec<str>, Vec<u64>) = ([], [])
-    let meta = field(row, s, b"metadata")
-    let exit = if meta is .Some(m) { if field(row, m, b"exit") is .Some(v) { std.text.from_utf8_lossy(row[v..value_end(row, v)]) } else { "" } } else { "" }
+    let meta = nicify.line_field(row, s, b"metadata")
+    let exit = if meta is .Some(m) { if nicify.line_field(row, m, b"exit") is .Some(v) { std.text.from_utf8_lossy(row[v..nicify.line_value_end(row, v)]) } else { "" } } else { "" }
     let bad = failed || (exit != "" && exit != "0" && exit != "null")
     if bad && !failed { said.push("Exit code $exit") }
-    if field(row, s, b"error") is .Some(e) { said.push(if row[e] == '"' { text_at(row, e, 100_000) } else { string_in(row, e, b"message", 100_000) }) }
-    if field(row, s, b"content") is .Some(all) { for v in values(row, all) {
-        if field(row, v, b"text") is .Some(x) { let w = text_at(row, x, 4_000_000); if w != "Exit code: $exit" { said.push(w) } }
-        else if field(row, v, b"uri") is .Some(x) { pictures.push(x) }
+    if nicify.line_field(row, s, b"error") is .Some(e) { said.push(if row[e] == '"' { nicify.line_text(row, e, 100_000) } else { nicify.line_text_in(row, e, b"message", 100_000) }) }
+    if nicify.line_field(row, s, b"content") is .Some(all) { for v in nicify.line_values(row, all) {
+        if nicify.line_field(row, v, b"text") is .Some(x) { let w = nicify.line_text(row, x, 4_000_000); if w != "Exit code: $exit" { said.push(w) } }
+        else if nicify.line_field(row, v, b"uri") is .Some(x) { pictures.push(x) }
     } }
-    if field(row, s, b"output") is .Some(v) { said.push(text_at(row, v, 4_000_000)) }
-    if field(row, s, b"attachments") is .Some(all) { for v in values(row, all) { if field(row, v, b"url") is .Some(x) { pictures.push(x) } } }
+    if nicify.line_field(row, s, b"output") is .Some(v) { said.push(nicify.line_text(row, v, 4_000_000)) }
+    if nicify.line_field(row, s, b"attachments") is .Some(all) { for v in nicify.line_values(row, all) { if nicify.line_field(row, v, b"url") is .Some(x) { pictures.push(x) } } }
     t.open("user", at, "$id-d")
     t.b.push_str(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(id)},\"is_error\":$bad,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(ends_of(std.text.join(said, "\n")))}}")
     for v in pictures { if std.bytes.starts_with(row[v..row.len()], b"\"data:image/") { t.b.push_str(","); let _ = t.picture(row, v) } }
@@ -453,19 +453,19 @@ priv fn Telling.result_line(mut t: Telling, row: [u8], p: u64, s: u64, input: u6
 /// What a tool wrote down besides: how a file changed, or which session it started.
 priv fn Telling.changed(mut t: Telling, row: [u8], m: u64, input: u64, name: str, said: str) {
     if name == "task" || name == "subagent" {
-        let who = string_in(row, m, b"sessionID", 200)
-        if who == "" { who = string_in(row, m, b"sessionId", 200) }
+        let who = nicify.line_text_in(row, m, b"sessionID", 200)
+        if who == "" { who = nicify.line_text_in(row, m, b"sessionId", 200) }
         if who != "" { t.b.push_str(",\"toolUseResult\":{\"agentId\":${std.json.encode(who)}}") }
         return
     }
     if name == "write" {
-        let is_new = said.starts_with("Created") || (if field(row, m, b"exists") is .Some(v) { row[v] == 'f' } else { false })
-        if is_new { if field(row, input, b"content") is .Some(v) { t.b.push_str(",\"toolUseResult\":{\"type\":\"create\",\"structuredPatch\":[],\"content\":"); t.b.push_bytes(row[v..value_end(row, v)]); t.b.push_str("}") } }
+        let is_new = said.starts_with("Created") || (if nicify.line_field(row, m, b"exists") is .Some(v) { row[v] == 'f' } else { false })
+        if is_new { if nicify.line_field(row, input, b"content") is .Some(v) { t.b.push_str(",\"toolUseResult\":{\"type\":\"create\",\"structuredPatch\":[],\"content\":"); t.b.push_bytes(row[v..nicify.line_value_end(row, v)]); t.b.push_str("}") } }
         return
     }
     if name != "edit" { return }
-    let diff = string_in(row, m, b"diff", 1_000_000)
-    if diff == "" { if field(row, m, b"files") is .Some(all) { for f in values(row, all) { diff = string_in(row, f, b"patch", 1_000_000); break } } }
+    let diff = nicify.line_text_in(row, m, b"diff", 1_000_000)
+    if diff == "" { if nicify.line_field(row, m, b"files") is .Some(all) { for f in nicify.line_values(row, all) { diff = nicify.line_text_in(row, f, b"patch", 1_000_000); break } } }
     if diff == "" { return }
     t.b.push_str(",\"toolUseResult\":{\"structuredPatch\":[")
     let (hunks, lines): (u64, u64) = (0, 0)
@@ -481,7 +481,7 @@ priv fn Telling.changed(mut t: Telling, row: [u8], m: u64, input: u64, name: str
 /// A patch for several files is told as a change of each. False when it isn't one.
 priv fn Telling.patched(mut t: Telling, row: [u8], input: u64, id: str, began: i64, ended: i64, bad: bool, done: bool) -> bool {
     let files: Vec<(str, str, str, str)> = []
-    for l in string_in(row, input, b"patchText", 2_000_000).split("\n") {
+    for l in nicify.line_text_in(row, input, b"patchText", 2_000_000).split("\n") {
         let started = false
         for (head, how) in [("*** Update File: ", "edit"), ("*** Add File: ", "write"), ("*** Delete File: ", "gone")] { if l.starts_with(head) { files.push((how.clone(), std.text.trim(l.replace(head, "")), "", "")); started = true } }
         if started || files.len() == 0 || l.starts_with("***") || l.starts_with("@@") || l == "" { continue }

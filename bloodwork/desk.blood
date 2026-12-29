@@ -196,7 +196,7 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) ne
     if mid != NOWHERE {
         if s.open[mid].r > span * 0.24 {
             let (folder, name) = (s.open[mid].folder, s.open[mid].name.clone())
-            let there = if s.mode == .Disk { s.disk.where_is(t, folder, name) } else { s.graph.where_is(t, folder, name) }
+            let there = s.spot_of(t, folder, name)
             if there is .Some(spot) { s.held = Held { folder, name, spot } }
         }
     }
@@ -220,7 +220,7 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Mutex<Study>) ne
 pub fn App.hold_page(mut s: App, t: Tree, version: u64) {
     if s.held.name == "" || s.flying || s.reel.what != .Nothing { return }
     let (folder, name, was) = (s.held.folder, s.held.name.clone(), s.held.spot)
-    let there = if s.mode == .Disk { s.disk.where_is(t, folder, name) } else { s.graph.where_is(t, folder, name) }
+    let there = s.spot_of(t, folder, name)
     let .Some(now) = there else { s.held = Held {}; return }
     if now.x == was.x && now.y == was.y && now.r == was.r { return }
     s.held.spot = now
@@ -369,7 +369,7 @@ pub fn App.go_row(mut s: App, i: u64, row: u64, fly: bool) {
     let to = Camera { x: m.cam.x + (at.x - m.cx()) / m.cam.zoom - (mid - m.cx()) / zoom, y: m.cam.y + (at.y - m.cy()) / m.cam.zoom - (m.top + m.free_h() * 0.42 - m.cy()) / zoom, zoom }
     if fly { s.fly_to(to); return }
     s.flying = false; s.zoom_left = 0.0
-    if s.mode == .Disk { s.disk.cam = to } else { s.graph.cam = to }
+    s.set_cam(to)
 }
 
 /// Shows an open page whole.
@@ -425,7 +425,7 @@ pub fn App.follow_tag(mut s: App, x: f64, y: f64) -> bool {
 /// Goes to a file of the folder in view at once, for images.
 pub fn App.show_file(mut s: App, t: Tree, name: str) -> bool {
     let at = s.selected
-    let there = if s.mode == .Disk { s.disk.where_is(t, at, name) } else { s.graph.where_is(t, at, name) }
+    let there = s.spot_of(t, at, name)
     let .Some(p) = there else { return false }
     let to = s.map().centred(p.x, p.y, s.span() * PAGE_FIT / p.r)
     s.fly_to(to)
@@ -468,7 +468,7 @@ pub fn App.aim_at(mut s: App, t: Tree, version: u64, path: str, line: u64) -> bo
     s.go(t, folder, version)
     s.file = std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()]); s.file_of = folder
     s.aim = Aim { folder, name: s.file.clone(), path: path.clone(), line }
-    if s.mode == .Disk { s.disk.prepare(t, folder, version) } else { s.graph.prepare(t, folder, version) }
+    s.make_place(t, folder, version)
     let _missing = s.take_aim(t)
     true
 }
@@ -480,7 +480,7 @@ pub fn App.take_aim(mut s: App, t: Tree) -> bool {
     let a = s.aim.clone()
     if !a.near {
         if s.map().leaves_of(a.folder) is .None { return false }
-        let there = if s.mode == .Disk { s.disk.where_is(t, a.folder, a.name) } else { s.graph.where_is(t, a.folder, a.name) }
+        let there = s.spot_of(t, a.folder, a.name)
         let .Some(p) = there else { s.aim = Aim {}; return true }
         let to = s.map().centred(p.x, p.y, s.span() * PAGE_FIT / p.r)
         s.fly_to(to)

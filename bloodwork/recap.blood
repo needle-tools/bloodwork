@@ -132,8 +132,8 @@ pub fn App.recap_on(mut s: App, t: Tree, version: u64, ms: f64) {
     let ends: Vec<Ends> = []
     let stops = std.mem.take(mut s.watch.recap.stops)
     for i in 0..stops.len() {
-        let there = if s.mode == .Disk { s.disk.where_is(t, stops[i].folder, stops[i].file) } else { s.graph.where_is(t, stops[i].folder, stops[i].file) }
-        if there is .None && stops[i].file != "" { there = if s.mode == .Disk { s.disk.where_is(t, stops[i].folder, "") } else { s.graph.where_is(t, stops[i].folder, "") } }
+        let there = s.spot_of(t, stops[i].folder, stops[i].file)
+        if there is .None && stops[i].file != "" { there = s.spot_of(t, stops[i].folder, "") }
         let .Some(p) = there else { stops[i].known = false; continue }
         if !stops[i].known || std.f64.hypot(p.x - stops[i].spot.x, p.y - stops[i].spot.y) + std.f64.abs(p.r - stops[i].spot.r) < p.r * 0.01 { stops[i].spot = p; stops[i].known = true }
         else { stops[i].spot = between(stops[i].spot, p, 1.0 - std.f64.exp(-ms / 150.0)); s.fading = true }
@@ -148,20 +148,8 @@ pub fn App.recap_on(mut s: App, t: Tree, version: u64, ms: f64) {
     let r = std.mem.replace(mut s.watch.recap.ropes, Harness {})
     let hub = if stops.len() > 0 { stops[0].spot } else { Spot {} }
     if r.stale(hub, ends, px) {
-        let one = std.f64.max(1.0e-12, hub.r / 48.0)
-        let at = Pt { x: hub.x, y: hub.y }
-        let lines: Vec<Lead> = []
-        for e in ends {
-            let to = Pt { x: e.b.x, y: e.b.y }
-            let angle = std.f64.atan2(to.y - at.y, to.x - at.x)
-            let gap = std.f64.max(0.0, far_from(to, at) - hub.r - e.b.r)
-            let (a, b) = (along(at, angle, hub.r), along(at, angle, hub.r + gap))
-            let bow = std.f64.min(100.0 * one, gap * 0.12) * (if e.key % 2 == 0 { 1.0 } else { -1.0 })
-            lines.push(Lead { key: e.key, p: [a, along(a, angle, gap / 3.0), along(a, angle, gap / 1.5), b], bow: along(Pt {}, angle + PI / 2.0, bow), to, r: e.b.r, angle: angle + PI, out: true })
-        }
-        let wide = if r.px == 0.0 || r.outgrown(px) { px } else { r.px }
-        r.lay(lines, zip_up(Hub { at, r: hub.r, unit: one, flipped: true }, lines, wide), wide, one * 2.0)
-        r.hub = hub
+        let (from, lines) = leads_from(hub, ends)
+        r.string_up(from, hub, lines, px)
         r.ends = move ends
     }
     if r.step(ms, .None, 0) { s.fading = true }
@@ -203,7 +191,7 @@ priv fn App.find_stops(mut s: App, t: Tree, version: u64) {
     }
     out.sort_by_key({ p => -((p.plus + p.minus + p.edits * 4) * 1000 + p.reads).to_i64() })
     out.truncate(MOST_STOPS)
-    for p in out { if s.mode == .Disk { s.disk.prepare(t, p.folder, version) } else { s.graph.prepare(t, p.folder, version) } }
+    for p in out { s.make_place(t, p.folder, version) }
     // Where they were on screen, they stay.
     for p in mut out { for q in s.watch.recap.stops { if q.folder == p.folder && q.file == p.file { p.spot = q.spot; p.known = q.known } } }
     s.watch.recap.stops = move out

@@ -66,8 +66,20 @@ pub fn Tree.put_names(t: Tree, from: u64, to: u64, mut b: std.bytes.Bytes) {
     for i in from..to { let d = t.dirs[i]; b.push_bytes(all[d.name_at.to_u64()..(d.name_at.to_u64() + d.name_len.to_u64())]) }
 }
 
-/// A copy for saving, without the files.
-pub fn Tree.bare(t: Tree) -> Tree { Tree { root: t.root.clone(), dirs: t.dirs.clone(), names: t.names.clone(), live: t.live, marks: t.marks.clone() } }
+/// A copy for saving, without the files. It's made in portions, so whoever waits for the index gets it in between.
+/// Only for the thread that changes the index: nothing else may do that before the copy is done.
+pub fn copy_tree(live: Mutex<Live>) -> (Tree, Place) {
+    let (t, place) = live.with { mut l => let t = l.index.tree; (Tree { root: t.root.clone(), live: t.live, files: t.files, blocked: t.blocked }, l.place) }
+    let (dirs, names, marks) = live.with { mut l => (l.index.tree.dirs.len(), l.index.tree.names.len(), l.index.tree.marks.len()) }
+    t.dirs.reserve(dirs)
+    t.names.reserve(names)
+    t.marks.reserve(marks)
+    while t.dirs.len() < dirs { let (from, to) = portion(t.dirs.len(), dirs, 32_768); let some = live.with { mut l => l.index.tree.dirs[from..to].to_vec() }; t.dirs.append_move(move some) }
+    while t.names.len() < names { let (from, to) = portion(t.names.len(), names, 2_097_152); let some = live.with { mut l => l.index.tree.names[from..to].to_vec() }; t.names.append_move(move some) }
+    while t.marks.len() < marks { let (from, to) = portion(t.marks.len(), marks, 524_288); let some = live.with { mut l => l.index.tree.marks[from..to].to_vec() }; t.marks.append_move(move some) }
+    (t, place)
+}
+priv fn portion(from: u64, all: u64, most: u64) -> (u64, u64) { (from, std.num.min(all, from + most)) }
 
 /// Saves it to `path` in pieces.
 pub fn Tree.save_to(t: Tree, place: Place, path: str) -> bool needs { std.sys.Fs } {

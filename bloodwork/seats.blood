@@ -322,17 +322,18 @@ pub fn Live.rebased(mut l: Live, now_s: i64) {
 
 /// Saves every place that changed and has been read to the end. The index is free again while it's written.
 pub fn save_seats(live: Mutex<Live>) -> bool needs { std.sys.Fs } {
+    let due: Vec<(u64, u32, Place, str)> = live.with { mut l =>
+        [(k, l.seats[k].id, l.seats[k].place, l.seats[k].file.clone()) for k in 0..l.seats.len() if l.seats[k].dirty && l.seats[k].phase != .Scanning]
+    }
+    if due.len() == 0 { return true }
+    let (all, _place) = copy_tree(live)
     let fine = true
-    for k in 0..live.with({ mut l => l.seats.len() }) {
-        let part: Option<(Tree, Place, str)> = live.with { mut l =>
-            if !l.seats[k].dirty || l.seats[k].phase == .Scanning { .None } else {
-                l.seats[k].dirty = false
-                let part = l.index.tree.part(l.seats[k].id)
-                l.seats[k].stamp = part.stamp(l.seats[k].place)
-                .Some((part, l.seats[k].place, l.seats[k].file.clone()))
-            }
-        }
-        if part is .Some((tree, place, file)) { if !tree.save_to(place, file) { fine = false; live.with { mut l => l.seats[k].dirty = true } } }
+    for (k, id, place, file) in due {
+        let part = all.part(id)
+        let stamp = part.stamp(place)
+        let saved = part.save_to(place, file)
+        if !saved { fine = false }
+        live.with { mut l => l.seats[k].stamp = stamp; l.seats[k].dirty = !saved }
     }
     fine
 }

@@ -53,32 +53,32 @@ pub fn Session.tool(mut s: Session, tool: str, path: str, command: str, at: i64,
 
 pub fn Session.pi_line(mut s: Session, line: [u8], from: u64) {
     if line.len() < 2 || line[0] != '{' { return }
-    let .Some(kind) = field(line, 0, b"type") else { return }
-    if says(line, kind, b"session") { s.id = string_in(line, 0, b"id", 200); s.cwd = tidy_path(string_in(line, 0, b"cwd", 4000)); return }
-    if says(line, kind, b"session_info") { let t = string_in(line, 0, b"name", 200); if t != "" { s.title = first_line(t); s.named = true }; return }
-    if !says(line, kind, b"message") { return }
-    let .Some(m) = field(line, 0, b"message") else { return }
-    let .Some(role) = field(line, m, b"role") else { return }
-    let at = if field(line, 0, b"timestamp") is .Some(t) { let e = string_end(line, t); if e > t + 1 { time_of(line[(t + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
-    let .Some(c) = field(line, m, b"content") else { return }
-    if says(line, role, b"toolResult") {
+    let .Some(kind) = nicify.line_field(line, 0, b"type") else { return }
+    if nicify.line_says(line, kind, b"session") { s.id = nicify.line_text_in(line, 0, b"id", 200); s.cwd = tidy_path(nicify.line_text_in(line, 0, b"cwd", 4000)); return }
+    if nicify.line_says(line, kind, b"session_info") { let t = nicify.line_text_in(line, 0, b"name", 200); if t != "" { s.title = first_line(t); s.named = true }; return }
+    if !nicify.line_says(line, kind, b"message") { return }
+    let .Some(m) = nicify.line_field(line, 0, b"message") else { return }
+    let .Some(role) = nicify.line_field(line, m, b"role") else { return }
+    let at = if nicify.line_field(line, 0, b"timestamp") is .Some(t) { let e = nicify.line_string_end(line, t); if e > t + 1 { nicify.time_in_line(line[(t + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
+    let .Some(c) = nicify.line_field(line, m, b"content") else { return }
+    if nicify.line_says(line, role, b"toolResult") {
         if s.waiting.len() == 0 { return }
-        let .Some(id) = field(line, m, b"toolCallId") else { return }
-        let bad = if field(line, m, b"isError") is .Some(e) { line[e] == 't' } else { false }
-        s.ended_as(mark_of(line[id..string_end(line, id)]), line[c..value_end(line, c)], bad)
+        let .Some(id) = nicify.line_field(line, m, b"toolCallId") else { return }
+        let bad = if nicify.line_field(line, m, b"isError") is .Some(e) { line[e] == 't' } else { false }
+        s.ended_as(mark_of(line[id..nicify.line_string_end(line, id)]), line[c..nicify.line_value_end(line, c)], bad)
         return
     }
-    let mine = says(line, role, b"user")
-    if !mine && !says(line, role, b"assistant") { return }
-    if line[c] == '"' { s.spoke(mine, at, from, text_at(line, c, LONGEST_SAID)); return }
-    for v in values(line, c) {
-        let .Some(t) = field(line, v, b"type") else { continue }
-        if says(line, t, b"text") { s.spoke(mine, at, from, string_in(line, v, b"text", LONGEST_SAID)) }
-        if !says(line, t, b"toolCall") { continue }
-        let .Some(i) = field(line, v, b"arguments") else { continue }
+    let mine = nicify.line_says(line, role, b"user")
+    if !mine && !nicify.line_says(line, role, b"assistant") { return }
+    if line[c] == '"' { s.spoke(mine, at, from, nicify.line_text(line, c, LONGEST_SAID)); return }
+    for v in nicify.line_values(line, c) {
+        let .Some(t) = nicify.line_field(line, v, b"type") else { continue }
+        if nicify.line_says(line, t, b"text") { s.spoke(mine, at, from, nicify.line_text_in(line, v, b"text", LONGEST_SAID)) }
+        if !nicify.line_says(line, t, b"toolCall") { continue }
+        let .Some(i) = nicify.line_field(line, v, b"arguments") else { continue }
         let first = s.steps.len()
-        s.tool(string_in(line, v, b"name", 40), string_in(line, i, b"path", 4000), string_in(line, i, b"command", 20_000), at, from, DONE)
-        if field(line, v, b"id") is .Some(id) { s.await_(mark_of(line[id..string_end(line, id)]), first) }
+        s.tool(nicify.line_text_in(line, v, b"name", 40), nicify.line_text_in(line, i, b"path", 4000), nicify.line_text_in(line, i, b"command", 20_000), at, from, DONE)
+        if nicify.line_field(line, v, b"id") is .Some(id) { s.await_(mark_of(line[id..nicify.line_string_end(line, id)]), first) }
     }
 }
 
@@ -92,11 +92,11 @@ pub fn Session.spoke(mut s: Session, mine: bool, at: i64, from: u64, text: str) 
 /// A line of our copy of an opencode session, which is written the way Claude does it.
 pub fn Session.open_line(mut s: Session, line: [u8], from: u64) {
     if line.len() < 2 || line[0] != '{' { return }
-    let .Some(kind) = field(line, 0, b"type") else { return }
-    if says(line, kind, b"state") || says(line, kind, b"so-far") { return }
-    if !says(line, kind, b"session") { s.claude_line(line, from); return }
-    s.id = string_in(line, 0, b"id", 200); s.parent = string_in(line, 0, b"parent", 200); s.cwd = tidy_path(string_in(line, 0, b"cwd", 4000))
-    let t = string_in(line, 0, b"title", 200)
+    let .Some(kind) = nicify.line_field(line, 0, b"type") else { return }
+    if nicify.line_says(line, kind, b"state") || nicify.line_says(line, kind, b"so-far") { return }
+    if !nicify.line_says(line, kind, b"session") { s.claude_line(line, from); return }
+    s.id = nicify.line_text_in(line, 0, b"id", 200); s.parent = nicify.line_text_in(line, 0, b"parent", 200); s.cwd = tidy_path(nicify.line_text_in(line, 0, b"cwd", 4000))
+    let t = nicify.line_text_in(line, 0, b"title", 200)
     // Until it has thought of one.
     if t != "" && !t.starts_with("New session - ") && !t.starts_with("Child session - ") { s.title = first_line(t); s.named = true }
 }

@@ -98,33 +98,21 @@ priv fn stretches_of(line: str) -> Vec<Stretch> {
         let open = next_typed(b, if texts.len() > 0 { texts[texts.len() - 1].1 } else { 0 })
         if open is .Some(x) { let start = std.bytes.find_byte(b, x.after, b.len(), 10); if start < b.len() { texts.push((start, b.len())) } }
     }
-    let closes = true
-    let (quote, inner, from, i, t): (u8, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
-    while i < b.len() {
-        while t < texts.len() && i > texts[t].0 { t += 1 }
-        if t < texts.len() && i == texts[t].0 { i = texts[t].1; t += 1; continue }
-        let c = b[i]
-        if quote != 39 && c == '$' && closes && i + 1 < b.len() && b[i + 1] == '(' {
-            if past_inner(b, i + 1) is .Some(end) { i = end; continue }
-            closes = false
-        }
-        if c == '\\' && quote != 39 { i += 2; continue }
-        if quote != 0 { if c == quote { quote = 0 }; i += 1; continue }
-        if c == 39 || c == 34 { quote = c; i += 1; continue }
-        if c == '#' && (i == 0 || is_ws(b[i - 1])) { i = std.bytes.find_byte(b, i, b.len(), 10); continue }
-        if c == '(' { inner += 1 } else if c == ')' && inner > 0 { inner -= 1 }
-        if inner > 0 { i += 1; continue }
-        let twice = (c == '&' || c == '|') && i + 1 < b.len() && b[i + 1] == c
-        let behind = c == '&' && !twice && !(i > 0 && (b[i - 1] == '>' || b[i - 1] == '<')) && !(i + 1 < b.len() && b[i + 1] == '>')
+    let from: u64 = 0
+    let s = Reading { texts: move texts, remarks: true }
+    while next_sign(mut s, b) is .Some(g) {
+        let (i, c) = (g.at, g.c)
+        if g.remark { continue }
+        let (twice, behind) = twice_at(b, i)
         let piped = c == '|' && !twice && (i == 0 || b[i - 1] != '>')
         let ends = c == ';' || c == 10 || twice || behind
         // What follows on the line that opens a text comes before the text, so nothing can be moved there.
-        let opens = c != 10 && t < texts.len() && line[from..i].contains("<<") && std.bytes.find_byte(b, i, b.len(), 10) == texts[t].0
+        let opens = c != 10 && s.next < s.texts.len() && line[from..i].contains("<<") && std.bytes.find_byte(b, i, b.len(), 10) == s.texts[s.next].0
         // |& passes errors on, too, and ;; ends the part of a case.
-        if (!ends && !piped) || opens || (piped && i + 1 < b.len() && b[i + 1] == '&') { i += 1 + (if piped { 1 } else { 0 }); continue }
+        if (!ends && !piped) || opens || (piped && i + 1 < b.len() && b[i + 1] == '&') { if piped { s.at += 1 }; continue }
         let part = std.text.trim(line[from..i])
-        i += if twice { 2 } else { 1 }
-        from = i
+        if twice { s.at += 1 }
+        from = s.at
         // A line that ends with a sign goes on in the next one.
         if part == "" && (c == 10 || c == ';') { continue }
         pipes.push(part)

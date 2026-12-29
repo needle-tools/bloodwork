@@ -564,6 +564,30 @@ pub fn App.cable_bands(s: App, m: DiskMap, mut out: Vec<Wire>) {
     }
 }
 
+/// A cell that lines go out from, and the lines, as if they weren't tied up.
+pub fn leads_from(hub: Spot, ends: Vec<Ends>) -> (Hub, Vec<Lead>) {
+    // Cells of 48 units look best, so that's how big the hub is.
+    let one = std.f64.max(1.0e-12, hub.r / 48.0)
+    let at = Pt { x: hub.x, y: hub.y }
+    let lines: Vec<Lead> = Vec.with_capacity(ends.len())
+    for e in ends {
+        let to = Pt { x: e.b.x, y: e.b.y }
+        let angle = std.f64.atan2(to.y - at.y, to.x - at.x)
+        let gap = std.f64.max(0.0, far_from(to, at) - hub.r - e.b.r)
+        let (a, b) = (along(at, angle, hub.r), along(at, angle, hub.r + gap))
+        let bend = std.f64.min(100.0 * one, gap * 0.12) * (if e.key % 2 == 0 { 1.0 } else { -1.0 })
+        lines.push(Lead { key: e.key, p: [a, along(a, angle, gap / 3.0), along(a, angle, gap / 1.5), b], bow: along(Pt {}, angle + PI / 2.0, bend), to, r: e.b.r, angle: angle + PI, out: true })
+    }
+    (Hub { at, r: hub.r, unit: one, flipped: true }, lines)
+}
+
+/// Ties up the lines of a hub, for about this zoom.
+pub fn Harness.string_up(mut h: Harness, from: Hub, spot: Spot, lines: Vec<Lead>, px: f64) {
+    let wide = if h.px == 0.0 || h.outgrown(px) { px } else { h.px }
+    h.lay(lines, zip_up(from, lines, wide), wide, from.unit * 2.0)
+    h.hub = spot
+}
+
 /// Lays the lines to the connected files. True while they still move.
 pub fn App.rope_up(mut s: App, ms: f64) -> bool {
     let hub = s.strung_from
@@ -577,21 +601,9 @@ pub fn App.rope_up(mut s: App, ms: f64) -> bool {
     } }
     let px = 1.0 / s.map().cam.zoom
     if s.ropes.stale(hub, ends, px) {
-        // Cells of 48 units look best, so that's how big the file's is.
-        let one = std.f64.max(1.0e-12, hub.r / 48.0)
-        let at = Pt { x: hub.x, y: hub.y }
-        let lines: Vec<Lead> = []
-        for e in ends {
-            let to = Pt { x: e.b.x, y: e.b.y }
-            let angle = std.f64.atan2(to.y - at.y, to.x - at.x)
-            let gap = std.f64.max(0.0, far_from(to, at) - hub.r - e.b.r)
-            let (a, b) = (along(at, angle, hub.r), along(at, angle, hub.r + gap))
-            let bend = std.f64.min(100.0 * one, gap * 0.12) * (if e.key % 2 == 0 { 1.0 } else { -1.0 })
-            lines.push(Lead { key: e.key, p: [a, along(a, angle, gap / 3.0), along(a, angle, gap / 1.5), b], bow: along(Pt {}, angle + PI / 2.0, bend), to, r: e.b.r, angle: angle + PI, out: s.ties[s.strands[e.key].tie].uses })
-        }
-        let wide = if s.ropes.px == 0.0 || s.ropes.outgrown(px) { px } else { s.ropes.px }
-        s.ropes.lay(lines, zip_up(Hub { at, r: hub.r, unit: one, flipped: true }, lines, wide), wide, one * 2.0)
-        s.ropes.hub = hub
+        let (hub_, lines) = leads_from(hub, ends)
+        for l in mut lines { l.out = s.ties[s.strands[l.key].tie].uses }
+        s.ropes.string_up(hub_, hub, lines, px)
         s.ropes.ends = move ends
     }
     s.ropes.step(ms, s.strand, s.tie)

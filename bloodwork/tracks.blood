@@ -366,7 +366,7 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
                 a.folder = if kid != NONE { kid } else { up }
                 a.file = if kid != NONE { "" } else { std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()]) }
                 if s.mode == .Projects && s.whole_of(s.home_of(t, a.folder)) is .None { a.folder = NONE; continue }
-                if s.mode == .Disk { s.disk.prepare(t, a.folder, version) } else { s.graph.prepare(t, a.folder, version) }
+                s.make_place(t, a.folder, version)
             } }
             let left = list.filter({ a => a.folder != NONE && !t.is_free(a.folder) })
             if q == 0 { k.been = last_stays(left, TRAIL) } else { k.next = left }
@@ -376,9 +376,9 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
         if k.been.len() != been || k.next.len() != places || (was < 1.0) != (k.part < 1.0) { changed = true }
         if was < 1.0 && k.part >= 1.0 && s.settings.sound > 0.0 && !s.headless && k.lit > 0.5 { if is_write(k.been[k.been.len() - 1].kind) { DesktopSys.play_pulse(0.2 + 0.6 * (k.slot % 5).to_f64() / 5.0, 0.25) } }
         for a in mut k.been {
-            let there = if s.mode == .Disk { s.disk.where_is(t, a.folder, a.file) } else { s.graph.where_is(t, a.folder, a.file) }
+            let there = s.spot_of(t, a.folder, a.file)
             // A file that was just made isn't on the map yet, but its folder is.
-            if there is .None && a.file != "" { there = if s.mode == .Disk { s.disk.where_is(t, a.folder, "") } else { s.graph.where_is(t, a.folder, "") } }
+            if there is .None && a.file != "" { there = s.spot_of(t, a.folder, "") }
             let .Some(p) = there else { a.known = false; continue }
             if !a.known || s.headless && ms > 1000.0 { a.spot = p; a.known = true; continue }
             let far = std.f64.hypot(p.x - a.spot.x, p.y - a.spot.y) + std.f64.abs(p.r - a.spot.r)
@@ -444,10 +444,10 @@ priv fn App.attention(mut s: App, t: Tree) -> Vec<Spot> {
         for b in been {
             if !b.1 { continue }
             let home = s.home_of(t, b.0)
-            let whole = if s.mode == .Disk { s.disk.where_is(t, home, "") } else { s.graph.where_is(t, home, "") }
+            let whole = s.spot_of(t, home, "")
             let .Some(p) = whole else { continue }
             if !one { out.push(p); continue }
-            let near = if s.mode == .Disk { s.disk.where_is(t, b.0, "") } else { s.graph.where_is(t, b.0, "") }
+            let near = s.spot_of(t, b.0, "")
             let .Some(f) = near else { out.push(p); continue }
             // A folder with little in it still shows what it's in.
             f.r = std.f64.min(p.r, std.f64.max(f.r * 1.15, p.r * 0.24))

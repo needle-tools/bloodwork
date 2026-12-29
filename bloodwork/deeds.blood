@@ -72,7 +72,7 @@ pub fn from_letters(raw: [u8]) -> Vec<u8> {
 
 /// Keeps where the picture is that a tool gave back.
 fn Tail.saw(mut a: Tail, id: u64, line: [u8], at: u64) {
-    let .Some(p) = picture_in(line, at, std.num.min(line.len(), value_end(line, at))) else { return }
+    let .Some(p) = picture_in(line, at, std.num.min(line.len(), nicify.line_value_end(line, at))) else { return }
     for d in mut a.deeds { if d.id == id { d.seen_in = a.s.file.clone(); d.seen = [a.line_at + p.0, a.line_at + p.1]; a.turns += 1 } }
 }
 
@@ -144,27 +144,27 @@ pub fn patch_lines(patch: str) -> (u64, u64) {
 priv fn change_in(line: [u8], input: u64) -> (Act, u64, u64) {
     let (plus, minus, some): (u64, u64, bool) = (0, 0, false)
     let at: Vec<u64> = [input]
-    for name in ["edits", "changes"] { if field(line, input, std.bytes.of_str(name)) is .Some(e) { if line[e] == '[' { for v in values(line, e) { at.push(v) } } } }
+    for name in ["edits", "changes"] { if nicify.line_field(line, input, std.bytes.of_str(name)) is .Some(e) { if line[e] == '[' { for v in nicify.line_values(line, e) { at.push(v) } } } }
     for v in at { for (old, new) in [("old_string", "new_string"), ("oldText", "newText"), ("oldString", "newString")] {
-        let (a, b) = (field(line, v, std.bytes.of_str(old)), field(line, v, std.bytes.of_str(new)))
+        let (a, b) = (nicify.line_field(line, v, std.bytes.of_str(old)), nicify.line_field(line, v, std.bytes.of_str(new)))
         if a is .None && b is .None { continue }
-        let n = lines_changed(string_in(line, v, std.bytes.of_str(old), 400_000), string_in(line, v, std.bytes.of_str(new), 400_000))
+        let n = lines_changed(nicify.line_text_in(line, v, std.bytes.of_str(old), 400_000), nicify.line_text_in(line, v, std.bytes.of_str(new), 400_000))
         plus += n.0; minus += n.1; some = true
     } }
     if some { return (.Edit, plus, minus) }
-    for name in ["patchText", "patch"] { let t = string_in(line, input, std.bytes.of_str(name), 400_000); if t != "" { let n = patch_lines(t); return (.Edit, n.0, n.1) } }
-    let text = string_in(line, input, b"content", 400_000)
+    for name in ["patchText", "patch"] { let t = nicify.line_text_in(line, input, std.bytes.of_str(name), 400_000); if t != "" { let n = patch_lines(t); return (.Edit, n.0, n.1) } }
+    let text = nicify.line_text_in(line, input, b"content", 400_000)
     (.New, lines_changed("", text).0, 0)
 }
 
 /// How a change went, as Claude writes it down with the answer: exact, and whether the file is new.
 priv fn change_told(line: [u8]) -> Option<(Act, u64, u64)> {
-    let r = field(line, 0, b"toolUseResult")?
+    let r = nicify.line_field(line, 0, b"toolUseResult")?
     if line[r] != '{' { return .None }
-    let p = field(line, r, b"structuredPatch")?
-    if string_in(line, r, b"type", 20) == "create" { return .Some((.New, lines_changed("", string_in(line, r, b"content", 400_000)).0, 0)) }
+    let p = nicify.line_field(line, r, b"structuredPatch")?
+    if nicify.line_text_in(line, r, b"type", 20) == "create" { return .Some((.New, lines_changed("", nicify.line_text_in(line, r, b"content", 400_000)).0, 0)) }
     let (plus, minus): (u64, u64) = (0, 0)
-    for h in values(line, p) { if field(line, h, b"lines") is .Some(l) { for v in values(line, l) { if v + 1 < line.len() { if line[v + 1] == '+' { plus += 1 } else if line[v + 1] == '-' { minus += 1 } } } } }
+    for h in nicify.line_values(line, p) { if nicify.line_field(line, h, b"lines") is .Some(l) { for v in nicify.line_values(line, l) { if v + 1 < line.len() { if line[v + 1] == '+' { plus += 1 } else if line[v + 1] == '-' { minus += 1 } } } } }
     .Some((.Edit, plus, minus))
 }
 
@@ -394,10 +394,10 @@ fn deed_as(u: nicify.Use, cwd: str) -> Deed {
 fn result_in(line: [u8], at: u64) -> str { texts_in(line, at, b"content") }
 /// A member that's a text, or a list of them.
 fn texts_in(line: [u8], at: u64, name: [u8]) -> str {
-    let .Some(c) = field(line, at, name) else { return "" }
-    if line[c] == '"' { return text_at(line, c, MOST_RESULT) }
+    let .Some(c) = nicify.line_field(line, at, name) else { return "" }
+    if line[c] == '"' { return nicify.line_text(line, c, MOST_RESULT) }
     let out = ""
-    if line[c] == '[' { for v in values(line, c) { let t = string_in(line, v, b"text", MOST_RESULT); if t != "" { out = if out == "" { t } else { "$out\n$t" } } } }
+    if line[c] == '[' { for v in nicify.line_values(line, c) { let t = nicify.line_text_in(line, v, b"text", MOST_RESULT); if t != "" { out = if out == "" { t } else { "$out\n$t" } } } }
     out
 }
 const MOST_RESULT: u64 = 400_000
@@ -416,10 +416,10 @@ fn use_of(line: [u8], tool: str, input: u64, space: str) -> nicify.Use { let kep
 
 /// The same after other scripts, which may have kept helpers.
 fn used_after(line: [u8], tool: str, input: u64, space: str, mut kept: Map<str, str>) -> nicify.Use {
-    let end = std.num.min(line.len(), value_end(line, input))
+    let end = std.num.min(line.len(), nicify.line_value_end(line, input))
     if input >= end { return nicify.tool(tool, "", space) }
     // A script is a string itself.
-    nicify.tool_after(tool, if line[input] == '"' { text_at(line, input, MOST_RESULT) } else { std.text.from_utf8_lossy(line[input..end]) }, space, mut kept)
+    nicify.tool_after(tool, if line[input] == '"' { nicify.line_text(line, input, MOST_RESULT) } else { std.text.from_utf8_lossy(line[input..end]) }, space, mut kept)
 }
 
 fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed { deed_with(line, tool, input, cwd, use_of(line, tool, input, "")) }
@@ -427,8 +427,8 @@ fn deed_of(line: [u8], tool: str, input: u64, cwd: str) -> Deed { deed_with(line
 /// A tool of an agent as a deed, by whichever names it goes, and what's known of its use.
 fn deed_with(line: [u8], tool: str, input: u64, cwd: str, u: nicify.Use) -> Deed {
     let name = lower(tool)
-    let path = string_in(line, input, b"file_path", 4000)
-    for other in ["filePath", "notebook_path", "path"] { if path == "" { path = string_in(line, input, std.bytes.of_str(other), 4000) } }
+    let path = nicify.line_text_in(line, input, b"file_path", 4000)
+    for other in ["filePath", "notebook_path", "path"] { if path == "" { path = nicify.line_text_in(line, input, std.bytes.of_str(other), 4000) } }
     if path != "" { path = full_path(path, cwd) }
     let short = name_part(path)
     if name == "read" || name == "list" || name == "ls" { return Deed { act: .Read, what: short, path } }
@@ -436,23 +436,23 @@ fn deed_with(line: [u8], tool: str, input: u64, cwd: str, u: nicify.Use) -> Deed
         let (act, plus, minus) = change_in(line, input)
         return Deed { act, what: if short == "" { "Changing files" } else { short }, path, plus, minus }
     }
-    if name == "grep" || name == "glob" || name == "find" { return Deed { act: .Search, what: shorter(string_in(line, input, b"pattern", 200), 60) } }
+    if name == "grep" || name == "glob" || name == "find" { return Deed { act: .Search, what: shorter(nicify.line_text_in(line, input, b"pattern", 200), 60) } }
     if name == "websearch" || name == "webfetch" {
-        let q = string_in(line, input, b"query", 200)
-        let url = string_in(line, input, b"url", 2000)
+        let q = nicify.line_text_in(line, input, b"query", 200)
+        let url = nicify.line_text_in(line, input, b"url", 2000)
         return Deed { act: .Web, what: if q != "" { shorter(q, 60) } else { page_name(url, 60) }, site: if q != "" { "" } else { site_of(url) } }
     }
-    if name == "task" || name == "agent" { return Deed { act: .Helper, what: shorter(string_in(line, input, b"description", 200), 60) } }
+    if name == "task" || name == "agent" { return Deed { act: .Helper, what: shorter(nicify.line_text_in(line, input, b"description", 200), 60) } }
     if name == "bash" || name == "shell" || name == "exec_command" || name == "shell_command" {
-        let command = string_in(line, input, b"command", 20_000)
-        if command == "" { command = string_in(line, input, b"cmd", 20_000) }
+        let command = nicify.line_text_in(line, input, b"command", 20_000)
+        if command == "" { command = nicify.line_text_in(line, input, b"cmd", 20_000) }
         let d = deed_as(u, cwd)
-        let about = string_in(line, input, b"description", 200)
+        let about = nicify.line_text_in(line, input, b"description", 200)
         if about != "" { d.act = act_in_words(about, d, u); d.what = shorter(about, 80) }
         return d
     }
     if name == "monitor" {
-        let about = string_in(line, input, b"description", 200)
+        let about = nicify.line_text_in(line, input, b"description", 200)
         if about != "" { return Deed { act: .Wait, what: shorter(about, 80) } }
     }
     if name.ends_with("evaluate_script") { return Deed { act: .Run, what: "Run a script in the page" } }
