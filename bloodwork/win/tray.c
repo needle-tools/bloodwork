@@ -766,7 +766,7 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
         if (*at) at++;
     }
     for (int i = 0; i < 3; i++) { fill(&s[i], i, picked[i]); high = fmax(high, lay(NULL, &s[i], i, -1, 0, -1, NULL, NULL)); }
-    const int w = (int)(wide * k), h = (int)((high + 60) * k);
+    const int w = (int)(wide * k), h = (int)((high + 120) * k);
     BITMAPINFO how = { .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = w, .biHeight = -h * 2, .biPlanes = 1, .biBitCount = 32 } };
     HDC dc = CreateCompatibleDC(NULL);
     uint8_t *px = NULL;
@@ -789,7 +789,7 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
             for (int i = 0; i < 12; i++) for (int little = 0; little < 2; little++) {
                 GdipTranslateWorldTransform(g, (float)(little ? 1140 + i * 48 : 24 + i * 88), (float)(light * h + (little ? 36 : 20)), 1);
                 draw_icon(g, little ? 32 : 72, i < 8 ? shown[i][0] : 0, i < 8 ? shown[i] + 1 : NULL, i < 8 ? 6 : 0, 0, i < 8 ? -1 : (i - 8) / 4.0, look->text, RGB(255, 59, 48));
-                if (i < 8 && !little) { GdipTranslateWorldTransform(g, 0, 90, 1); draw_big_icon(g, 80, shown[i][0], shown[i] + 1, 6, 0); GdipTranslateWorldTransform(g, 0, -90, 1); }
+                if (i < 8 && !little) { GdipTranslateWorldTransform(g, 0, (float)(h - 110), 1); draw_big_icon(g, 80, shown[i][0], shown[i] + 1, 6, 0); GdipTranslateWorldTransform(g, 0, (float)(110 - h), 1); }
                 GdipTranslateWorldTransform(g, (float)-(little ? 1140 + i * 48 : 24 + i * 88), (float)-(light * h + (little ? 36 : 20)), 1);
             }
             GdipDeleteGraphics(g);
