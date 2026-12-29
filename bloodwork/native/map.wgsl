@@ -305,16 +305,26 @@ struct MarkOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @locatio
 // sees both, so they go out of focus as one.
 @fragment fn left_f(@builtin(position) at: vec4f) -> @location(0) vec4f {
   return vec4f(textureLoad(scene, vec2i(at.xy), 0).rgb, frame.left); }
-fn smear(at: vec2f, way: vec2f) -> vec4f {
+fn smear(at: vec2f, way: vec2f) -> vec4f { return vec4f(smear_all(at, way).rgb, 1.0); }
+fn smear_all(at: vec2f, way: vec2f) -> vec4f {
   let size = vec2f(textureDimensions(scene));
-  var c = vec3f(0.0); var sum = 0.0;
+  var c = vec4f(0.0); var sum = 0.0;
   for (var k = -7; k <= 7; k++) {
     let w = exp(-f32(k * k) / 20.0); sum += w;
-    c += textureSampleLevel(scene, flat_, (at + way * f32(k) * 1.8) / size, 0.0).rgb * w;
+    c += textureSampleLevel(scene, flat_, (at + way * f32(k) * 1.8) / size, 0.0) * w;
   }
-  return vec4f(c / sum, 1.0); }
+  return c / sum; }
 @fragment fn across_f(@builtin(position) at: vec4f) -> @location(0) vec4f { return smear(at.xy, vec2f(1.0, 0.0)); }
 @fragment fn along_f(@builtin(position) at: vec4f) -> @location(0) vec4f { return smear(at.xy, vec2f(0.0, 1.0)); }
+
+// The same for a layer of the ui, which is only there in places. Its light is premultiplied.
+@fragment fn thin_down_f(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  let size = vec2f(textureDimensions(scene)); let p = at.xy * 4.0;
+  var c = vec4f(0.0);
+  for (var k = 0u; k < 4u; k++) { c += textureSampleLevel(scene, flat_, (p + vec2f(f32(k & 1u), f32(k >> 1u)) * 2.0 - 1.0) / size, 0.0); }
+  return c * 0.25; }
+@fragment fn thin_across_f(@builtin(position) at: vec4f) -> @location(0) vec4f { return smear_all(at.xy, vec2f(1.0, 0.0)); }
+@fragment fn thin_along_f(@builtin(position) at: vec4f) -> @location(0) vec4f { return smear_all(at.xy, vec2f(0.0, 1.0)); }
 
 // How much light lands `x` of the way from the middle of the disc a point turns into: more at its rim,
 // as in a real objective, and nothing past it. The disc is widest in red and smallest in blue, which
@@ -370,28 +380,74 @@ fn off_slip(p: vec2f, slip: vec4f, round: f32) -> f32 {
   let half_ = slip.zw * 0.5; let from_ = abs(p - slip.xy - half_) - half_ + round;
   return length(max(from_, vec2f(0.0))) + min(max(from_.x, from_.y), 0.0) - round; }
 
+// What lies over a point of the window.
+struct Cover { side: f32, ends: f32, away: f32, sheet: f32, sheet_edge: f32, tip: f32, tip_edge: f32, slip: f32, edge: f32 }
+fn cover(p: vec2f) -> Cover {
+  var o: Cover;
+  // Panels and captions are in another plane than the specimen. The closer to them, the further it is
+  // out of focus, and the less light it gets.
+  let chrome = glass.mix_.z;
+  o.side = max(glass.side.y * (1.0 - steps(glass.side.x * 0.45, glass.side.x * 1.45, p.x)), glass.side.w * (1.0 - steps(glass.side.z * 0.45, glass.side.z * 1.45, frame.map.x - p.x)));
+  let below = frame.map.y - p.y;
+  // With a question over the controls it reaches higher.
+  let tall = 84.0 * max(glass.mix_.w - 1.0, 0.0);
+  o.ends = max(chrome * max(0.62 * (1.0 - steps(26.0, 96.0, p.y)), 0.52 * (1.0 - steps(14.0, 58.0, below))), 0.86 * min(glass.mix_.w, 1.0) * (1.0 - steps(62.0 + tall * 0.7, 128.0 + tall, below)));
+  o.away = max(max(o.side, o.ends), max(glass.mix_.x, glass.mix_.y));
+  o.sheet_edge = off_slip(p, glass.sheet, glass.both.y); o.tip_edge = off_slip(p, glass.tip, glass.both.w); o.edge = off_slip(p, glass.card, glass.card_.y);
+  o.sheet = glass.both.x * (1.0 - smoothstep(-0.6, 0.6, o.sheet_edge));
+  o.tip = glass.both.z * (1.0 - smoothstep(-0.6, 0.6, o.tip_edge));
+  o.slip = glass.card_.x * (1.0 - smoothstep(-0.6, 0.6, o.edge));
+  return o; }
+
+// A layer of the ui out of focus. A wide disc takes the softer copy, or its points show.
+fn spread_out(at: vec2f, r: f32) -> vec4f {
+  let size = vec2f(textureDimensions(scene)); let even = steps(5.0, 14.0, r);
+  var c = vec4f(0.0); var sum = 0.0;
+  for (var k = 0; k < 40; k++) {
+    let t = sqrt((f32(k) + 0.5) / 40.0); let a = f32(k) * 2.39996323; let w = 1.0 - 0.4 * t; sum += w;
+    let p = (at + vec2f(cos(a), sin(a)) * t * r * frame.scale) / size;
+    c += mix(textureSampleLevel(rough, flat_, p, 0.0), textureSampleLevel(soft_, flat_, p, 0.0), even) * w;
+  }
+  return c / sum; }
+// The tint of the glass above it, in display values as in the picture. Only where the layer is.
+fn tinted(c: vec4f, tint: vec3f, much: f32) -> vec4f {
+  if (c.a < 0.002 || much < 0.002) { return c; }
+  let own = min(c.rgb / c.a, vec3f(1.0));
+  let to = mix(select(own, shown(own), frame.srgb > 0.5), tint, much);
+  return vec4f(select(to, light(to), frame.srgb > 0.5) * c.a, c.a); }
+
+// Names on the map, below all glass. They stay readable a little closer to a panel than cells stay sharp.
+@fragment fn names_f(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  let over = cover(at.xy / frame.scale);
+  var c = textureLoad(scene, vec2i(at.xy), 0);
+  if (over.away > 0.002 && over.sheet < 0.998) { c = mix(c, spread_out(at.xy, over.away * over.away * 26.0 + over.away * 4.0), steps(0.14, 0.40, over.away)); }
+  if (over.sheet > 0.002) { c = mix(c, spread_out(at.xy, 46.0), over.sheet); }
+  if (over.tip > 0.002) { c = mix(c, spread_out(at.xy, 15.0), over.tip); }
+  if (over.slip > 0.002) { c = mix(c, spread_out(at.xy, 17.0), over.slip); }
+  c = tinted(c, vec3f(0.018, 0.026, 0.032), 1.0 - (1.0 - 0.74 * over.side) * (1.0 - 0.62 * over.ends) * (1.0 - 0.45 * glass.mix_.y));
+  return tinted(c, vec3f(0.027, 0.039, 0.050), max(max(0.46 * over.slip, 0.52 * over.sheet), 0.30 * over.tip)); }
+
+// Panels, below the card at the pointer and a tooltip.
+@fragment fn panels_f(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  let over = cover(at.xy / frame.scale); let slip = over.slip * glass.card_.w;
+  var c = textureLoad(scene, vec2i(at.xy), 0);
+  if (slip > 0.002) { c = mix(c, spread_out(at.xy, 17.0), slip); }
+  if (over.tip > 0.002) { c = mix(c, spread_out(at.xy, 15.0), over.tip); }
+  return tinted(c, vec3f(0.027, 0.039, 0.050), max(0.46 * slip, 0.30 * over.tip)); }
+
 // The finished picture, darkening towards the edge of the eyepiece.
 @fragment fn show_f(@builtin(position) at: vec4f) -> @location(0) vec4f {
   let spread = textureSampleLevel(soft_, flat_, at.xy / vec2f(textureDimensions(scene)), 0.0).rgb;
   var raw = textureLoad(scene, vec2i(at.xy), 0).rgb;
-  // Panels and captions are in another plane than the specimen. The closer to them, the further it is
-  // out of focus, and the less light it gets.
-  let p = at.xy / frame.scale; let chrome = glass.mix_.z;
-  let side = max(glass.side.y * (1.0 - steps(glass.side.x * 0.45, glass.side.x * 1.45, p.x)), glass.side.w * (1.0 - steps(glass.side.z * 0.45, glass.side.z * 1.45, frame.map.x - p.x)));
-  let below = frame.map.y - p.y;
-  // With a question over the controls it reaches higher.
-  let tall = 84.0 * max(glass.mix_.w - 1.0, 0.0);
-  let ends = max(chrome * max(0.62 * (1.0 - steps(26.0, 96.0, p.y)), 0.52 * (1.0 - steps(14.0, 58.0, below))), 0.86 * min(glass.mix_.w, 1.0) * (1.0 - steps(62.0 + tall * 0.7, 128.0 + tall, below)));
-  let away = max(max(side, ends), max(glass.mix_.x, glass.mix_.y));
-  let sheet_edge = off_slip(p, glass.sheet, glass.both.y); let tip_edge = off_slip(p, glass.tip, glass.both.w);
-  let sheet = glass.both.x * (1.0 - smoothstep(-0.6, 0.6, sheet_edge)); let tip = glass.both.z * (1.0 - smoothstep(-0.6, 0.6, tip_edge));
+  let p = at.xy / frame.scale; let over = cover(p);
+  let side = over.side; let ends = over.ends; let away = over.away;
+  let sheet = over.sheet; let sheet_edge = over.sheet_edge; let tip = over.tip; let tip_edge = over.tip_edge;
   // One blur, a stronger one where a sheet lies on top.
   if (away > 0.002 && sheet < 0.998) { raw = mix(raw, defocused(at.xy, away * away * 26.0 + away * 4.0), steps(0.0, 0.16, away)); }
   if (sheet > 0.002) { raw = mix(raw, milky(at.xy, 46.0), sheet); }
   if (tip > 0.002) { raw = mix(raw, defocused(at.xy, 15.0), tip); }
   // The card at the pointer is a cover slip: what's below it is out of focus.
-  let edge = off_slip(p, glass.card, glass.card_.y);
-  let slip = glass.card_.x * (1.0 - smoothstep(-0.6, 0.6, edge));
+  let edge = over.edge; let slip = over.slip;
   if (slip > 0.002) { raw = mix(raw, defocused(at.xy, 17.0), slip); }
   // Bright spots spill a little light, as they do in a real eyepiece.
   var c = shown(raw + max(spread - 0.12, vec3f(0.0)) * 0.16 * (1.0 - away) * (1.0 - glass.card_.z));

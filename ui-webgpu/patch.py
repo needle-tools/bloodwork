@@ -59,6 +59,19 @@ edit("linux/wgpu_linux.c",
      ('#include "../ui_clips.h"\n', '#include "../ui_clips.h"\n#include "wgpu_mac.h"\n\n'
       'static UiSceneHook g_scene_hook;\nstatic void *g_scene_ctx;\n'
       'void ui_gpu_set_scene_hook(UiSceneHook fn, void *ctx) { g_scene_hook = fn; g_scene_ctx = ctx; }\n'
+      'static UiLayerHook g_layer_hook;\nstatic void *g_layer_ctx;\n'
+      'void ui_gpu_set_layer_hook(UiLayerHook fn, void *ctx) { g_layer_hook = fn; g_layer_ctx = ctx; }\n'
+      '// The frame that is being drawn, and which of its layers.\n'
+      'static struct { WGPUCommandEncoder encoder; WGPURenderPassEncoder pass; WGPUTextureView view; WGPUBindGroup group; int layer; } g_drawing;\n'
+      'static WGPURenderPassEncoder reach_layer(int layer) {\n'
+      '    while (g_drawing.layer < layer) {\n'
+      '        g_drawing.layer++;\n'
+      '        if (!g_layer_hook) continue;\n'
+      '        g_drawing.pass = g_layer_hook(g_layer_ctx, g_drawing.encoder, g_drawing.pass, g_drawing.view, g_drawing.layer);\n'
+      '        wgpuRenderPassEncoderSetBindGroup(g_drawing.pass, 0, g_drawing.group, 0, NULL);\n'
+      '    }\n'
+      '    return g_drawing.pass;\n'
+      '}\n'
       '// text_mac.m measures text; this file has a fallback of the same name.\n'
       '#define ui_text_measure ui_text_measure_unused\n'),
      ("            sd.nextInChain = &xcb.chain;\n        } else {",
@@ -106,7 +119,23 @@ edit("linux/wgpu_linux.c",
       "ca.clearValue = (transparent || g->post_next || g->alpha_mode == WGPUCompositeAlphaMode_Unpremultiplied) ?"),
      ("    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n    draw_layer(g, rp, 0u, base_q,",
       "    if (g_scene_hook) g_scene_hook(g_scene_ctx, g->device, g->queue, rp, g->view_fmt, g->px_w, g->px_h, g->scale);\n"
-      "    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n    draw_layer(g, rp, 0u, base_q,"))
+      "    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n"
+      "    g_drawing.encoder = enc; g_drawing.pass = rp; g_drawing.view = view; g_drawing.group = g->frame_bg; g_drawing.layer = -1;\n"
+      "    rp = reach_layer(0);\n    draw_layer(g, rp, 0u, base_q,"),
+     ("    draw_layer(g, rp, base_q, ov_q,", "    rp = reach_layer(2);\n    draw_layer(g, rp, base_q, ov_q,"),
+     ("    for (uint32_t b = ui_band_mask_next(mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(mask, b + 1u)) {\n",
+      "    for (uint32_t b = ui_band_mask_next(mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(mask, b + 1u)) {\n"
+      "        rp = reach_layer(b >= 192u ? 2 : b >= 64u ? 1 : 0);\n"))
+# A box with frost that isn't an overlay starts another layer, and is glass over everything before it.
+# Layers begin at fixed bands, 64 and 192, which is how the renderer knows them.
+edit("gpu/encode.blood",
+     ("        let at_rot_end = shown.rotation_end > 0u64 && i == shown.rotation_end\n        if bands.focus_end",
+      "        if i < n && shown.style[i].frost > 0.0 && !shown.style[i].overlay {\n"
+      "            emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb, mut trace)\n"
+      "            bands.base.band = std.num.max<u32>(std.num.min<u32>(bands.base.band + 1u32, ui.engine.MAX_DRAW_BAND), if bands.base.band < 64u32 { 64u32 } else { 192u32 })\n"
+      "            bands.base.count = 0u32\n"
+      "        }\n"
+      "        let at_rot_end = shown.rotation_end > 0u64 && i == shown.rotation_end\n        if bands.focus_end"))
 # wgpu makes its own DirectComposition target for the window, so the shell leaves that to it. And a file
 # descriptor to wait for is on Windows a call of ui_win_ready from any thread.
 edit("win/shell_win.c",

@@ -205,3 +205,29 @@ test "a session stays the same one when the list gets another order" {
         assert s.reel.what == .One(NOWHERE)
     }
 }
+
+/// The layer that the text at `x` is drawn in: 0 for names on the map, 1 for panels, 2 for what's on top of them.
+priv fn layer_at(sh: ui.Window, x: f32) -> Option<u64> {
+    for r in sh.core.fb.runs {
+        if std.f32.abs(std.simd.f32x4.to_array(r.rect)[0u64] - x) > 0.6 || r.size_milli == 0u16 { continue }
+        let band = if (r.align & ui.engine.RUN_BANDED) != 0u8 { std.simd.f32x4.to_array(r.clip)[1u64].to_bits() & 255u32 } else { 0u32 }
+        return .Some(if band >= 192u32 { 2 } else if band >= 64u32 { 1 } else { 0 })
+    }
+    .None
+}
+
+test "names on the map are drawn below the panels, and the card at the pointer above both" {
+    provide { DesktopSys } {
+        let s = App { headless: true, shown: true, w: 1200.0, h: 800.0, selected: 1u32 }
+        s.labels = [Label { x: 1000.0, y: 300.0, w: 80.0, text: "bakery", sub: "", role: .Group }].to_vec()
+        s.panel.title = "garden"
+        s.card = Card { title: "oven", x: 700.0, y: 300.0, w: 200.0 }
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(4096u64, 1200.0, 800.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+        assert layer_at(sh, 1000.0) == .Some(0)
+        assert layer_at(sh, 1200.0 - PANEL_W + 22.0) == .Some(1)
+        assert layer_at(sh, 700.0 + CARD_PAD + 21.0) == .Some(2)
+    }
+}

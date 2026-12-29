@@ -52,6 +52,10 @@ static struct {
     WGPUTexture scene_of, prior_of;
     WGPUSampler around, flat;
     WGPURenderPipeline ground, tile, cell, wire, mark, down, across, along, show, print, bokeh, compose, left;
+    // What the ui draws on the map, and its panels while there's glass over them. Each has soft copies, as the picture does.
+    WGPURenderPipeline thin, thin_across, thin_along, over[2];
+    struct { WGPUTextureView all, soft[3]; WGPUBindGroup blur[3], show; } veil[2];
+    bool drawn, veiled;         // whether this window has the map, and whether its panels are drawn apart
     uint32_t w, h;
     float scale;
     float shut, wide;           // while the first picture arrives: the lamp, and the width of the blur
@@ -244,12 +248,14 @@ static WGPUSampler sampler(WGPUAddressMode mode) {
 
 static void drop_prior(void);
 static void fit_sunk(bool there);
+static void fit_veil(int i, bool there);
 static void drop_scene(void) {
     if (!M.scene) return;
     wgpuTextureViewRelease(M.scene); wgpuTextureViewRelease(M.soft[0]); wgpuTextureViewRelease(M.soft[1]); wgpuTextureViewRelease(M.soft[2]);
     for (int i = 0; i < 3; i++) wgpuBindGroupRelease(M.blur_group[i]);
     wgpuBindGroupRelease(M.show_group);
     fit_sunk(false);
+    fit_veil(0, false); fit_veil(1, false);
     drop_prior();
     wgpuTextureRelease(M.scene_of);
     M.scene = NULL;
@@ -270,6 +276,8 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
         wgpuRenderPipelineRelease(M.wire); wgpuRenderPipelineRelease(M.mark); wgpuRenderPipelineRelease(M.show);
         wgpuRenderPipelineRelease(M.down); wgpuRenderPipelineRelease(M.across); wgpuRenderPipelineRelease(M.along); wgpuRenderPipelineRelease(M.print);
         wgpuRenderPipelineRelease(M.bokeh); wgpuRenderPipelineRelease(M.compose); wgpuRenderPipelineRelease(M.left); wgpuBufferRelease(M.below);
+        wgpuRenderPipelineRelease(M.thin); wgpuRenderPipelineRelease(M.thin_across); wgpuRenderPipelineRelease(M.thin_along);
+        wgpuRenderPipelineRelease(M.over[0]); wgpuRenderPipelineRelease(M.over[1]);
         wgpuBindGroupLayoutRelease(M.blur_layout); wgpuBufferRelease(M.glass);
         wgpuBindGroupLayoutRelease(M.layout); wgpuBindGroupLayoutRelease(M.show_layout); wgpuBufferRelease(M.frame);
         wgpuTextureViewRelease(M.specimen); wgpuTextureViewRelease(M.tissue); wgpuTextureViewRelease(M.icons);
@@ -331,6 +339,11 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     pipeline(&M.bokeh, module, blur, "full_v", "bokeh_f", WGPUPrimitiveTopology_TriangleList, deep, true);
     pipeline(&M.compose, module, blur, "full_v", "below_f", WGPUPrimitiveTopology_TriangleList, deep, true);
     pipeline(&M.left, module, blur, "full_v", "left_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline(&M.thin, module, blur, "full_v", "thin_down_f", WGPUPrimitiveTopology_TriangleList, deep, true);
+    pipeline(&M.thin_across, module, blur, "full_v", "thin_across_f", WGPUPrimitiveTopology_TriangleList, deep, true);
+    pipeline(&M.thin_along, module, blur, "full_v", "thin_along_f", WGPUPrimitiveTopology_TriangleList, deep, true);
+    pipeline(&M.over[0], module, show, "full_v", "names_f", WGPUPrimitiveTopology_TriangleList, format, true);
+    pipeline(&M.over[1], module, show, "full_v", "panels_f", WGPUPrimitiveTopology_TriangleList, format, true);
     wgpuPipelineLayoutRelease(blur);
     wgpuPipelineLayoutRelease(layout);
     wgpuPipelineLayoutRelease(show);
@@ -379,16 +392,18 @@ static void upload(WGPUQueue queue) {
     M.below_group = wgpuDeviceCreateBindGroup(M.device, &gd);
 }
 
-static WGPUTextureView target_of(uint32_t width, uint32_t height, WGPUTexture *keep) {
+static WGPUTextureView target_as(WGPUTextureFormat format, uint32_t width, uint32_t height, WGPUTexture *keep) {
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.size = (WGPUExtent3D){ width, height, 1 };
-    td.format = WGPUTextureFormat_RGBA16Float;
+    td.format = format;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
     WGPUTexture texture = wgpuDeviceCreateTexture(M.device, &td);
     WGPUTextureView view = wgpuTextureCreateView(texture, NULL);
     if (keep) *keep = texture; else wgpuTextureRelease(texture);
     return view;
 }
+
+static WGPUTextureView target_of(uint32_t width, uint32_t height, WGPUTexture *keep) { return target_as(WGPUTextureFormat_RGBA16Float, width, height, keep); }
 
 // What's out of focus only needs room while there is something. Half as many points each way are plenty
 // for something soft.
@@ -402,6 +417,26 @@ static void fit_sunk(bool there) {
         e.textureView = M.sunk[i] = target_of((M.w + 1) / 2, (M.h + 1) / 2, NULL);
         M.sunk_group[i] = wgpuDeviceCreateBindGroup(M.device, &gd);
     }
+}
+
+static void fit_veil(int i, bool there) {
+    if (there == (M.veil[i].all != NULL)) return;
+    if (!there) {
+        wgpuTextureViewRelease(M.veil[i].all); wgpuBindGroupRelease(M.veil[i].show);
+        for (int k = 0; k < 3; k++) { wgpuTextureViewRelease(M.veil[i].soft[k]); wgpuBindGroupRelease(M.veil[i].blur[k]); }
+        M.veil[i].all = NULL;
+        return;
+    }
+    M.veil[i].all = target_as(M.format, M.w, M.h, NULL);
+    for (int k = 0; k < 3; k++) M.veil[i].soft[k] = target_of(M.w / 4 + 1, M.h / 4 + 1, NULL);
+    WGPUBindGroupEntry e[4];
+    for (uint32_t k = 0; k < 4; k++) { e[k] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT; e[k].binding = k; }
+    WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    gd.layout = M.blur_layout; gd.entryCount = 1; gd.entries = e;
+    for (int k = 0; k < 3; k++) { e[0].textureView = k == 0 ? M.veil[i].all : M.veil[i].soft[3 - k]; M.veil[i].blur[k] = wgpuDeviceCreateBindGroup(M.device, &gd); }
+    e[0].textureView = M.veil[i].all; e[1].textureView = M.veil[i].soft[0]; e[2].buffer = M.glass; e[2].size = sizeof M.panes; e[3].textureView = M.veil[i].soft[2];
+    gd.layout = M.show_layout; gd.entryCount = 4;
+    M.veil[i].show = wgpuDeviceCreateBindGroup(M.device, &gd);
 }
 
 // The picture from before only needs room while some of it is left.
@@ -533,7 +568,8 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
                  uint32_t width, uint32_t height, float scale) {
     (void)ctx;
     // The settings window has no map. The main one is never as narrow.
-    if ((float)width / scale < 750) return;
+    M.drawn = (float)width / scale >= 750;
+    if (!M.drawn) return;
     prepare(device, queue, format);
     fit_scene(width, height);
     trace_frame(M.dirty);
@@ -618,7 +654,41 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
     wgpuRenderPassEncoderSetBindGroup(pass, 1, M.show_group, 0, NULL);
     wgpuRenderPassEncoderSetPipeline(pass, M.show);
     wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
-    pages_draw_card(pass, width, height, scale);
+}
+
+// Lays one layer of the ui over what's there: sharp, or as soft as the glass above it makes it.
+static WGPURenderPassEncoder lay(WGPUCommandEncoder encoder, WGPUTextureView view, int i) {
+    fill(encoder, M.veil[i].soft[2], M.thin, M.group, M.veil[i].blur[0]);
+    fill(encoder, M.veil[i].soft[1], M.thin_across, M.group, M.veil[i].blur[1]);
+    fill(encoder, M.veil[i].soft[0], M.thin_along, M.group, M.veil[i].blur[2]);
+    WGPURenderPassColorAttachment at = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    at.view = view; at.loadOp = WGPULoadOp_Load; at.storeOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rd.colorAttachmentCount = 1; rd.colorAttachments = &at;
+    WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(encoder, &rd);
+    wgpuRenderPassEncoderSetBindGroup(p, 0, M.group, 0, NULL);
+    wgpuRenderPassEncoderSetBindGroup(p, 1, M.veil[i].show, 0, NULL);
+    run(p, &(Step){ M.over[i], 3, 1, 0 }, 1);
+    return p;
+}
+
+// The ui comes in three layers: names on the map, panels, and what lies on top of those. Glass softens
+// everything that's below it, so names and panels are drawn apart first. Panels only are while a slip is over them.
+static WGPURenderPassEncoder layer(void *ctx, WGPUCommandEncoder encoder, WGPURenderPassEncoder pass, WGPUTextureView view, int at) {
+    (void)ctx;
+    if (!M.drawn || (at == 2 && !M.veiled)) return pass;
+    if (at == 1) M.veiled = M.panes[15] > 0.002f || M.panes[26] > 0.002f;
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+    if (at == 0) { fit_veil(0, true); return begin(encoder, M.veil[0].all); }
+    pass = lay(encoder, view, at - 1);
+    if (at == 2) return pass;
+    pages_draw_card(pass, M.w, M.h, M.scale);
+    if (!M.veiled) return pass;
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+    fit_veil(1, true);
+    return begin(encoder, M.veil[1].all);
 }
 
 static void take(int which, const void *from, uint64_t count) {
@@ -654,6 +724,7 @@ void bloodwork_map_set(const Cell *cells, uint64_t cell_count, const Wire *wires
     M.under = under; M.map_w = map_w; M.map_h = map_h;
     M.dirty = true;
     ui_gpu_set_scene_hook(draw, NULL);
+    ui_gpu_set_layer_hook(layer, NULL);
 }
 
 void bloodwork_map_look(float optics, float rims, float grown) { M.optics = optics; M.rims = rims; M.grown = grown; M.dirty = true; }
@@ -672,7 +743,8 @@ void bloodwork_map_skin(const Quad *kernels, uint64_t kernel_count, const Tile *
 }
 
 // The panels: how wide the left one is, how much of it is there, and the same for the right one. Then
-// the card: where it is and its size, and how much of it is there and how round its corners are. Then
+// the card: where it is and its size, how much of it is there, how round its corners are, how much a file
+// fills the view, and how much of the card lies over the panels. Then
 // where a sheet and a tooltip are, and the same two numbers for each of them.
 void bloodwork_map_glass(const Quad *panels, uint64_t count) {
     if (count) memcpy(M.panes + 4, panels, (count < 6 ? count : 6) * sizeof *panels);
