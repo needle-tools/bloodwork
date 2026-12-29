@@ -17,6 +17,9 @@ priv const PROJECT_FULL: f64 = 240.0
 priv const MIN_RADIUS: f64 = 1.6
 /// New arrangements worked out per frame. The rest follow in the next ones.
 priv const PACKS_PER_FRAME: u64 = 24
+/// How long a frame may take to look into folders, and how much of that is for those it knows already.
+priv const LOOK_NS: u64 = 6_000_000
+priv const AGAIN_NS: u64 = 3_000_000
 pub const MAX_CELLS: u64 = 12000
 
 /// What makes one cell look different from the next.
@@ -218,6 +221,7 @@ pub struct DiskMap {
     /// How much of each folder a filter leaves, with everything below. Empty without a filter.
     pub only: Vec<i64> = []
     packs: u64 = 0
+    began: u64 = 0
     /// Files that have been read, which folder each belongs to, and folders to read next.
     pub shelf: Vec<Leaves> = []
     shelf_at: Map<u32, u64> = Map.new<u32, u64>()
@@ -366,11 +370,14 @@ pub fn DiskMap.sift(mut m: DiskMap, move only: Vec<i64>) {
     m.reread()
 }
 
+priv fn DiskMap.start_look(mut m: DiskMap) { m.packs = 0; m.began = std.perf.now_ns() }
+
 /// Makes sure `id` has an arrangement. False when this frame has no time left for it.
 priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, page: u64, version: u64) -> bool {
     let known = m.nest_on(id, page)
     if known is .Some(k) { if m.nests[k].checked == version { return true } }
-    if m.packs >= PACKS_PER_FRAME { m.pending = true; return known is .Some(_) }
+    let spent = if m.now == 0 { 0 } else { std.perf.now_ns() - m.began }
+    if m.packs >= PACKS_PER_FRAME || spent > (if known is .Some(_) { AGAIN_NS } else { LOOK_NS }) { m.pending = true; return known is .Some(_) }
     let (now, rest) = contents_on(t, id, m.only, page)
     if known is .Some(k) {
         m.nests[k].checked = version
@@ -428,7 +435,7 @@ priv fn in_sight(r: f64) -> f64 { smooth((r - MIN_RADIUS) / 2.2) }
 /// Works out every cell on screen, parents before what's inside them.
 pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
     m.cells.clear()
-    m.packs = 0
+    m.start_look()
     m.pending = false
     m.moving = false
     let c = m.cam
@@ -613,7 +620,7 @@ pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
         let page: u64 = 0
         let last = false
         while !last {
-            m.packs = 0
+            m.start_look()
             let _ = m.ensure(t, up, page, version)
             let (spot, found) = (Spot {}, false)
             if m.nest_on(up, page) is .Some(ix) {
@@ -638,7 +645,7 @@ pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
 pub fn DiskMap.prepare(mut m: DiskMap, t: Tree, id: u32, version: u64) {
     let at = id
     while at != NONE {
-        m.packs = 0
+        m.start_look()
         let _done = m.ensure(t, at, 0, version)
         if at == 0u32 { break }
         let kid = at
@@ -646,7 +653,7 @@ pub fn DiskMap.prepare(mut m: DiskMap, t: Tree, id: u32, version: u64) {
         // Its parent may have it among the smaller ones.
         let page: u64 = 0
         while at != NONE {
-            m.packs = 0
+            m.start_look()
             let _part = m.ensure(t, at, page, version)
             let .Some(ix) = m.nest_on(at, page) else { break }
             if m.nests[ix].kids.any({ n => n.id == kid }) || !m.nests[ix].kids.any({ n => n.id == REST }) { break }
