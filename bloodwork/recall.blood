@@ -421,21 +421,19 @@ pub struct Memory { of: Option<u64> = .None, all: Vec<Session> = [], titles: Vec
 
 /// Looks whether the sessions have changed. They're copied one at a time, so the window never waits for all of them.
 pub fn Memory.refresh(mut m: Memory, study: Mutex<Study>, model: Model) {
-    loop {
-        let (told_of, n) = study.with { mut u => (u.told_of, u.sessions.len()) }
-        if m.of == .Some(told_of) { return }
-        let all: Vec<Session> = []
-        while all.len() < n {
-            let one: Option<Session> = study.with { mut u => if u.told_of == told_of { .Some(u.sessions[all.len()].asked_of()) } else { .None } }
-            let .Some(q) = one else { break }
-            all.push(q)
-        }
-        // Another list came in between.
-        if all.len() < n { continue }
-        m.titles = title_meanings(all, model)
-        m.all = move all
-        m.of = .Some(told_of)
+    let (told_of, n) = study.with { mut u => (u.told_of, u.sessions.len()) }
+    if m.of == .Some(told_of) { return }
+    let all: Vec<Session> = []
+    while all.len() < n {
+        let one: Option<Session> = study.with { mut u => if u.told_of == told_of { .Some(u.sessions[all.len()].asked_of()) } else { .None } }
+        let .Some(q) = one else { break }
+        all.push(q)
     }
+    // Another list came in between. While many sessions are read that goes on and on, so this time it's all at once.
+    if all.len() < n { let (now_of, now) = study.with { mut u => (u.told_of, u.sessions.map({ q => q.asked_of() })) }; told_of = now_of; all = now }
+    m.titles = title_meanings(all, model)
+    m.all = move all
+    m.of = .Some(told_of)
 }
 
 /// A session without what was done in it, which is most of it.

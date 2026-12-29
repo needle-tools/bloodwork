@@ -470,8 +470,15 @@ pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
         let made = made_in(raw)
         if made != a.made { known = if a.made != 0 { a.told } else { 0 }; a.made = made; a.told = 0; a.s = Session { file: a.s.file.clone() }; a.deeds.clear(); a.words.clear(); a.tools.clear(); a.uses.clear() }
     }
-    let (at, first) = (a.s.done, a.s.steps.len())
-    a.s.read_more(raw, teller)
+    a.take_part(raw[a.s.done..raw.len()], a.s.done, known)
+}
+
+/// The same for whole lines that start at `base` of the transcript. The first `known` steps have been told already.
+pub fn Tail.take_part(mut a: Tail, raw: [u8], base: u64, known: u64) -> Vec<Hop> {
+    let teller = a.teller
+    let (at, first) = (base, a.s.steps.len())
+    a.s.read_lines(raw, base, teller)
+    a.s.done_reading()
     a.s.said = Words {}
     let steps: Vec<Hop> = []
     for i in first..a.s.steps.len() {
@@ -482,8 +489,8 @@ pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
     if teller == .OpenCode { a.told += steps.len(); if known > 0 { let fresh: Vec<Hop> = []; for i in std.num.min(known, steps.len())..steps.len() { fresh.push(steps[i].clone()) }; steps = move fresh } }
     let n = first
     while at < a.s.done {
-        let end = std.bytes.find_byte(raw, at, a.s.done, 10)
-        let line = raw[at..end]
+        let end = base + std.bytes.find_byte(raw, at - base, a.s.done - base, 10)
+        let line = raw[(at - base)..(end - base)]
         if line.len() > 2 && line[0] == '{' {
             a.line_at = at
             match teller { .Claude => a.hear_claude(line), .Codex => a.hear_codex(line), .Pi => a.hear_pi(line), .OpenCode => a.hear_open(line) }

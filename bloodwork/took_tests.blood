@@ -35,7 +35,7 @@ test "what has no price is named" {
 priv fn question_line(id: str, at: str, text: str) -> str { "{\"type\":\"user\",\"uuid\":\"$id\",\"sessionId\":\"s\",\"timestamp\":\"2026-12-20T10:${at}.000Z\",\"message\":{\"role\":\"user\",\"content\":\"$text\"}}\n" }
 
 test "each round says what was done, and the context what fills it" {
-    provide { std.sys.Host, UnpackSys } { std.r#test.with_temp_dir("bloodwork-rounds", |dir: str| {
+    provide { std.tasks.PoolTasks, std.sys.Host, UnpackSys } { std.r#test.with_temp_dir("bloodwork-rounds", |dir: str| {
         let use_ = "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"q1\",\"sessionId\":\"s\",\"timestamp\":\"2026-12-20T10:00:10.000Z\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"rg flour /home/ada/shop\"}}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n"
         let gave = "{\"type\":\"user\",\"uuid\":\"r1\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"timestamp\":\"2026-12-20T10:00:20.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"${"flour ".repeat(100)}\"}]}}\n"
         std.sys.Fs.write("$dir/a.jsonl", std.bytes.of_str("${question_line("q1", "00:00", "Find the flour")}$use_$gave${question_line("q2", "05:00", "Thanks")}"))?
@@ -43,6 +43,14 @@ test "each round says what was done, and the context what fills it" {
         assert t.rounds.len() == 2
         assert t.rounds[0].facts.any({ f => f == ("Search", "1") }) && !t.rounds[1].facts.any({ f => f.0 == "Search" })
         assert !t.rounds[0].facts.any({ f => f.0.contains("changed") })
+        assert t.rounds[0].facts.any({ f => f == ("In tools", "10 s") }) && t.in_tools == 10_000 && t.facts().any({ f => f == ("In tools", "10 s") })
+        assert t.did.map({ c => (many_of(c), c.count) }) == [("Search", 1u64)]
+        // Codex packs its older ones.
+        std.sys.Fs.write("$dir/a.jsonl.zst", std.compress.zstd.compress(std.sys.Fs.read("$dir/a.jsonl")?.view_of()))?
+        let packed = took_of(hear_session("$dir/a.jsonl.zst", []))
+        assert packed.did == t.did && packed.in_tools == t.in_tools && packed.worked == t.worked
+        let (plain, small) = (read_log("$dir/a.jsonl", [], .Claude).0, read_log("$dir/a.jsonl.zst", [], .Claude).0)
+        assert plain.len() > 0 && plain.map({ e => (e.d.id, e.d.what.clone(), e.d.began, e.d.ended) }) == small.map({ e => (e.d.id, e.d.what.clone(), e.d.began, e.d.ended) })
         let (first, second) = (t.rounds[0].at, t.rounds[1].at)
         assert t.round_at(first - 1) == .None && t.round_at(first) == .Some(0) && t.round_at(second - 1) == .Some(0) && t.round_at(second + 1) == .Some(1)
         // Nothing says that these messages belong to an earlier one, so only the last is remembered.

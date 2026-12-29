@@ -15,6 +15,7 @@
 
 - Sessions now show up in the search by their title, ranked with everything else by how well they match.
 - A session you pick in the search now opens with all its steps, at the place that was found.
+- The panel beside a replayed session now shows which tools it used, how often, and for how long tools ran. Click a project there to go to it.
 - The map now goes to all the files a command works with, as soon as it starts. That includes test runs, scripts and commands with several parts.
 - Double-click the header to zoom the window, and drag it to the edge of the screen to tile it (macOS).
 - Switching between Projects and Disk now works like refocusing a microscope: the map blurs, changes while it's out of focus, and sharpens again.
@@ -43,6 +44,7 @@
 - Fixed wrong totals for running tests, for example when a command starts several test runs, leaves tests out or prints a lot at once.
 - Fixed the menu bar icon staying mostly grey on a nearly full disk: below 20 GB all its dots are filled, and they turn red one after another until all are red below 1 GB.
 - Fixed typing in the search lagging while files and sessions are searched.
+- Fixed older Codex sessions opening without their steps.
 - Fixed the map standing still while a followed Codex session runs commands with several parts.
 - Fixed the menu bar listing folders as grown by terabytes after the map got another folder, and counting folders such as Library twice.
 - Fixed raw transcript text covering the map in a replayed session.

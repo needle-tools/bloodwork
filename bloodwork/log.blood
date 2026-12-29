@@ -204,18 +204,20 @@ priv fn in_file_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <
 priv const READ_LANES: u64 = 6
 
 /// Reads a whole transcript for all that was done in it, and those of its helpers.
-pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> (Vec<Done_>, Vec<Kid_>) needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> (Vec<Done_>, Vec<Kid_>) needs { UnpackSys, std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<Done_> = []
     let kids: Vec<Kid_> = []
     for i in 0..(helpers.len() + 1) {
         let f = if i == 0 { file.clone() } else { helpers[i - 1].clone() }
-        if is_packed(f) { continue }
         try {
-            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f))?
             let a = Tail { s: Session { file: f.clone() }, teller, keeps: true }
-            if teller == .Claude || teller == .OpenCode { for u in uses_in(map.view_of(), READ_LANES) { a.ready.insert(u.0, u.1.clone()) } }
-            let _ = a.take(map.view_of())
-            try { map.close()? } catch { _ => {} }
+            if is_packed(f) { let _ = for_pieces(f, |raw: [u8], base: u64| { let _ = a.take_part(raw, base, 0) }) }
+            else {
+                let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f))?
+                if teller == .Claude || teller == .OpenCode { for u in uses_in(map.view_of(), READ_LANES) { a.ready.insert(u.0, u.1.clone()) } }
+                let _ = a.take(map.view_of())
+                try { map.close()? } catch { _ => {} }
+            }
             let by = if i == 0 { 0 } else { mark_of(std.bytes.of_str(f)) }
             if i > 0 { let m = started_by(f); kids.push(Kid_ { key: by, call: m.0, title: if m.1 != "" { m.1.clone() } else { a.s.title.clone() } }) }
             for d in a.past { out.push(Done_ { d: d.clone(), top: i == 0, by }) }

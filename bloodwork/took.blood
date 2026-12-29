@@ -7,6 +7,9 @@ pub struct Took {
     /// In milliseconds.
     pub worked: i64 = 0
     pub waited: i64 = 0
+    pub in_tools: i64 = 0
+    /// What tools did, the most first, and how often.
+    pub did: Vec<nicify.Count> = []
     pub usage: nicify.Usage = nicify.Usage {}
     pub cost: nicify.Cost = .Unknown
     /// Models whose price isn't known.
@@ -26,12 +29,18 @@ pub struct Took {
 pub struct RoundTook { pub at: i64, pub facts: Vec<(str, str)> }
 
 /// A session, read once for everything there's to tell.
-pub struct SessionRead { pub steps: nicify.Steps, pub memory: nicify.Memory, pub rounds: Vec<RoundTook> = [] }
+pub struct SessionRead { pub steps: nicify.Steps, pub memory: nicify.Memory, pub rounds: Vec<RoundTook> = [], pub did: Vec<nicify.Count> = [] }
 
 /// Reads the transcript of a session, and those of the ones it started.
 pub fn hear_session(file: str, helpers: Vec<str>) -> SessionRead needs { std.sys.Fs, UnpackSys } {
     let h = SessionRead { steps: nicify.no_steps(), memory: nicify.no_memory() }
-    if is_packed(file) { let _ = for_pieces(file, |raw: [u8], _base: u64| { let _ = h.steps.hear_lines(raw); let _ = h.memory.hear_lines(raw) }) }
+    if is_packed(file) { let _ = for_pieces(file, |raw: [u8], base: u64| {
+        let first = h.steps.list.len()
+        let _ = h.steps.hear_lines(raw)
+        let _ = h.memory.hear_lines(raw)
+        // The step at the end of the last piece may go on in this one, and only what's in here is counted.
+        h.add_counts(h.steps.overview(raw, base, if first > 0 { first - 1 } else { 0 }, h.steps.list.len()))
+    }) }
     else {
         try {
             let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file))?
@@ -39,7 +48,7 @@ pub fn hear_session(file: str, helpers: Vec<str>) -> SessionRead needs { std.sys
             let raw = map.view_of()
             let _ = h.steps.hear_lines(raw)
             let _ = h.memory.hear_lines(raw)
-            h.rounds = rounds_of(h.steps, raw)
+            h.read_rounds(raw)
             try { map.close()? } catch { _ => {} }
         } catch { std.sys.IoError { .. } => {} }
     }
@@ -47,23 +56,35 @@ pub fn hear_session(file: str, helpers: Vec<str>) -> SessionRead needs { std.sys
     h
 }
 
-priv fn rounds_of(s: nicify.Steps, raw: [u8]) -> Vec<RoundTook> {
-    let out: Vec<RoundTook> = []
+priv fn SessionRead.read_rounds(mut h: SessionRead, raw: [u8]) {
     let i: u64 = 0
+    let s = h.steps
     while i < s.list.len() {
         let next = i + 1
         while next < s.list.len() { if s.list[next].kind == .Asked { break }; next += 1 }
-        if s.list[i].kind == .Asked { out.push(RoundTook { at: s.list[i].span.began, facts: round_facts(s.overview(raw, 0, i, next)) }) }
+        let o = s.overview(raw, 0, i, next)
+        h.add_counts(o)
+        if s.list[i].kind == .Asked { h.rounds.push(RoundTook { at: s.list[i].span.began, facts: round_facts(o) }) }
         i = next
     }
-    out
+}
+
+/// Adds how often each kind of tool was used, the most used first.
+priv fn SessionRead.add_counts(mut h: SessionRead, o: nicify.Overview) {
+    for c in o.counts() {
+        if c.sort == "thinking" { continue }
+        let q = h.did.find_index({ x => x.sort == c.sort }) ?? NOWHERE
+        if q == NOWHERE { h.did.push(c.clone()) } else { h.did[q].count += c.count }
+    }
+    h.did.sort_by({ a, b => b.count.cmp(a.count) })
 }
 
 /// What was done in a stretch of a session.
 pub fn round_facts(o: nicify.Overview) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    let ms = o.took(0).whole
-    if ms >= 1000 { out.push(("Work", took_text(ms))) }
+    let t = o.took(0)
+    if t.whole >= 1000 { out.push(("Work", took_text(t.whole))) }
+    if t.in_tools >= 1000 { out.push(("In tools", took_text(t.in_tools))) }
     let files = o.changed()
     if files.len() > 0 {
         let (plus, minus): (u64, u64) = (0, 0)
@@ -71,7 +92,7 @@ pub fn round_facts(o: nicify.Overview) -> Vec<(str, str)> {
         out.push((if files.len() == 1 { "1 file changed" } else { "${count_text(files.len())} files changed" }, "${if plus > 0 { "+${count_text(plus)}" } else { "" }}${if plus > 0 && minus > 0 { " " } else { "" }}${if minus > 0 { "−${count_text(minus)}" } else { "" }}"))
     }
     for c in o.counts() {
-        if out.len() >= 7 { break }
+        if out.len() >= 8 { break }
         if c.sort != "thinking" { out.push((many_of(c), count_text(c.count))) }
     }
     let hosts = o.hosts()
@@ -82,7 +103,7 @@ pub fn round_facts(o: nicify.Overview) -> Vec<(str, str)> {
 }
 
 /// The name of what was done, as many times as it was.
-priv fn many_of(c: nicify.Count) -> str {
+pub fn many_of(c: nicify.Count) -> str {
     if c.count == 1 { return capital(c.label) }
     capital(if c.sort == "search" { "searches" } else if c.sort == "database" { "database queries" } else { "${c.label}s" })
 }
@@ -123,7 +144,7 @@ pub fn took_of(h: SessionRead) -> Took {
     }
     holds.sort_by_key({ x => -(x.1.to_i64()) })
     let largest = [(b.tool.clone(), nicify.about_tokens(b.chars)) for b in held.biggest]
-    Took { holds, largest, rounds: h.rounds.clone(), known: true, worked: c.worked, waited: c.waited, usage: t.usage(), cost: t.cost(), unpriced: t.unpriced(), context: t.context, helpers: t.helped.count }
+    Took { holds, largest, rounds: h.rounds.clone(), in_tools: c.in_tools, did: h.did.clone(), known: true, worked: c.worked, waited: c.waited, usage: t.usage(), cost: t.cost(), unpriced: t.unpriced(), context: t.context, helpers: t.helped.count }
 }
 
 /// `$4.20`, or how much at least when a part has no price. Nothing when none has.
@@ -156,6 +177,7 @@ pub fn Took.full(t: Took) -> Option<u64> {
 pub fn Took.facts(t: Took) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     if t.worked >= 1000 { out.push(("Work", took_text(t.worked))) }
+    if t.in_tools >= 1000 { out.push(("In tools", took_text(t.in_tools))) }
     if t.waited >= 60_000 { out.push(("Waiting for you", took_text(t.waited))) }
     if t.usage.input + t.usage.output > 0 { out.push(("Tokens", "${token_text(t.usage.input)} in, ${token_text(t.usage.output)} out")) }
     let c = cost_text(t.cost)
