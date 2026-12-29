@@ -23,6 +23,7 @@
 
 - Fixed Bloodwork staying at "Catching up", and keeping the processor busy, while programs write a lot of files (macOS).
 - Fixed Bloodwork reading the same changes again at the next start when it was quit while busy.
+- Fixed Bloodwork reading the whole disk again at every start when some folders can't be read, such as those of Mail or Chrome without Full Disk Access.
 - Fixed the camera flying past the projects when starting to follow live sessions.
 - Fixed wide tables in agent messages losing their columns.
 - Fixed the list of steps jumping while you read further up, when a running command prints more.

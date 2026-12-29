@@ -13,7 +13,7 @@ pub fn Live.take_files(mut l: Live, path: str) needs { FileSys, std.sys.Fs } {
     l.naming = l.awaited || (l.phase != .Scanning && l.index.tree.unmarked())
 }
 
-/// Has everything read again once if files are missing, or folders can't be told apart, which nobody has to wait for.
+/// Has folders read again whose files have no names. It's everything if that's most of them, or if folders can't be told apart.
 pub fn Live.name_all(mut l: Live) {
     if !l.naming || l.phase != .Live || l.index.busy() || l.index.again.len() > 0 { return }
     if l.asked_names {
@@ -26,6 +26,12 @@ pub fn Live.name_all(mut l: Live) {
         return
     }
     l.asked_names = true
+    // Some can't be read, so they never get names. That's no reason to read the whole disk at every start.
+    let some = l.index.tree.nameless()
+    if some > 0 && some < l.index.tree.live / 4 && !l.index.tree.unmarked() {
+        for i in l.index.tree.nameless_ones() { if l.index.can_read(i) { l.index.queue(i, false) } }
+        return
+    }
     if l.seats.len() == 0 { l.index.ask_again(0u32) } else { for s in l.seats { if !s.away { l.index.ask_again(s.id) } } }
     l.index.again_from = 0
 }

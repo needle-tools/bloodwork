@@ -168,6 +168,32 @@ test "folders that swap their names are noticed" {
     })? }
 }
 
+test "only folders whose files have no names are read again for them" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { std.r#test.with_temp_dir("bloodwork-names", |given: str| {
+        let dir = tidy_path(given)
+        for i in 0..8 { std.sys.Fs.make_dir_all("$dir/disk/$i")?; std.sys.Fs.write("$dir/disk/$i/one", Vec.filled(100, 7u8))? }
+        let .Some(l) = Live.open(std.bytes.of_str("$dir/disk"), [], 5) else { assert false; return }
+        l.index.tree.keep_files()
+        l.index.drain()
+        l.settled(5, 0)
+        assert l.phase == .Live && l.index.tree.nameless() == 0
+        // This is what one that can't be read looks like at every start.
+        let lost = l.index.tree.child(0u32, "3")
+        l.index.tree.shelf.at[lost.to_u64()] = NONE
+        l.naming = true
+        l.name_all()
+        assert l.index.again.len() == 0 && l.index.deep.len() == 0 && l.index.shallow.map({ i => i }) == [lost]
+        l.index.drain()
+        l.name_all()
+        assert !l.naming && l.index.tree.nameless() == 0
+        // Without any names, all of it is read.
+        for i in 0..l.index.tree.shelf.at.len() { l.index.tree.shelf.at[i] = NONE }
+        l.naming = true; l.asked_names = false
+        l.name_all()
+        assert l.index.again.map({ i => i }) == [0u32]
+    })? }
+}
+
 test "wherever saving stops, the next start has the names of all files" {
     provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { std.r#test.with_temp_dir("bloodwork-stop", |given: str| {
         let dir = tidy_path(given)
