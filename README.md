@@ -236,4 +236,4 @@ On Windows it requires Blood 0.0.25, LLVM, Visual Studio's C++ tools, CMake, Git
 
 [MIT](LICENSE). Made by [Needle](https://needle.tools).
 
-Built with Blood, uFuzzy, wgpu-native, potion-code-16M, gpu-lexer, llama.cpp, zstd and Sparkle ([licenses](THIRD-PARTY.txt)).
+Built with Blood, wgpu-native, potion-code-16M, gpu-lexer, llama.cpp, zstd and Sparkle ([licenses](THIRD-PARTY.txt)).

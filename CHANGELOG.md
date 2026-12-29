@@ -37,7 +37,7 @@
 
 ### Improved
 
-- Search now matches and ranks names like [uFuzzy](https://github.com/leeoniya/uFuzzy): `needle engine` finds `needle-engine`, words can be in any order, and typos still find similar names. Among equal matches, recently changed files come first.
+- Search is more forgiving: `needle engine` finds `needle-engine`, words can be in any order, and typos still find similar names. Among equal matches, recently changed files come first.
 - Point at the diagram in the menu to see what grew or shrank at that moment.
 - When a lot of space disappears at once, the menu names the program or file behind it within seconds.
 - Reduced work at startup and in the background: Bloodwork only reads what changed.
