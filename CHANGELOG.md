@@ -8,10 +8,15 @@
 - See how long tools ran in every round, subagent and session, next to the total time and by kind of tool.
 - Subagents now have an overview and a summary of their own, and the map goes to where they work. The names at the top lead back out.
 - Added ⌘3 to ⌘9 to switch between your views.
+- Search only projects, sessions, files or folders with the new buttons below the search field, or with `kind:project` and `kind:session`. Click a heading such as "412 files" to list all of them.
 - The app icon in the Dock and in the Windows taskbar now shows how the disk is while Bloodwork runs, with the same cells as the menu bar icon.
 
 ### Improved
 
+- Sessions now show up in the search by their title, ranked with everything else by how well they match.
+- A session you pick in the search now opens with all its steps, at the place that was found.
+- The map now goes to all the files a command works with, as soon as it starts. That includes test runs, scripts and commands with several parts.
+- Double-click the header to zoom the window, and drag it to the edge of the screen to tile it (macOS).
 - Switching between Projects and Disk now works like refocusing a microscope: the map blurs, changes while it's out of focus, and sharpens again.
 - Links in agent messages are now clickable. Web addresses open in your browser, files open on the map.
 - Agent messages in the list of steps now show bold words, code, numbered lists and quotes.
@@ -37,7 +42,9 @@
 - Fixed the processor use of running programs looking like progress above 100%: it's now shown in cores.
 - Fixed wrong totals for running tests, for example when a command starts several test runs, leaves tests out or prints a lot at once.
 - Fixed the menu bar icon staying mostly grey on a nearly full disk: below 20 GB all its dots are filled, and they turn red one after another until all are red below 1 GB.
-- Fixed: The window could stop for a moment while the index was saved
+- Fixed the map standing still while a followed Codex session runs commands with several parts.
+- Fixed the menu bar listing folders as grown by terabytes after the map got another folder, and counting folders such as Library twice.
+- Fixed raw transcript text covering the map in a replayed session.
 
 ## 1.3.0 – 2026-12-28 – Live cells
 

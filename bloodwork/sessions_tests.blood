@@ -36,7 +36,7 @@ test "a Codex session tells what was asked, read, changed and committed" {
     let raw = told_lines([
         "{\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"s1\",\"cwd\":\"/work/app\",\"parent_thread_id\":\"p0\"}}",
         "{\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the map\"}]}}}",
-        "{\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"cat a.ts\"],\"cwd\":\"file:///work/app\",\"parsed_cmd\":[{\"type\":\"read\",\"cmd\":\"cat a.ts\",\"path\":\"src/a.ts\"}],\"exit_code\":0,\"status\":\"completed\"}}}",
+        "{\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"cat src/a.ts\"],\"cwd\":\"file:///work/app\",\"parsed_cmd\":[{\"type\":\"read\",\"cmd\":\"cat src/a.ts\",\"path\":\"src/a.ts\"}],\"exit_code\":0,\"status\":\"completed\"}}}",
         "{\"timestamp\":\"2026-01-01T00:00:03.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"FileChange\",\"changes\":{\"/work/app/src/a.ts\":{\"type\":\"update\",\"unified_diff\":\"@@\"},\"/work/app/b.ts\":{\"type\":\"add\"}},\"status\":\"completed\"}}}",
         "{\"timestamp\":\"2026-01-01T00:00:04.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"git commit -m x\"],\"cwd\":\"file:///work/app\",\"parsed_cmd\":[{\"type\":\"unknown\",\"cmd\":\"git commit -m x\"}],\"aggregated_output\":\"[main 1a2b3c4] x\",\"exit_code\":0}}}",
         "{\"timestamp\":\"2026-01-01T00:00:05.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"content\":\"git push\"}}",
@@ -96,6 +96,16 @@ test "a shell command's own names are followed, and what they hide isn't guessed
     // Nobody knows where that is.
     assert paths_in("cd $$OUT; echo 1 > pid", "/home/ada") == []
     assert paths_in("cd $$(mktemp -d); echo 1 > pid; cat /work/a.md", "/home/ada") == [("/work/a.md", READ)]
+}
+
+test "files that a program gets are where it works, also many in braces" {
+    let got = paths_in("node_modules/.bin/vitest run test/{oven,kiln}.test.js src/a/{x,y}.test.jsx --pool=threads > .cache/log 2>&1; tail -3 .cache/log", "/work")
+    let want: Vec<str> = ["node_modules/.bin/vitest", "test/oven.test.js", "test/kiln.test.js", "src/a/x.test.jsx", "src/a/y.test.jsx"]
+    for w in want[1..5] { assert got.any({ g => g.0 == "/work/$w" && g.1 == READ }) }
+    assert got.any({ g => g.0 == "/work/.cache/log" && g.1 == EDIT }) && !got.any({ g => g.0.contains("bin") })
+    assert paths_in("git diff -- parsers/a.js | head -86; python3 tools/b.py 3; ./tools/run.sh", "/work").map({ g => g.0.clone() }) == ["/work/parsers/a.js", "/work/tools/b.py", "/work/tools/run.sh"]
+    // Those are somewhere else.
+    assert paths_in("curl -o x https://example.com/a/b.js; echo see a/b.js; ssh oven cat a/b.js", "/work") == []
 }
 
 test "what's typed into a program is skipped, and what comes after it isn't" {

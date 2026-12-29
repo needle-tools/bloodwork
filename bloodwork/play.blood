@@ -286,7 +286,13 @@ pub fn App.evidence(mut s: App, study: Mutex<Study>) needs { EventSys } {
         if s.reel.main_of(s.reel.now()) is .Some(q) { if q.place.to_u64() < s.reel.spots.len() { let id = s.reel.spots[q.place.to_u64()].0; if id != NONE { s.selected = id; s.file = ""; s.listed += 1 } } }
         return
     }
-    let ask: Ask = if of == .Repo && !(s.reel.what is .Past(_)) { .Patch { root: s.reel.lanes[b.lane.to_u64()].file.clone(), id: s.reel.commits[b.source].id.clone(), base: "", path: "" } } else if s.reel.what is .Past(i) { .Patch { root: s.full.list[i].path.clone(), id: s.compared().1, base: s.compared().0, path: "" } } else { .Line { file: s.reel.lanes[b.lane.to_u64()].file.clone(), at: b.source, teller: teller_of_file(s.reel.lanes[b.lane.to_u64()].file) } }
+    // What a session did is shown among all it did.
+    if of == .Session {
+        let file = s.reel.lanes[b.lane.to_u64()].file.clone()
+        if study.with({ mut u => u.sessions.find_index({ q => q.file == file }) }) is .Some(i) { s.open_told(i, b.source, study) }
+        return
+    }
+    let ask: Ask = if s.reel.what is .Past(i) { .Patch { root: s.full.list[i].path.clone(), id: s.compared().1, base: s.compared().0, path: "" } } else { .Patch { root: s.reel.lanes[b.lane.to_u64()].file.clone(), id: s.reel.commits[b.source].id.clone(), base: "", path: "" } }
     study.with { mut u => u.ask.push(ask.clone()) }
     EventSys.nudge()
 }
@@ -355,7 +361,7 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
             .Work { root, files: _ } => { s.show_text("work.diff", a.text); s.reader.title = name_part(root) }
             .CommitAt { root: _, at: _ } => s.show_text("commit.diff", a.text)
             .Changes { root: _, base, head } => { if s.churn_for == "$base..$head" { s.churn = a.churn.clone(); s.churn_known = true; s.listed += 1 } }
-            .Line { file: _, at: _, teller: _ } => s.show_text(if a.text.starts_with("diff ") || a.text.contains("\ndiff ") { "step.diff" } else { "step.md" }, if a.text == "" { "No details" } else { a.text.clone() })
+            .When { file: _, line } => { if s.watch.land is .Some(l) { if l.0 == line { s.watch.land = if a.at > 0 { .Some((line, a.at)) } else { .None } } } }
         }
     }
 }
@@ -449,8 +455,9 @@ pub fn App.describe_reel(s: App) -> Panel {
     p.path = "${when_text(b.at, s.zone_s)}, step ${count_text(i + 1 - std.num.min(i, r.low))} of ${count_text(r.many())}"
     if r.what is .One(k) { if k < s.briefs.len() {
         let a = s.briefs[k]
-        p.size = changes_text(s.changes_of(k, i64.MIN))
-        p.facts = "${a.teller.name()}, ${long(a.ended - a.began)}, ${count_text(a.commits)} commits"
+        let n = s.changes_of(k, i64.MIN)
+        p.size = if n > 0 { changes_text(n) } else { "${count_text(r.many())} ${if r.many() == 1 { "step" } else { "steps" }}" }
+        p.facts = "${a.teller.name()}, ${long(a.ended - a.began)}${if a.commits == 0 { "" } else if a.commits == 1 { ", 1 commit" } else { ", ${count_text(a.commits)} commits" }}"
     } } else { p.size = sessions_text(r.sessions(s.briefs)); p.facts = r.lanes[b.lane.to_u64()].name.clone() }
     p.heads.push((0, kind_verb(r.touches[b.first.to_u64()].kind)))
     for q in b.first..b.end {
@@ -560,7 +567,7 @@ pub fn App.commit_goals(s: App) -> Vec<Goal> {
     out
 }
 
-priv const SAID_HEAD: str = "Sessions"
+pub const SAID_HEAD: str = "Said in sessions"
 
 /// Puts what was found below everything else, where nothing has to move for it, or above when someone
 /// wrote more than a name.
@@ -581,7 +588,8 @@ pub fn App.show_quotes(mut s: App) {
     let rest: Vec<Goal> = []
     let ours = false
     for g in s.found { if g.head != "" { ours = g.head == SAID_HEAD }; if !ours { rest.push(g.clone()) } }
-    let first = words_in(s.query).len() > 2
+    let wish = Wish.read(s.query, s.now_s, s.home)
+    let first = wish.words.len() > 2
     // A command with these words in its name is what someone is typing.
     let orders: u64 = 0
     if first { if rest.find_index({ g => g.head == "Commands" }) is .Some(i) {
@@ -593,7 +601,10 @@ pub fn App.show_quotes(mut s: App) {
         rest = move sorted
     } }
     s.found = if first { rest[0..orders].to_vec() } else { rest.clone() }
-    s.append(SAID_HEAD, s.quotes)
+    // One that's there by its title doesn't come again.
+    let titled: Vec<u64> = []
+    for g in rest { if g.go is .Quote(i, line) { if line == NOWHERE { titled.push(i) } } }
+    s.append(SAID_HEAD, if wish.only == .Sessions { "" } else { "kind:session" }, s.quotes.filter({ g => if g.go is .Quote(i, _) { !titled.contains(i) } else { true } }))
     if first { for g in rest[orders..rest.len()] { s.found.push(g.clone()) } }
     s.chosen = if at is .Some(go) { s.found.find_index({ g => g.go == go }) ?? 0 } else { 0 }
     s.rank_found()

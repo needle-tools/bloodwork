@@ -86,12 +86,22 @@ pub struct Watch {
     /// take below it, and what it did altogether.
     pub log: Log = Log {}
     pub recap: Recap = Recap {}
+    /// Where to go once all of it is there: a line of the transcript, and when that was, or 0 until it's known.
+    pub land: Option<(u64, i64)> = .None
 }
 
 /// Places that are remembered, steps in the line below, and places it may be behind.
 priv const TRAIL: u64 = 9
 priv const BEATS: u64 = 40
 priv const MOST_BEHIND: u64 = 5
+fn most_worth(all: Vec<Stay>) -> Vec<Stay> {
+    let n = all.len()
+    let keep: Vec<bool> = Vec.filled(n, false)
+    let left = MOST_BEHIND
+    if n > 0 { keep[n - 1] = true; left -= 1 }
+    for writes in [true, false] { for q in 0..n { let i = n - 1 - q; if left > 0 && !keep[i] && is_write(all[i].kind) == writes { keep[i] = true; left -= 1 } } }
+    [all[i].clone() for i in 0..n if keep[i]]
+}
 /// How long the view stays with one that's done.
 priv const DONE_MS: i64 = 60_000
 /// How long it takes from one place to the next, and stays there.
@@ -207,13 +217,8 @@ pub fn Track.step(mut k: Track, ms: f64, lit: bool) -> bool {
         if k.been[j].kind == COMMIT || k.been[j].kind == PUSH { healed = j + 1 < k.been.len() || k.part >= 1.0; continue }
         if healed && k.been[j].kept < 1.0 { k.been[j].kept = glide(k.been[j].kept, 1.0, ms, 700.0); moving = true }
     }
-    // Far behind, it only goes where something was changed, and to the last place.
-    if k.next.len() > MOST_BEHIND {
-        let n = k.next.len()
-        let left: Vec<Stay> = []
-        for i in 0..n { if i + 1 == n || is_write(k.next[i].kind) { left.push(k.next[i].clone()) } }
-        k.next = last_stays(left, MOST_BEHIND)
-    }
+    // Far behind, it goes where something was changed, and for the rest to the last places.
+    if k.next.len() > MOST_BEHIND { k.next = most_worth(k.next) }
     if k.part < 1.0 {
         k.part = std.f64.min(1.0, k.part + ms / WAY_MS * (1.0 + k.next.len().to_f64() * 0.35))
         moving = true

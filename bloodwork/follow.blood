@@ -44,6 +44,9 @@ pub struct Tail {
     page: nicify.Page = nicify.Page {}
     /// Helpers that its scripts keep for later ones.
     kept: Map<str, str> = Map.new<str, str>()
+    /// Where it went as its tool started, which it says again once that's done.
+    early: Vec<Hop> = []
+    fresh: Vec<Hop> = []
     /// What tools were used for, by their marks, when that has been worked out before.
     ready: Map<u64, nicify.Use> = Map.new<u64, nicify.Use>()
     /// Whether the older ones are kept too, and those.
@@ -299,6 +302,8 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
             let d = if given.len() > 1 && given[0] == '{' { deed_of(given, name, 0, a.s.cwd) } else { deed_as(u, a.s.cwd) }
             d.id = mark_of(line[id..nicify.line_string_end(line, id)]); d.began = at; d.script = given.len() == 0
             a.name_elements(mut d, mut u)
+            if a.fresh.len() == 0 && a.deeds.all({ x => x.ended != 0 }) { a.early.clear() }
+            for l in nicify.shell_lines(u.calls) { for p in paths_in(l, a.s.cwd) { a.fresh.push(Hop { path: p.0.clone(), kind: p.1, at }) } }
             a.keep(d.id, move u)
             a.begin(move d)
         } }
@@ -490,6 +495,17 @@ pub fn Tail.take(mut a: Tail, raw: [u8]) -> Vec<Hop> {
             }
         }
         at = end + 1
+    }
+    // A long command is at its files while it runs, not only when it's done.
+    if a.fresh.len() > 0 || a.early.len() > 0 {
+        for h in a.fresh { a.early.push(h.clone()) }
+        let new: Vec<Hop> = []
+        for h in steps {
+            let k = a.early.find_index({ e => e.path == h.path && e.kind == h.kind }) ?? NOWHERE
+            if k == NOWHERE { new.push(h.clone()) } else { a.early[k].path = "" }
+        }
+        new.append_move(std.mem.take(mut a.fresh))
+        steps = move new
     }
     // They're handed over. Only an answer that's still to come asks for them again.
     if a.s.waiting.len() == 0 { a.s.steps.clear() }

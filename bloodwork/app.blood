@@ -25,6 +25,9 @@ pub enum Msg {
     LiveHit(f32, f32)
     LiveAt(f32, f32, f32)
     LogWheel(f32, bool)
+    FoundWheel(f32)
+    /// The free part of the header was pressed.
+    Grab(u32)
     /// The pointer is over the overview of the turns, holds it, or lets go.
     TurnOver(f32, f32)
     TurnHold(f32, f32)
@@ -245,7 +248,8 @@ pub enum Msg {
 }
 
 /// A place Jump to can go to.
-pub struct Goal { pub name: str, pub about: str, pub icon: str, pub go: Msg, pub head: str = "" }
+/// `head` is the heading above it, and `more` the filter that shows all of what's below that.
+pub struct Goal { pub name: str, pub about: str, pub icon: str, pub go: Msg, pub head: str = "", pub more: str = "" }
 
 @derive(Copy, Eq)
 priv enum Role { Name, Edge, Group }
@@ -641,6 +645,9 @@ pub struct App {
     save_at: u64 = 0
     /// What was found for the words as they are now, while the list still shows what was found for the ones before, and since when.
     next: Option<Vec<Goal>> = .None
+    /// How far down the list of what was found is, in points, and how many files it asked for.
+    found_at: f64 = 0.0
+    listing: u64 = LISTED
     held_at: u64 = 0
     /// The words the sessions in the list were found for.
     said_for: str = ""
@@ -1865,15 +1872,15 @@ pub fn App.follow(mut s: App, t: Tree) {
 }
 
 /// Adds the best of `all` to what Jump to found, below a heading.
-pub fn App.offer(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64) { s.offer_used(head, all, query, most, []) }
-priv fn App.offer_used(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64, used: Vec<i64>) {
+pub fn App.offer(mut s: App, head: str, all: Vec<Goal>, query: str, most: u64) { s.offer_used(head, "", all, query, most, []) }
+fn App.offer_used(mut s: App, head: str, more: str, all: Vec<Goal>, query: str, most: u64, used: Vec<i64>) {
     let names: Vec<str> = []
     for g in all { names.push(g.name.clone()) }
     let first = true
     for i in best_used(names, query, most, used) {
         let g = all[i].clone()
         if s.found.any({ f => f.go == g.go }) { continue }
-        g.head = if first { head.clone() } else { "" }
+        if first { g.head = head.clone(); g.more = more.clone() } else { g.head = ""; g.more = "" }
         first = false
         s.found.push(g)
     }
@@ -1932,7 +1939,12 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     if s.reel.what is .Past(_) { for g in s.past_goals(query) { if !s.found.any({ f => f.go == g.go }) { s.found.push(g.clone()) } } }
     let (theirs, their_use): (Vec<Goal>, Vec<i64>) = ([], [])
     for i in 0..projects.len() { if ours[i] { theirs.push(projects[i].clone()); their_use.push(if i < used.len() { used[i] } else { 0 }) } }
-    s.offer_used("Projects", theirs, query, 5, their_use)
+    let wish = Wish.read(query, s.now_s, s.home)
+    if wish.only == .Projects { s.gather_projects(wish, projects, ours, used, model.encode(spaced(wish.said()))); return }
+    if wish.only == .Sessions { s.gather_sessions(wish, query, study); return }
+    s.offer_used("Projects", "kind:project", theirs, query, 5, their_use)
+    let (told, when) = s.told_goals(wish)
+    s.offer_used("Sessions", "kind:session", told, query, 3, when)
     s.offer("Packages", packages, query, 3)
     s.offer("Clusters", clusters, query, 2)
     s.offer("Commands", orders, query, 2)
@@ -1944,24 +1956,26 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
         b
     }
     EventSys.beckon()
-    let filtered = Wish.read(query, s.now_s, s.home).filters > 0
     s.show_sought()
-    if filtered { s.quotes.clear(); if s.chosen >= s.found.len() { s.chosen = 0 }; return }
-    // Projects whose own words are about it, even when their name isn't.
-    let near: Vec<Hit> = []
-    if ask.scale > 0.0 { for i in 0..s.full.vectors.scales.len() {
-        if s.full.vectors.scales[i] == 0.0 || i >= ours.len() || !ours[i] { continue }
-        let k = s.full.vectors.near(ask, i)
-        if k > 0.32 { put_hit(mut near, Hit { project: i.to_u32(), file: 0u32, score: k }, 4) }
-    } }
-    let about: Vec<Goal> = []
-    for h in near { about.push(projects[h.project.to_u64()].clone()) }
-    s.append("Projects about this", about)
-    s.append("Files about this", alike)
+    if wish.filters > 0 { s.quotes.clear(); if s.chosen >= s.found.len() { s.chosen = 0 }; return }
+    let about = s.projects_about(ask, projects, ours, 4)
+    s.append("Projects about this", "kind:project", about)
+    s.append("Files about this", "kind:file", alike)
     if query.len() < 3 { s.quotes.clear() } else { study.with { mut t => t.ask.push(.Said(query.clone())) }; EventSys.nudge() }
     s.show_quotes()
     s.rank_found()
     if s.chosen >= s.found.len() { s.chosen = 0 }
+}
+
+/// Projects whose own words are about it, even when their name isn't.
+pub fn App.projects_about(s: App, ask: Vector, all: Vec<Goal>, ours: Vec<bool>, most: u64) -> Vec<Goal> {
+    let near: Vec<Hit> = []
+    if ask.scale > 0.0 { for i in 0..s.full.vectors.scales.len() {
+        if s.full.vectors.scales[i] == 0.0 || i >= ours.len() || !ours[i] { continue }
+        let k = s.full.vectors.near(ask, i)
+        if k > 0.32 { put_hit(mut near, Hit { project: i.to_u32(), file: 0u32, score: k }, most) }
+    } }
+    near.map({ h => all[h.project.to_u64()].clone() })
 }
 
 /// The groups in the order of how close their first one's name is to what's typed. What was
@@ -1982,12 +1996,12 @@ pub fn App.rank_found(mut s: App) {
     s.chosen = if at is .Some(go) { s.found.find_index({ g => g.go == go }) ?? 0 } else { 0 }
 }
 
-pub fn App.append(mut s: App, head: str, all: Vec<Goal>) {
+pub fn App.append(mut s: App, head: str, more: str, all: Vec<Goal>) {
     let first = true
     for a in all {
         if s.found.any({ f => f.go == a.go }) { continue }
         let g = a.clone()
-        g.head = if first { head.clone() } else { "" }
+        if first { g.head = head.clone(); g.more = more.clone() } else { g.head = ""; g.more = "" }
         first = false
         s.found.push(g)
     }
@@ -2498,10 +2512,12 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.sized != s.settings.size { s.asked = false }
         }
         .TurnJump => { if s.jump { s.on(.CloseJump, live, study, model) } else { s.on(.OpenJump, live, study, model) }; return }
-        .OpenJump => { s.jump = true; s.abroad = false; s.theme = false; s.query = ""; s.chosen = 0; s.seek(study, model) }
+        .OpenJump => { s.jump = true; s.abroad = false; s.theme = false; s.query = ""; s.chosen = 0; s.found_at = 0.0; s.seek(study, model) }
         .CloseJump => { s.jump = false; s.next = .None; s.entered = false }
         .Settled => { if s.next is .Some(_) { let _was = s.unhold() }; if s.entered { s.pick(0, live, study, model); return } }
-        .Query(q) => { s.query = q.clone(); s.chosen = 0; s.seek(study, model) }
+        .Query(q) => { s.query = q.clone(); s.chosen = 0; s.found_at = 0.0; s.listing = LISTED; s.seek(study, model) }
+        .Grab(clicks) => { DesktopSys.grab(clicks.to_u64()); return }
+        .FoundWheel(dy) => { s.found_at += dy.to_f64(); s.keep_found(); s.want_more(study) }
         .ShowFull(path) => { s.turn_to(.Disk); s.show_there(path, 0, live, study) }
         .GoThere(id) => { s.jump = false; s.reader.open = false; s.turn_to(.Disk); s.listed += 1; live.with { mut l => s.go(l.index.tree, id, l.version) } }
         .LightUp => { s.jump = false; s.turn_to(.Disk); let q = std.text.trim(s.query).clone(); study.with { mut u => u.wanted = q.clone(); u.light = true }; EventSys.beckon() }
@@ -2509,7 +2525,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .LightOut => { s.sift(.None); s.listed += 1 }
         .Step(by) => {
             let n = s.found.len()
-            if n > 0 { s.chosen = (s.chosen + n + (if by > 0i32 { 1 } else { n - 1 })) % n }
+            if n > 0 { s.chosen = (s.chosen + n + (if by > 0i32 { 1 } else { n - 1 })) % n; s.show_chosen(); s.want_more(study) }
         }
         .Pick(i) => { s.pick(i, live, study, model); return }
         .PickChosen if s.next is .Some(_) && s.chosen == 0 => s.entered = true
@@ -2597,13 +2613,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .ShowWhen(w) => { if s.reel.what == .Mix || w is .Between(_, _) || !(s.reel.what is .Past(_)) { if s.reel.beats.len() > 0 { s.mix.at = s.reel.beats[s.reel.now()].at; s.mix.going = s.reel.playing }; let all = s.sources_now().clone(); s.play_mix(all, w, live, study) } else { s.show_when(w) } }
         .ShowBranch(name) => { s.branch = name.clone(); let what = s.reel.what; s.tell(what, 0, live, study) }
         .TellFrom(i, line) => s.tell(.One(i), line, live, study)
-        .Quote(i, line) => {
-            let file = study.with { mut t => if i < t.sessions.len() { t.sessions[i].file.clone() } else { "" } }
-            if file == "" { return }
-            s.tell(.One(i), line, live, study)
-            study.with { mut t => t.ask.push(.Line { file: file.clone(), at: line, teller: teller_of_file(file) }) }
-            EventSys.nudge()
-        }
+        .Quote(i, line) => s.open_told(i, line, study)
         .Untell => { s.untell(); s.rearrange(); s.look_back() }
         .Watch => { if s.watch.on { s.jump = false; s.stop_watch(study); s.rearrange() } else { s.start_watch([], study) } }
         .WatchOnly(key) => { s.jump = false; s.watch_only(key, study) }

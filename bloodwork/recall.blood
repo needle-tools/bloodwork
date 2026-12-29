@@ -411,16 +411,20 @@ pub fn title_meanings(all: Vec<Session>, model: Model) -> Vectors {
 /// What Jump to shows for a question about sessions.
 pub fn recall_goals(study: Mutex<Study>, model: Model, words: str, query: str) -> Vec<Goal> needs { UnpackSys, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     let now = std.time.wall_ns() / 1_000_000_000
+    let wish = Wish.read(query, now, "")
+    let only = wish.only == .Sessions
+    let query = if only { wish.said() } else { query.clone() }
     let want = want_of(query)
     let ask = model.encode(if want.words.len() > 0 { spaced(std.text.join(want.words, " ")) } else { query })
     let all = study.with { mut u => u.sessions.clone() }
     let m = map_file(words)
     let dir = std.text.from_utf8_lossy(std.bytes.of_str(words)[0..(std.bytes.rfind_byte(std.bytes.of_str(words), '/') ?? 0)])
-    let found = recall_by(all, want, ask, title_meanings(all, model), sense(dir, query), m.view_of(), now, 6)
+    let found = recall_by(all, want, ask, title_meanings(all, model), sense(dir, query), m.view_of(), now, if only { all.len() } else { 6 })
     unmap(move m)
     let out: Vec<Goal> = []
     for f in found {
         let q = all[f.session]
+        if !wish.in_time(q.ended / 1000) { continue }
         let what = if f.who is .Some(w) { "${if w == BY_USER && f.inside == f.session { "You: " } else { "" }}${shorter(f.text.replace("…", ""), 38)}, " } else { "" }
         out.push(Goal { name: shorter(first_line(q.title), 40), about: "$what${ago(q.ended / 1000, now)}, ${q.teller.name()}", icon: "clock", go: .Quote(f.inside, f.line) })
     }

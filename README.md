@@ -87,7 +87,8 @@ Add one under Settings > Views, or right-click a folder and pick "Save as View".
 
 | | |
 | --- | --- |
-| `kind:3d` | Also `image`, `video`, `audio`, `code`, `document`, `archive`, `data`, `ai`, `font`, `app`, `disk`, `log`, `design`, `backup` and `folder` |
+| `kind:3d` | Also `image`, `video`, `audio`, `code`, `document`, `archive`, `data`, `ai`, `font`, `app`, `disk`, `log`, `design` and `backup` |
+| `kind:project` | Only projects. Also `session`, `file` and `folder` |
 | `.glb`, `ext:glb,fbx` | Endings |
 | `>100MB`, `10MB..1GB` | Sizes |
 | `changed:7d`, `changed:2026-03`, `changed:<1y` | Dates. The last one is for files that nobody changed in a year |

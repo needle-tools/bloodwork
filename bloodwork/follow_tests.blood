@@ -86,6 +86,19 @@ test "a Codex session tells the same" {
     assert a.state(START + 6000) == .Asking
 }
 
+test "a Codex script is at its files as it starts, and not once more when it's done" {
+    let a = Tail { s: Session { file: "/rollout-1.jsonl" }, teller: .Codex }
+    let lines: Vec<str> = [codex_line(1, "{\"type\":\"task_started\",\"cwd\":\"/work\"}")]
+    a.s.cwd = "/work"
+    lines.push(codex_line(2, "{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"c1\",\"input\":\"text(await tools.exec_command({cmd:'sed -n 1,5p src/a.ts; rg -n x src/b.ts; git diff'}))\"}"))
+    let there = a.take(told_lines(lines)).map({ h => h.path.clone() })
+    assert there == ["/work/src/a.ts", "/work/src/b.ts"]
+    // One part that isn't clear doesn't hide the rest.
+    lines.push(codex_line(3, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"sed -n 1,5p src/a.ts; rg -n x src/b.ts; git diff\"],\"cwd\":\"/work\",\"parsed_cmd\":[{\"type\":\"unknown\"}],\"exit_code\":0}}"))
+    lines.push(codex_line(3, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"cat src/c.ts; git diff\"],\"cwd\":\"/work\",\"parsed_cmd\":[{\"type\":\"unknown\"}],\"exit_code\":0}}"))
+    assert a.take(told_lines(lines)).map({ h => h.path.clone() }) == ["/work/src/c.ts"]
+}
+
 test "a finished session goes after a while, one that waits or runs something stays longer" {
     let a = Tail { doing: .Finished, heard: START }
     assert !a.over(START + 60_000) && a.over(START + OVER_MS + 1)

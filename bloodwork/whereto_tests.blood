@@ -588,3 +588,38 @@ test "the icon changes as soon as a limit is crossed, and doesn't flicker there"
     assert !p.turned(gb + 1) && !p.turned(gb - 1) && p.turned(gb * 3 / 2)
     assert p.turned(100 * gb) && !p.turned(100 * gb)
 }
+
+test "a folder that's measured for the first time didn't grow by all it has" {
+    // First only one folder of the home folder and the hidden ones, then all of it.
+    let p = Places {}
+    p.add(0, 100 * GB, ["/me/.*", "/me/git", "/me/.cache"], [("/me/.npm", GB), ("/me/git/a", 40 * GB), ("/me/.cache/x", 5 * GB)])
+    p.add(3600, 102 * GB, ["/me/.*", "/me/git", "/me/.cache"], [("/me/.npm", GB), ("/me/git/a", 42 * GB), ("/me/.cache/x", 5 * GB)])
+    let all: Vec<(str, i64)> = [("/me/.npm", 2 * GB), ("/me/git", 50 * GB), ("/me/Movies", 30 * GB), ("/me/.cache", 7 * GB), ("/me/.cache/x", 5 * GB)]
+    p.add(7200, 103 * GB, ["/me", "/me/.cache"], all)
+    let more = all.clone()
+    more[1].1 += 4 * GB
+    p.add(10_800, 107 * GB, ["/me", "/me/.cache"], more)
+    let m = p.moved(86_400, 5)
+    // What's known from both sides of that moment counts, and the sum is what came.
+    assert m.came == 7 * GB && m.rows == [("/me/git", 4 * GB), ("/me/git/a", 2 * GB), ("/me/.npm", GB)] && m.rest == 0
+    // The same from a file in which the whole folder was said to be measured.
+    let old = Places {}
+    old.add(0, 100 * GB, ["/me", "/me/git"], [("/me/.npm", GB), ("/me/git/a", 40 * GB)])
+    old.add(3600, 100 * GB, ["/me"], [("/me/.npm", GB), ("/me/git", 50 * GB)])
+    assert Places.unpack(old.pack().view_of()).moved(86_400, 5).rows == []
+}
+
+test "what's in a place that's measured itself counts once" {
+    let p = Places {}
+    p.add(0, 100 * GB, ["/me", "/me/Library/Caches"], [("/me/Library", 20 * GB), ("/me/Library/Caches/a", 3 * GB)])
+    p.add(3600, 110 * GB, ["/me", "/me/Library/Caches"], [("/me/Library", 30 * GB), ("/me/Library/Caches/a", 10 * GB)])
+    let m = p.moved(86_400, 5)
+    assert m.rows == [("/me/Library/Caches/a", 7 * GB), ("/me/Library", 3 * GB)] && m.rest == 0
+}
+
+test "a hidden folder that's new grew by all it has, but not one that wasn't read before" {
+    let p = Places {}
+    p.add(0, 100 * GB, ["/me/.*", "/me/.big/?"], [("/me/.npm", GB)])
+    p.add(3600, 103 * GB, ["/me/.*"], [("/me/.npm", GB), ("/me/.big", 60 * GB), ("/me/.new", 3 * GB)])
+    assert p.moved(86_400, 5).rows == [("/me/.new", 3 * GB)]
+}

@@ -96,6 +96,11 @@ pub fn Places.carry(p: Places, skipped: Vec<str>, mut to: Vec<str>, mut sizes: V
     if p.looks.len() == 0 { return }
     let last = p.looks[p.looks.len() - 1]
     for x in last.parents { let name = p.names[x.to_u64()]; if skipped.contains(name) { to.push(name.clone()) } }
+    // One that wasn't read to its end this time is known if it was before.
+    let known: Map<str, bool> = Map.new<str, bool>()
+    for x in last.parents { known.insert(p.names[x.to_u64()].clone(), true) }
+    let sure = skipped.filter({ q => looked_for(known, q) }).map({ q => "$q$UNREAD" })
+    to = to.filter({ q => !sure.contains(q) })
     for q in last.sizes { let name = p.names[q.0.to_u64()]; if skipped.contains(name) || skipped.contains(parent_path(name)) { sizes.push((name.clone(), q.1)) } }
 }
 
@@ -262,30 +267,62 @@ pub fn Places.steps(p: Places, span: i64, most: u64) -> Vec<Moved> {
     out
 }
 
-/// What changed most from look `i` to look `k`.
-fn Places.between(p: Places, i: u64, k: u64, most: u64) -> Moved {
+/// A folder of which only the hidden ones inside were measured, and one that wasn't read to its end.
+priv const DOTTED: str = "/.*"
+priv const UNREAD: str = "/?"
+
+/// Whether anyone looked for a place then, so that it wasn't there if it has no size.
+priv fn looked_for(parents: Map<str, bool>, name: str) -> bool {
+    let up = parent_path(name)
+    if parents.get(up) ?? false { return true }
+    // The ones that are measured inside don't count as hidden ones.
+    name.starts_with("$up/.") && (parents.get("$up$DOTTED") ?? false) && !(parents.get("$name$UNREAD") ?? false) && !(parents.get(name) ?? false)
+}
+
+/// Adds how much each place changed from look `i` to look `k`. What's in a place that's measured itself counts only there.
+priv fn Places.changes(p: Places, i: u64, k: u64, mut all: Vec<(str, i64)>, mut at: Map<str, u64>) {
     let then = p.looks[i]
     let now = p.looks[k]
-    let was: Map<u32, i64> = Map.new<u32, i64>()
+    let (was, is): (Map<u32, i64>, Map<u32, i64>) = (Map.new<u32, i64>(), Map.new<u32, i64>())
     for s in then.sizes { was.insert(s.0, s.1) }
-    let known: Map<str, bool> = Map.new<str, bool>()
+    for s in now.sizes { is.insert(s.0, s.1) }
+    let (known, looked): (Map<str, bool>, Map<str, bool>) = (Map.new<str, bool>(), Map.new<str, bool>())
     for q in then.parents { known.insert(p.names[q.to_u64()].clone(), true) }
-    let out = Moved { since: then.at, until: now.at, came: now.used - then.used }
-    let all: Vec<(str, i64)> = []
+    for q in now.parents { looked.insert(p.names[q.to_u64()].clone(), true) }
+    let own: Map<str, i64> = Map.new<str, i64>()
     for s in now.sizes {
         let name = p.names[s.0.to_u64()]
         let old = was.get(s.0) ?? -1
         // Somewhere nobody looked then, it may have been as big already.
-        if old < 0 && !(known.get(parent_path(name)) ?? false) { continue }
-        all.push((name.clone(), s.1 - std.num.max(old, 0)))
-        was.insert(s.0, 0)
+        if old >= 0 || looked_for(known, name) { own.insert(name.clone(), s.1 - std.num.max(old, 0)) }
     }
-    // What's left was there then and isn't now, if anyone looked.
-    let looked: Map<str, bool> = Map.new<str, bool>()
-    for q in now.parents { looked.insert(p.names[q.to_u64()].clone(), true) }
-    for s in then.sizes {
-        let name = p.names[s.0.to_u64()]
-        if looked.get(parent_path(name)) ?? false { all.push((name.clone(), -(was.get(s.0) ?? 0))) }
+    // What was there then and isn't now, if anyone looked.
+    for s in then.sizes { let name = p.names[s.0.to_u64()]; if (is.get(s.0) ?? -1) < 0 && looked_for(looked, name) { own.insert(name.clone(), -s.1) } }
+    let less: Vec<(str, i64)> = []
+    for (name, by) in own.entries() {
+        let up = parent_path(name)
+        while up != "" && !own.contains(up) { up = parent_path(up) }
+        if up != "" && by != 0 { less.push((up, -by)) }
+        less.push((name.clone(), by))
+    }
+    for l in less {
+        let n = at.get(l.0) ?? NOWHERE
+        if n == NOWHERE { at.insert(l.0.clone(), all.len()); all.push(l.clone()) } else { all[n].1 += l.1 }
+    }
+}
+
+/// What changed most from look `i` to look `k`.
+fn Places.between(p: Places, i: u64, k: u64, most: u64) -> Moved {
+    let then = p.looks[i]
+    let now = p.looks[k]
+    let out = Moved { since: then.at, until: now.at, came: now.used - then.used }
+    // Where other folders were measured than before, that moment tells nothing about them, but the time on either side does.
+    let all: Vec<(str, i64)> = []
+    let (at, from): (Map<str, u64>, u64) = (Map.new<str, u64>(), i)
+    for j in (i + 1)..(k + 1) {
+        let turned = p.looks[j].parents != p.looks[j - 1].parents
+        if turned && j - 1 > from { p.changes(from, j - 1, mut all, mut at); from = j - 1 }
+        if turned || j == k { p.changes(from, j, mut all, mut at); from = j }
     }
     // What programs did explains a piece of time, not a whole day.
     let seen: Vec<Culprit> = []
@@ -422,6 +459,16 @@ priv fn Reading.name(mut r: Reading, raw: [u8]) -> str {
 }
 
 /// Empty when the file is no good.
+/// Looks from before 1.4 say that all of a folder was measured when it was only the hidden ones inside.
+priv fn Places.mend(mut p: Places, mut l: Look_) {
+    for i in 0..l.parents.len() {
+        let name = p.names[l.parents[i].to_u64()].clone()
+        let (some, seen) = (false, false)
+        for s in l.sizes { let q = p.names[s.0.to_u64()]; if parent_path(q) == name { some = true; seen = seen || !q.starts_with("$name/.") } }
+        if some && !seen { l.parents[i] = p.number("$name$DOTTED") }
+    }
+}
+
 pub fn Places.unpack(raw: [u8]) -> Places {
     if raw.len() < 32 || std.bytes.load_u64_le(raw, 0) != PLACES_MAGIC || std.bytes.load_u64_le(raw, raw.len() - 8) != PLACES_MAGIC { return Places {} }
     let p = Places {}
@@ -441,6 +488,7 @@ pub fn Places.unpack(raw: [u8]) -> Places {
         for _k in 0..parents { let c = r.next(raw); if c >= p.names.len() { return Places {} }; l.parents.push(c.to_u32()) }
         for _k in 0..sizes { let c = r.next(raw); let s = r.next(raw).to_i64(); if c >= p.names.len() { return Places {} }; l.sizes.push((c.to_u32(), s)) }
         if r.bad { return Places {} }
+        p.mend(mut l)
         p.looks.push(move l)
     }
     // Files from before programs were asked end here.
@@ -712,9 +760,11 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient
                 while kid != NONE { if t.dirs[kid.to_u64()].total >= LEAST_PLACE { sizes.push((path_str(t, kid), t.dirs[kid.to_u64()].total)) }; kid = t.dirs[kid.to_u64()].next }
             }
         }
-        // One that comes and goes is known by the home folder having been looked at.
-        parents.push(if single { home.clone() } else { path.clone() })
+        if !single { parents.push(path.clone()) }
     }
+    // One that comes and goes is known by all the hidden ones having been looked at.
+    parents.push("$home$DOTTED")
+    for h in alone { if skipped.contains(h) { parents.push("$h$UNREAD") } }
     let swap: i64 = 0
     // On Windows it's in files right on the drive, which count there.
     if !on_windows() {

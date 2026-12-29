@@ -91,7 +91,7 @@ test "sessions come first for a sentence, last for a name, and what was chosen s
         let hit = Goal { name: "Bake bread", about: "", icon: "", go: .Quote(3, 9) }
         s.query = "shop"; s.found = [plain.clone()]
         s.take_said("shop", [hit.clone()])
-        assert s.found.map({ g => g.name.clone() }) == ["shop", "Bake bread"] && s.found[1].head == "Sessions"
+        assert s.found.map({ g => g.name.clone() }) == ["shop", "Bake bread"] && s.found[1].head == "Said in sessions"
         s.query = "where we baked bread"; s.found = [plain.clone()]
         s.take_said("where we baked bread", [hit.clone()])
         assert s.found.map({ g => g.name.clone() }) == ["Bake bread", "shop"] && s.chosen == 0
@@ -102,6 +102,57 @@ test "sessions come first for a sentence, last for a name, and what was chosen s
         s.take_said("where", [])
         assert s.found.len() == 3
     }
+}
+
+priv fn a_brief(title: str, key: u64, ended: i64) -> Brief { Brief { title: title.clone(), key, ended: ended * 1000 } }
+
+test "a session whose title fits comes before files with a longer name, and only once" {
+    provide { std.sys.Host } {
+        let s = App { jump: true, now_s: 1_000_000, briefs: [a_brief("Paint the fence", 1, 900_000), a_brief("Kiln repairs on Monday", 2, 800_000), a_brief("Kiln", 3, 700_000)] }
+        s.query = "kiln"
+        let (told, when) = s.told_goals(Wish.read("kiln", s.now_s, ""))
+        s.offer_used("Sessions", "kind:session", told, "kiln", 3, when)
+        s.append("2 files", "kind:file", [Goal { name: "kilnfire.c", about: "", icon: "file", go: .ShowFull("/a/kilnfire.c") }])
+        s.rank_found()
+        assert s.found.map({ g => g.name.clone() }) == ["Kiln", "Kiln repairs on Monday", "kilnfire.c"]
+        assert s.found[0].more == "kind:session" && s.found[1].more == "" && s.found[2].more == "kind:file"
+        // What was said in one of them adds nothing. In another one it does.
+        s.take_said("kiln", [Goal { name: "Kiln", about: "", icon: "", go: .Quote(2, 40) }, Goal { name: "Paint the fence", about: "", icon: "", go: .Quote(0, 7) }])
+        assert s.found.map({ g => g.name.clone() }) == ["Kiln", "Kiln repairs on Monday", "kilnfire.c", "Paint the fence"] && s.found[3].head == "Said in sessions"
+    }
+}
+
+test "only sessions, only projects or only files" {
+    assert Wish.read("kiln kind:session", 0, "").only == .Sessions && Wish.read("kind:project", 0, "").only == .Projects && Wish.read("kind:files kiln", 0, "").only == .Files
+    let w = Wish.read("kiln kind:session changed:7d", 10_000_000, "")
+    assert w.said() == "kiln" && w.in_time(9_900_000) && !w.in_time(9_000_000)
+    // Another kind takes its place.
+    assert std.text.trim(with_filter("kiln kind:session ", "kind:file")) == "kiln kind:file"
+}
+
+test "only projects are the ones used last first, without a word" {
+    let s = App { now_s: 1_000_000 }
+    for (name, bytes) in [("oven", 5i64), ("kiln", 90), ("fence", 7)] { s.full.list.push(Project { id: 1u32, path: "/a/$name", name: name.clone(), bytes }) }
+    let all: Vec<Goal> = [Goal { name: p.name.clone(), about: "", icon: "", go: .Query(p.name.clone()) } for p in s.full.list]
+    s.gather_projects(Wish.read("kind:project", 0, ""), all, [true, true, true], [10, 0, 30], Vector {})
+    assert s.found.map({ g => g.name.clone() }) == ["fence", "oven", "kiln"]
+    s.found = []
+    s.gather_projects(Wish.read("kind:project by:size", 0, ""), all, [true, true, false], [10, 0, 30], Vector {})
+    assert s.found.map({ g => g.name.clone() }) == ["kiln", "oven"]
+}
+
+test "the list of what was found moves to the chosen line, and only what's in view is drawn" {
+    let s = App { h: 800.0, w: 1000.0 }
+    for i in 0..500 { s.found.push(Goal { name: "$i", about: "", icon: "", go: .Query("$i"), head: if i % 100 == 0 { "head" } else { "" } }) }
+    let (a, b, top) = s.found_seen()
+    assert a == 0 && b < 20 && top == 0.0
+    s.chosen = 499
+    s.show_chosen()
+    let (c, d, _t) = s.found_seen()
+    assert d == 500 && c > 480
+    s.chosen = 0
+    s.show_chosen()
+    assert s.found_seen().0 == 0
 }
 
 test "Claude's notes to itself aren't something someone asked" {

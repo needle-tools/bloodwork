@@ -670,9 +670,48 @@ void bloodwork_hold(const uint8_t *path, uint64_t len) {
     @autoreleasepool { g_under = len ? text(path, len) : nil; }
 }
 
+// The system moves the window itself, so that it offers to tile it at the edges of the screen.
+static void grab(NSWindow *w, NSEvent *e, NSInteger clicks) {
+    if (!w || (w.styleMask & NSWindowStyleMaskFullScreen)) return;
+    if (clicks != 2) { if (clicks == 1) [w performWindowDragWithEvent:e]; return; }
+    NSString *what = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
+    if ([what isEqualToString:@"None"]) return;
+    if ([what isEqualToString:@"Minimize"]) [w miniaturize:nil]; else [w zoom:nil];
+}
+
+void bloodwork_grab(uint64_t clicks) {
+    const uint8_t n = '0' + (uint8_t)(clicks % 10);
+    if (kept_in("grab", &n, 1) || !g_held) return;
+    @autoreleasepool {
+        NSWindow *w = g_held.window;
+        // When the button is up again there's nothing to move.
+        if (clicks == 2 || (NSEvent.pressedMouseButtons & 1)) grab(w, g_held, (NSInteger)clicks);
+        // The system keeps the release to itself, and the window would think that it's still pressed.
+        if (w && clicks == 1) {
+            NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:g_held.locationInWindow modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:0];
+            if (up) [NSApp postEvent:up atStart:NO];
+        }
+    }
+}
+
+// The edge at the top that belongs to the system, without its three buttons.
+static bool on_edge(NSEvent *e) {
+    NSWindow *w = e.window;
+    if (!w || !is_map(w) || (w.styleMask & NSWindowStyleMaskFullScreen)) return false;
+    const CGFloat y = w.frame.size.height - e.locationInWindow.y;
+    if (y < 4 || y >= w.frame.size.height - NSMaxY(w.contentLayoutRect)) return false;
+    return ![[w.contentView.superview hitTest:e.locationInWindow] isKindOfClass:NSButton.class];
+}
+
 // The window never hears of a move that carries something.
 static NSEvent *follow_button(NSEvent *e) {
-    if (e.type == NSEventTypeLeftMouseDown) { g_held = e; g_held_path = g_under; return e; }
+    if (e.type == NSEventTypeLeftMouseDown) {
+        g_held = e; g_held_path = g_under;
+        if (!on_edge(e)) return e;
+        g_held_path = nil;
+        grab(e.window, e, e.clickCount);
+        return nil;
+    }
     if (!g_held_path || e.window != g_held.window) return e;
     const NSPoint a = g_held.locationInWindow, b = e.locationInWindow;
     if (hypot(b.x - a.x, b.y - a.y) < 5) return nil;

@@ -101,6 +101,35 @@ pub fn App.rewind(mut s: App, beat: u64, live: Mutex<Live>, study: Mutex<Study>)
     s.reel.whole = whole
 }
 
+/// Shows a session with all its steps, at a line of its transcript, or at its end.
+pub fn App.open_told(mut s: App, i: u64, line: u64, study: Mutex<Study>) needs { EventSys } {
+    if i >= s.briefs.len() { return }
+    s.start_watch([s.briefs[i].key], study)
+    s.watch.recap.choice = .Some(false)
+    if line == NOWHERE { return }
+    s.watch.land = .Some((line, 0))
+    study.with { mut u => if i < u.sessions.len() { u.ask.push(.When { file: u.sessions[i].file.clone(), line }) } }
+    EventSys.nudge()
+}
+
+/// Goes to the line that was asked for, once all the steps are there.
+pub fn App.land(mut s: App) {
+    let .Some((line, at)) = s.watch.land else { return }
+    if at == 0 || !s.watch.log.whole || s.watch.line_of != s.viewed() { return }
+    s.watch.land = .None
+    let high = s.log_h().to_f64()
+    let c = s.deck.scroll
+    let turn: Option<u64> = .None
+    for k in 0..c.turns.len() { let a = c.turns[k].asked; if a != NOWHERE && a < s.watch.line.chapters.len() && s.watch.line.chapters[a].line <= line { turn = .Some(k) } }
+    let .Some(k) = turn else { return }
+    let t = c.turns[k]
+    let row = t.from
+    // The question itself, or the first step from then on.
+    if s.watch.line.chapters[t.asked].line == line { row = t.to } else { while row < t.to && s.watch.log.all[c.rows[row]].d.began < at { row += 1 } }
+    if row < t.to { s.deck.scroll.go_row(k, row, high) } else { s.deck.scroll.go_turn(k, 0.0, high) }
+    s.deck.scroll.is = s.deck.scroll.aim
+}
+
 /// Goes on with what's going on now.
 pub fn App.back_live(mut s: App, study: Mutex<Study>) needs { EventSys } {
     let key = s.reel.live

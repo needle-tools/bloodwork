@@ -214,6 +214,8 @@ priv fn draw_tools(s: App, mut v: ui.View<Msg>) {
         }
         if s.filters_open { v.row("sieve", ui.Box { justify: .End, pad: ui.Insets { right } }) { mut v => draw_filters(s, mut v) } }
     }
+    // Windows has a title bar of its own.
+    if !on_windows() { v.on_input { move e => match e.kind { .Down { button, clicks } => if button == .Left && e.y < TOP_H { .Send(.Grab(clicks)) } else { .Pass }, _ => .Pass } } }
 }
 
 /// The user's own views, as many as there's room for. The rest are in the search.
@@ -340,10 +342,8 @@ priv fn cluster_color(i: u64) -> u32 {
 pub const JUMP_ROUND: f32 = 12.0
 
 /// How high the list of what was found is.
-priv fn App.found_h(s: App) -> f32 {
-    let all = s.found.len().to_f32() * 31.0
-    for f in s.found { if f.head != "" { all += 22.0 } }
-    std.f32.max(0.0, std.f32.min(all, s.h * 0.8 - 140.0))
+pub fn App.found_h(s: App) -> f32 {
+    std.f32.max(0.0, std.f32.min(s.found_all().to_f32(), s.h * 0.8 - 140.0))
 }
 
 /// Where the search is in the window.
@@ -375,18 +375,27 @@ priv fn draw_jump(s: App, mut v: ui.View<Msg>) {
                 v.on_key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .TurnJump)
                 v.on_key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .TurnJump)
                 chips_in(mut v, "filters", s.chips(), box.c - 16.0)
-                v.scroll("found", ui.Box { h: .Fixed(s.found_h()) }) { mut v => v.col("all", ui.Box { snap: true }) { mut v => for i in 0..s.found.len() {
+                let (first, end, top) = s.found_seen()
+                v.col("found", ui.Box { h: .Fixed(s.found_h()) }) { mut v => v.list("all", ui.Box { h: .Fixed(s.found_h()) }, ui.ListAt { first, end, anchor: first, top: top.to_f32(), sticky: .None, count: s.found.len() }) { mut v =>
+                    for i in first..end { v.col_ix(i, ui.Box { h: .Fixed(s.found[i].high().to_f32()) }) { mut v =>
                     let f = s.found[i]
-                    if f.head != "" { v.row_at("head", i, ui.Box { h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", f.head, words(mut v, 10.0, ui.FACE_MONO, MUTED)) } }
+                    if f.head != "" {
+                        let more = v.style(ui.Style { hover_bg: if f.more != "" { .Some(ink(RAISED)) } else { .None }, radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+                        v.row("head", ui.Box { h: .Fixed(HEAD_FOUND.to_f32()), align: .Center, style: more }) { mut v =>
+                            if f.more != "" { v.on_click(.Query(with_filter(s.query, f.more))) }
+                            v.text("t", f.head, words(mut v, 10.0, ui.FACE_MONO, MUTED))
+                        }
+                    }
                     let look = v.style(ui.Style { bg: if i == s.chosen { .Some(ink(RAISED)) } else { .None }, hover_bg: .Some(ink(RAISED)), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
-                    v.row_ix(i, ui.Box { h: .Fixed(31.0), style: look, align: .Center, gap: 10.0 }) { mut v =>
+                    v.row("line", ui.Box { h: .Fixed(ROW_FOUND.to_f32()), style: look, align: .Center, gap: 10.0 }) { mut v =>
                         v.on_click(.Pick(i))
                         if f.go is .ShowFull(path) { can_carry(mut v, path) }
                         icon(mut v, "icon", f.icon, 13.0, MUTED)
                         v.text("name", f.name, words(mut v, 12.5, ui.FACE_REGULAR, TEXT))
                         v.text_box("about", f.about, .Fill, .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Right), color: .Some(ink(MUTED)) }))
                     }
-                } } }
+                } } } }
+                v.on_input { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.FoundWheel(if precise { dy } else { dy * 3.0 })), _ => .Pass } }
                 if s.found.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => v.text("t", "No matching destinations.", words(mut v, 12.5, ui.FACE_REGULAR, MUTED)) } }
             }
         }
@@ -399,6 +408,8 @@ priv fn query_id() -> ui.Id { ui.Id.root().child("root").child("jump-to").child(
 priv fn draw_rows(s: App, mut v: ui.View<Msg>) {
     let name = words(mut v, 11.5, ui.FACE_REGULAR, TEXT)
     let row = v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(8.0, 3.0), hover_bg: .Some(pane(0xffffffu32, 0.05)) })
+    // Only what can be clicked says so.
+    let still = v.style(ui.Style { pad: ui.Insets.xy(8.0, 3.0) })
     let h: u64 = 0
     // What a step did changes with every step, so nothing fades there.
     // Rows belong to their section, so they stay themselves when another section comes in above.
@@ -410,7 +421,7 @@ priv fn draw_rows(s: App, mut v: ui.View<Msg>) {
             section = if h == 0 { 1_000_000 } else { seed_bits(s.panel.heads[h].1.clone()) * 1000 }; from = i
             h += 1
         }
-        v.col_ix(section + i - from, ui.Box { style: row, gap: 3.0 }) { mut v =>
+        v.col_ix(section + i - from, ui.Box { style: if r.go is .Some(_) { row } else { still }, gap: 3.0 }) { mut v =>
             if r.go is .Some(m) { v.on_click(m.clone()) }
             v.row("line", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 v.text_box("name", r.name, .Fill, .Fixed(15.0), name)
@@ -591,7 +602,7 @@ priv fn draw_keys(mut v: ui.View<Msg>) {
 /// Something the user clicked or chose, not the window looking after itself.
 priv fn is_press(m: Msg) -> bool {
     match m {
-        .Wake | .Refresh | .Fly | .Over(_) | .Tip(_, _, _, _) | .TipOff | .LogAt(_, _, _) | .LiveAt(_, _, _) | .LogHit(_, _) | .LogWheel(_, _) | .TurnOver(_, _) | .TurnHold(_, _) | .TurnLet | .FlyOver(_) | .FlyAt(_, _) | .FlyHit(_, _) | .FlyWheel(_, _) | .Close | .Resized { .. } | .Down { .. } | .Move { .. } | .Up { .. } | .Leave | .Wheel { .. } | .Settle | .Hush | .Seek(_) | .Query(_) | .Sift(_) | .SiftPast(_) | .MixSift(_) | .Narrow(_) | .ScrollText { .. } | .ScrollFiles(_) => false
+        .Wake | .Refresh | .Fly | .Over(_) | .Tip(_, _, _, _) | .TipOff | .LogAt(_, _, _) | .LiveAt(_, _, _) | .LogHit(_, _) | .LogWheel(_, _) | .FoundWheel(_) | .Grab(_) | .TurnOver(_, _) | .TurnHold(_, _) | .TurnLet | .FlyOver(_) | .FlyAt(_, _) | .FlyHit(_, _) | .FlyWheel(_, _) | .Close | .Resized { .. } | .Down { .. } | .Move { .. } | .Up { .. } | .Leave | .Wheel { .. } | .Settle | .Hush | .Seek(_) | .Query(_) | .Sift(_) | .SiftPast(_) | .MixSift(_) | .Narrow(_) | .ScrollText { .. } | .ScrollFiles(_) => false
         _ => true
     }
 }
@@ -919,7 +930,7 @@ pub fn run_app(args: Vec<str>) -> u8
                 if s.reel.what is .Past(_) { for _i in 0..200 { if s.churn_known { break }; std.time.sleep(std.time.millis(10)); s.refresh(live, study) } }
                 if why {
                     s.on(.Evidence, live, study, model)
-                    for _i in 0..500 { if s.reader.open { break }; std.time.sleep(std.time.millis(10)); s.refresh(live, study) }
+                    for _i in 0..500 { if s.watch.on || s.reader.open { break }; std.time.sleep(std.time.millis(10)); s.refresh(live, study) }
                 }
                 if bench { std.sys.Stdio.eprintln("replay frame: ${s.measure_reel(live, study)}") }
             }

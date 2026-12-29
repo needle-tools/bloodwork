@@ -5,6 +5,9 @@ priv fn viewer_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
     match msg {
         .ScrollFiles(dy) => s.reader.list_top += dy.to_f64()
         .ScrollText { dx: _, dy } => s.reader.top += dy.to_f64()
+        .FoundWheel(dy) => { s.found_at += dy.to_f64(); s.keep_found() }
+        .Grab(clicks) => s.toast = "grabbed $clicks"
+        .Down { .. } => s.toast = "map"
         _ => {}
     }
     cmds
@@ -34,4 +37,35 @@ test "scrolling over the viewer moves what's under the pointer" {
     let _ = w.step_with(s, mut sh, text, draw_app)
     w.input_with(mut s, .Wheel { x: 660.0, y: 400.0, dy: 40.0 }, draw_app, viewer_on)
     assert s.reader.top > 0.0
+}
+
+test "the header moves the window instead of the map" {
+    let s = App {}
+    s.resize(1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(4096u64, 1200.0, 780.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    w.input_with(mut s, .Move { x: 600.0, y: 48.0 }, draw_app, viewer_on)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    w.input_with(mut s, .Down { x: 600.0, y: 48.0 }, draw_app, viewer_on)
+    assert s.toast == (if on_windows() { "map" } else { "grabbed 1" })
+    w.input_with(mut s, .Up { x: 600.0, y: 48.0 }, draw_app, viewer_on)
+    w.input_with(mut s, .Down { x: 600.0, y: 300.0 }, draw_app, viewer_on)
+    assert s.toast == "map"
+    w.input_with(mut s, .Up { x: 600.0, y: 300.0 }, draw_app, viewer_on)
+}
+
+test "the wheel moves the list of what was found" {
+    let s = App { jump: true }
+    s.resize(1200.0, 780.0)
+    for i in 0..300 { s.found.push(Goal { name: "$i", about: "", icon: "", go: .Query("$i") }) }
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(4096u64, 1200.0, 780.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    w.input_with(mut s, .Wheel { x: 600.0, y: 400.0, dy: 40.0 }, draw_app, viewer_on)
+    assert s.found_at > 0.0
 }

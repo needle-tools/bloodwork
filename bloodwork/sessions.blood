@@ -90,6 +90,29 @@ pub fn full_path(path: str, cwd: str) -> str {
 }
 
 priv const READERS: str = " cat sed head tail less nl wc bat ls grep rg find tree stat open "
+/// Programs whose words are about something else, or about files on another computer.
+priv const ELSEWHERE: str = " echo printf ssh scp rsync curl wget export set kill pkill pgrep jq awk "
+
+/// Whether a word is a path to a file: with a folder, and an ending.
+priv fn is_file_name(w: [u8]) -> bool {
+    let dot = match std.bytes.rfind_byte(w, '.') { .Some(d) => d, .None => return false }
+    let slash = match std.bytes.rfind_byte(w, '/') { .Some(d) => d, .None => return false }
+    dot > slash + 1 && w.len() - dot <= 8 && w.len() - dot > 1 && raw_letter(w[dot + 1]) && std.bytes.find(w, 0, w.len(), b"://") >= w.len()
+}
+
+/// The words that the shell makes of one with a list in braces, as in `a/{b,c}.ts`.
+priv fn unfolded(word: str) -> Vec<str> {
+    let raw = std.bytes.of_str(word)
+    let a = std.bytes.find_byte(raw, 0, raw.len(), '{')
+    let b = std.bytes.find_byte(raw, a, raw.len(), '}')
+    if b >= raw.len() { return [word.clone()] }
+    let mid = std.text.from_utf8_lossy(raw[(a + 1)..b])
+    if !mid.contains(",") || mid.contains("{") { return [word.clone()] }
+    let (head, tail) = (std.text.from_utf8_lossy(raw[0..a]), std.text.from_utf8_lossy(raw[(b + 1)..]))
+    let out: Vec<str> = []
+    for m in mid.split(",") { for w in unfolded("$head$m$tail") { out.push(w.clone()) } }
+    out
+}
 
 /// The files a shell command names, and whether it reads or writes them. A guess, but a good one:
 /// words that look like paths, after programs that read.
@@ -105,7 +128,7 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
     let lost = false
     // Where what's typed into a program ends.
     let typed: str = ""
-    while i < raw.len() && out.len() < 12 {
+    while i < raw.len() {
         let b = raw[i]
         if b == 32 || b == 9 { i += 1; continue }
         if b == ';' || b == '|' || b == '&' || b == 10 || b == '(' || b == ')' {
@@ -131,6 +154,7 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
         if b == '>' { into = true; i += 1; if i < raw.len() && raw[i] == '&' { i += 1; while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' { i += 1 }; into = false }; continue }
         let word: Vec<u8> = []
         let odd = false
+        let folds = false
         while i < raw.len() {
             let c = raw[i]
             if c == 39 || c == 34 {
@@ -147,7 +171,8 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
             if c == 32 || c == 9 || c == 10 || c == ';' || c == '|' || c == '&' || c == '>' || c == '<' || c == '(' || c == ')' { break }
             if c == '$' { let (known, past) = named_at(raw, i, raw.len(), names); if known is .Some(v) { for x in std.bytes.of_str(v) { word.push(x) }; i = past; continue } }
             if c == '=' && program == "" && !odd && is_name(word) && names.len() < 40 { let (value, past) = value_at(raw, i + 1, names); if value is .Some(v) { names.insert(std.text.from_utf8_lossy(word), v) } else { names.remove(std.text.from_utf8_lossy(word)) }; word.clear(); i = past; break }
-            if c == '*' || c == '$' || c == '{' || c == '`' || c == '\\' || c == '=' { odd = true }
+            if c == '{' { folds = true }
+            if c == '*' || c == '$' || c == '`' || c == '\\' || c == '=' { odd = true }
             word.push(c)
             i += 1
         }
@@ -155,18 +180,28 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
         // The number of a stream, as in 2>.
         if i < raw.len() && raw[i] == '>' && word.len() == 1 && word[0] >= '0' && word[0] <= '9' { continue }
         let w = std.text.from_utf8_lossy(word)
+        if folds && !odd && !into && program != "" && !lost {
+            let all = unfolded(w)
+            if all.len() > 1 { for q in all { let raw_ = std.bytes.of_str(q); if (is_file_name(raw_) || (READERS.contains(" $program ") && raw_letter(raw_[0]))) && !ELSEWHERE.contains(" $program ") { out.push((full_path(q, here), READ)) } }; continue }
+        }
+        if folds { odd = true }
         if into { into = false; if !odd && w != "/dev/null" && !(lost && !from_top(tidy_path(w))) { out.push((full_path(w, here), EDIT)) }; continue }
-        if program == "" { if !odd { program = w }; continue }
+        if program == "" {
+            if !odd { program = w.clone(); if !lost && is_file_name(word.view_of()) { out.push((full_path(w, here), READ)) } }
+            continue
+        }
         if program == "cd" && odd { lost = true; continue }
         if odd || word[0] == '-' { continue }
         if program == "cd" { if !lost || from_top(tidy_path(w)) || w.starts_with("~") { here = full_path(w, here); lost = false }; continue }
         if lost && !from_top(tidy_path(w)) { continue }
-        if !READERS.contains(" $program ") { continue }
+        if !READERS.contains(" $program ") { if is_file_name(word.view_of()) && !ELSEWHERE.contains(" $program ") { out.push((full_path(w, here), READ)) }; continue }
         let slash = word.contains('/')
         let dot = std.bytes.rfind_byte(word, '.')
         let named = if dot is .Some(d) { d > 0 && word.len() - d <= 8 && word.len() - d > 1 && raw_letter(word[d + 1]) } else { false }
         if slash || named { out.push((full_path(w, here), READ)) }
     }
+    // A script that's typed in says itself what it changes.
+    if command.contains("<<") { for e in nicify.edits_by(command) { let to = full_path(e.path, here); if !out.any({ p => p.0 == to && p.1 == EDIT }) { out.push((to, EDIT)) } } }
     // Whatever it ran there, it was there.
     if out.len() == 0 && here != cwd && !lost { out.push((here, READ)) }
     out
@@ -453,6 +488,9 @@ priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
         while k > 0 && s.steps[k - 1].line == from { k -= 1; if s.steps[k].kind != EDIT { s.steps[k].outcome = git_outcome(out, s.steps[k].kind, bad) } }
         return
     }
+    // Codex says nothing about a command as soon as one part of it isn't clear.
+    let read = paths_in(command, cwd).filter({ p => p.1 != EDIT })
+    if read.len() > 0 { for p in read { s.add(at, from, READ, p.0, if bad { FAILED } else { DONE }) }; return }
     if nicify.line_field(line, i, b"parsed_cmd") is .Some(c) { for v in nicify.line_values(line, c) {
         let .Some(t) = nicify.line_field(line, v, b"type") else { continue }
         if nicify.line_says(line, t, b"unknown") { continue }

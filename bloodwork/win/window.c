@@ -46,6 +46,9 @@ static void choose_now(wchar_t *lines) {
     if (got > 0) { g_choice = (uint64_t)(got - 1); bloodwork_ui_send('p'); }
 }
 
+// Windows moves its windows by their own title bar.
+void bloodwork_grab(uint64_t clicks) { (void)clicks; }
+
 void bloodwork_hold(const uint8_t *path, uint64_t len) {
     wchar_t *new = len ? win_shown(path, len) : NULL;
     AcquireSRWLockExclusive(&g_over_mu);

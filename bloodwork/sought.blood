@@ -3,7 +3,8 @@
 namespace bloodwork
 
 /// How many files are listed at most when nothing else is shown with them.
-priv const LISTED: u64 = 200
+/// So many come at first, and more when someone gets to the end of them.
+pub const LISTED: u64 = 200
 
 /// What was found for some words.
 pub struct Sought {
@@ -24,8 +25,9 @@ pub struct Sought {
 }
 
 /// Kinds that have a button.
+priv const WHAT_SHOWN: [(str, str); 4] = [("Projects", "kind:project"), ("Sessions", "kind:session"), ("Files", "kind:file"), ("Folders", "kind:folder")]
 priv const KINDS_SHOWN: [(str, str); 8] = [("3D", "3d"), ("Images", "image"), ("Videos", "video"), ("Audio", "audio"), ("Code", "code"), ("Documents", "document"), ("Archives", "archive"), ("AI models", "ai")]
-priv const MORE_SHOWN: [(str, str); 4] = [("Folders", "kind:folder"), ("Over 100 MB", ">100MB"), ("This week", "changed:7d"), ("Biggest first", "by:size")]
+priv const MORE_SHOWN: [(str, str); 3] = [("Over 100 MB", ">100MB"), ("This week", "changed:7d"), ("Biggest first", "by:size")]
 
 /// The same words with one filter more, or with one less if it's there. A filter of the same sort gives way.
 pub fn with_filter(query: str, part: str) -> str {
@@ -40,6 +42,7 @@ pub fn with_filter(query: str, part: str) -> str {
 pub fn filter_chips(query: str) -> Vec<(str, bool, Msg)> {
     let there = query.split(" ").map({ w => w.clone() })
     let out: Vec<(str, bool, Msg)> = []
+    for k in WHAT_SHOWN { out.push((k.0.clone(), there.any({ w => w == k.1 }), .Query(with_filter(query, k.1)))) }
     for k in KINDS_SHOWN { let part = "kind:${k.1}"; out.push((k.0.clone(), there.any({ w => w == part }), .Query(with_filter(query, part)))) }
     for k in MORE_SHOWN { out.push((k.0.clone(), there.any({ w => w == k.1 }), .Query(with_filter(query, k.1)))) }
     out
@@ -60,13 +63,13 @@ pub fn Tree.sums_up(t: Tree, mut sums: Vec<i64>) {
 }
 
 /// Looks for the words in everything there is.
-pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool, most: u64 = LISTED) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let began = std.perf.now_ns()
     let out = Sought { query: query.clone(), early: !t.shelf.on || t.nameless() * 20 > t.live }
     let w = Wish.read(query, now, home)
     if !w.any() { return out }
     w.within = l.within.clone()
-    let h = t.hunt(w, if light { 0 } else if w.filters > 0 { LISTED } else { 6 }, light, l, now)
+    let h = t.hunt(w, if light { 0 } else if w.filters > 0 { most } else { 6 }, light, l, now)
     out.nearly = h.nearly; out.count = h.count; out.bytes = h.bytes; out.dir_count = h.dir_count
     for c in h.hits {
         let path = t.catch_path(c)
@@ -76,7 +79,7 @@ pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: 
         let when = ", ${ago_text(if by_change { e.time } else { l.touched(c.dir, e.time, now) }, now)}"
         out.files.push(Goal { name: name_part(path), about: about_it(path, home, "${size_text(e.size)}$when"), icon: "file", go: .ShowFull(path) })
     }
-    for i in 0..std.num.min(h.dirs.len(), if w.folders { LISTED } else { 4u64 }) {
+    for i in 0..std.num.min(h.dirs.len(), if w.folders { most } else { 4u64 }) {
         let (id, path) = (h.dirs[i], path_str(t, h.dirs[i]))
         let used = l.used[id.to_u64()]
         let when = if used > NEVER { ", ${ago_text(used.to_i64(), now)}" } else { "" }
@@ -117,7 +120,7 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
     let calm_at: u64 = 0
     loop {
         EventSys.await_words()
-        let (stop, words, light, within) = study.with { mut s => (s.stop, std.mem.take(mut s.wanted), std.mem.replace(mut s.light, false), s.within.clone()) }
+        let (stop, words, light, within, most) = study.with { mut s => (s.stop, std.mem.take(mut s.wanted), std.mem.replace(mut s.light, false), s.within.clone(), std.mem.replace(mut s.listing, LISTED)) }
         if stop { return }
         if words == "" { continue }
         let now = std.perf.now_ns()
@@ -129,12 +132,110 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
             if stale { known = uses.clone() }
             if lay.calm.len() != l.index.tree.dirs.len() || stale { lay = l.index.tree.lay(known, today); calm_at = now }
             lay.within = within.clone()
-            l.index.tree.seek_files(words, lay, today, home, light)
+            l.index.tree.seek_files(words, lay, today, home, light, most)
         }
         study.with { mut s => s.sought = .Some(found.clone()) }
         DesktopSys.send('l')
     }
 }
+
+/// Adds a group in which nothing is a second time.
+priv fn App.put_group(mut s: App, head: str, more: str, all: Vec<Goal>) {
+    s.found.reserve(all.len())
+    for i in 0..all.len() { let g = all[i].clone(); if i == 0 { g.head = head.clone(); g.more = more.clone() }; s.found.push(g) }
+}
+
+pub fn Wish.in_time(w: Wish, at: i64) -> bool { at >= w.since && (w.until < 0 || at <= w.until) }
+
+priv fn last_use(used: Vec<i64>, i: u64) -> i64 { if i < used.len() { used[i] } else { 0i64 } }
+
+/// Only projects: all that fit, or with nothing but filters all there are, the ones used last first.
+pub fn App.gather_projects(mut s: App, w: Wish, all: Vec<Goal>, ours: Vec<bool>, used: Vec<i64>, ask: Vector) {
+    s.quotes.clear()
+    let some: Vec<u64> = []
+    for i in 0..all.len() { let much = s.full.list[i].bytes; if ours[i] && much >= w.least && (w.most < 0 || much <= w.most) && w.in_time(last_use(used, i)) { some.push(i) } }
+    if w.words.len() == 0 {
+        if w.ranked && w.rank == .Biggest { some.sort_by({ a, b => s.full.list[b].bytes.cmp(s.full.list[a].bytes) }) } else { some.sort_by({ a, b => last_use(used, b).cmp(last_use(used, a)) }) }
+        s.put_group("Projects", "", some.map({ i => all[i].clone() }))
+    } else {
+        s.offer_used("Projects", "", some.map({ i => all[i].clone() }), w.said(), some.len(), some.map({ i => last_use(used, i) }))
+        let left: Vec<bool> = Vec.filled(all.len(), false)
+        for i in some { left[i] = true }
+        s.append("Projects about this", "", s.projects_about(ask, all, left, all.len()))
+    }
+    if s.chosen >= s.found.len() { s.chosen = 0 }
+}
+
+/// Sessions by their titles, and when each was last used.
+pub fn App.told_goals(s: App, w: Wish) -> (Vec<Goal>, Vec<i64>) {
+    let (out, when): (Vec<Goal>, Vec<i64>) = ([], [])
+    let part = s.seeks_in().len() > 0
+    for i in 0..s.briefs.len() {
+        let b = s.briefs[i]
+        if b.inner || b.bare || (part && !s.counts(b.key)) || !w.in_time(b.ended / 1000) { continue }
+        out.push(Goal { name: shorter(b.title, 60), about: "${ago_text(b.ended / 1000, s.now_s)}, ${b.teller.name()}", icon: "clock", go: .Quote(i, NOWHERE) })
+        when.push(b.ended)
+    }
+    (out, when)
+}
+
+/// Only sessions: those whose title fits, then those in which it was said. With nothing but filters all of them, the last ones first.
+pub fn App.gather_sessions(mut s: App, w: Wish, query: str, study: Mutex<Study>) needs { EventSys } {
+    let (told, when) = s.told_goals(w)
+    if w.words.len() == 0 {
+        s.quotes.clear()
+        let order: Vec<u64> = Vec.from_fn(told.len(), { i => i })
+        order.sort_by({ a, b => when[b].cmp(when[a]) })
+        s.put_group("Sessions", "", order.map({ i => told[i].clone() }))
+    } else {
+        s.offer_used("Sessions", "", told, w.said(), told.len(), when)
+        study.with { mut t => t.ask.push(.Said(query.clone())) }
+        EventSys.nudge()
+        s.show_quotes()
+    }
+    if s.chosen >= s.found.len() { s.chosen = 0 }
+}
+
+/// How high a line of the list is, with the heading above it.
+pub fn Goal.high(g: Goal) -> f64 { if g.head != "" { ROW_FOUND + HEAD_FOUND } else { ROW_FOUND } }
+pub const ROW_FOUND: f64 = 31.0
+pub const HEAD_FOUND: f64 = 22.0
+pub fn App.found_all(s: App) -> f64 { s.found.fold(0.0f64, { sum, g => sum + g.high() }) }
+
+/// Keeps the list within its ends.
+pub fn App.keep_found(mut s: App) { s.found_at = std.f64.max(0.0, std.f64.min(s.found_at, s.found_all() - s.found_h().to_f64())) }
+
+/// The lines in view: from which to which, and where the first one's top is.
+pub fn App.found_seen(s: App) -> (u64, u64, f64) {
+    let (at, i, high) = (-std.f64.max(0.0, std.f64.min(s.found_at, s.found_all() - s.found_h().to_f64())), 0u64, s.found_h().to_f64())
+    while i < s.found.len() && at + s.found[i].high() <= 0.0 { at += s.found[i].high(); i += 1 }
+    let (end, low) = (i, at)
+    while end < s.found.len() && low < high { low += s.found[end].high(); end += 1 }
+    (i, end, at)
+}
+
+/// Moves the list as far as it takes to see the chosen line.
+pub fn App.show_chosen(mut s: App) {
+    if s.chosen >= s.found.len() { return }
+    let top: f64 = 0.0
+    for i in 0..s.chosen { top += s.found[i].high() }
+    s.found_at = std.f64.max(top + s.found[s.chosen].high() - s.found_h().to_f64(), std.f64.min(s.found_at, top))
+    s.keep_found()
+}
+
+/// Asks for more files once someone gets near the end of the ones that are there.
+pub fn App.want_more(mut s: App, study: Mutex<Study>) needs { EventSys } {
+    let q = std.text.trim(s.query).clone()
+    if s.sought.query != q || s.found_at + s.found_h().to_f64() * 3.0 < s.found_all() { return }
+    let (files, dirs) = (s.sought.files.len(), s.sought.dirs.len())
+    if !(files >= s.listing && files < s.sought.count) && !(dirs >= s.listing && dirs < s.sought.dir_count) { return }
+    s.listing *= 4
+    study.with { mut t => t.wanted = q.clone(); t.light = false; t.listing = s.listing }
+    EventSys.beckon()
+}
+
+/// What the words in the search are limited to.
+pub fn App.only_now(s: App) -> Only { Wish.read(s.query, s.now_s, s.home).only }
 
 /// Puts what was found among the rest. With a filter there's nothing else, since only files have sizes and kinds.
 pub fn App.show_sought(mut s: App) {
@@ -150,17 +251,19 @@ pub fn App.show_sought(mut s: App) {
     more = "$like$more"
     if filtered {
         s.found.clear()
-        if s.sought.query == q && s.sought.count > 0 { s.append("", [Goal { name: "Show on the map", about: "", icon: "disk", go: .LightUp }]) }
-        s.append(more, s.sought.dirs)
-        s.append(head, s.sought.files)
+        if s.sought.query == q && s.sought.count > 0 { s.append("", "", [Goal { name: "Show on the map", about: "", icon: "disk", go: .LightUp }]) }
+        // Another kind would take the place of the one that's asked for.
+        let free = !q.contains("kind:")
+        s.put_group(more, if free { "kind:folder" } else { "" }, s.sought.dirs)
+        s.put_group(head, if free { "kind:file" } else { "" }, s.sought.files)
     } else {
         // With the name of a project in it, someone knows where to look, so that comes before what only sounds like it.
         let about: Vec<Goal> = []
         if words_in(q).any({ w => s.full.list.any({ p => lower(p.name) == w }) }) {
             if s.found.find_index({ f => f.head.ends_with(" about this") }) is .Some(i) { about = s.found[i..s.found.len()].to_vec(); s.found.truncate(i) }
         }
-        s.append(more, s.sought.dirs)
-        s.append(head, s.sought.files)
+        s.append(more, "kind:folder", s.sought.dirs)
+        s.append(head, "kind:file", s.sought.files)
         for g in about { s.found.push(g.clone()) }
     }
     if first { s.chosen = 0 }
@@ -187,6 +290,7 @@ pub const FILES_WAIT: u64 = 700_000_000
 /// the other, and each would push the others around.
 priv fn App.awaits(s: App, now: u64) -> bool {
     let q = std.text.trim(s.query)
+    if s.only_now() != .All && s.only_now() != .Files { return false }
     if q == "" || now >= s.held_at + FILES_WAIT { return false }
     if s.sought.query != q { return true }
     // Sessions only come first for a sentence. Otherwise they are at the end, where they push nothing around.
