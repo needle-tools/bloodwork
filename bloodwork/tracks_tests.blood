@@ -229,3 +229,31 @@ test "far behind, it goes to what was changed, and to the last places it read" {
     let all: Vec<Stay> = [Stay { path: "$i", kind: if i == 3 { EDIT } else { READ } } for i in 0..22]
     assert most_worth(all).map({ a => a.path.clone() }) == ["3", "18", "19", "20", "21"]
 }
+
+priv fn hop(path: str, kind: u8, at: i64) -> Hop { Hop { path: path.clone(), kind, at } }
+
+test "all files of one step are one stop, about what it changed, and a commit is its own" {
+    let all = stops_of([hop("/x/a", READ, 5), hop("/x/b", EDIT, 5), hop("/x/c", READ, 5), hop("/x/a", READ, 5), hop("/x", COMMIT, 5), hop("/x/d", READ, 9), hop("/x/e", READ, 9), hop("/x/f", READ, 0), hop("/x/g", READ, 0)])
+    assert all.map({ a => a.path.clone() }) == ["/x/b", "/x", "/x/d", "/x/f", "/x/g"]
+    assert all[0].also.map({ a => a.path.clone() }) == ["/x/a", "/x/c"] && all[1].also.len() == 0
+    assert all[2].also.len() == 1 && all[0].has("/x/c") && !all[0].has("/x/d")
+}
+
+test "a step that changes a file it also read is about that change" {
+    let all = stops_of([hop("/x/a", EDIT, 3), hop("/x/b", READ, 3), hop("/x/b", EDIT, 3)])
+    assert all.len() == 1 && all[0].path == "/x/a" && all[0].also.len() == 1 && all[0].also[0].kind == EDIT
+}
+
+test "whoever follows someone else has no rows of the last one's steps" {
+    provide { EventSys } {
+        let study = Mutex.new(Study {})
+        let s = App {}
+        s.start_watch([7], study)
+        let _ = s.watch.log.hear([Deed { id: 1, act: .Read, what: "a.ts", began: 1, ended: 2 }], true)
+        s.deck.scroll.take([Turn_ { to: 1, ends: [22.0] }], [0], [1], 300.0)
+        assert s.deck.scroll.in_sight(300.0).len() == 1
+        s.start_watch([8], study)
+        assert s.watch.log.all.len() == 0 && s.deck.scroll.in_sight(300.0).len() == 0
+        let _ = Mutex.into_inner(move study)
+    }
+}

@@ -77,9 +77,31 @@ pub fn Turn_.took(t: Turn_) -> i64 { std.num.max(0i64, t.ended - t.began) }
 priv const A_PART: u64 = 6
 priv fn Act.looks(a: Act) -> bool { a == .Read || a == .Search || a == .Web }
 
-/// The steps that are done, in turns. A question that hasn't been read yet starts none.
-pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
-    let (out, rows): (Vec<Turn_>, Vec<u64>) = ([], [])
+/// Ends a turn. When only what the tools add up to is shown, that comes after what was said.
+priv fn Turn_.close(mut t: Turn_, mut r: Rows_, l: Log, detail: Detail, lead: u64) {
+    if detail == .Tools && lead != NOWHERE && t.did > 0 {
+        let sum = Turn_ { began: t.began, ended: t.ended, kinds: t.kinds.clone(), files: t.files, plus: t.plus, minus: t.minus, bad: t.bad, did: t.did, tools: t.tools, clocks: t.clocks.clone() }
+        r.sums.insert(l.all[lead].d.id, move sum)
+        t.add_row(mut r, lead, LOG_ROW)
+    }
+    t.to = r.rows.len()
+}
+priv fn Turn_.add_row(mut t: Turn_, mut r: Rows_, i: u64, tall: f64) {
+    r.rows.push(i)
+    t.ends.push((if t.ends.len() > 0 { t.ends[t.ends.len() - 1] } else { 0.0 }) + tall)
+}
+
+/// The steps that are done, in turns, with a row each.
+pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) { let r = l.rows_of(asked, .Steps); (r.turns.clone(), r.rows.clone()) }
+
+/// The steps that are done, in turns, with as many rows as `detail` asks for. A question that hasn't been read yet
+/// starts none.
+pub fn Log.rows_of(l: Log, asked: Vec<Chapter>, detail: Detail) -> Rows_ {
+    let out: Vec<Turn_> = []
+    let r = Rows_ {}
+    // The first step of the turn, and the row that adds up the steps since something was said.
+    let (lead, group) = (NOWHERE, NOWHERE)
+    let counted: Map<str, bool> = Map.new<str, bool>()
     let k: u64 = 0
     let now = Turn_ {}
     let seen: Map<str, bool> = Map.new<str, bool>()
@@ -90,13 +112,13 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
         let last = i == l.all.len()
         while k < asked.len() && (last || asked[k].at <= l.all[i].d.began) {
             if asked[k].text != "" {
-                now.to = rows.len()
                 // A command in the background may end long after the turn that started it.
                 now.ended = std.num.min(now.ended, asked[k].at)
                 now.tools.until(asked[k].at)
                 for c in mut now.clocks { c.1.until(asked[k].at) }
+                now.close(mut r, l, detail, lead); lead = NOWHERE; group = NOWHERE
                 if now.asked != NOWHERE || now.to > now.from { out.push(move now) }
-                now = Turn_ { asked: k, from: rows.len(), to: rows.len(), began: asked[k].at, ended: asked[k].at }
+                now = Turn_ { asked: k, from: r.rows.len(), to: r.rows.len(), began: asked[k].at, ended: asked[k].at }
                 seen = Map.new<str, bool>()
             }
             k += 1
@@ -109,9 +131,9 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
         if !(inside.get(l.all[i].by) ?? false) { continue }
         let own = l.all[i].by == here
         if own && here != 0 && now.did > 0 && (act == .Say || (now.did >= A_PART && act.looks() && !was.looks())) {
-            now.to = rows.len(); now.goes_on = true
+            now.close(mut r, l, detail, lead); lead = NOWHERE; group = NOWHERE; now.goes_on = true
             // What still runs then has been counted.
-            let next = Turn_ { from: rows.len(), to: rows.len(), began, ended: began, joins: true, said: now.said, tools: Clock_ { to: now.tools.to } }
+            let next = Turn_ { from: r.rows.len(), to: r.rows.len(), began, ended: began, joins: true, said: now.said, tools: Clock_ { to: now.tools.to } }
             out.push(std.mem.replace(mut now, move next))
             fresh = true
         }
@@ -119,18 +141,21 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
         if now.asked == NOWHERE && now.began == 0 { now.began = began }
         now.ended = std.num.max(now.ended, ended)
         if own {
-            rows.push(i)
-            now.ends.push((if now.ends.len() > 0 { now.ends[now.ends.len() - 1] } else { 0.0 }) + l.all[i].tall())
+            if lead == NOWHERE && act != .Say { lead = i }
+            if act == .Say || detail == .Steps || detail == .Files { now.add_row(mut r, i, l.all[i].tall()); group = NOWHERE }
+            else if detail == .Summaries && group == NOWHERE { group = i; counted = Map.new<str, bool>(); r.sums.insert(l.all[i].d.id, Turn_ { began, ended }); now.add_row(mut r, i, LOG_ROW) }
         } else if act == .Say || l.all[i].made { continue }
-        if act == .Say { if now.said == NOWHERE || fresh { now.said = rows.len() - 1 }; fresh = false; continue }
+        if act == .Say { if now.said == NOWHERE || fresh { now.said = r.rows.len() - 1 }; fresh = false; continue }
         fresh = false
         now.count(l.all[i].d, mut seen)
+        if group != NOWHERE { let id = l.all[group].d.id; let sum = r.sums.get(id) ?? Turn_ {}; sum.count(l.all[i].d, mut counted); sum.ended = std.num.max(sum.ended, ended); r.sums.insert(id, move sum) }
     }
-    now.to = rows.len()
+    now.close(mut r, l, detail, lead)
     if now.asked != NOWHERE || now.to > now.from { out.push(move now) }
     let y: f64 = 0.0
     for t in mut out { t.kinds.sort_by_key({ x => -x.1.to_i64() }); t.top = y; y += t.tall() + (if t.goes_on { 0.0 } else { TURN_GAP }) }
-    (out, rows)
+    r.turns = move out
+    r
 }
 
 /// Counts a step. Rounds, subagents and summaries all add up like this.
@@ -283,6 +308,8 @@ pub struct Scroll {
     pub rows: Vec<u64> = []
     ids: Vec<u64> = []
     pub turns: Vec<Turn_> = []
+    /// What the rows that stand for several steps add up to, by the id of the first of them.
+    pub sums: Map<u64, Turn_> = Map.new<u64, Turn_>()
     /// The pointer in the overview, or below 0, and whether it's held down there.
     pub over: f64 = -1.0
     /// The pointer in what goes on now, or below 0.
@@ -299,7 +326,7 @@ pub struct Scroll {
     /// pointer is on it.
     pub told: Option<f64> = .None
     pub stays: Option<f64> = .None
-    of: [u64; 3] = [0u64; 3]
+    of: [u64; 4] = [0u64; 4]
 }
 
 /// Below the last block. What goes on now is its end.
@@ -360,18 +387,20 @@ pub fn Scroll.wheel(mut c: Scroll, dy: f64, precise: bool, high: f64) {
 
 /// Takes in new turns, with the ids of the rows. Whoever reads further up keeps what they read where it is, whatever
 /// comes before or after it.
-pub fn Scroll.take(mut c: Scroll, move turns: Vec<Turn_>, move rows: Vec<u64>, move ids: Vec<u64>, high: f64) {
+pub fn Scroll.take(mut c: Scroll, move turns: Vec<Turn_>, move rows: Vec<u64>, move ids: Vec<u64>, high: f64, move sums: Map<u64, Turn_> = Map.new<u64, Turn_>()) {
     let at = c.start(high)
     let was = c.all()
     let last: u64 = if c.ids.len() > 0 { c.ids[c.ids.len() - 1] } else { 0 }
     let kept: Option<(u64, f64)> = .None
+    let round: Option<(u64, f64)> = .None
     if c.aim > LOG_ROW * 1.5 { for t in c.turns {
         if t.to == t.from || t.top + t.tall() + at < 0.0 { continue }
         let i = std.num.min(t.to - 1, t.row_at(-(at + t.top + t.head())))
         kept = .Some((c.ids[i], c.row_top(t, i)))
+        round = .Some((t.asked, t.top))
         break
     } }
-    c.turns = move turns; c.rows = move rows; c.ids = move ids
+    c.turns = move turns; c.rows = move rows; c.ids = move ids; c.sums = move sums
     let all = c.all()
     if kept is .Some(k) {
         for t in c.turns { for i in t.from..t.to { if c.ids[i] == k.0 {
@@ -379,6 +408,9 @@ pub fn Scroll.take(mut c: Scroll, move turns: Vec<Turn_>, move rows: Vec<u64>, m
             c.is += by; c.aim += by
             return
         } } }
+        // With less detail the row may be gone, but not what it was done for.
+        let .Some(q) = round else { return }
+        for t in c.turns { if t.asked == q.0 && !t.joins { let by = (all - was) - (t.top - q.1); c.is = std.f64.max(0.0, c.is + by); c.aim = c.is; return } }
     }
     // At its end it slides up to make room.
     else if was > 0.0 && all > was && c.ids.len() > 0 { if c.ids[c.ids.len() - 1] != last { c.is = std.f64.min(c.is + all - was, LOG_ROW * 6.0) } }
@@ -451,7 +483,7 @@ pub fn Scroll.step(mut c: Scroll, ms: f64, high: f64) -> bool {
 }
 
 /// The overview: how wide it is, how much higher the magnified turn gets, and how far that reaches.
-pub const MAP_W: f32 = 108.0
+pub const MAP_W: f32 = 138.0
 /// About how high a turn is in the lens.
 priv const LENS: f64 = 27.0
 /// Above the first and below the last one.
@@ -539,6 +571,56 @@ pub fn Scroll.overview(c: Scroll, high: f64) -> Vec<Strip_> {
         if at[i + 1] <= l.from || at[i] >= l.from + l.span { continue }
         let y = l.place(at[i])
         out.push(Strip_ { turn: i, y, h: l.place(at[i + 1]) - y, near: e * l.near(at[i], at[i + 1]) })
+    }
+    out
+}
+
+/// A time in the overview: where it is, and how long ago that was, or "" where there's no room for words.
+pub struct Age_ { pub y: f64, pub words: str }
+/// In minutes, with the words for it, and how round it is: 0 gets its words first.
+priv const AGES: [(i64, str, u64); 25] = [(1, "1m", 2), (2, "2m", 3), (5, "5m", 2), (10, "10m", 1), (20, "20m", 3), (30, "30m", 2), (60, "1h", 0), (120, "2h", 2), (180, "3h", 1), (300, "5h", 3), (480, "8h", 3), (720, "12h", 1), (1440, "1d", 0), (2880, "2d", 2), (4320, "3d", 1), (5760, "4d", 3), (7200, "5d", 2), (8640, "6d", 3), (10080, "1w", 0), (20160, "2w", 1), (30240, "3w", 2), (43200, "1mo", 0), (86400, "2mo", 2), (259200, "6mo", 1), (525600, "1y", 0)]
+/// How far apart words and marks have to be.
+priv const AGE_ROOM: f64 = 15.0
+priv const AGE_LEAST: f64 = 4.0
+
+/// Where a time is in the overview. Between two turns it's at the start of the later one.
+priv fn Scroll.when_at(c: Scroll, at: i64, all: Vec<Strip_>) -> Option<f64> {
+    if all.len() == 0 || at < c.turns[all[0].turn].began { return .None }
+    let out = all[0].y
+    let over = i64.MIN
+    for b in all {
+        let t = c.turns[b.turn]
+        if t.began > at { return .Some(if at > over { b.y } else { out }) }
+        over = t.ended
+        let end = std.num.max(t.began + 1, t.ended)
+        out = b.y + b.h * std.f64.min(1.0, (at - t.began).to_f64() / (end - t.began).to_f64())
+    }
+    .Some(out)
+}
+
+/// The marks at the side of the overview: how long ago things were. Turns are as high as they were long and the time
+/// between them takes no room, so the marks aren't evenly spaced.
+pub fn Scroll.ages(c: Scroll, now: i64, high: f64) -> Vec<Age_> {
+    let all = c.overview(high)
+    let found: Vec<(f64, str, u64)> = []
+    for a in AGES {
+        let .Some(y) = c.when_at(now - a.0 * 60_000, all) else { break }
+        // Of all that fall between the same two turns, the longest is true for what's above.
+        if found.len() > 0 { if std.f64.abs(found[found.len() - 1].0 - y) < 0.5 { found.truncate(found.len() - 1) } }
+        found.push((y, a.1.clone(), a.2))
+    }
+    let says: Vec<bool> = Vec.filled(found.len(), false)
+    for round in 0..4u64 { for i in 0..found.len() {
+        if found[i].2 != round || found[i].0 > high - 5.0 { continue }
+        let free = true
+        for k in 0..found.len() { if says[k] && std.f64.abs(found[k].0 - found[i].0) < AGE_ROOM { free = false } }
+        says[i] = free
+    } }
+    let out: Vec<Age_> = []
+    for i in 0..found.len() {
+        // A mark without words is only there when it has some room.
+        if !says[i] { let close = false; for k in 0..found.len() { if says[k] && std.f64.abs(found[k].0 - found[i].0) < AGE_LEAST { close = true } }; if close || (out.len() > 0 && out[out.len() - 1].y - found[i].0 < AGE_LEAST) { continue } }
+        out.push(Age_ { y: found[i].0, words: if says[i] { found[i].1.clone() } else { "" } })
     }
     out
 }

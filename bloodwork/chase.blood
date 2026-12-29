@@ -122,6 +122,8 @@ pub struct Chase {
     lost: Vec<bool> = []
     /// For those in no project, the closest one, once it was looked for.
     near: Vec<u32> = []
+    /// The project its session worked in most, for each place. Empty until it's asked for.
+    bases: Vec<u32> = []
     sought: Vec<bool> = []
     /// What the round changed so far, for each place, and at which beat that was counted.
     pub done: Vec<u32> = []
@@ -151,6 +153,8 @@ pub struct Chase {
     /// The ones among them that no session worked in.
     outside: Vec<bool> = []
     of_projects: bool = false
+    /// Lines to all files of a step.
+    pub fans: Fans = Fans {}
 }
 
 /// Which project the view is with, given how much each matters. It takes clearly more to leave than to stay.
@@ -242,7 +246,7 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
     let moving = c.pace_on(r, ms)
     let n = r.places.len()
     if c.glows.len() != n { c.glows = Vec.filled(n, Glow {}); c.ready = Vec.filled(n, false); c.done = Vec.filled(n, 0u32); c.counted = u64.MAX
-        c.lost.clear(); c.near = Vec.filled(n, NONE); c.sought = Vec.filled(n, false)
+        c.lost.clear(); c.near = Vec.filled(n, NONE); c.sought = Vec.filled(n, false); c.bases = []
         for p in 0..n { c.lost.push(p < r.spots.len() && r.spots[p].1 == "" && !t.locate(std.bytes.of_str(r.places[p])).1) }
     }
     if c.outside.len() != n || c.of_projects != (s.mode == .Projects) {
@@ -304,10 +308,14 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
         let at = if mode == .Disk { s.disk.where_is(t, folder, file) } else { s.graph.where_is(t, folder, file) }
         let away = c.lost[p]
         if at is .None && file != "" { away = true; at = if mode == .Disk { s.disk.where_is(t, folder, "") } else { s.graph.where_is(t, folder, "") } }
-        // What's in no project is right beside the closest one.
+        // What's in no project is right beside the one it was needed for, or else the closest one.
         let beside = false
         if at is .None && mode == .Projects {
-            if !c.sought[p] { c.sought[p] = true; c.near[p] = closest_to(t, s.graph.tops, folder) }
+            if !c.sought[p] {
+                c.sought[p] = true
+                if c.bases.len() != n { c.bases = r.bases(r.spots.map({ q => if q.0 == NONE { NONE } else { let home = s.home_of(t, q.0); if s.project_of(home) is .Some(_) { home } else { NONE } } })) }
+                c.near[p] = if c.bases[p] != NONE { c.bases[p] } else { closest_to(t, s.graph.tops, folder) }
+            }
             if c.near[p] != NONE { folder = c.near[p]; at = s.graph.where_is(t, folder, ""); beside = true }
         }
         if c.outside[p] { c.glows[p].known = false; continue }
@@ -330,6 +338,8 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
     for p in 0..n { if c.glows[p].level + c.glows[p].flash > 0.03 && r.spots[p].0 != NONE { if s.project_of(s.home_of(t, r.spots[p].0)) is .Some(k) { lit[k] = true; any = true } } }
     if any && mode == .Projects { s.cast = move lit }
     if c.move_head(r, s.map(), ms) { moving = true }
+    let (stop, at, ends) = c.fan_at(r)
+    if c.fans.step(stop, at, ends, s.map().cam.zoom, ms) { moving = true }
     if r.follow && !s.flying && !s.pressed && s.zoom_left == 0.0 {
         let alone = !r.lanes.any({ l => l.of != .Disk })
         let pulls: Vec<Pull> = []
@@ -350,7 +360,7 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
             let much = std.f64.exp(-off * off / 2.0) * (if is_size(q.kind) { if alone { 1.0 } else { 0.25 } } else if is_write(q.kind) { 1.0 } else { 0.55 })
             if much < 0.004 { continue }
             let folder = r.spots[p].0
-            let home = s.home_of(t, folder)
+            let home = c.home_at(s, t, p, folder)
             let near = if mode == .Disk { s.disk.where_is(t, folder, "") } else { s.graph.where_is(t, folder, "") }
             let whole = if mode == .Disk { s.disk.where_is(t, home, "") } else { s.graph.where_is(t, home, "") }
             let f = near ?? c.glows[p].seat
@@ -362,6 +372,9 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
         }
         // Slowly, it looks at one project. The faster it goes, the more it holds all of them.
         let mine = c.stay_with(sums)
+        // The other files of a step count too, but many of them don't outweigh where it goes on.
+        let few = std.f64.min(1.0, 4.0 / std.f64.max(1.0, ends.len().to_f64()))
+        for e in c.fans.now(stop) { pulls.push(Pull { spot: e.spot, much: few }); whose.push(c.home_at(s, t, e.key, r.spots[e.key].0)) }
         let others = std.f64.max(0.0, std.f64.min(1.0, (c.rate - 15.0) / 60.0))
         for k in 0..pulls.len() { if whose[k] != mine { pulls[k].much *= others } }
         if ms > 1000.0 { c.rig.fresh = true }
@@ -377,6 +390,31 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
     s.reel = move r
     s.chase = move c
     moving
+}
+
+/// The project a place is shown with.
+priv fn Chase.home_at(c: Chase, s: App, t: Tree, p: u64, folder: u32) -> u32 { if s.mode == .Projects && c.near[p] != NONE { c.near[p] } else { s.home_of(t, folder) } }
+
+/// For each place the project that its session did most in, given the project each place is in. Files elsewhere, such as
+/// temporary ones, were needed for that.
+pub fn Reel.bases(r: Reel, homes: Vec<u32>) -> Vec<u32> {
+    let lanes: Vec<u32> = Vec.filled(r.places.len(), NONE)
+    let done: Map<u64, u64> = Map.new<u64, u64>()
+    let most: Map<u32, (u32, u64)> = Map.new<u32, (u32, u64)>()
+    for i in 0..r.beats.len() {
+        let lane = r.top_of(i)
+        if lane == NONE { continue }
+        for k in r.beats[i].first..r.beats[i].end {
+            let p = r.touches[k.to_u64()].place.to_u64()
+            if lanes[p] == NONE { lanes[p] = lane }
+            if homes[p] == NONE { continue }
+            let key = (lane.to_u64() << 32) | homes[p].to_u64()
+            let n = (done.get(key) ?? 0) + 1
+            done.insert(key, n)
+            if n > (most.get(lane) ?? (NONE, 0u64)).1 { most.insert(lane, (homes[p], n)) }
+        }
+    }
+    lanes.map({ l => if l == NONE { NONE } else { (most.get(l) ?? (NONE, 0u64)).0 } })
 }
 
 /// A place of its own for a file that isn't there anymore, always the same one.
@@ -473,6 +511,30 @@ priv fn Chase.move_head(mut c: Chase, r: Reel, m: DiskMap, ms: f64) -> bool {
     c.head_x = a.1; c.head_y = b.1
     c.head = Spot { x: c.head.x + a.0 / z, y: c.head.y + b.0 / z, r: 0.0 }
     a.0 != 0.0 || b.0 != 0.0
+}
+
+/// The step the mark is at, where that is, and the other files the step has to do with. No step when there are none,
+/// or when it's too quick to see them.
+pub fn Chase.fan_at(c: Chase, r: Reel) -> (u64, Spot, Vec<FanEnd>) {
+    let none: (u64, Spot, Vec<FanEnd>) = (0, Spot {}, [])
+    if c.calm() < 0.5 { return none }
+    let i = if c.left > 0.0 { c.shown_at } else { r.now() }
+    // What grew at the same time has nothing to do with each other.
+    if i >= r.beats.len() || r.strand(i) == .Disk || !r.counts(i) { return none }
+    let .Some(q) = r.main_of(i) else { return none }
+    if !c.glows[q.place.to_u64()].known { return none }
+    let out: Vec<FanEnd> = []
+    for k in r.beats[i].first..std.num.min(r.beats[i].end, r.beats[i].first + 60u32) {
+        let t = r.touches[k.to_u64()]
+        let wrote = t.kind == EDIT || t.kind == ADDED || t.kind == REMOVED
+        if t.place == q.place || !(if wrote { r.writes } else { t.kind == READ && r.reads }) || !c.glows[t.place.to_u64()].known { continue }
+        if out.find_index({ e => e.key == t.place.to_u64() }) is .Some(n) { out[n].wrote = out[n].wrote || wrote; continue }
+        out.push(FanEnd { key: t.place.to_u64(), spot: c.glows[t.place.to_u64()].seat, wrote })
+    }
+    if out.len() == 0 { return none }
+    // Lines are laid in the order of their keys.
+    out.sort_by_key({ e => e.key })
+    (i + 1, c.glows[q.place.to_u64()].seat, out)
 }
 
 /// How clearly the mark is seen. In a quick scrub it would only flicker about.
@@ -589,6 +651,7 @@ pub fn App.reel_on(s: App, t: Tree, m: DiskMap) -> Scene_ {
         push_bend(mut ways, if part < 1.0 && r.cursor < i.to_f64() && c.wake <= r.cursor { cut_bend(way, part) } else { way }, 0.7 + 1.9 * light, light * (if q.kind == READ { 0.55 } else { 0.85 }), blend(tint, 0x0a0e11u32, 0.7, 1.0), blend(tint, 0xffffffu32, 0.08 * light, 1.0), m)
     }
     for n in 0..ways.len() { out.wires.push(ways[ways.len() - 1 - n]) }
+    c.fans.draw(m, much * c.calm(), WROTE, LOOKED, mut out.wires)
     let rings: Vec<(Pt, f64)> = []
     for p in 0..c.glows.len() {
         let g = c.glows[p]

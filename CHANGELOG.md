@@ -8,6 +8,9 @@
 - See how long tools ran in every round, subagent and session, next to the total time and by kind of tool.
 - Subagents now have an overview and a summary of their own, and the map goes to where they work. The names at the top lead back out.
 - Added ⌘3 to ⌘9 to switch between your views.
+- Choose how much of a session you see, with the new slider below its steps: only your questions and the answers, which tools were used, a line for what was done in between, every step, or every step with all its files.
+- The overview of a session now has a time ruler, so you can see what happened minutes, hours or days ago.
+- When a command works with several files, the map now shows all of them, tied to the step. That works for live sessions and in replays.
 - Search only projects, sessions, files or folders with the new buttons below the search field, or with `kind:project` and `kind:session`. Click a heading such as "412 files" to list all of them.
 - The app icon in the Dock and in the Windows taskbar now shows how the disk is while Bloodwork runs, with the same cells as the menu bar icon.
 
@@ -20,6 +23,7 @@
 - Double-click the header to zoom the window, and drag it to the edge of the screen to tile it (macOS).
 - Switching between Projects and Disk now works like refocusing a microscope: the map blurs, changes while it's out of focus, and sharpens again.
 - Links in agent messages are now clickable. Web addresses open in your browser, files open on the map.
+- Replays now keep temporary files next to the project they were made for, so the view stays there.
 - Agent messages in the list of steps now show bold words, code, numbered lists and quotes.
 - Running steps in a followed session now look like finished ones, and sit right below your last question.
 - Point at a subagent to see everything it did, live while it runs. Its card has the same list and overview as the session, and you can scroll it and point at single steps.
@@ -43,6 +47,10 @@
 - Fixed the processor use of running programs looking like progress above 100%: it's now shown in cores.
 - Fixed wrong totals for running tests, for example when a command starts several test runs, leaves tests out or prints a lot at once.
 - Fixed the menu bar icon staying mostly grey on a nearly full disk: below 20 GB all its dots are filled, and they turn red one after another until all are red below 1 GB.
+- Fixed a crash when starting to follow sessions again.
+- Fixed the window freezing for seconds when the map changes to only a few projects, for example in a replay.
+- Fixed the window freezing shortly after the start.
+- Fixed unsaved text getting lost without a word when the disk is full: the editor now says so, and saves it as soon as there's room.
 - Fixed typing in the search lagging while files and sessions are searched.
 - Fixed older Codex sessions opening without their steps.
 - Fixed edits in older Codex sessions being listed and counted twice.

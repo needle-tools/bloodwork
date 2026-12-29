@@ -1,0 +1,109 @@
+/// How much of a session its list shows, from what was asked and answered to every file of every step.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Detail { Answers, Tools, Summaries, Steps, Files }
+
+priv const DETAILS: [(Detail, str); 5] = [(Detail.Answers, "Answers"), (Detail.Tools, "Tool shares"), (Detail.Summaries, "Summaries"), (Detail.Steps, "Steps"), (Detail.Files, "Steps and files")]
+
+pub fn Detail.at(d: Detail) -> u64 { for i in 0..DETAILS.len() { if DETAILS[i].0 == d { return i } }; 0 }
+pub fn Detail.name(d: Detail) -> str { DETAILS[d.at()].1.clone() }
+pub fn detail_at(i: u64) -> Detail { DETAILS[std.num.min(i, DETAILS.len() - 1)].0 }
+
+/// The rows of a list: its turns, which step each row is, and what the rows that stand for several steps add up to, by
+/// the id of the first of those.
+pub struct Rows_ { pub turns: Vec<Turn_> = [], pub rows: Vec<u64> = [], pub sums: Map<u64, Turn_> = Map.new<u64, Turn_>() }
+
+/// Several of a kind in words, such as "3 commands".
+pub fn Act.counted(a: Act, n: u64) -> str {
+    let (one, many) = match a {
+        .Read => ("read", "reads"), .Search => ("search", "searches"), .Edit => ("edit", "edits"), .New => ("new file", "new files"), .Gone => ("deletion", "deletions")
+        .Run => ("command", "commands"), .Test => ("test run", "test runs"), .Build => ("build", "builds"), .Install => ("install", "installs"), .Commit => ("commit", "commits")
+        .Push => ("push", "pushes"), .Git => ("git command", "git commands"), .Web => ("web lookup", "web lookups"), .Data => ("database query", "database queries")
+        .Wait => ("wait", "waits"), .Helper => ("subagent", "subagents"), .Say => ("comment", "comments")
+    }
+    "${count_text(n)} ${if n == 1 { one } else { many }}"
+}
+
+/// What several steps were, the most frequent first.
+pub fn Turn_.words(t: Turn_) -> str {
+    let all = t.kinds.clone()
+    all.sort_by_key({ x => -x.1.to_i64() })
+    std.text.join(all.map({ x => x.0.counted(x.1) }), ", ")
+}
+
+/// What it came to, for the right side of its row.
+priv fn sum_extras(t: Turn_) -> Vec<(str, u32)> { let out = t.came(); if t.files > 1 { out.push((many_files(t.files), MUTED)) }; out }
+
+/// The row that stands for several steps: how much of it each kind of tool was, or how many of each there were.
+priv fn draw_sum(mut v: ui.View<Msg>, t: Turn_, shares: bool, wide: f32, under: bool, lit: f32) {
+    let left: f32 = if under { UNDER } else { 0.0 }
+    let extra = sum_extras(t)
+    let side: f32 = 62.0
+    for x in extra { side += x.0.char_count().to_f32() * MONO_LETTER + 8.0 }
+    let from = SIGN_X + left
+    let room = std.f32.max(40.0, wide - from - 12.0 - side)
+    let tint = blend_tint(0xb4c2c7u32, 0xffffffu32, lit)
+    v.stack("sum", ui.Box { w: .Fixed(wide), h: .Fixed(LOG_ROW.to_f32()), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+        if shares {
+            set_at(mut v, 0, from, 0.0, room, LOG_ROW) { mut v => v.row("shares", ui.Box { w: .Fixed(room), h: .Fixed(LOG_ROW.to_f32()), align: .Center, gap: 11.0 }) { mut v =>
+                let used: f32 = 0.0
+                for x in t.shares() {
+                    used += 28.0 + "${x.1}%".len().to_f32() * MONO_LETTER
+                    // The smallest ones go first when there's no room.
+                    if used > room + 11.0 { break }
+                    v.row(x.0.word(), ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, gap: 4.0 }) { mut v =>
+                        icon(mut v, "icon", x.0.icon(), 12.0, x.0.tint())
+                        v.text("p", "${x.1}%", words(mut v, 10.5, ui.FACE_MONO, tint))
+                    }
+                }
+            } }
+        } else {
+            let act = if t.kinds.len() > 0 { t.most_used() } else { Act.Run }
+            set_at(mut v, 0, from, 4.5, 13.0, 13.0) { mut v => icon(mut v, "icon", act.icon(), 13.0, act.tint()) }
+            set_at(mut v, 1, WORDS_X + left, 3.0, room - 21.0, 16.0) { mut v => v.text_box("t", t.words(), .Fixed(room - 21.0), .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, tint)) }
+        }
+        let end = wide - WORDS_X - 10.0
+        set_at(mut v, 2, WORDS_X, 0.0, end, LOG_ROW) { mut v => draw_side(mut v, extra, brief_took(t.tools.ms), end, 1.0) }
+    }
+}
+priv fn Turn_.most_used(t: Turn_) -> Act { let best = t.kinds[0]; for x in t.kinds { if x.1 > best.1 { best = x } }; best.0 }
+
+/// How high the line of a file below its step is.
+pub const FILE_ROW: f64 = 18.0
+
+/// The files of a step, a line each.
+priv fn draw_files(s: App, mut v: ui.View<Msg>, d: Deed, x: f32, wide: f32) {
+    for i in 0..d.files.len() {
+        let f = d.files[i]
+        let name = name_part(f.path)
+        let room = wide - x - 14.0
+        set_at(mut v, 0x100 + i, x, LOG_ROW - 1.0 + i.to_f64() * FILE_ROW, room, FILE_ROW) { mut v => v.row("file", ui.Box { w: .Fixed(room), h: .Fixed(FILE_ROW.to_f32()), align: .Center, gap: 7.0 }) { mut v =>
+            icon(mut v, "icon", if f.wrote { Act.Edit.icon() } else { Act.Read.icon() }, 10.0, if f.wrote { Act.Edit.tint() } else { Act.Read.tint() })
+            v.text("t", shorter(name, 48), words(mut v, 11.0, ui.FACE_REGULAR, 0xb4c2c7))
+            v.text_box("in", near_home(parent_path(f.path), s.home), .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_REGULAR, 0x7d8b90))
+        } }
+    }
+}
+
+/// The file at a point of a row, when that shows its files.
+pub fn App.file_under(s: App, c: Scroll, i: u64, high: f64) -> str {
+    let e = s.watch.log.all[c.rows[i]]
+    if !e.open || c.sums.contains(e.d.id) { return "" }
+    let y = c.y - c.start(high) - c.rest_of(.Did(i)).0 - LOG_ROW + 1.0
+    let k = (std.f64.max(0.0, y) / FILE_ROW).to_u64()
+    if y < 0.0 || k >= e.d.files.len() { "" } else { e.d.files[k].path.clone() }
+}
+
+/// Below the list, which grows upwards: how much of the session it shows.
+pub const DETAIL_H: f32 = 30.0
+priv const DETAIL_GAP: f32 = 6.0
+priv fn draw_detail(s: App, mut v: ui.View<Msg>, side: f32, wide: f32) {
+    v.row("detail", ui.Box { w: .Fixed(side + wide), h: .Fixed(DETAIL_H + DETAIL_GAP), pad: ui.Insets { left: side, top: DETAIL_GAP } }) { mut v =>
+        v.row("pane", ui.Box { w: .Fixed(wide), h: .Fixed(DETAIL_H), align: .Center, gap: 12.0, pad: ui.Insets { left: SIGN_X, right: 12.0 }, style: log_pane(mut v) }) { mut v =>
+            v.text_box("name", s.settings.detail.name(), .Fill, .Fixed(15.0), words(mut v, 11.5, ui.FACE_REGULAR, TEXT))
+            let most = Detail.Files.at().to_f32()
+            ui.kit.slider(mut v, "level", "How much is shown", s.settings.detail.at().to_f32(), .{ max: most, step: 1.0, width: 150.0 }, .Dark, { x => .Detail(x) })
+        }
+    }
+}

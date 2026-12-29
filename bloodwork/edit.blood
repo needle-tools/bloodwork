@@ -139,9 +139,19 @@ pub fn App.take_edit(mut s: App, colours: bool) needs { DesktopSys, std.sys.Fs, 
     if colours { s.colour_edit(now) }
 }
 
-priv fn App.keep_drafts(s: App) needs { std.sys.Fs } {
+/// They stay in memory when that fails, and the window says so.
+pub fn App.keep_drafts(mut s: App) needs { std.sys.Fs } {
     if s.drafts_at == "" { return }
-    try { std.sys.Fs.write_atomic(s.drafts_at, std.bytes.of_str(pack_drafts(s.drafts)))? } catch { std.sys.IoError { .. } => {} }
+    let kept = try { std.sys.Fs.write_atomic(s.drafts_at, std.bytes.of_str(pack_drafts(s.drafts)))?; true } catch { std.sys.IoError { .. } => false }
+    s.drafts_late = if kept { 0 } else { std.perf.now_ns() }
+}
+
+/// How long to wait until drafts that couldn't be saved are tried again.
+priv const DRAFTS_NS: u64 = 5_000_000_000
+
+/// Tries again to save drafts, `now` if there won't be another chance.
+pub fn App.retry_drafts(mut s: App, now: bool) needs { std.sys.Fs } {
+    if s.drafts_late != 0 && (now || std.perf.now_ns() - s.drafts_late > DRAFTS_NS) { s.keep_drafts() }
 }
 
 /// Bytes and colours of a text, three numbers each.
@@ -191,6 +201,7 @@ pub fn App.drop_edit(mut s: App, t: Tree, version: u64) needs { DesktopSys, std.
 
 /// Keeps the text where its sheet is, and closes it when something else opens.
 pub fn App.follow_edit(mut s: App) needs { DesktopSys, std.sys.Fs, LexSys } {
+    s.retry_drafts(false)
     if s.edit.path == "" { return }
     if s.jump || s.theme || s.filters_open || s.reader.open || s.map_only || !s.has_file() || !s.edit.path.ends_with("/${s.file}") { s.stop_edit(); return }
     let b = s.edit_box()
@@ -206,7 +217,7 @@ pub fn draw_edit(s: App, mut v: ui.View<Msg>) {
         v.col("sheet", ui.Box { w: .Fixed(b.w.to_f32()), h: .Fixed(b.h.to_f32()), style: back }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(EDIT_HEAD.to_f32() - 1.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 v.text("name", name_part(e.path), words(mut v, 12.5, ui.FACE_SEMIBOLD, TEXT))
-                v.text_box("note", if e.note != "" { e.note.clone() } else if e.changed { "Not saved" } else { "" }, .Fill, .Fixed(15.0), words(mut v, 11.0, ui.FACE_REGULAR, if e.note != "" { GREW } else { MUTED }))
+                v.text_box("note", if e.note != "" { e.note.clone() } else if s.drafts_late != 0 { "Can't keep this draft, is the disk full?" } else if e.changed { "Not saved" } else { "" }, .Fill, .Fixed(15.0), words(mut v, 11.0, ui.FACE_REGULAR, if e.note != "" || s.drafts_late != 0 { GREW } else { MUTED }))
                 if e.changed {
                     tool(mut v, "drop", "undo", "Discard", false, TEXT, .EditDrop)
                     if e.conflict { tool(mut v, "anyway", "save", "Overwrite", false, TEXT, .EditSave(true)) } else { tool(mut v, "save", "save", "Save", true, TEXT, .EditSave(false)) }

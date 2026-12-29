@@ -256,7 +256,7 @@ pub struct Band {
 
 /// What a line was laid between.
 @derive(Copy, Eq)
-priv struct Ends { key: u64, a: Spot, b: Spot, joins: bool, stays: bool }
+pub struct Ends { key: u64, a: Spot, b: Spot, joins: bool = true, stays: bool = false, out: bool = true }
 
 /// All bundles of one hub, and the lines that go alone.
 pub struct Harness {
@@ -576,7 +576,7 @@ pub fn leads_from(hub: Spot, ends: Vec<Ends>) -> (Hub, Vec<Lead>) {
         let gap = std.f64.max(0.0, far_from(to, at) - hub.r - e.b.r)
         let (a, b) = (along(at, angle, hub.r), along(at, angle, hub.r + gap))
         let bend = std.f64.min(100.0 * one, gap * 0.12) * (if e.key % 2 == 0 { 1.0 } else { -1.0 })
-        lines.push(Lead { key: e.key, p: [a, along(a, angle, gap / 3.0), along(a, angle, gap / 1.5), b], bow: along(Pt {}, angle + PI / 2.0, bend), to, r: e.b.r, angle: angle + PI, out: true })
+        lines.push(Lead { key: e.key, p: [a, along(a, angle, gap / 3.0), along(a, angle, gap / 1.5), b], bow: along(Pt {}, angle + PI / 2.0, bend), to, r: e.b.r, angle: angle + PI, out: e.out })
     }
     (Hub { at, r: hub.r, unit: one, flipped: true }, lines)
 }
@@ -597,42 +597,57 @@ pub fn App.rope_up(mut s: App, ms: f64) -> bool {
         let far = std.f64.hypot(n.spot.x - hub.x, n.spot.y - hub.y)
         // It's in the same small cell, or around it.
         if !n.seen || far <= 0.0 || far + hub.r < n.spot.r { continue }
-        ends.push(Ends { key: i, a: hub, b: n.spot, joins: true, stays: false })
+        ends.push(Ends { key: i, a: hub, b: n.spot, joins: true, stays: false, out: s.ties[n.tie].uses })
     } }
-    let px = 1.0 / s.map().cam.zoom
-    if s.ropes.stale(hub, ends, px) {
-        let (hub_, lines) = leads_from(hub, ends)
-        for l in mut lines { l.out = s.ties[s.strands[l.key].tie].uses }
-        s.ropes.string_up(hub_, hub, lines, px)
-        s.ropes.ends = move ends
-    }
-    s.ropes.step(ms, s.strand, s.tie)
+    s.ropes.hang(hub, move ends, 1.0 / s.map().cam.zoom, ms, s.strand, s.tie)
 }
 
 /// The lines to the connected files, then the ties around them.
 pub fn App.rope_wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) {
     if s.strands.len() == 0 { return }
+    let looks: Vec<Shade_> = []
+    for c in s.ropes.all { let tint = if s.ties[s.strands[c.key].tie].uses { USES } else { USED_BY }; looks.push(Shade_ { width: 1.3, light: 0.72, from: tint, to: tint, glow: 0.2 }) }
+    s.ropes.draw(m, s.strung, 1.0, looks, mut out, mut whose)
+}
+
+/// How a line looks while the pointer isn't on it.
+@derive(Copy)
+pub struct Shade_ { pub width: f64, pub light: f64, pub from: u32, pub to: u32, pub glow: f64 }
+
+/// Draws the lines up to `until` of them, then the ties around them. `looks` has one for each line, `much` is how much
+/// of it all is there. `whose` gets the key of the line that each piece is of.
+pub fn Harness.draw(h: Harness, m: DiskMap, until: f64, much: f64, looks: Vec<Shade_>, mut out: Vec<Wire>, mut whose: Vec<u64>) {
     let k = m.cam.zoom
-    for top in [false, true] { for c in s.ropes.all {
+    for top in [false, true] { for i in 0..h.all.len() {
+        let c = h.all[i]
         if (c.lit > 0.0) != top { continue }
         let r = c.now()
         for j in 0..10 { r.p[j] = spotted(m, r.p[j]) }
         r.bow = Pt { x: r.bow.x * k, y: r.bow.y * k }
         r.len *= k
-        let tint = if s.ties[s.strands[c.key].tie].uses { USES } else { USED_BY }
-        let (width, light) = fitted(1.3, r.pitch, c.lit)
-        push_run(mut out, mut whose, c.key, r, r.tie == 0 && c.left == 0.0, s.strung, Wire {
+        let l = looks[i]
+        let (width, light) = fitted(l.width, r.pitch, c.lit)
+        push_run(mut out, mut whose, c.key, r, r.tie == 0 && c.left == 0.0, until, Wire {
             x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: 0.0, y3: 0.0, width: width.to_f32()
-            alpha: ((0.72 + c.lit * 0.28) * light * (1.0 - 0.55 * c.dim)).to_f32(), from: tint, to: tint, glow: (0.2 + c.lit * 0.4).to_f32()
+            alpha: ((l.light + c.lit * (1.0 - l.light)) * light * (1.0 - 0.55 * c.dim) * much).to_f32(), from: l.from, to: l.to, glow: (l.glow + c.lit * 0.4).to_f32()
         }, m)
     } }
-    for b in s.ropes.bands {
+    for b in h.bands {
         if b.low == NOWHERE || b.high == NOWHERE { continue }
-        let c = s.ropes.all[b.low]
-        let part = smooth((s.strung - (if b.second { c.run.split } else { c.run.join })) * 12.0)
-        let lit = if s.ropes.all[b.high].lit > 0.0 { c.lit } else { 0.0 }
-        push_band(mut out, spotted(m, b.a), spotted(m, b.b), if s.ties[s.strands[c.key].tie].uses { USES } else { USED_BY }, b.on * part, lit, (-1.0, 0.0, 0.0), m)
+        let c = h.all[b.low]
+        let part = smooth((until - (if b.second { c.run.split } else { c.run.join })) * 12.0)
+        push_band(mut out, spotted(m, b.a), spotted(m, b.b), looks[b.low].from, b.on * part * much, if h.all[b.high].lit > 0.0 { c.lit } else { 0.0 }, (-1.0, 0.0, 0.0), m)
     }
+}
+
+/// Lays the lines from `hub` to `ends` when any of that changed, and moves them on. True while they still move.
+pub fn Harness.hang(mut h: Harness, hub: Spot, move ends: Vec<Ends>, px: f64, ms: f64, wire: Option<u64>, tie: u64) -> bool {
+    if h.stale(hub, ends, px) {
+        let (from, lines) = leads_from(hub, ends)
+        h.string_up(from, hub, lines, px)
+        h.ends = move ends
+    }
+    h.step(ms, wire, tie)
 }
 
 priv fn spotted(m: DiskMap, p: Pt) -> Pt { Pt { x: m.cx() + (p.x - m.cam.x) * m.cam.zoom, y: m.cy() + (p.y - m.cam.y) * m.cam.zoom } }

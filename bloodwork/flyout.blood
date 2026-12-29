@@ -536,6 +536,16 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
             p.shares = t.shares()
         }
         .Step(id) => {
+            if c.sums.contains(id) {
+                let t = c.sums.get(id) ?? Turn_ {}
+                p.icon = "rounds"; p.tint = MUTED
+                p.wide = std.f32.min(room, 400.0)
+                p.title = title_lines(t.words(), p.wide, 6)
+                p.facts.push((when_text(t.began, s.zone_s), MUTED))
+                for f in t.told() { p.facts.push(f.clone()) }
+                p.shares = t.shares()
+                return p
+            }
             let e = s.step_of(id)
             let d = e.d
             p.icon = if d.bad { "failed" } else { d.act.icon() }; p.tint = if d.bad { GONE } else { d.act.tint() }
@@ -752,11 +762,10 @@ priv fn draw_fly_hold(s: App, dk: Deck, mut v: ui.View<Msg>) {
 
 /// The neck, and one line around it and the card.
 priv fn draw_neck(mut g: ui.canvas.Ctx, gap: f32, w: f32, top: f32, end: f32, y: f32, low: f32, alpha: f32, flip: bool) {
-    let fill = pane(FLY_TINT, alpha)
     let turn = if flip { gap + w } else { 0.0 }
     let line = ui.canvas.StrokeStyle { width: 1.0, ink: pane(0xdcecf2u32, LINE_LIT) }
     let r: f32 = FLY_ROUND
-    if gap > 1.0 { draw_neck_sides(mut g, gap, (top, end), (y, low), fill, line, turn) } else { g.line(pt_(side_x(gap, turn), y), pt_(side_x(gap, turn), low), line) }
+    if gap > 1.0 { draw_neck_sides(mut g, gap, (top, end), (y, low), (FLY_TINT, FLY_TINT), alpha, (LINE_LIT, LINE_LIT), turn) } else { g.line(pt_(side_x(gap, turn), y), pt_(side_x(gap, turn), low), line) }
     let right = gap + w - 0.5
     g.line(pt_(side_x(gap, turn), y), pt_(side_x(right - r, turn), y), line)
     g.quad_bezier(pt_(side_x(right - r, turn), y), pt_(side_x(right, turn), y), pt_(side_x(right, turn), y + r), line)
@@ -765,14 +774,17 @@ priv fn draw_neck(mut g: ui.canvas.Ctx, gap: f32, w: f32, top: f32, end: f32, y:
     g.line(pt_(side_x(right - r, turn), low), pt_(side_x(gap, turn), low), line)
 }
 
-/// What's between two curves that go from one span of heights to another.
-priv fn draw_neck_sides(mut g: ui.canvas.Ctx, gap: f32, left: (f32, f32), right: (f32, f32), fill: ui.Color, line: ui.canvas.StrokeStyle, turn: f32 = 0.0) {
+/// What's between two curves that go from one span of heights to another. Its colour and its lines go from those of
+/// what it starts at to those of what it leads to.
+priv fn draw_neck_sides(mut g: ui.canvas.Ctx, gap: f32, left: (f32, f32), right: (f32, f32), tints: (u32, u32), much: f32, lines: (f32, f32), turn: f32 = 0.0) {
     let (top, end) = left
     let (y, low) = right
     for i in 0..24 {
         let (a, b) = (i.to_f32() / 24.0, (i + 1).to_f32() / 24.0)
         // The same curve as the line's, by its x.
         let (ea, eb) = (neck_at(a), neck_at(b))
+        let fill = pane(blend_tint(tints.0, tints.1, (a + b) / 2.0), much)
+        let line = ui.canvas.StrokeStyle { width: 1.0, ink: pane(0xdcecf2u32, (lines.0 + (lines.1 - lines.0) * (a + b) / 2.0) * much) }
         let (xa, xb) = (gap * a, gap * b)
         let (ta, tb) = (top + (y - top) * ea, top + (y - top) * eb)
         let (la, lb) = (end + (low - end) * ea, end + (low - end) * eb)
@@ -792,6 +804,8 @@ pub fn neck_at(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
 
 /// Nothing shines through a card, wherever it is.
 priv const FLY_ALPHA: f32 = 1.0
+/// How much the row of a step is lit because its card is there.
+fn Flyout.lit_step(f: Flyout, id: u64) -> f32 { if f.of == .Some(FlyOf.Step(id)) { smooth(f.much).to_f32() } else { 0.0 } }
 priv fn Flyout.alpha(_f: Flyout) -> f32 { FLY_ALPHA }
 priv const FLY_ROUND: f32 = PANE_ROUND
 

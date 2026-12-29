@@ -26,3 +26,19 @@ test "colours are told in bytes of the whole text" {
     let r = Reader { path: "a.ts", size: 20, lines: ["", "ä", "ab"], inks: [Ink { from: 0u32, to: 2u32, tint: 1u32 }, Ink { from: 1u32, to: 2u32, tint: 2u32 }], starts: [0u32, 0u32, 1u32, 2u32] }
     assert runs_of(r) == [1u32, 3, 1, 5, 6, 2]
 }
+
+test "a draft that can't be saved is kept, told, and saved as soon as that works" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-drafts", |dir: str| {
+            let s = App { drafts_at: "$dir/gone/drafts", drafts: [Draft { path: "/w/a.ts", stamp: 1, text: "new" }] }
+            s.keep_drafts()
+            assert s.drafts_late != 0 && s.drafts.len() == 1
+            s.retry_drafts(false)
+            assert s.drafts_late != 0
+            std.sys.Fs.create_dir("$dir/gone")?
+            s.retry_drafts(true)
+            assert s.drafts_late == 0
+            assert unpack_drafts(std.sys.Fs.read("$dir/gone/drafts")?) == s.drafts
+        })?
+    }
+}

@@ -1,0 +1,67 @@
+namespace bloodwork
+
+priv fn told_and_done() -> Log {
+    let l = Log { of: 1 }
+    let _ = l.hear([
+        words_at(1, 100, "Words"), Deed { id: 2, act: .Read, what: "a.ts", began: 200, ended: 1200 }, Deed { id: 3, act: .Read, what: "b.ts", began: 1300, ended: 2300 }
+        Deed { id: 4, act: .Run, what: "Look around", began: 2400, ended: 5400 }, words_at(5, 6000, "Words")
+        Deed { id: 6, act: .Edit, what: "a.ts", path: "/g/a.ts", plus: 3, minus: 1, began: 7000, ended: 7100 }, words_at(7, 8000, "Words")
+    ], true)
+    l
+}
+priv fn one_question() -> Vec<Chapter> { [Chapter { beat: 0, at: 50, line: 0, text: "Bake" }] }
+priv fn ids_of(l: Log, r: Rows_) -> Vec<u64> { r.rows.map({ i => l.all[i].d.id }) }
+
+test "each level of detail shows a bit more, and what was said always" {
+    let l = told_and_done()
+    assert ids_of(l, l.rows_of(one_question(), .Answers)) == [1, 5, 7]
+    // All tools of the turn in one row, after what was said.
+    let tools = l.rows_of(one_question(), .Tools)
+    assert ids_of(l, tools) == [1, 5, 7, 2] && (tools.sums.get(2) ?? Turn_ {}).did == 4
+    // A row for what was done after each thing that was said.
+    let sums = l.rows_of(one_question(), .Summaries)
+    assert ids_of(l, sums) == [1, 2, 5, 6, 7]
+    assert (sums.sums.get(2) ?? Turn_ {}).words() == "2 reads, 1 command" && (sums.sums.get(6) ?? Turn_ {}).plus == 3
+    assert ids_of(l, l.rows_of(one_question(), .Steps)) == [1, 2, 3, 4, 5, 6, 7]
+    // What the question adds up to is the same at every level.
+    for d in [Detail.Answers, .Tools, .Summaries, .Steps, .Files] { let r = l.rows_of(one_question(), d); assert r.turns[0].did == 4 && r.turns[0].plus == 3 && r.turns[0].to == r.rows.len() && r.turns[0].ends.len() == r.rows.len() }
+}
+
+test "with every file shown, a step is as high as its files need" {
+    let d = Deed { id: 1, act: .Run, what: "Compare", began: 1, ended: 2, files: [Used { path: "/g/a.ts", wrote: false }, Used { path: "/g/b.ts", wrote: true }] }
+    assert Done_ { d: d.clone() }.tall() == LOG_ROW && Done_ { d, open: true }.tall() == LOG_ROW + 2.0 * FILE_ROW
+}
+
+test "a command knows all its files, each once, and not the folders they're in" {
+    let u = nicify.tool("Bash", "{\"command\":\"cat src/a.ts src/b.ts && cp src/a.ts out/c.ts; grep x src/a.ts > out/log.txt; ls src\"}", "/g")
+    let all = used_in(u, nicify.edits_of(u.calls), "/g")
+    let paths = all.map({ f => f.path.clone() })
+    assert paths.contains("/g/src/a.ts") && paths.contains("/g/src/b.ts") && paths.contains("/g/out/log.txt") && !paths.contains("/g/src")
+    assert all.filter({ f => f.path == "/g/src/a.ts" }).len() == 1
+    assert all.any({ f => f.path == "/g/out/log.txt" && f.wrote }) && !all.any({ f => f.path == "/g/src/b.ts" && f.wrote })
+    // With one file there's nothing to list.
+    let one = nicify.tool("Bash", "{\"command\":\"cat src/a.ts\"}", "/g")
+    assert used_in(one, nicify.edits_of(one.calls), "/g").len() == 0
+}
+
+test "the level of detail is kept" {
+    for d in [Detail.Answers, .Tools, .Summaries, .Steps, .Files] { let s = Settings { detail: d }; assert Settings.parse(s.text()).detail == d }
+    assert Settings.parse("detail 77").detail == .Steps && Settings.parse("").detail == .Steps
+}
+
+test "the overview says how long ago things were, the older the higher" {
+    let min: i64 = 60_000
+    let now: i64 = 10_000 * min
+    let c = Scroll {}
+    // Six days ago for three hours, then every hour since ten hours ago.
+    c.turns = [Turn_ { asked: 0, began: now - 9000 * min, ended: now - 8700 * min, ends: [300.0], to: 1 }]
+    for i in 0..10u64 { let from = now - (600 - i.to_i64() * 60) * min; c.turns.push(Turn_ { asked: i + 1, from: i + 1, to: i + 2, began: from, ended: from + 60 * min, ends: [300.0], top: 360.0 * (i + 1).to_f64() }) }
+    let all = c.ages(now, 500.0)
+    for i in 1..all.len() { assert all[i].y < all[i - 1].y }
+    let said = all.map({ a => a.words.clone() }).filter({ w => w != "" })
+    assert said.contains("1h") && said.contains("3h") && said.contains("6d")
+    // Between ten hours and six days ago nothing happened, so there's one mark for that.
+    assert !said.contains("12h") && !said.contains("1d") && !said.contains("5d")
+    let last = 1.0e9
+    for a in all { if a.words != "" { assert last - a.y >= 14.9; last = a.y } }
+}

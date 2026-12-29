@@ -41,6 +41,24 @@ pub struct Deed {
     pub seen: [u64; 2] = [0; 2]
     /// The website it looked at, if anyone can.
     pub site: str = ""
+    /// All files a command has to do with, when there are several.
+    pub files: Vec<Used> = []
+}
+
+/// A file that a command read or wrote.
+@derive(Eq)
+pub struct Used { pub path: str, pub wrote: bool }
+
+/// The files of a command, in the order they're in there. A folder that others of them are in says nothing.
+pub fn used_in(u: nicify.Use, edits: Vec<nicify.FileEdit>, cwd: str) -> Vec<Used> {
+    let out: Vec<Used> = []
+    for l in nicify.shell_lines(u.calls) { for p in paths_in(l, cwd) {
+        if out.find_index({ a => a.path == p.0 }) is .Some(k) { out[k].wrote = out[k].wrote || is_write(p.1) } else { out.push(Used { path: p.0.clone(), wrote: is_write(p.1) }) }
+    } }
+    for f in edits { let path = full_path(f.path, cwd); if out.find_index({ a => a.path == path }) is .Some(k) { out[k].wrote = true } else { out.push(Used { path, wrote: true }) } }
+    let all = out.clone()
+    out.retain({ a => a.path != cwd && !is_passing(a.path, cwd) && !all.any({ b => b.path.starts_with("${a.path}/") }) })
+    if out.len() > 1 { out } else { [] }
 }
 
 /// Where a picture is in what a tool gave back, written in letters.
@@ -368,6 +386,7 @@ fn deed_as(u: nicify.Use, cwd: str) -> Deed {
     }
     else { d.act = act_of_icon(u) }
     let all = nicify.edits_of(u.calls)
+    if u.command != "" { d.files = used_in(u, all, cwd) }
     let files = all.filter({ f => !is_passing(full_path(f.path, cwd), cwd) })
     // Files that are only there for a while matter when nothing else is done.
     if files.len() == 0 && (u.command == "" || d.act.changes()) { files = all }

@@ -21,6 +21,8 @@ pub enum Msg {
     TipOff
     /// The pointer is that far down the list of steps, or below 0 when it left. The list scrolls.
     LogAt(f32, f32, f32)
+    /// How much of a session the list shows, from 0.
+    Detail(f32),
     LogHit(f32, f32)
     LiveHit(f32, f32)
     LiveAt(f32, f32, f32)
@@ -473,8 +475,6 @@ pub struct App {
     covered: bool = false
     laps: Laps = Laps {}
     /// What grew most in the index, for the menu, until the places are known.
-    grown_asked: bool = false
-    grown_rows: Vec<(str, i64)> = []
     pub widths: Widths = Widths {}
     pub slow: str = ""
     /// Another app is being used.
@@ -564,6 +564,8 @@ pub struct App {
     edit: Editing = Editing {}
     drafts: Vec<Draft> = []
     drafts_at: str = ""
+    /// When saving them failed, in nanoseconds, or 0.
+    drafts_late: u64 = 0
     /// What takes up room in projects, by kind, the kind that's looked at, and when that was added up.
     heaps: Vec<Heap> = []
     heap: str = ""
@@ -1286,7 +1288,7 @@ pub fn App.sentence(mut s: App, l: Live) needs { DiskSys } {
         }
         // It usually takes a moment, and nobody needs to know about that.
         .CatchingUp => s.status = if s.behind != 0 && std.perf.now_ns() - s.behind > 2_500_000_000 { "Catching up" } else { "Up to date" }
-        .Live => s.status = if l.unsaved { "Can't save, is the disk full?" } else { "Up to date" }
+        .Live => s.status = if l.unsaved || s.drafts_late != 0 { "Can't save, is the disk full?" } else { "Up to date" }
     }
     // One of several is read while the others are there.
     if l.phase == .CatchingUp { for k in s.prefs.standing { if k.reading { s.status = "Scanning ${s.prefs.title_of(k.path, s.home).0}: ${count_text(l.index.listed)} folders"; break } } }
@@ -1349,9 +1351,7 @@ priv fn App.look_over(mut s: App, mut l: Live, study: Mutex<Study>) needs { std.
         // Until it's known where else to look, there's what the index knows.
         if !told_.any({ m => m.rows.len() > 0 }) {
             let own = Moved { since: l.place.based, inside: if l.seats.len() > 1 { "" } else { place_name(l.main_path()) } }
-            // That goes through all folders, and soon it's known better.
-            if !s.grown_asked && l.phase != .Scanning { s.grown_asked = true; for m in l.index.tree.grown(5, LEAST_MOVE) { s.grown_rows.push((path_str(l.index.tree, m.0), m.1)) } }
-            own.rows = s.grown_rows.clone()
+            own.rows = l.grew_first.clone()
             told_ = [own.clone(), own.clone(), own]
         }
         for m in mut told_ { m.explain(l.index.tree, s.home) }
@@ -1471,7 +1471,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if s.viewed() != 0 && s.reel.what == .Nothing {
         let (left, _) = s.ruler_at()
         let high = if s.recaps() { std.f32.min(560.0, s.h - TOP_H - s.watch_h()) } else { s.log_h() }
-        let list = Quad { a: left, b: s.h - s.watch_h() - high, c: if s.recaps() { RECAP_W } else { s.map_w() + s.log_w() }, d: high }
+        let list = Quad { a: left, b: if s.recaps() { s.h - s.watch_h() - high } else { s.list_y() }, c: if s.recaps() { RECAP_W } else { s.map_w() + s.log_w() }, d: if s.recaps() { high } else { high + LIST_LOW } }
         for l in mut s.labels { l.alpha *= beside_card(list, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
     }
     // Nor do they run into what's written below.
@@ -1624,7 +1624,7 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
 }
 
 /// Where the steps of a session are about, from the top of the window.
-pub fn App.list_y(s: App) -> f32 { s.h - s.watch_h() - s.log_h() - LOG_LOW }
+pub fn App.list_y(s: App) -> f32 { s.h - s.watch_h() - s.log_h() - LIST_LOW }
 
 /// Details show for something that's selected, or when asked for.
 pub fn App.has_panel(s: App) -> bool { !s.map_only && !s.is_shut() && (s.selected != 0u32 || s.peek || s.tied is .Some(_)) }
@@ -2378,13 +2378,14 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.moved <= 4.0 && !s.flying { s.select_at(x, y) }
         }
         .Tip(key, text, keys, at) => { s.tip.over(key, text, keys, at); s.fading = true; return }
+        .Detail(x) => { let d = detail_at(std.f32.round(std.f32.max(0.0, x)).to_u64()); if d != s.settings.detail { s.settings.detail = d; s.fading = true; s.redraw = true } }
         .LogHit(x, y) => {
             s.deck.scroll.x = x; s.deck.scroll.y = y.to_f64(); s.deck.scroll.live_y = -1.0; s.fading = true
             let link = s.link_under()
             if link != "" { s.on(.GoLink(link), live, study, model); return }
             match s.deck.scroll.row_under(s.log_h().to_f64()) {
                 .Some(.Asked(k)) => if !s.go_out() { s.deck.scroll.go_turn(k, 0.0, s.log_h().to_f64()); s.deck.scroll.calm = 0.0 }
-                .Some(.Did(i)) => { let d = s.watch.log.all[s.deck.scroll.rows[i]].d.clone(); if s.watch.log.opens(d.id) is .Some(_) { s.go_into(d.id) } else if d.path != "" && d.act != .Gone { s.on(.ShowFull(d.path.clone()), live, study, model) } }
+                .Some(.Did(i)) => { let file = s.file_under(s.deck.scroll, i, s.log_h().to_f64()); let d = s.watch.log.all[s.deck.scroll.rows[i]].d.clone(); if file != "" { s.on(.ShowFull(file), live, study, model) } else if s.deck.scroll.sums.contains(d.id) {} else if s.watch.log.opens(d.id) is .Some(_) { s.go_into(d.id) } else if d.path != "" && d.act != .Gone { s.on(.ShowFull(d.path.clone()), live, study, model) } }
                 .None => {}
             }
             return

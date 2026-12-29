@@ -816,6 +816,16 @@ priv fn tell_grown(live: Mutex<Live>, known: Places) needs { DesktopSys } {
     DesktopSys.send('m')
 }
 
+/// The same from the index alone, before anything was looked at.
+priv fn tell_first(live: Mutex<Live>) -> bool needs { DiskSys, DesktopSys } {
+    let climbs: Option<Vec<Vec<Rung>>> = live.with { mut l => if l.phase == .Scanning { Option<Vec<Vec<Rung>>>.None } else { .Some(l.index.tree.climbs(CLIMBS, LEAST_MOVE)) } }
+    let .Some(all) = climbs else { return false }
+    let rows = owners(all, 5, LEAST_MOVE).map({ r => (r.path.clone(), r.grew) })
+    live.with { mut l => l.grew_first = rows.clone(); l.version += 1 }
+    DesktopSys.send('m')
+    true
+}
+
 /// Whether someone who opens the menu should get a new look.
 pub fn Places.stale(p: Places, now: i64) -> bool { p.looks.len() > 0 && now - p.looks[p.looks.len() - 1].at >= OPENED_S }
 priv const OPENED_S: i64 = 60
@@ -862,9 +872,11 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
     let caught = false
     // What came while Bloodwork wasn't running, or started, is only known from a look.
     let first = true
+    let guessed = false
     let root = live.with { mut l => l.main_path() }
     loop {
         if study.with({ mut s => s.stop }) { break }
+        if !guessed { guessed = tell_first(live) }
         let (ready, used) = live.with { mut l => (l.phase == .Live, l.growth.used()) }
         let now = std.time.wall_ns() / 1_000_000_000
         let jumped = ready && feel(live, pulse, root)

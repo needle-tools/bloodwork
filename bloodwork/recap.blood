@@ -142,17 +142,11 @@ pub fn App.recap_on(mut s: App, t: Tree, version: u64, ms: f64) {
     if stops.len() > 1 { if stops[0].known { for i in 1..stops.len() {
         let (a, b) = (stops[0].spot, stops[i].spot)
         if !stops[i].known || std.f64.hypot(b.x - a.x, b.y - a.y) <= a.r + b.r { continue }
-        ends.push(Ends { key: i, a, b, joins: true, stays: false })
+        ends.push(Ends { key: i, a, b })
     } } }
-    let px = 1.0 / s.map().cam.zoom
     let r = std.mem.replace(mut s.watch.recap.ropes, Harness {})
     let hub = if stops.len() > 0 { stops[0].spot } else { Spot {} }
-    if r.stale(hub, ends, px) {
-        let (from, lines) = leads_from(hub, ends)
-        r.string_up(from, hub, lines, px)
-        r.ends = move ends
-    }
-    if r.step(ms, .None, 0) { s.fading = true }
+    if r.hang(hub, move ends, 1.0 / s.map().cam.zoom, ms, .None, 0) { s.fading = true }
     s.watch.recap.ropes = move r
     s.watch.recap.stops = move stops
     if s.watch.recap.strung < 1.0 && s.watch.recap.much > 0.5 { s.watch.recap.strung = std.f64.min(1.0, s.watch.recap.strung + ms / 1100.0); s.fading = true }
@@ -227,31 +221,16 @@ pub fn App.recap_scene(s: App, t: Tree, m: DiskMap, at: Map<u64, u64>, tint: u32
     let c = s.watch.recap
     let much = c.much * s.watch.much
     if much < 0.01 { return }
-    let whose: Vec<u64> = []
-    let k = m.cam.zoom
+    let looks: Vec<Shade_> = []
     for q in c.ropes.all {
-        if q.key >= c.stops.len() { continue }
-        let r = q.now()
-        for j in 0..10 { r.p[j] = spotted(m, r.p[j]) }
-        r.bow = Pt { x: r.bow.x * k, y: r.bow.y * k }
-        r.len *= k
-        let p = c.stops[q.key]
+        let p = c.stops[std.num.min(q.key, c.stops.len() - 1)]
         let wrote = p.edits > 0
         let far: u32 = if !wrote { LOOKED } else if p.plus >= p.minus { GREW_LINES } else { GONE }
         let full: f64 = if wrote { 1.5 + std.f64.min(1.6, std.f64.ln(1.0 + (p.plus + p.minus).to_f64()) * 0.22) } else { 1.0 }
-        let strong: f64 = if wrote { 0.9 } else { 0.42 }
-        let (width, light) = fitted(full, r.pitch, 0.0)
-        push_run(mut out.wires, mut whose, q.key, r, r.tie == 0 && q.left == 0.0, smooth(c.strung), Wire {
-            x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: 0.0, y3: 0.0, width: width.to_f32()
-            alpha: (strong * light * much).to_f32(), from: tint, to: far, glow: if wrote { 0.34 } else { 0.1 }
-        }, m)
+        looks.push(Shade_ { width: full, light: if wrote { 0.9 } else { 0.42 }, from: tint, to: far, glow: if wrote { 0.34 } else { 0.1 } })
     }
-    for b in c.ropes.bands {
-        if b.low == NOWHERE || b.high == NOWHERE { continue }
-        let q = c.ropes.all[b.low]
-        let part = smooth((smooth(c.strung) - (if b.second { q.run.split } else { q.run.join })) * 12.0)
-        push_band(mut out.wires, spotted(m, b.a), spotted(m, b.b), tint, b.on * part * much, 0.0, (-1.0, 0.0, 0.0), m)
-    }
+    let whose: Vec<u64> = []
+    c.ropes.draw(m, smooth(c.strung), much, looks, mut out.wires, mut whose)
     for i in 0..c.stops.len() {
         let p = c.stops[i]
         if !p.known { continue }

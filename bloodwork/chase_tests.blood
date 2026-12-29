@@ -239,3 +239,18 @@ test "a change is shown long enough to read it, and reads wait" {
     r.cursor = 12.0; c.hold(r, 8.0)
     assert told_kind(c) == READ
 }
+
+test "a temporary file belongs to the project its session worked in most" {
+    let r = Reel {}
+    let s = Session { file: "/t", id: "a" }
+    s.places = ["/work/a.ts", "/work/b.ts", "/other/c.ts", "/tmp/out.png"]
+    for i in 0..9 { s.steps.push(Step { at: i.to_i64() * 1000 + 1, line: i, place: if i == 0 { 3u32 } else if i == 4 { 2u32 } else { (i % 2).to_u32() }, kind: READ }) }
+    let _ = r.add_session(s, NONE, "/")
+    r.order()
+    let homes = r.places.map({ p => if p.starts_with("/work/") { 7u32 } else if p.starts_with("/other/") { 9u32 } else { NONE } })
+    let bases = r.bases(homes)
+    for p in 0..r.places.len() { if r.places[p] == "/tmp/out.png" || r.places[p] == "/work/a.ts" { assert bases[p] == 7u32 } }
+    assert r.places.contains("/tmp/out.png")
+    // Nobody says what it was for when none of it is in a project.
+    assert r.bases(Vec.filled(r.places.len(), NONE)).all({ b => b == NONE })
+}

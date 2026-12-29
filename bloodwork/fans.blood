@@ -1,0 +1,80 @@
+/// A step that has to do with several files: lines from the mark to all of them, tied together as far as they go the same
+/// way. It's there while the mark is, and fades when that goes on.
+namespace bloodwork
+
+/// A file at the end of a line.
+@derive(Copy)
+pub struct FanEnd { pub key: u64, pub spot: Spot, pub wrote: bool }
+
+priv struct Fan {
+    /// Which step it's of.
+    key: u64
+    tips: Vec<FanEnd> = []
+    ropes: Harness = Harness {}
+    /// How far its lines have grown, and how much of it is there.
+    grown: f64 = 0.0
+    light: f64 = 1.0
+}
+
+/// The one of this step, and those before it on their way out.
+pub struct Fans { all: Vec<Fan> = [] }
+
+/// How long its lines take to grow, in milliseconds.
+priv const GROW_MS: f64 = 380.0
+/// The room around the mark, and around a file that's too small to see, in points.
+priv const MARK_R: f64 = 11.0
+priv const TIP_R: f64 = 4.0
+
+/// How long a point is, in steps, so that zooming doesn't lay the lines anew in every frame.
+priv fn stepped_px(px: f64) -> f64 { std.f64.pow(1.15, std.f64.floor(std.f64.ln(px) / std.f64.ln(1.15) + 0.5)) }
+
+/// The lines worth drawing: not to what's under the mark, and one to each spot.
+pub fn tips_apart(hub: Spot, tips: Vec<FanEnd>, px: f64) -> Vec<FanEnd> {
+    let out: Vec<FanEnd> = []
+    for t in tips {
+        let a = t
+        a.spot.r = std.f64.max(a.spot.r, TIP_R * px)
+        let far = std.f64.hypot(a.spot.x - hub.x, a.spot.y - hub.y)
+        if far <= hub.r + a.spot.r { continue }
+        if out.find_index({ o => std.f64.hypot(o.spot.x - a.spot.x, o.spot.y - a.spot.y) < TIP_R * px }) is .Some(k) { out[k].wrote = out[k].wrote || a.wrote; continue }
+        out.push(a)
+    }
+    out
+}
+
+/// Goes on by `ms`. `key` is the step the mark is at, or 0, `at` where that is. True while something moves.
+pub fn Fans.step(mut f: Fans, key: u64, at: Spot, tips: Vec<FanEnd>, zoom: f64, ms: f64) -> bool {
+    let moving = false
+    if key != 0 && tips.len() > 0 && !f.all.any({ a => a.key == key }) { f.all.push(Fan { key }) }
+    let px = stepped_px(1.0 / zoom)
+    let hub = Spot { x: at.x, y: at.y, r: std.f64.max(at.r, MARK_R * px) }
+    for a in mut f.all {
+        let on = a.key == key
+        let want: f64 = if on { 1.0 } else { 0.0 }
+        if a.light != want { a.light = glide(a.light, want, ms, if on { 80.0 } else { 170.0 }); moving = true }
+        if !on { continue }
+        a.tips = tips_apart(hub, tips, px)
+        let ends: Vec<Ends> = [Ends { key: t.key, a: hub, b: t.spot } for t in a.tips]
+        if a.ropes.hang(hub, move ends, px, ms, .None, 0) { moving = true }
+        if a.grown < 1.0 { a.grown = std.f64.min(1.0, a.grown + ms / GROW_MS); moving = true }
+    }
+    f.all = f.all.filter({ a => a.light > 0.0 })
+    moving
+}
+
+pub fn Fans.draw(f: Fans, m: DiskMap, much: f64, wrote: u32, read: u32, mut out: Vec<Wire>) {
+    let whose: Vec<u64> = []
+    for a in f.all {
+        let looks: Vec<Shade_> = []
+        for c in a.ropes.all {
+            let hot = a.tips.any({ t => t.key == c.key && t.wrote })
+            let tint = if hot { wrote } else { read }
+            looks.push(Shade_ { width: if hot { 1.7 } else { 1.1 }, light: if hot { 0.85 } else { 0.55 }, from: tint, to: tint, glow: if hot { 0.3 } else { 0.1 } })
+        }
+        a.ropes.draw(m, smooth(a.grown), a.light * much, looks, mut out, mut whose)
+        for t in a.tips { let p = seen_at(m, t.spot); push_line(mut out, p, p, if t.wrote { 5.0 } else { 3.6 }, a.light * much * smooth((a.grown - 0.6) / 0.4) * 0.9, if t.wrote { wrote } else { read }, m) }
+    }
+}
+
+/// The files it leads to now.
+pub fn Fans.now(f: Fans, key: u64) -> Vec<FanEnd> { for a in f.all { if a.key == key { return a.tips.clone() } }; [] }

@@ -143,30 +143,50 @@ pub fn Growth.unpack(raw: [u8]) -> Growth {
 
 priv fn grew(t: Tree, id: u32) -> i64 { t.dirs[id.to_u64()].total - t.dirs[id.to_u64()].base }
 
-/// The project a folder belongs to, or the folder itself when it's in none.
-/// In a worktree `.git` is a file, which only the disk knows about.
-priv fn owner_of(t: Tree, id: u32) -> u32 needs { DiskSys } {
-    let at = id
-    while at != NONE && at != 0u32 {
-        if t.child(at, b".git") != NONE || list_files(std.bytes.of_str(path_str(t, at))).any({ f => f.name == ".git" }) { return at }
-        at = t.dirs[at.to_u64()].up
+/// A folder on the way from one that grew up to the root.
+pub struct Rung { pub id: u32, pub path: str, pub grew: i64, pub owns: bool }
+
+/// What grew most since the baseline, each with the folders above it up to its project. Reads nothing from the disk.
+pub fn Tree.climbs(t: Tree, most: u64, least: i64) -> Vec<Vec<Rung>> {
+    let out: Vec<Vec<Rung>> = []
+    for m in t.movers(most, least) {
+        let way: Vec<Rung> = []
+        let at = m.0
+        while at != NONE && at != 0u32 {
+            let owns = t.child(at, b".git") != NONE
+            way.push(Rung { id: at, path: path_str(t, at), grew: grew(t, at), owns })
+            if owns { break }
+            at = t.dirs[at.to_u64()].up
+        }
+        if way.len() > 0 { out.push(move way) }
     }
-    id
+    out
 }
 
-/// What grew most since the baseline, one entry per project and the biggest first. Folders of the same
-/// name in several projects would say nothing.
-pub fn Tree.grown(t: Tree, most: u64, least: i64) -> Vec<(u32, i64)> needs { DiskSys } {
-    let out: Vec<(u32, i64)> = []
-    for m in t.movers(60, least) {
-        let id = owner_of(t, m.0)
-        if !out.any({ o => o.0 == id }) { out.push((id, grew(t, id))) }
+/// What grew most, one entry per project and the biggest first. Folders of the same name in several projects would
+/// say nothing. One that's in no project counts itself.
+/// In a worktree `.git` is a file, which only the disk knows about, so this isn't for the window's thread.
+pub fn owners(climbs: Vec<Vec<Rung>>, most: u64, least: i64) -> Vec<Rung> needs { DiskSys } {
+    let out: Vec<Rung> = []
+    // Most of them have the same folders above them.
+    let asked: Map<u32, bool> = Map.new<u32, bool>()
+    for way in climbs {
+        let mine = way[0].clone()
+        for r in way {
+            let owns = r.owns
+            if !owns { if asked.contains(r.id) { owns = asked.get(r.id) ?? false } else { owns = list_files(std.bytes.of_str(r.path)).any({ f => f.name == ".git" }); asked.insert(r.id, owns) } }
+            if owns { mine = r.clone(); break }
+        }
+        if !out.any({ o => o.id == mine.id }) { out.push(move mine) }
     }
-    out.retain({ o => o.1 >= least })
-    out.sort_by_key({ o => -o.1 })
+    out.retain({ o => o.grew >= least })
+    out.sort_by_key({ o => -o.grew })
     out.truncate(most)
     out
 }
+
+/// How many folders are looked at for the few that are told.
+pub const CLIMBS: u64 = 60
 
 /// Where in a folder most of its growth is, as a path below it. Empty when it's all over the place.
 pub fn Tree.mostly(t: Tree, id: u32) -> str {

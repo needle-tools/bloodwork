@@ -1,0 +1,30 @@
+namespace bloodwork
+
+priv fn far_away(n: u64) -> Vec<FanEnd> { [FanEnd { key: i, spot: Spot { x: 1.0, y: 0.02 * i.to_f64(), r: 0.01 }, wrote: i == 1 } for i in 0..n] }
+priv fn whole_view() -> DiskMap { let m = DiskMap { w: 1200.0, h: 800.0, half: Pt { x: 1.0, y: 1.0 } }; m.cam = m.home(); m }
+
+test "a step with several files gets a line to each, tied together, and they go when the mark goes on" {
+    let m = whole_view()
+    let f = Fans {}
+    let at = Spot { x: -0.8, y: 0.0, r: 0.01 }
+    for _i in 0..90 { let _ = f.step(7, at, far_away(5), m.cam.zoom, 16.0) }
+    assert !f.step(7, at, far_away(5), m.cam.zoom, 16.0)
+    assert f.now(7).len() == 5
+    let (all, ties): (Vec<Wire>, u64) = ([], f.all[0].ropes.bands.len())
+    f.draw(m, 1.0, WROTE, LOOKED, mut all)
+    assert all.len() >= 10 && ties >= 2
+    // The next step has one file only.
+    assert f.step(8, at, [], m.cam.zoom, 16.0)
+    assert f.now(8).len() == 0 && f.all.len() == 1
+    for _i in 0..120 { let _ = f.step(8, at, [], m.cam.zoom, 16.0) }
+    assert f.all.len() == 0
+}
+
+test "files under the mark get no line, and those at one spot share it" {
+    let hub = Spot { x: 0.0, y: 0.0, r: 0.1 }
+    let ends: Vec<FanEnd> = [FanEnd { key: 1, spot: Spot { x: 0.05, y: 0.0, r: 0.01 }, wrote: true }, FanEnd { key: 2, spot: Spot { x: 0.9, y: 0.0, r: 0.01 }, wrote: false }, FanEnd { key: 3, spot: Spot { x: 0.9005, y: 0.0, r: 0.01 }, wrote: true }]
+    let left = tips_apart(hub, ends, 0.001)
+    assert left.len() == 1 && left[0].key == 2 && left[0].wrote
+    // From close up there's room for both.
+    assert tips_apart(hub, ends, 0.0001).len() == 2
+}

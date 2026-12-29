@@ -63,7 +63,7 @@ Press L to follow every session at work: Claude Code, Codex, opencode and pi, ne
 
 ![Five agent sessions at work on the map, one of them waiting for an answer](docs/live.webp)
 
-Click one to follow only that. While a command runs, you see what it prints, how its tests go and which programs are at work. Every step is listed: point at one to read the command, its output and the file it's about, be it code, a picture or a 3D model. Subagents are one row each, and a click takes you to their own steps.
+Click one to follow only that. While a command runs, you see what it prints, how its tests go and which programs are at work. Every step is listed: point at one to read the command, its output and the file it's about, be it code, a picture or a 3D model. When a command works with several files, the map shows them all, tied to the step. The slider below the list goes from questions and answers only to every file of every step. Subagents are one row each, and a click takes you to their own steps.
 
 Drag the timeline to go back and replay what happened, and press Live to return to now. When it's done, you see what it did: the projects it worked in, where code grew or shrank, its tools, time and cost.
 
