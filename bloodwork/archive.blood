@@ -349,7 +349,13 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
     // There may be some that nobody has looked through.
     let look_for_keys = true
     let checkouts: Map<str, str> = Map.new<str, str>()
-    if list.len() > 0 { study.with { mut s => s.briefs = brief(list, s.roots); flag(mut s.briefs, s.checked); s.sessions = move list; s.told_of += 1; s.version += 1 }; tell_menu(study) }
+    if list.len() > 0 {
+        let roots = study.with { mut s => s.roots.clone() }
+        let briefs = brief(list, roots)
+        flag(mut briefs, checked)
+        study.with { mut s => s.briefs = move briefs; s.sessions = move list; s.told_of += 1; s.version += 1 }
+        tell_menu(study)
+    }
     loop {
         let (stop, now_round, roots) = study.with { mut s => (s.stop, s.round, if s.round != round { s.roots.clone() } else { [] }) }
         if stop || (unsaved && std.perf.now_ns() - saved > SAVE_NS) {
@@ -362,7 +368,10 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
             stale = false
             roots = study.with { mut s => s.roots.clone() }
             round = now_round
-            study.with { mut s => if s.round == round { s.briefs = brief(s.sessions, roots); flag(mut s.briefs, s.checked); s.told_of += 1; s.version += 1 } }
+            let briefs = brief(sessions_of(study), roots)
+            let its_checked = study.with { mut s => s.checked.clone() }
+            flag(mut briefs, its_checked)
+            study.with { mut s => if s.round == round { std.mem.swap(mut s.briefs, mut briefs); s.told_of += 1; s.version += 1 } }
             DesktopSys.send('c')
         }
         let pause = study.with { mut s => match s.gaze { .Here => LOOK_EVERY_NS, .Beside => 5 * LOOK_EVERY_NS, .Away => LOOK_AWAY_NS } }
@@ -376,9 +385,7 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
             let fresh = study.with { mut s => news_in(s.sessions, now) }
             if fresh > 0 {
                 if fresh > 2_000_000_000 { note(study, "Reading sessions") }
-                // One at a time, or the window would wait for all of them. Nobody else changes the list.
-                let old: Vec<Session> = []
-                for i in 0..study.with({ mut s => s.sessions.len() }) { old.push(study.with { mut s => s.sessions[i].clone() }) }
+                let old = sessions_of(study)
                 let news = changed_files(old, now)
                 let (all, _read) = read_transcripts(move old, now, 6, words)
                 // Everyone else's places have been through this.
@@ -434,6 +441,14 @@ pub fn save_checked(all: Vec<Checked>, file: str) needs { std.sys.Fs } {
     let .Some(f) = Saver.open(file) else { return }
     f.b.push_bytes(pack_checked(all).view_of())
     let _ = f.finish()
+}
+
+/// A copy of all sessions, one at a time, or the window would wait for all of them. Only the one who asks changes the
+/// list.
+priv fn sessions_of(study: Mutex<Study>) -> Vec<Session> {
+    let all: Vec<Session> = []
+    for i in 0..study.with({ mut s => s.sessions.len() }) { all.push(study.with { mut s => s.sessions[i].clone() }) }
+    all
 }
 
 priv fn save_sessions(study: Mutex<Study>, keep: str) needs { std.sys.Fs } {
