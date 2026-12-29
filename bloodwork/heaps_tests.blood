@@ -27,3 +27,25 @@ test "settings for files keep" {
     let r = Settings.parse(s.text())
     assert !r.wrap && !r.contents && Settings.parse("").wrap
 }
+
+test "a large project is added up in several steps, with the same result" {
+    let t = Tree.new("/g")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 0, 0u32, ["a"]), mut more)
+    let a = t.child(0u32, "a")
+    let parts: Vec<str> = []
+    for i in 0..700 { parts.push("part$i") }
+    let _ = t.merge(listing(a, true, 0, 0u32, parts), mut more)
+    for i in 0..700 {
+        let d = t.child(a, "part$i")
+        let _ = t.merge(listing(d, true, 0, 0u32, ["node_modules"]), mut more)
+        let _ = t.merge(listing(t.child(d, "node_modules"), true, 1000, 1u32, []), mut more)
+    }
+    let p = Piling.new([a], [false])
+    p.step(t)
+    assert !p.done()
+    let steps: u64 = 1
+    while !p.done() { p.step(t); steps += 1 }
+    let all = p.heaps()
+    assert steps > 2 && all.len() == 1 && all[0].bytes == 700_000
+}

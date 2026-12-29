@@ -26,6 +26,8 @@ pub struct Piling {
     is_project: Map<u32, u64> = Map.new<u32, u64>()
     names: Vec<(str, str)> = []
     out: Vec<Heap> = []
+    /// The folders of the current project that are still to be looked into.
+    todo: Vec<u32> = []
 }
 
 /// `quiet` says for each project whether nobody works on it now.
@@ -45,24 +47,27 @@ priv fn Piling.filled_with(p: Piling, name: [u8]) -> u64 {
     NOWHERE
 }
 
-pub fn Piling.done(p: Piling) -> bool { p.at >= p.ids.len() }
+pub fn Piling.done(p: Piling) -> bool { p.at >= p.ids.len() && p.todo.len() == 0 }
 
-/// Adds up the next project. A folder inside of one that counts already isn't counted again, and
+/// How many folders a step looks into. A project can have a hundred thousand.
+priv const PILE_STEP: u64 = 256
+
+/// Goes on with a project, or starts with the next one. A folder inside of one that counts already isn't counted again, and
 /// neither is a project in a project.
 pub fn Piling.step(mut p: Piling, t: Tree) {
-    let i = p.at
-    p.at += 1
-    if p.ids[i].to_u64() >= t.dirs.len() || t.is_free(p.ids[i]) { return }
-    let todo: Vec<u32> = [p.ids[i]]
-    while todo.len() > 0 {
-        let id = todo.pop() ?? break
+    if p.todo.len() == 0 { p.todo.push(p.ids[p.at]); p.at += 1 }
+    let i = p.at - 1
+    for _n in 0..PILE_STEP {
+        let id = p.todo.pop() ?? break
+        // It may be gone since the last step.
+        if id.to_u64() >= t.dirs.len() || t.is_free(id) { continue }
         let at = t.dirs[id.to_u64()].first
         while at != NONE {
             let d = t.dirs[at.to_u64()]
             let which = p.filled_with(t.name(at))
             // Only Unity's folder of that name is one that Unity fills.
             if which != NOWHERE { if p.names[which].0 == "Library" && t.child(id, std.bytes.of_str("Assets")) == NONE { which = NOWHERE } }
-            if which == NOWHERE { if d.first != NONE && (p.is_project.get(at) ?? NOWHERE) == NOWHERE { todo.push(at) } } else {
+            if which == NOWHERE { if d.first != NONE && (p.is_project.get(at) ?? NOWHERE) == NOWHERE { p.todo.push(at) } } else {
                 let kind = p.names[which].1.clone()
                 let k = p.out.find_index({ h => h.kind == kind }) ?? NOWHERE
                 if k == NOWHERE { k = p.out.len(); p.out.push(Heap { kind: kind.clone() }) }
