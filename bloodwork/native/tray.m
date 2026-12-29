@@ -679,6 +679,16 @@ static void grab(NSWindow *w, NSEvent *e, NSInteger clicks) {
     if ([what isEqualToString:@"Minimize"]) [w miniaturize:nil]; else [w zoom:nil];
 }
 
+// The system keeps the release to itself, and the window would think that it's still pressed. It's told once the
+// button is up, because a release that comes earlier can end the move before it began.
+static void release_after(NSWindow *w) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (NSEvent.pressedMouseButtons & 1) { release_after(w); return; }
+        NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:w.mouseLocationOutsideOfEventStream modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:0];
+        if (up) [NSApp postEvent:up atStart:NO];
+    });
+}
+
 void bloodwork_grab(uint64_t clicks) {
     const uint8_t n = '0' + (uint8_t)(clicks % 10);
     if (kept_in("grab", &n, 1) || !g_held) return;
@@ -686,11 +696,7 @@ void bloodwork_grab(uint64_t clicks) {
         NSWindow *w = g_held.window;
         // When the button is up again there's nothing to move.
         if (clicks == 2 || (NSEvent.pressedMouseButtons & 1)) grab(w, g_held, (NSInteger)clicks);
-        // The system keeps the release to itself, and the window would think that it's still pressed.
-        if (w && clicks == 1) {
-            NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:g_held.locationInWindow modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:0];
-            if (up) [NSApp postEvent:up atStart:NO];
-        }
+        if (w && clicks == 1) release_after(w);
     }
 }
 
