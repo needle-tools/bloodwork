@@ -167,7 +167,7 @@ void bloodwork_tray_open(uint64_t window) { if (kept_in(NULL, NULL, 0)) return;
         hear_right_clicks();
         show_in_dock(window != 0);
         g_item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-        g_item.button.image = icon_of(0, @[]);
+        g_item.button.image = icon_of(0, @[], 0);
         g_item.button.imagePosition = NSImageLeading;
         NSMenu *menu = [NSMenu new];
         menu.autoenablesItems = NO;
@@ -268,8 +268,8 @@ void bloodwork_tray_status(const uint8_t *line, uint64_t line_len, uint64_t busy
 static void show_icon(void) {
     NSArray<NSNumber *> *grown = dots_of(0);
     // A redrawn icon that looks the same would only wake the menu bar.
-    NSString *now = [NSString stringWithFormat:@"%ld %d %@", lround(g_growth.alarm * 50), g_growth.easing, [grown componentsJoinedByString:@" "]];
-    if (g_item && !g_scan && ![now isEqualToString:g_shown]) { g_shown = now; g_item.button.image = icon_of(g_growth.alarm, grown); }
+    NSString *now = [NSString stringWithFormat:@"%ld %d %lu %@", lround(g_growth.alarm * 50), g_growth.easing, (unsigned long)g_growth.red, [grown componentsJoinedByString:@" "]];
+    if (g_item && !g_scan && ![now isEqualToString:g_shown]) { g_shown = now; g_item.button.image = icon_of(g_growth.alarm, grown, g_growth.red); }
     NSString *free = g_growth.words.firstObject ?: @"", *more = grown.count == 0 ? @"Nothing grew much lately" : grown.count == 1 ? @"One place grew lately" : [NSString stringWithFormat:@"%lu places grew lately", (unsigned long)grown.count];
     g_item.button.title = g_shows & 1 && free.length ? [@" " stringByAppendingString:free] : @"";
     g_item.button.toolTip = [NSString stringWithFormat:@"%@\n%@", free, more];
@@ -277,12 +277,13 @@ static void show_icon(void) {
 }
 
 static void fill_movers(void);
-void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t size, double alarm, uint64_t easing, const uint8_t *said, uint64_t said_len) {
+void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t size, double alarm, uint64_t easing, uint64_t red, const uint8_t *said, uint64_t said_len) {
     @autoreleasepool {
         g_growth.points = [NSData dataWithBytes:points length:points_len];
         g_growth.size = size;
         g_growth.alarm = alarm;
         g_growth.easing = easing != 0;
+        g_growth.red = red;
         g_growth.words = [text(said, said_len) componentsSeparatedByString:@"\n"];
         show_icon();
         // What's under the pointer may be another time now.

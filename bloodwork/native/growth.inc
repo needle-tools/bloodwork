@@ -5,7 +5,7 @@
 #define CHART_W 300.0
 #define CHART_H 160.0
 
-static struct { NSData *points; int64_t size; double alarm; bool easing; NSArray<NSString *> *words; int range; } g_growth;
+static struct { NSData *points; int64_t size; double alarm; bool easing; NSUInteger red; NSArray<NSString *> *words; int range; } g_growth;
 
 // How much fits on the disk, and what's free on it, counting what macOS would clear away by itself.
 uint64_t bloodwork_disk_room(const uint8_t *path, uint64_t len, uint8_t *out, uint64_t room) {
@@ -51,17 +51,18 @@ static void draw_cell(double x, double y, double r, double size, double heat, NS
 static double heat_of(double level) { return level >= .6 && !g_growth.easing ? 1 : 0; }
 
 // The cell in the middle is the disk, and fills as that does. The six around it are the rows of the
-// menu, clockwise from the top: one for each place that grew, with a dot for how much.
+// menu, clockwise from the top: one for each place that grew, with a dot for how much. When the disk is nearly
+// full, the first `red` of them are red whatever grew.
 // Without red it's a template, which the menu bar colours as it likes.
-static NSImage *icon_of(double alarm, NSArray<NSNumber *> *grown) {
-    BOOL calm = alarm < .02;
+static NSImage *icon_of(double alarm, NSArray<NSNumber *> *grown, NSUInteger red) {
+    BOOL calm = alarm < .02 && !red;
     for (NSNumber *g in grown) if (heat_of(g.doubleValue) > 0) calm = NO;
     NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect box) {
         const double r = 2.5, far = 6.3, x = NSMidX(box), y = NSMidY(box);
         NSColor *line = calm ? NSColor.blackColor : NSColor.labelColor;
         for (NSUInteger i = 0; i < 6; i++) {
             const double turn = M_PI / 2 - (double)i * M_PI / 3, level = i < grown.count ? grown[i].doubleValue : 0;
-            draw_cell(x + cos(turn) * far, y + sin(turn) * far, r, level, heat_of(level), line);
+            draw_cell(x + cos(turn) * far, y + sin(turn) * far, r, i < red ? 1 : level, i < red ? 1 : heat_of(level), line);
         }
         draw_cell(x, y, r, alarm < .02 ? 0 : alarm, alarm < .02 ? 0 : part_of(.4 + alarm), line);
         return YES;
@@ -341,7 +342,7 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
                 for (int i = 0; i < 10; i++) {
                     NSMutableArray<NSNumber *> *grown = [NSMutableArray new];
                     if (i < 9) for (int k = 1; k < 7; k++) [grown addObject:@(shown[i][k])];
-                    NSImage *icon = icon_of(i < 9 ? shown[i][0] : g_growth.alarm, i < 9 ? grown : dots_of(0));
+                    NSImage *icon = icon_of(i < 9 ? shown[i][0] : g_growth.alarm, i < 9 ? grown : dots_of(0), i < 9 ? 0 : g_growth.red);
                     if (icon.template) { NSImage *t = [icon copy]; t.template = NO; icon = t; if (dark) continue; }
                     [icon drawInRect:NSMakeRect(20 + i * 56, h * dark + 8, 36, 36) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
                     [icon drawInRect:NSMakeRect(620 + i * 30, h * dark + 18, 18, 18) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
