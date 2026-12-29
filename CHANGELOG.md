@@ -18,7 +18,7 @@
 - Fixed blurred projects and lines in the background reacting to the pointer.
 - Fixed names on the map staying sharp behind panels.
 - Fixed the text of panels showing through the card at the pointer and through tooltips.
-- Fixed the menu bar icon staying mostly grey on a nearly full disk: its dots now turn red one after another as space runs out.
+- Fixed the menu bar icon staying mostly grey on a nearly full disk: below 20 GB all its dots are filled, below 3 GB two of them are red, and below 1 GB all.
 
 ## 1.3.0 – 2026-12-28 – Live cells
 

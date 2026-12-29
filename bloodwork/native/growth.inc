@@ -5,7 +5,7 @@
 #define CHART_W 300.0
 #define CHART_H 160.0
 
-static struct { NSData *points; int64_t size; double alarm; bool easing; NSUInteger red; NSArray<NSString *> *words; int range; } g_growth;
+static struct { NSData *points; int64_t size; double alarm; NSUInteger shortage; NSArray<NSString *> *words; int range; } g_growth;
 
 // How much fits on the disk, and what's free on it, counting what macOS would clear away by itself.
 uint64_t bloodwork_disk_room(const uint8_t *path, uint64_t len, uint8_t *out, uint64_t room) {
@@ -46,25 +46,26 @@ static void draw_cell(double x, double y, double r, double size, double heat, NS
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x - d, y - d, d * 2, d * 2)] fill];
 }
 
-// What grew is red from about 700 MB, unless the disk got emptier all the same. In between would only
-// be a muddy colour.
-static double heat_of(double level) { return level >= .6 && !g_growth.easing ? 1 : 0; }
-
 // The cell in the middle is the disk, and fills as that does. The six around it are the rows of the
-// menu, clockwise from the top: one for each place that grew, with a dot for how much. When the disk is nearly
-// full, the first `red` of them are red whatever grew.
+// menu, clockwise from the top: one for each place that grew, with a dot for how much. Red is only for a disk
+// with next to nothing left. See `shortage` in growth.blood.
+static double level_of(NSUInteger i, double alarm, NSArray<NSNumber *> *grown, NSUInteger shortage) {
+    if (shortage) return 1;
+    if (i == 0) return alarm < .02 ? 0 : alarm;
+    return i <= grown.count ? grown[i - 1].doubleValue : 0;
+}
+static bool is_red(NSUInteger i, NSUInteger shortage) { return shortage > 2 || (shortage == 2 && i < 2); }
+
 // Without red it's a template, which the menu bar colours as it likes.
-static NSImage *icon_of(double alarm, NSArray<NSNumber *> *grown, NSUInteger red) {
-    BOOL calm = alarm < .02 && !red;
-    for (NSNumber *g in grown) if (heat_of(g.doubleValue) > 0) calm = NO;
+static NSImage *icon_of(double alarm, NSArray<NSNumber *> *grown, NSUInteger shortage) {
+    BOOL calm = shortage < 2;
     NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect box) {
         const double r = 2.5, far = 6.3, x = NSMidX(box), y = NSMidY(box);
         NSColor *line = calm ? NSColor.blackColor : NSColor.labelColor;
-        for (NSUInteger i = 0; i < 6; i++) {
-            const double turn = M_PI / 2 - (double)i * M_PI / 3, level = i < grown.count ? grown[i].doubleValue : 0;
-            draw_cell(x + cos(turn) * far, y + sin(turn) * far, r, i < red ? 1 : level, i < red ? 1 : heat_of(level), line);
+        for (NSUInteger i = 0; i < 7; i++) {
+            const double turn = M_PI / 2 - ((double)i - 1) * M_PI / 3, away = i ? far : 0;
+            draw_cell(x + cos(turn) * away, y + sin(turn) * away, r, level_of(i, alarm, grown, shortage), is_red(i, shortage), line);
         }
-        draw_cell(x, y, r, alarm < .02 ? 0 : alarm, alarm < .02 ? 0 : part_of(.4 + alarm), line);
         return YES;
     }];
     image.template = calm;
@@ -74,7 +75,7 @@ static NSImage *icon_of(double alarm, NSArray<NSNumber *> *grown, NSUInteger red
 
 // The same for the Dock, put together from the drawings of tools/make-dock-icon.py: the slide, and below it a row
 // each of empty, filled and red cells.
-static NSImage *dock_icon(double alarm, NSArray<NSNumber *> *grown, NSUInteger red) {
+static NSImage *dock_icon(double alarm, NSArray<NSNumber *> *grown, NSUInteger shortage) {
     enum { SLIDE = 512, BOX = 168 };
     static const uint8_t raw[] = {
 #embed "dock.png"
@@ -91,13 +92,9 @@ static NSImage *dock_icon(double alarm, NSArray<NSNumber *> *grown, NSUInteger r
     CGContextDrawImage(c, CGRectMake(0, 0, SLIDE, SLIDE), slide);
     CGImageRelease(slide);
     for (NSUInteger i = 0; i < 7; i++) {
-        const double turn = M_PI / 2 - ((double)i - 1) * M_PI / 3, far = i ? 122 : 0, level = i ? (i <= grown.count ? grown[i - 1].doubleValue : 0) : alarm < .02 ? 0 : alarm;
-        const double heat = i == 0 ? (level > 0 ? part_of(.4 + alarm) : 0) : i <= red ? 1 : heat_of(level);
+        const double turn = M_PI / 2 - ((double)i - 1) * M_PI / 3, far = i ? 122 : 0;
         const CGRect at = CGRectMake(SLIDE / 2 + cos(turn) * far - BOX / 2, SLIDE / 2 + sin(turn) * far - BOX / 2, BOX, BOX);
-        if (heat < 1) CGContextDrawImage(c, at, part[level > 0 ? 1 : 0][i]);
-        CGContextSetAlpha(c, heat);
-        if (heat > 0) CGContextDrawImage(c, at, part[2][i]);
-        CGContextSetAlpha(c, 1);
+        CGContextDrawImage(c, at, part[is_red(i, shortage) ? 2 : level_of(i, alarm, grown, shortage) > 0 ? 1 : 0][i]);
     }
     CGContextFlush(c);
     NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(SLIDE, SLIDE)];
@@ -129,7 +126,7 @@ static NSImage *scan_icon(double part, NSColor *ink) {
 // The dot of one row, as it is in the icon.
 static NSImage *dot_of(double level) {
     NSImage *image = [NSImage imageWithSize:NSMakeSize(12, 12) flipped:NO drawingHandler:^BOOL(NSRect box) {
-        draw_cell(NSMidX(box), NSMidY(box), 4.5, level, heat_of(level), NSColor.labelColor);
+        draw_cell(NSMidX(box), NSMidY(box), 4.5, level, 0, NSColor.labelColor);
         return YES;
     }];
     return image;
@@ -371,11 +368,11 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
                 [(dark ? [NSColor colorWithWhite:.16 alpha:1] : [NSColor colorWithWhite:.95 alpha:1]) setFill];
                 NSRectFill(NSMakeRect(0, h * dark, w, h));
                 // From nothing at all to everything, and the one for what's in the list.
-                static const double shown[9][7] = { { 0 }, { 0, .2 }, { 0, .5, .3, .2 }, { .2, .65, .4 }, { .5, .7, .5, .3, .2 }, { 1 }, { 1, .3, .2 }, { 1, .8, .6, .4, .3, .2 }, { 1, 1, 1, 1, 1, 1, 1 } };
+                static const double shown[9][8] = { { 0 }, { 0, .2 }, { 0, .5, .3, .2 }, { .2, .65, .4 }, { .5, .7, .5, .3, .2 }, { .8, 1, .8, .6, .4, .3, .2 }, { [7] = 1 }, { [7] = 2 }, { [7] = 3 } };
                 for (int i = 0; i < 10; i++) {
                     NSMutableArray<NSNumber *> *grown = [NSMutableArray new];
                     if (i < 9) for (int k = 1; k < 7; k++) [grown addObject:@(shown[i][k])];
-                    NSImage *icon = icon_of(i < 9 ? shown[i][0] : g_growth.alarm, i < 9 ? grown : dots_of(0), i < 9 ? 0 : g_growth.red);
+                    NSImage *icon = icon_of(i < 9 ? shown[i][0] : g_growth.alarm, i < 9 ? grown : dots_of(0), i < 9 ? (NSUInteger)shown[i][7] : g_growth.shortage);
                     if (icon.template) { NSImage *t = [icon copy]; t.template = NO; icon = t; if (dark) continue; }
                     [icon drawInRect:NSMakeRect(20 + i * 56, h * dark + 8, 36, 36) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
                     [icon drawInRect:NSMakeRect(620 + i * 30, h * dark + 18, 18, 18) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
@@ -388,7 +385,7 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
                 for (int i = 0; i < 10 && !g_moved.count; i++) {
                     NSMutableArray<NSNumber *> *grown = [NSMutableArray new];
                     if (i < 9) for (int k = 1; k < 7; k++) [grown addObject:@(shown[i][k])];
-                    [dock_icon(i < 9 ? shown[i][0] : g_growth.alarm, grown, i < 9 ? 0 : g_growth.red) drawInRect:NSMakeRect(330 + i * 60, h * dark + h - 58, 58, 58) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+                    [dock_icon(i < 9 ? shown[i][0] : g_growth.alarm, grown, i < 9 ? (NSUInteger)shown[i][7] : g_growth.shortage) drawInRect:NSMakeRect(330 + i * 60, h * dark + h - 58, 58, 58) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
                 }
                 const int was = g_growth.range;
                 // The first two with their biggest change picked.

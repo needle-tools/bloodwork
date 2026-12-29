@@ -40,6 +40,8 @@ pub struct Pulse {
     /// Free when it was last asked, and how long until it's asked again.
     last: i64 = -1
     pub pace: u64 = EASY_MS
+    /// What the icon says about it.
+    short: u64 = 0
 }
 priv const EASY_MS: u64 = 10_000
 priv const HASTY_MS: u64 = 2000
@@ -56,6 +58,16 @@ pub fn Pulse.beat(mut p: Pulse, free: i64) -> bool {
     if free > p.base - SPIKE || (p.low < p.base && free > p.low - SPIKE / 2) { return false }
     p.low = free
     true
+}
+
+/// Whether the icon has to change for what's free now. It goes back only with some room above the limit, or it would
+/// flicker there.
+pub fn Pulse.turned(mut p: Pulse, free: i64) -> bool {
+    let now = shortage(free)
+    if now < p.short { now = shortage(free - free / 10) }
+    let turned = now != p.short
+    p.short = now
+    turned
 }
 
 /// Notes what's free now, for when to ask again. `tight` is when memory runs out, which soon fills the disk.
@@ -737,7 +749,9 @@ priv fn feel(live: Mutex<Live>, pulse: Mutex<Pulse>, root: str) -> bool needs { 
     if free < 0 { return false }
     let tight = EventSys.tight() == 1
     pulse.with { mut p => p.note(free, tight) }
-    if pulse.with({ mut p => p.beat(free) }) { let g = glimpse_now(live, root, false); pulse.with { mut p => p.peak = g.clone() } }
+    let low = pulse.with({ mut p => p.beat(free) })
+    let turned = pulse.with({ mut p => p.turned(free) })
+    if low || turned { let g = glimpse_now(live, root, false); if low { pulse.with { mut p => p.peak = g.clone() } } }
     pulse.with { mut p => p.jumped(free) }
 }
 

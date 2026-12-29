@@ -74,26 +74,20 @@ pub fn Growth.days_left(g: Growth) -> Option<f64> {
 
 priv fn ramp(x: f64, from: f64, to: f64) -> f64 { std.f64.max(0.0, std.f64.min(1.0, (x - from) / (to - from))) }
 
-/// Room that was just made counts, unless there's still next to nothing.
-priv fn Growth.unrelieved(g: Growth) -> f64 {
-    if g.free() <= 10_000_000_000 { 1.0 } else { 1.0 - ramp(-g.over(DAY).0.to_f64() / g.free().to_f64(), 0.0, 0.5) }
+/// How little is left, for the icon: 0 is enough, at 1 all dots are filled, at 2 two of them are red, and at 3 all.
+pub fn shortage(free: i64) -> u64 {
+    if free < 1_000_000_000 { 3 } else if free < 3_000_000_000 { 2 } else if free < 20_000_000_000 { 1 } else { 0 }
 }
-
-/// How many of the six outer dots of the icon are red because the disk is nearly full, whatever grew: the first
-/// below 5 % or 50 GB, and all of them at 1 % or 5 GB.
-pub fn Growth.red_dots(g: Growth) -> u64 {
-    if g.size <= 0 || g.samples.len() == 0 { return 0 }
-    let size = g.size.to_f64()
-    let short = ramp(g.free().to_f64(), std.f64.min(5.0e10, size * 0.05), std.f64.min(5.0e9, size * 0.01))
-    (short * g.unrelieved() * 6.0 + 0.5).to_u64()
-}
+pub fn Growth.shortage(g: Growth) -> u64 { if g.size <= 0 || g.samples.len() == 0 { 0 } else { shortage(g.free()) } }
 
 /// How bad things are, from 0 to 1: little space left, soon full, or a lot at once. A big disk that
 /// just sits there is fine.
 pub fn Growth.alarm(g: Growth) -> f64 {
     if g.size <= 0 || g.samples.len() == 0 { return 0.0 }
     let size = g.size.to_f64()
-    let space = if g.free() > 250_000_000_000 { 0.0 } else { ramp(g.free().to_f64() / size, 0.12, 0.01) * g.unrelieved() }
+    let space = if g.free() > 250_000_000_000 { 0.0 } else { ramp(g.free().to_f64() / size, 0.12, 0.01) }
+    // Room that was just made counts, unless there's still next to nothing.
+    if g.free() > 10_000_000_000 { space *= 1.0 - ramp(-g.over(DAY).0.to_f64() / g.free().to_f64(), 0.0, 0.5) }
     let soon = if g.days_left() is .Some(d) { ramp(1.0 / std.f64.max(d, 0.01), 1.0 / 45.0, 0.5) } else { 0.0 }
     let burst = ramp(g.over(DAY).0.to_f64() / size, 0.01, 0.08)
     std.f64.max(space, std.f64.max(soon, burst))

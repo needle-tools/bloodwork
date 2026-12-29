@@ -47,7 +47,7 @@ enum { WIDE = 332, CHART_W = 300, CHART_H = 160, PAD = 16, ROWS = 6, SESSIONS = 
 
 static SRWLOCK g_mu = SRWLOCK_INIT;
 // What Blood said last. Guarded by g_mu; the thread works on a copy of the pointers under it.
-static struct { int64_t *points; uint64_t count; int64_t size; double alarm; bool easing, busy; uint64_t red; wchar_t *words, *moved, *steps, *recent, *line; } g_said;
+static struct { int64_t *points; uint64_t count; int64_t size; double alarm; bool busy; uint64_t shortage; wchar_t *words, *moved, *steps, *recent, *line; } g_said;
 static int g_range;
 // The time that was clicked in the diagram, or 0.
 static double g_pin;
@@ -98,7 +98,14 @@ static void draw_cell(void *g, double x, double y, double r, double size, double
     }
     dot(g, x, y, r * (.5 + .5 * size), argb(mixed(line, red, heat), 1));
 }
-static double heat_of(double level) { return level >= .6 && !g_said.easing ? 1 : 0; }
+// Of the seven cells of the icon, with the middle one first. Red is only for a disk with next to nothing left. See
+// `shortage` in growth.blood.
+static double level_of(size_t i, double alarm, const double *grown, size_t many, uint64_t shortage) {
+    if (shortage) return 1;
+    if (i == 0) return alarm < .02 ? 0 : alarm;
+    return i <= many ? grown[i - 1] : 0;
+}
+static bool is_red(size_t i, uint64_t shortage) { return shortage > 2 || (shortage == 2 && i < 2); }
 
 // ---- The lists: a time and a name in the first line, then a line for each row, with tabs in between
 
@@ -403,7 +410,7 @@ static double lay(Pen *p, Sheet *s, int range, double over, double shown, int ho
             if (p) {
                 const double wide = width_of(p, more, BODY);
                 if (pass) draw_cell(p->g, PAD + 5, y + 13, 3, now ? 1 : 0, 0, now ? p->look->text : p->look->faint, p->look->red);
-                else if (*more) draw_cell(p->g, PAD + 5, y + 13, 4.5, r->level, heat_of(r->level), p->look->text, p->look->red);
+                else if (*more) draw_cell(p->g, PAD + 5, y + 13, 4.5, r->level, 0, p->look->text, p->look->red);
                 words(p, r->name, PAD + 20, y + 3, WIDE - PAD * 2 - 32 - wide, BODY, p->look->text, DT_LEFT);
                 words(p, more, WIDE - PAD - wide - 2, y + 3, wide + 2, BODY, r->grew ? p->look->red : p->look->quiet, DT_RIGHT);
                 if (*r->note) words(p, r->note, PAD + 20, y + 20, WIDE - PAD * 2 - 20, SMALL, p->look->quiet, DT_LEFT | DT_PATH_ELLIPSIS);
@@ -449,23 +456,23 @@ static void draw_all(HDC dc, double k, const Look *look, double x, Sheet *s, int
 // ---- The icon
 
 // The cell in the middle is the disk, and fills as that does. The six around it are the rows below the
-// diagram, clockwise from the top, and when it's nearly full the first `red` are red whatever grew. `scan` from 0 to 1 is how away around the light is while all is read, or below 0.
-static void draw_icon(void *g, double size, double alarm, const double *grown, size_t many, size_t red_dots, double scan, COLORREF line, COLORREF red) {
+// diagram, clockwise from the top. `scan` from 0 to 1 is how away around the light is while all is read, or below 0.
+static void draw_icon(void *g, double size, double alarm, const double *grown, size_t many, uint64_t shortage, double scan, COLORREF line, COLORREF red) {
     const double u = size / 18, r = 2.6 * u, away = 6.2 * u, mid = size / 2;
     for (int i = 0; i < 6; i++) {
         const double turn = M_PI / 2 - i * M_PI / 3, x = mid + cos(turn) * away, y = mid - sin(turn) * away;
         if (scan >= 0) {
             const double ago = fmod(scan - i / 6.0 + 1, 1), light = fmax(exp(-ago * 4.5), exp(-(1 - ago) * 16));
             dot(g, x, y, r * (.5 + .5 * light), argb(line, .28 + .72 * light));
-        } else { const double level = (size_t)i < many ? grown[i] : 0; draw_cell(g, x, y, r, (size_t)i < red_dots ? 1 : level, (size_t)i < red_dots ? 1 : heat_of(level), line, red); }
+        } else draw_cell(g, x, y, r, level_of((size_t)i + 1, alarm, grown, many, shortage), is_red((size_t)i + 1, shortage), line, red);
     }
     if (scan >= 0) { const double beat = .5 - .5 * cos(scan * 4 * M_PI); dot(g, mid, mid, r * (.55 + .4 * beat), argb(line, .5 + .5 * beat)); }
-    else draw_cell(g, mid, mid, r, alarm < .02 ? 0 : alarm, alarm < .02 ? 0 : part_of(.4 + alarm), line, red);
+    else draw_cell(g, mid, mid, r, level_of(0, alarm, grown, many, shortage), is_red(0, shortage), line, red);
 }
 
 // The same for the taskbar, put together from the drawings of tools/make-dock-icon.py: the slide, and below it a
 // row each of empty, filled and red cells.
-static void draw_big_icon(void *g, double size, double alarm, const double *grown, size_t many, size_t red_dots) {
+static void draw_big_icon(void *g, double size, double alarm, const double *grown, size_t many, uint64_t shortage) {
     enum { SLIDE = 512, BOX = 168 };
     static const uint8_t raw[] = {
 #embed "../native/dock.png"
@@ -477,23 +484,23 @@ static void draw_big_icon(void *g, double size, double alarm, const double *grow
     GdipSetInterpolationMode(g, 7);
     GdipDrawImageRectRect(g, all, off, off, SLIDE * k, SLIDE * k, 0, 0, SLIDE, SLIDE, 2, NULL, NULL, NULL);
     for (size_t i = 0; i < 7; i++) {
-        const double turn = M_PI / 2 - ((double)i - 1) * M_PI / 3, away = i ? 122 : 0, level = i ? (i <= many ? grown[i - 1] : 0) : alarm < .02 ? 0 : alarm;
-        const bool red = i == 0 ? alarm >= .1 : i <= red_dots || heat_of(level) > 0;
+        const double turn = M_PI / 2 - ((double)i - 1) * M_PI / 3, away = i ? 122 : 0;
+        const int row = is_red(i, shortage) ? 2 : level_of(i, alarm, grown, many, shortage) > 0 ? 1 : 0;
         GdipDrawImageRectRect(g, all, off + (float)(256 + cos(turn) * away - BOX / 2) * k, off + (float)(256 - sin(turn) * away - BOX / 2) * k, box, box,
-            (float)i * BOX, SLIDE + (red ? 2 : level > 0 ? 1 : 0) * BOX, BOX, BOX, 2, NULL, NULL, NULL);
+            (float)i * BOX, (float)(SLIDE + row * BOX), BOX, BOX, 2, NULL, NULL, NULL);
     }
 }
 
 // The window has it in the taskbar and in Alt+Tab.
 static void show_big_icon(const double *grown, size_t many) {
     static HICON shown;
-    static double was[ROWS + 3];
+    static double was[ROWS + 2];
     static HWND on;
     AcquireSRWLockShared(&g_mu);
-    double now[ROWS + 3] = { round(g_said.alarm * 50), g_said.easing, (double)g_said.red };
+    double now[ROWS + 2] = { round(g_said.alarm * 50), (double)g_said.shortage };
     const double alarm = g_said.alarm;
     ReleaseSRWLockShared(&g_mu);
-    for (size_t i = 0; i < many; i++) now[i + 3] = grown[i];
+    for (size_t i = 0; i < many; i++) now[i + 2] = grown[i];
     const HWND w = g_window;
     if (!w || (w == on && memcmp(now, was, sizeof now) == 0)) return;
     plus_on();
@@ -502,7 +509,7 @@ static void show_big_icon(const double *grown, size_t many) {
     HICON icon = NULL;
     if (GdipCreateBitmapFromScan0(size, size, 0, 0x26200A, NULL, &bits) != 0) return;
     GdipGetImageGraphicsContext(bits, &g);
-    draw_big_icon(g, size, alarm, grown, many, (size_t)now[2]);
+    draw_big_icon(g, size, alarm, grown, many, (uint64_t)now[1]);
     GdipDeleteGraphics(g);
     GdipCreateHICONFromBitmap(bits, &icon);
     GdipDisposeImage(bits);
@@ -526,7 +533,7 @@ static HICON icon_now(double scan) {
         GdipGetImageGraphicsContext(bits, &g);
         GdipSetSmoothingMode(g, 4);
         GdipSetPixelOffsetMode(g, 4);
-        draw_icon(g, size, g_said.alarm, grown, many, g_said.red, scan, light ? RGB(20, 20, 20) : RGB(255, 255, 255), RGB(255, 59, 48));
+        draw_icon(g, size, g_said.alarm, grown, many, g_said.shortage, scan, light ? RGB(20, 20, 20) : RGB(255, 255, 255), RGB(255, 59, 48));
         GdipDeleteGraphics(g);
         GdipCreateHICONFromBitmap(bits, &icon);
         GdipDisposeImage(bits);
@@ -724,13 +731,13 @@ static void tell(void) { if (g_tray) PostMessageW(g_tray, FILL, 0, 0); }
 void bloodwork_tray_status(const uint8_t *line, uint64_t len, uint64_t busy) {
     AcquireSRWLockExclusive(&g_mu); take(&g_said.line, line, len); g_said.busy = busy != 0; ReleaseSRWLockExclusive(&g_mu); tell();
 }
-void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t size, double alarm, uint64_t easing, uint64_t red, const uint8_t *said, uint64_t said_len) {
+void bloodwork_tray_growth(const uint8_t *points, uint64_t points_len, int64_t size, double alarm, uint64_t shortage, const uint8_t *said, uint64_t said_len) {
     AcquireSRWLockExclusive(&g_mu);
     free(g_said.points);
     g_said.points = malloc(points_len + 16);
     g_said.count = g_said.points ? points_len / 16 : 0;
     if (g_said.count) memcpy(g_said.points, points, points_len);
-    g_said.size = size; g_said.alarm = alarm; g_said.easing = easing != 0; g_said.red = red;
+    g_said.size = size; g_said.alarm = alarm; g_said.shortage = shortage;
     take(&g_said.words, said, said_len);
     ReleaseSRWLockExclusive(&g_mu);
     tell();
@@ -785,11 +792,11 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
             GdipCreateFromHDC(dc, &g);
             GdipSetSmoothingMode(g, 4);
             GdipSetPixelOffsetMode(g, 4);
-            static const double shown[8][7] = { { 0 }, { 0, .2 }, { 0, .5, .3, .2 }, { .2, .65, .4 }, { .5, .7, .5, .3, .2 }, { 1 }, { 1, .8, .6, .4, .3, .2 }, { 1, 1, 1, 1, 1, 1, 1 } };
+            static const double shown[8][8] = { { 0 }, { 0, .2 }, { 0, .5, .3, .2 }, { .2, .65, .4 }, { .8, 1, .8, .6, .4, .3, .2 }, { [7] = 1 }, { [7] = 2 }, { [7] = 3 } };
             for (int i = 0; i < 12; i++) for (int little = 0; little < 2; little++) {
                 GdipTranslateWorldTransform(g, (float)(little ? 1140 + i * 48 : 24 + i * 88), (float)(light * h + (little ? 36 : 20)), 1);
-                draw_icon(g, little ? 32 : 72, i < 8 ? shown[i][0] : 0, i < 8 ? shown[i] + 1 : NULL, i < 8 ? 6 : 0, 0, i < 8 ? -1 : (i - 8) / 4.0, look->text, RGB(255, 59, 48));
-                if (i < 8 && !little) { GdipTranslateWorldTransform(g, 0, (float)(h - 110), 1); draw_big_icon(g, 80, shown[i][0], shown[i] + 1, 6, 0); GdipTranslateWorldTransform(g, 0, (float)(110 - h), 1); }
+                draw_icon(g, little ? 32 : 72, i < 8 ? shown[i][0] : 0, i < 8 ? shown[i] + 1 : NULL, i < 8 ? 6 : 0, i < 8 ? (uint64_t)shown[i][7] : 0, i < 8 ? -1 : (i - 8) / 4.0, look->text, RGB(255, 59, 48));
+                if (i < 8 && !little) { GdipTranslateWorldTransform(g, 0, (float)(h - 110), 1); draw_big_icon(g, 80, shown[i][0], shown[i] + 1, 6, (uint64_t)shown[i][7]); GdipTranslateWorldTransform(g, 0, (float)(110 - h), 1); }
                 GdipTranslateWorldTransform(g, (float)-(little ? 1140 + i * 48 : 24 + i * 88), (float)-(light * h + (little ? 36 : 20)), 1);
             }
             GdipDeleteGraphics(g);
