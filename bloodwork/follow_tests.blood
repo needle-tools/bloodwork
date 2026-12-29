@@ -270,3 +270,13 @@ test "a command of an older opencode keeps what it printed so far" {
     let _ = a.take(told_lines([runs, "{\"type\":\"so-far\",\"id\":\"t1\",\"text\":\"step 1\\nstep 2\"}"]))
     assert a.deeds.len() == 1 && a.deeds[0].ended == 0 && !a.deeds[0].bad && told_so_far(a.deeds[0].out) == ["step 1", "step 2"]
 }
+
+test "what an edit of Codex changed belongs to it, and only other files are steps of their own" {
+    let a = Tail { s: Session { cwd: "/work" }, teller: .Codex }
+    let lines: Vec<str> = [codex_line(1, "{\"type\":\"custom_tool_call\",\"name\":\"apply_patch\",\"call_id\":\"c1\",\"input\":\"*** Begin Patch\\n*** Update File: a.ts\\n@@\\n-x\\n+y\\n*** End Patch\"}")]
+    lines.push(codex_line(2, "{\"type\":\"item_completed\",\"item\":{\"type\":\"FileChange\",\"id\":\"c1\",\"status\":\"completed\",\"changes\":{\"/work/a.ts\":{\"type\":\"update\",\"unified_diff\":\"@@ -1 +1 @@\\n-x\\n+y\\n\"},\"/work/b.ts\":{\"type\":\"add\",\"content\":\"z\\n\"}}}}"))
+    lines.push(codex_line(3, "{\"type\":\"custom_tool_call_output\",\"call_id\":\"c1\",\"output\":\"Done\"}"))
+    let _ = a.take(std.bytes.of_str("${std.text.join(lines, "\n")}\n"))
+    assert a.deeds.map({ d => (d.act, d.path.clone(), d.plus, d.minus) }) == [(Act.Edit, "/work/a.ts", 1u64, 1u64), (Act.New, "/work/b.ts", 1u64, 0u64)]
+    assert a.deeds[0].ended > a.deeds[0].began && !a.deeds[0].bad
+}

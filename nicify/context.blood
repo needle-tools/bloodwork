@@ -66,7 +66,7 @@ pub fn Held.limits(h: Held) -> Vec<str> {
 }
 
 @derive(Copy, Eq)
-priv enum Noted { Base, Turn, Item, Cleared, Linked, Between }
+priv enum Noted { Base, Turn, Item, Cleared, Lost, Linked, Between }
 
 /// Something that was heard. A line of Claude has marks for itself and the one before it.
 @derive(Copy)
@@ -84,6 +84,8 @@ pub struct Memory {
     pub bytes: u64 = 0
     priv notes: Vec<Note> = []
     priv note_at: Map<u64, u64> = Map.new<u64, u64>()
+    /// Codex has written what a summary left, and says that it made one a few lines later.
+    priv summed: bool = false
     priv told: Vec<Told> = []
     priv tools: Vec<str> = []
     /// Which tool each use is of.
@@ -146,11 +148,25 @@ fn Memory.hear_codex(mut m: Memory, line: [u8], h: Head, start: u64) {
     } else if line_says(line, h.kind, b"response_item") {
         m.teller = .Codex
         m.codex_item(line, start, p)
+    } else if line_says(line, h.kind, b"event_msg") {
+        if !is_summary(line, p) { return }
+        // Some versions didn't write what was left.
+        if !m.summed { m.notes.push(Note { what: .Lost, item: m.item(line, start, p) }) }
+        m.summed = false
     } else if line_says(line, h.kind, b"compacted") {
         m.teller = .Codex
+        m.summed = true
         m.notes.push(Note { what: .Cleared, item: m.item(line, start, p) })
         if line_field(line, p, b"replacement_history") is .Some(all) { for v in line_values(line, all) { m.codex_item(line, start, v) } }
     }
+}
+
+/// Whether an event of Codex says that it made a summary of what it remembered.
+fn is_summary(line: [u8], p: u64) -> bool {
+    let .Some(k) = line_field(line, p, b"type") else { return false }
+    if !line_says(line, k, b"item_completed") { return false }
+    let .Some(i) = line_field(line, p, b"item") else { return false }
+    if line_field(line, i, b"type") is .Some(t) { line_says(line, t, b"ContextCompaction") } else { false }
 }
 
 fn Memory.codex_item(mut m: Memory, line: [u8], start: u64, v: u64) {
@@ -251,7 +267,8 @@ pub fn Memory.at(m: Memory, line: u64) -> Held {
             .Base => { h.instructions = .Some(x.item) }
             .Turn => { h.turn = .Some(x.item) }
             .Item => { kept.push(n) }
-            .Cleared => { kept.clear(); if !x.side { h.compactions += 1 } }
+            .Cleared => { kept.clear(); if m.teller == .Codex { h.whole = true }; if !x.side { h.compactions += 1 } }
+            .Lost => { kept.clear(); h.whole = false; h.compactions += 1 }
             .Linked | .Between => {}
         }
         n += 1

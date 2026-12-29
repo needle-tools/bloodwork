@@ -45,6 +45,8 @@
 - Fixed the menu bar icon staying mostly grey on a nearly full disk: below 20 GB all its dots are filled, and they turn red one after another until all are red below 1 GB.
 - Fixed typing in the search lagging while files and sessions are searched.
 - Fixed older Codex sessions opening without their steps.
+- Fixed edits in older Codex sessions being listed and counted twice.
+- Fixed the estimated context of older Codex sessions ignoring some of the summaries.
 - Fixed the map standing still while a followed Codex session runs commands with several parts.
 - Fixed the menu bar listing folders as grown by terabytes after the map got another folder, and counting folders such as Library twice.
 - Fixed raw transcript text covering the map in a replayed session.

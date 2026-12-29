@@ -300,7 +300,7 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
             let space = nicify.line_text_in(line, p, b"namespace", 100)
             let u = if nicify.line_field(line, p, b"input") is .Some(i) { used_after(line, name, i, space, mut a.kept) } else { nicify.tool(name, std.text.from_utf8_lossy(given), space) }
             let d = if given.len() > 1 && given[0] == '{' { deed_of(given, name, 0, a.s.cwd) } else { deed_as(u, a.s.cwd) }
-            d.id = mark_of(line[id..nicify.line_string_end(line, id)]); d.began = at; d.script = given.len() == 0
+            d.id = mark_of(line[id..nicify.line_string_end(line, id)]); d.began = at; d.script = given.len() == 0 && name != "apply_patch"
             a.name_elements(mut d, mut u)
             if a.fresh.len() == 0 && a.deeds.all({ x => x.ended != 0 }) { a.early.clear() }
             for l in nicify.shell_lines(u.calls) { for p in paths_in(l, a.s.cwd) { a.fresh.push(Hop { path: p.0.clone(), kind: p.1, at }) } }
@@ -324,6 +324,9 @@ priv fn Tail.codex_changes(mut a: Tail, line: [u8], item: u64, at: i64) {
     let .Some(c) = nicify.line_field(line, item, b"changes") else { return }
     if line[c] != '{' { return }
     let bad = if nicify.line_field(line, item, b"status") is .Some(v) { !nicify.line_says(line, v, b"completed") } else { false }
+    // The tool it belongs to has the same id, and is about the first of them.
+    let own = if nicify.line_field(line, item, b"id") is .Some(id) { mark_of(line[id..nicify.line_string_end(line, id)]) } else { 0u64 }
+    let i = if own == 0 { NOWHERE } else { a.deeds.find_index({ d => d.id == own && !d.script }) ?? NOWHERE }
     let k = c + 1
     loop {
         let .Some((x, y)) = nicify.line_next(line, mut k) else { break }
@@ -335,7 +338,13 @@ priv fn Tail.codex_changes(mut a: Tail, line: [u8], item: u64, at: i64) {
         let (plus, minus) = if patch != "" { patch_lines(patch) } else if act == .Gone { (0u64, whole) } else { (whole, 0u64) }
         // A file can be changed several times in a moment.
         let mark = mark_of(std.bytes.of_str("$path $at"))
-        a.begin(Deed { id: mark, act, what: name_part(path), path, plus, minus, began: at, ended: at + 1, bad })
+        if i != NOWHERE {
+            let d = a.deeds[i].clone()
+            d.act = act; d.what = name_part(path); d.path = path; d.plus = plus; d.minus = minus; d.bad = bad
+            a.deeds[i] = move d
+            a.turns += 1
+            i = NOWHERE
+        } else { a.begin(Deed { id: mark, act, what: name_part(path), path, plus, minus, began: at, ended: at + 1, bad }) }
         k = nicify.line_value_end(line, k)
     }
 }
