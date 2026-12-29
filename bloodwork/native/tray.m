@@ -154,10 +154,14 @@ static void quit_on_signals(void) {
     }
 }
 
+static NSImage *g_dock;
 // In the Dock and in ⌘Tab as long as there's a window, otherwise only in the menu bar.
 static void show_in_dock(bool on) {
     NSApplicationActivationPolicy want = on ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory;
-    if (NSApp.activationPolicy != want) [NSApp setActivationPolicy:want];
+    if (NSApp.activationPolicy == want) return;
+    [NSApp setActivationPolicy:want];
+    // It comes back into the Dock with the icon of the bundle.
+    if (on && g_dock) NSApp.applicationIconImage = g_dock;
 }
 
 void bloodwork_tray_open(uint64_t window) { if (kept_in(NULL, NULL, 0)) return;
@@ -237,7 +241,7 @@ static NSString *text(const uint8_t *p, uint64_t n) {
 
 // While everything is read, a light runs around the icon. Made once, then only swapped.
 static NSTimer *g_scan;
-static NSString *g_shown;
+static NSString *g_shown, *g_docked;
 static void show_icon(void);
 static uint64_t g_shows = 6;
 static void set_scanning(bool on) {
@@ -270,6 +274,7 @@ static void show_icon(void) {
     // A redrawn icon that looks the same would only wake the menu bar.
     NSString *now = [NSString stringWithFormat:@"%ld %d %lu %@", lround(g_growth.alarm * 50), g_growth.easing, (unsigned long)g_growth.red, [grown componentsJoinedByString:@" "]];
     if (g_item && !g_scan && ![now isEqualToString:g_shown]) { g_shown = now; g_item.button.image = icon_of(g_growth.alarm, grown, g_growth.red); }
+    if (g_item && ![now isEqualToString:g_docked]) { g_docked = now; NSApp.applicationIconImage = g_dock = dock_icon(g_growth.alarm, grown, g_growth.red); }
     NSString *free = g_growth.words.firstObject ?: @"", *more = grown.count == 0 ? @"Nothing grew much lately" : grown.count == 1 ? @"One place grew lately" : [NSString stringWithFormat:@"%lu places grew lately", (unsigned long)grown.count];
     g_item.button.title = g_shows & 1 && free.length ? [@" " stringByAppendingString:free] : @"";
     g_item.button.toolTip = [NSString stringWithFormat:@"%@\n%@", free, more];

@@ -72,6 +72,39 @@ static NSImage *icon_of(double alarm, NSArray<NSNumber *> *grown, NSUInteger red
     return image;
 }
 
+// The same for the Dock, put together from the drawings of tools/make-dock-icon.py: the slide, and below it a row
+// each of empty, filled and red cells.
+static NSImage *dock_icon(double alarm, NSArray<NSNumber *> *grown, NSUInteger red) {
+    enum { SLIDE = 512, BOX = 168 };
+    static const uint8_t raw[] = {
+#embed "dock.png"
+    };
+    static CGImageRef all, part[3][7];
+    if (!all) {
+        all = CGImageRetain([NSBitmapImageRep imageRepWithData:[NSData dataWithBytesNoCopy:(void *)raw length:sizeof raw freeWhenDone:NO]].CGImage);
+        for (int k = 0; k < 3; k++) for (int i = 0; i < 7; i++) part[k][i] = CGImageCreateWithImageInRect(all, CGRectMake(i * BOX, SLIDE + k * BOX, BOX, BOX));
+    }
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:SLIDE pixelsHigh:SLIDE bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    rep = [rep bitmapImageRepByRetaggingWithColorSpace:NSColorSpace.sRGBColorSpace];
+    CGContextRef c = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep].CGContext;
+    CGImageRef slide = CGImageCreateWithImageInRect(all, CGRectMake(0, 0, SLIDE, SLIDE));
+    CGContextDrawImage(c, CGRectMake(0, 0, SLIDE, SLIDE), slide);
+    CGImageRelease(slide);
+    for (NSUInteger i = 0; i < 7; i++) {
+        const double turn = M_PI / 2 - ((double)i - 1) * M_PI / 3, far = i ? 122 : 0, level = i ? (i <= grown.count ? grown[i - 1].doubleValue : 0) : alarm < .02 ? 0 : alarm;
+        const double heat = i == 0 ? (level > 0 ? part_of(.4 + alarm) : 0) : i <= red ? 1 : heat_of(level);
+        const CGRect at = CGRectMake(SLIDE / 2 + cos(turn) * far - BOX / 2, SLIDE / 2 + sin(turn) * far - BOX / 2, BOX, BOX);
+        if (heat < 1) CGContextDrawImage(c, at, part[level > 0 ? 1 : 0][i]);
+        CGContextSetAlpha(c, heat);
+        if (heat > 0) CGContextDrawImage(c, at, part[2][i]);
+        CGContextSetAlpha(c, 1);
+    }
+    CGContextFlush(c);
+    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(SLIDE, SLIDE)];
+    [image addRepresentation:rep];
+    return image;
+}
+
 // The icon while everything is read, at a part of the way around from 0 to 1.
 static NSImage *scan_icon(double part, NSColor *ink) {
     NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect box) {
@@ -325,7 +358,7 @@ static NSArray<NSNumber *> *dots_of(NSUInteger list) {
 
 uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
     @autoreleasepool {
-        const double k = 3, w = CHART_W * 3 + 40, h = CHART_H + 60 + (g_moved.count ? 250 : 40);
+        const double k = 3, w = CHART_W * 3 + 40, h = CHART_H + 60 + (g_moved.count ? 250 : 64);
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)(w * k) pixelsHigh:(NSInteger)(h * 2 * k) bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
         rep.size = NSMakeSize(w, h * 2);
         NSGraphicsContext *plain = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
@@ -351,6 +384,11 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
                     NSImage *icon = scan_icon(i / 8.0, dark ? NSColor.whiteColor : NSColor.blackColor);
                     icon.template = NO;
                     [icon drawInRect:NSMakeRect(20 + i * 36, h * dark + h - 40, 32, 32) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+                }
+                for (int i = 0; i < 10 && !g_moved.count; i++) {
+                    NSMutableArray<NSNumber *> *grown = [NSMutableArray new];
+                    if (i < 9) for (int k = 1; k < 7; k++) [grown addObject:@(shown[i][k])];
+                    [dock_icon(i < 9 ? shown[i][0] : g_growth.alarm, grown, i < 9 ? 0 : g_growth.red) drawInRect:NSMakeRect(330 + i * 60, h * dark + h - 58, 58, 58) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
                 }
                 const int was = g_growth.range;
                 // The first two with their biggest change picked.

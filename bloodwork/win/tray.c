@@ -39,6 +39,9 @@ int WINAPI GdipCreateBitmapFromScan0(int, int, int, int, BYTE *, void **);
 int WINAPI GdipGetImageGraphicsContext(void *, void **);
 int WINAPI GdipCreateHICONFromBitmap(void *, HICON *);
 int WINAPI GdipDisposeImage(void *);
+int WINAPI GdipCreateBitmapFromStream(IStream *, void **);
+int WINAPI GdipSetInterpolationMode(void *, int);
+int WINAPI GdipDrawImageRectRect(void *, void *, float, float, float, float, float, float, float, float, int, const void *, void *, void *);
 
 enum { WIDE = 332, CHART_W = 300, CHART_H = 160, PAD = 16, ROWS = 6, SESSIONS = 3, SHOWN = 40, HEAR = WM_APP + 1, FILL = WM_APP + 2, SCAN_STEPS = 24 };
 
@@ -460,6 +463,56 @@ static void draw_icon(void *g, double size, double alarm, const double *grown, s
     else draw_cell(g, mid, mid, r, alarm < .02 ? 0 : alarm, alarm < .02 ? 0 : part_of(.4 + alarm), line, red);
 }
 
+// The same for the taskbar, put together from the drawings of tools/make-dock-icon.py: the slide, and below it a
+// row each of empty, filled and red cells.
+static void draw_big_icon(void *g, double size, double alarm, const double *grown, size_t many, size_t red_dots) {
+    enum { SLIDE = 512, BOX = 168 };
+    static const uint8_t raw[] = {
+#embed "../native/dock.png"
+    };
+    static void *all;
+    if (!all) { IStream *from = SHCreateMemStream(raw, sizeof raw); if (!from || GdipCreateBitmapFromStream(from, &all) != 0) { all = NULL; return; } }
+    // The slide has room for a shadow around it, which the taskbar doesn't want.
+    const float k = (float)(size / 424), off = (float)(size / 2 - 256 * (size / 424)), box = BOX * k;
+    GdipSetInterpolationMode(g, 7);
+    GdipDrawImageRectRect(g, all, off, off, SLIDE * k, SLIDE * k, 0, 0, SLIDE, SLIDE, 2, NULL, NULL, NULL);
+    for (size_t i = 0; i < 7; i++) {
+        const double turn = M_PI / 2 - ((double)i - 1) * M_PI / 3, away = i ? 122 : 0, level = i ? (i <= many ? grown[i - 1] : 0) : alarm < .02 ? 0 : alarm;
+        const bool red = i == 0 ? alarm >= .1 : i <= red_dots || heat_of(level) > 0;
+        GdipDrawImageRectRect(g, all, off + (float)(256 + cos(turn) * away - BOX / 2) * k, off + (float)(256 - sin(turn) * away - BOX / 2) * k, box, box,
+            (float)i * BOX, SLIDE + (red ? 2 : level > 0 ? 1 : 0) * BOX, BOX, BOX, 2, NULL, NULL, NULL);
+    }
+}
+
+// The window has it in the taskbar and in Alt+Tab.
+static void show_big_icon(const double *grown, size_t many) {
+    static HICON shown;
+    static double was[ROWS + 3];
+    static HWND on;
+    AcquireSRWLockShared(&g_mu);
+    double now[ROWS + 3] = { round(g_said.alarm * 50), g_said.easing, (double)g_said.red };
+    const double alarm = g_said.alarm;
+    ReleaseSRWLockShared(&g_mu);
+    for (size_t i = 0; i < many; i++) now[i + 3] = grown[i];
+    const HWND w = g_window;
+    if (!w || (w == on && memcmp(now, was, sizeof now) == 0)) return;
+    plus_on();
+    const int size = GetSystemMetricsForDpi(SM_CXICON, GetDpiForWindow(w)) * 2;
+    void *bits = NULL, *g = NULL;
+    HICON icon = NULL;
+    if (GdipCreateBitmapFromScan0(size, size, 0, 0x26200A, NULL, &bits) != 0) return;
+    GdipGetImageGraphicsContext(bits, &g);
+    draw_big_icon(g, size, alarm, grown, many, (size_t)now[2]);
+    GdipDeleteGraphics(g);
+    GdipCreateHICONFromBitmap(bits, &icon);
+    GdipDisposeImage(bits);
+    if (!icon) return;
+    memcpy(was, now, sizeof was); on = w;
+    SendMessageTimeoutW(w, WM_SETICON, ICON_BIG, (LPARAM)icon, SMTO_ABORTIFHUNG, 500, NULL);
+    if (shown) DestroyIcon(shown);
+    shown = icon;
+}
+
 static HICON icon_now(double scan) {
     plus_on();
     const int size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
@@ -491,6 +544,7 @@ static void show_icon(double scan) {
     const size_t n = dots_of(grown);
     wchar_t *free_ = copied(g_said.words);
     ReleaseSRWLockShared(&g_mu);
+    show_big_icon(grown, n);
     if (free_ && wcschr(free_, L'\n')) *wcschr(free_, L'\n') = 0;
     if (scan >= 0) wcscpy(d.szTip, L"Bloodwork, scanning");
     else swprintf(d.szTip, 128, n == 1 ? L"%.60ls\n%zu place grew lately" : n ? L"%.60ls\n%zu places grew lately" : L"%.60ls\nNothing grew much lately", free_ ? free_ : L"Bloodwork", n);
@@ -735,6 +789,7 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
             for (int i = 0; i < 12; i++) for (int little = 0; little < 2; little++) {
                 GdipTranslateWorldTransform(g, (float)(little ? 1140 + i * 48 : 24 + i * 88), (float)(light * h + (little ? 36 : 20)), 1);
                 draw_icon(g, little ? 32 : 72, i < 8 ? shown[i][0] : 0, i < 8 ? shown[i] + 1 : NULL, i < 8 ? 6 : 0, 0, i < 8 ? -1 : (i - 8) / 4.0, look->text, RGB(255, 59, 48));
+                if (i < 8 && !little) { GdipTranslateWorldTransform(g, 0, 90, 1); draw_big_icon(g, 80, shown[i][0], shown[i] + 1, 6, 0); GdipTranslateWorldTransform(g, 0, -90, 1); }
                 GdipTranslateWorldTransform(g, (float)-(little ? 1140 + i * 48 : 24 + i * 88), (float)-(light * h + (little ? 36 : 20)), 1);
             }
             GdipDeleteGraphics(g);

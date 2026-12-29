@@ -6,6 +6,7 @@
 
 - Make your own views next to Projects and Disk, such as your work repositories or your Downloads folder. The map, sessions, replays and search then stay within their folders. Add one under Settings > Views, or right-click a folder and pick "Save as View".
 - Added ⌘3 to ⌘9 to switch between your views.
+- The app icon in the Dock and in the Windows taskbar now shows how the disk is while Bloodwork runs, with the same cells as the menu bar icon.
 
 ### Improved
 
