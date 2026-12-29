@@ -606,18 +606,29 @@ pub fn cut_skin(groups: Vec<Group>) -> (Vec<Part>, Vec<u32>) {
     let base: u64 = 0
     for g in 0..groups.len() {
         let (left, low) = (groups[g].x - groups[g].w / 2.0, groups[g].y - groups[g].h / 2.0)
-        for i in 0..std.f64.ceil(groups[g].w / PART).to_u64() {
-            for k in 0..std.f64.ceil(groups[g].h / PART).to_u64() {
+        let (wide, high) = (std.f64.ceil(groups[g].w / PART), std.f64.ceil(groups[g].h / PART))
+        // Which parts each one is in. While they move to other places a group can be very wide, and mostly empty.
+        let near: Vec<(u64, u64, u32)> = []
+        for m in 0..groups[g].nodes.len() {
+            let n = groups[g].nodes[m]
+            let r = n.r + SKIN + REACH
+            let (i0, i1) = (std.f64.max(0.0, std.f64.floor((n.x - r - left) / PART)), std.f64.min(wide - 1.0, std.f64.floor((n.x + r - left) / PART)))
+            let (k0, k1) = (std.f64.max(0.0, std.f64.floor((n.y - r - low) / PART)), std.f64.min(high - 1.0, std.f64.floor((n.y + r - low) / PART)))
+            if i1 < i0 || k1 < k0 { continue }
+            for i in i0.to_u64()..=i1.to_u64() { for k in k0.to_u64()..=k1.to_u64() {
                 let (x, y) = (left + i.to_f64() * PART, low + k.to_f64() * PART)
-                let first = ids.len()
-                for m in 0..groups[g].nodes.len() {
-                    let n = groups[g].nodes[m]
-                    let dx = n.x - std.f64.max(x, std.f64.min(x + PART, n.x))
-                    let dy = n.y - std.f64.max(y, std.f64.min(y + PART, n.y))
-                    if std.f64.hypot(dx, dy) < n.r + SKIN + REACH { ids.push((base + m).to_u32()) }
-                }
-                if ids.len() > first { parts.push(Part { x, y, group: g, first, count: ids.len() - first }) }
-            }
+                let dx = n.x - std.f64.max(x, std.f64.min(x + PART, n.x))
+                let dy = n.y - std.f64.max(y, std.f64.min(y + PART, n.y))
+                if std.f64.hypot(dx, dy) < r { near.push((i, k, (base + m).to_u32())) }
+            } }
+        }
+        near.sort_by_key({ e => (e.0, e.1, e.2) })
+        for e in 0..near.len() {
+            let (i, k, id) = near[e]
+            if e == 0 || near[e - 1].0 != i || near[e - 1].1 != k { parts.push(Part { x: left + i.to_f64() * PART, y: low + k.to_f64() * PART, group: g, first: ids.len(), count: 0 }) }
+            ids.push(id)
+            let last = parts.len() - 1
+            parts[last].count += 1
         }
         base += groups[g].nodes.len()
     }
