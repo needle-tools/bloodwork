@@ -263,29 +263,26 @@ priv fn draw_browse(s: App, mut v: ui.View<Msg>) {
             v.row("sift", ui.Box { pad: ui.Insets { left: 12.0, top: 2.0, right: 14.0, bottom: 4.0 } }) { mut v => small_field(mut v, "words", if s.packs { "Find a package" } else if s.tales { "Find a session" } else { "Find a project" }, s.sift, { move q => .Sift(q) }) }
             if s.packs { v.scroll("packages", ui.Box.fill()) { mut v => v.col_rev("all", s.listed, ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v => draw_packages(s, mut v) } }; return }
             if s.tales { v.scroll("tales", ui.Box.fill()) { mut v => v.col_rev("all", s.listed, ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v => draw_tales(s, mut v) } }; return }
-            let half = std.f32.min(s.projects.clusters.len().to_f32() * ENTRY_H + 40.0, (s.h - TOP_H) * 0.34)
-            v.scroll("clusters", ui.Box { h: .Fixed(half) }) { mut v => v.col_rev("all", s.listed, ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
-                v.row("head", ui.Box { pad: ui.Insets { left: 8.0, bottom: 5.0 } }) { mut v => caption(mut v, "t", "Clusters") }
-                for i in 0..s.projects.clusters.len() {
-                    let c = s.projects.clusters[i]
-                    draw_entry(mut v, i + 1, "", cluster_color(i), c.name, "${c.members.len()}", s.cluster == .Some(i), if s.cluster == .Some(i) { .Everything } else { .Cluster(i) })
-                }
-            } }
+            if s.mode == .Projects {
+                let half = std.f32.min(s.projects.clusters.len().to_f32() * ENTRY_H + 40.0, (s.h - TOP_H) * 0.34)
+                v.scroll("clusters", ui.Box { h: .Fixed(half) }) { mut v => v.col_rev("all", s.listed, ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                    v.row("head", ui.Box { pad: ui.Insets { left: 8.0, bottom: 5.0 } }) { mut v => caption(mut v, "t", "Clusters") }
+                    for i in 0..s.projects.clusters.len() {
+                        let c = s.projects.clusters[i]
+                        draw_entry(mut v, i + 1, "", cluster_color(i), c.name, "${c.members.len()}", s.cluster == .Some(i), if s.cluster == .Some(i) { .Everything } else { .Cluster(i) })
+                    }
+                } }
+            }
             v.scroll("projects", ui.Box.fill()) { mut v => v.col_rev("all", s.listed, ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
-                let shown: Vec<u64> = []
-                if s.cluster is .Some(c) { shown = s.projects.clusters[c].members.clone() } else { for i in 0..s.projects.list.len() { shown.push(i) } }
                 let names: Vec<(u64, str)> = []
-                for i in shown { 
-                    let name = lower(s.projects.list[i].name)
-                    if s.presence_of(i) >= 0.5 && (s.sift == "" || name.contains(lower(s.sift))) { names.push((i, name)) }
-                }
+                for i in s.to_list() { if i < s.full.list.len() { let name = lower(s.full.list[i].name); if s.sift == "" || name.contains(lower(s.sift)) { names.push((i, name)) } } }
                 names.sort_by({ a, b => a.1.cmp(b.1) })
                 match s.settings.order {
                     .Name => {}
-                    .Size => names.sort_by_key({ n => -s.projects.list[n.0].bytes })
+                    .Size => names.sort_by_key({ n => -s.full.list[n.0].bytes })
                     .Recent => {
-                        names.sort_by_key({ n => -s.projects.list[n.0].bytes })
-                        names.sort_by_key({ n => -s.git_of(n.0).last() })
+                        names.sort_by_key({ n => -s.full.list[n.0].bytes })
+                        names.sort_by_key({ n => -s.git_at(n.0).last() })
                     }
                 }
                 v.row("head", ui.Box { align: .Center, pad: ui.Insets { left: 8.0, bottom: 5.0 } }) { mut v =>
@@ -294,8 +291,8 @@ priv fn draw_browse(s: App, mut v: ui.View<Msg>) {
                     v.row("order", ui.Box { w: .Hug, style: quiet(mut v, false) }) { mut v => v.on_click(.Sort); caption(mut v, "t", "by ${s.settings.order.name()}") }
                 }
                 for n in names {
-                    let p = s.projects.list[n.0]
-                    let said = if s.settings.order == .Size { size_text(p.bytes) } else { git_short(s.git_of(n.0)) }
+                    let p = s.full.list[n.0]
+                    let said = if s.settings.order == .Size { size_text(p.bytes) } else { git_short(s.git_at(n.0)) }
                     draw_entry(mut v, n.0, kind_icon(p), if p.mine { 0xc3dba6u32 } else { MUTED }, p.name, said, s.selected == p.id, .GoTo(p.id))
                 }
             } }
