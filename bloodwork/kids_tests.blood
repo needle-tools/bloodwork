@@ -2,6 +2,8 @@ namespace bloodwork
 
 priv fn act_at(id: u64, act: Act, what: str, from: i64, to: i64) -> Deed { Deed { id, act, what: what.clone(), began: from, ended: to } }
 
+priv fn say_at(id: u64, at: i64) -> Deed { Deed { id, act: .Say, what: "Now this.", how: "Now this.", began: at, ended: at + 1 } }
+
 /// A session that starts two helpers, of which the first starts one itself.
 priv fn with_helpers() -> Log {
     let l = Log { of: 9 }
@@ -65,4 +67,65 @@ test "helpers without a step of their own have a row, too, and several of one st
     assert shown(m.watch.log) == [100, 200, 300]
     m.go_into(200)
     assert shown(m.watch.log) == [201]
+}
+
+test "the time in tools counts what ran at the same time once, and not what a helper only thought" {
+    let l = Log { of: 9 }
+    let _ = l.hear([act_at(1, .Read, "a.ts", 10_000, 20_000), act_at(2, .Run, "a", 15_000, 30_000), act_at(3, .Helper, "Look at the oven", 40_000, 400_000), act_at(4, .Test, "tests", 500_000, 700_000)], true)
+    let _ = l.hear([act_at(11, .Read, "oven.md", 50_000, 60_000), act_at(12, .Run, "bake", 100_000, 150_000)], false, 100)
+    l.meet(Kid_ { key: 100, call: 3, title: "Look at the oven" })
+    l.join_kids()
+    // The tests went on after the next question, and until then they count for the first one.
+    let (turns, _rows) = l.turns([Chapter { beat: 0, at: 5000, line: 0, text: "Bake" }, Chapter { beat: 0, at: 600_000, line: 0, text: "Go on" }])
+    assert turns[0].tools.ms == 20_000 + 60_000 + 100_000
+    assert turns[0].facts() == ["10 min", "tools 3 min", "6 steps"]
+    let .Some(n) = l.all[l.at.get(3u64) ?? NOWHERE].inner else { assert false }
+    assert n.tools.ms == 60_000 && n.shares().map({ x => (x.0, x.2) }) == [(.Read, 10_000i64), (.Run, 50_000i64)]
+    // All of the session.
+    assert l.sum().clock.ms == 20_000 + 60_000 + 200_000
+}
+
+test "what a helper did is in parts: one for each thing it said, and when it goes back to looking after work" {
+    let l = Log { of: 9 }
+    let _ = l.hear([act_at(1, .Helper, "Look at the oven", 1000, 90_000)], true)
+    let all: Vec<Deed> = [say_at(10, 2000), act_at(11, .Read, "a", 3000, 4000), act_at(12, .Search, "b", 5000, 6000), act_at(13, .Read, "c", 7000, 8000), act_at(14, .Read, "d", 9000, 10_000), act_at(15, .Edit, "e", 11_000, 12_000), act_at(16, .Test, "f", 13_000, 14_000)]
+    all.push(act_at(17, .Read, "g", 15_000, 16_000)); all.push(act_at(18, .Edit, "h", 17_000, 18_000)); all.push(say_at(19, 19_000)); all.push(act_at(20, .Run, "i", 20_000, 21_000))
+    let _ = l.hear(all, false, 100)
+    l.meet(Kid_ { key: 100, call: 1, title: "Look at the oven" })
+    l.join_kids()
+    let s = App { mode: .Disk }
+    s.watch.log = move l
+    s.go_into(1)
+    let (turns, rows) = s.watch.log.turns(s.watch.log.about())
+    assert rows.len() == 11 && turns.map({ t => t.from }) == [0u64, 7, 9]
+    assert turns.map({ t => t.joins }) == [false, true, true]
+    // In the list they're one block without a gap, under one question.
+    assert turns[0].head() == TURN_HEAD && turns[1].head() == 0.0 && turns[1].top == turns[0].top + turns[0].tall() && turns[2].top == turns[1].top + turns[1].tall()
+    assert turns[1].under(7) && turns[2].under(10) && !turns[2].under(9)
+    // Its question stays at the top in all of them.
+    let c = Scroll {}
+    c.take(turns.clone(), rows.clone(), rows.clone(), 60.0)
+    assert c.pinned(60.0) == .Some((0u64, 0.0))
+    assert s.watch.log.inside().did == 9 && s.watch.log.inside().tools.ms == 9000
+    // The session itself has only its questions.
+    assert s.go_out() && s.watch.log.turns([Chapter { beat: 0, at: 50, line: 0, text: "Bake" }]).0.len() == 1
+}
+
+test "a summary inside a helper is only about that, and the levels say where one is" {
+    let s = App { mode: .Disk }
+    s.watch.log = with_helpers()
+    assert s.watch.log.sum().tools.len() > 2 && s.watch.log.sum().changed == 1
+    s.go_into(2); s.go_into(12)
+    assert s.watch.log.sum().tools.map({ t => (t.act, t.count) }) == [(.Web, 2u64)] && s.watch.log.sum().changed == 0
+    assert s.watch.log.into.map({ l => l.title.clone() }) == ["Look at the oven", "Read the manual"]
+    s.out_to(1)
+    assert s.watch.log.node() == 100
+    s.out_to(0)
+    assert s.watch.log.node() == 0
+}
+
+test "the last steps of a helper are told while it's at work, the newest at the end" {
+    let l = with_helpers()
+    assert l.recent(2, 3).map({ e => e.d.id }) == [12, 13, 14]
+    assert l.recent(2, 9).map({ e => e.d.id }) == [11, 12, 13, 14]
 }

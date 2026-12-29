@@ -2,6 +2,26 @@
 /// steps, and bands in the overview beside it, where the one that's looked at is magnified.
 namespace bloodwork
 
+/// For how long something ran. What runs at the same time as something else counts once. It's told in the order it began.
+@derive(Copy)
+pub struct Clock_ { pub ms: i64 = 0, to: i64 = 0 }
+pub fn Clock_.ran(mut c: Clock_, from: i64, to: i64) {
+    if from <= 0 || to <= from { return }
+    let at = std.num.max(from, c.to)
+    if to > at { c.ms += to - at; c.to = to }
+}
+/// Nothing after this counts any more. All that ran began before it.
+fn Clock_.until(mut c: Clock_, at: i64) { if c.to > at { c.ms -= c.to - at; c.to = at } }
+
+/// Adds up kinds of tools.
+pub fn clock_in(mut all: Vec<(Act, Clock_)>, d: Deed) {
+    let q = all.find_index({ x => x.0 == d.act }) ?? NOWHERE
+    if q == NOWHERE { q = all.len(); all.push((d.act, Clock_ {})) }
+    all[q].1.ran(d.began, d.ended)
+}
+pub fn clock_of(all: Vec<(Act, Clock_)>, act: Act) -> i64 { for x in all { if x.0 == act { return x.1.ms } }; 0 }
+pub fn tools_text(c: Clock_) -> str { if c.ms < 1000 { "" } else { "tools ${brief_took(c.ms)}" } }
+
 pub struct Turn_ {
     /// Which question it is, or NOWHERE for what was done before the first one.
     pub asked: u64 = NOWHERE
@@ -22,6 +42,13 @@ pub struct Turn_ {
     pub ends: Vec<f64> = []
     /// The first of its rows with something the agent said.
     pub said: u64 = NOWHERE
+    /// For how long tools ran, all of them and each kind.
+    pub tools: Clock_ = Clock_ {}
+    pub clocks: Vec<(Act, Clock_)> = []
+    /// What a helper did has no questions between, so it's in parts that are one block in the list. Whether this one
+    /// goes on from the last, and the next goes on from it.
+    pub joins: bool = false
+    pub goes_on: bool = false
 }
 
 pub const LOG_ROW: f64 = 22.0
@@ -42,9 +69,13 @@ pub fn Turn_.row_at(t: Turn_, y: f64) -> u64 {
     a
 }
 pub fn Turn_.under(t: Turn_, i: u64) -> bool { t.said != NOWHERE && i > t.said }
-pub fn Turn_.head(t: Turn_) -> f64 { if t.asked == NOWHERE { NO_HEAD } else { TURN_HEAD } }
-pub fn Turn_.tall(t: Turn_) -> f64 { t.head() + t.down(t.to) + TURN_FOOT }
+pub fn Turn_.head(t: Turn_) -> f64 { if t.joins { 0.0 } else if t.asked == NOWHERE { NO_HEAD } else { TURN_HEAD } }
+pub fn Turn_.tall(t: Turn_) -> f64 { t.head() + t.down(t.to) + (if t.goes_on { 0.0 } else { TURN_FOOT }) }
 pub fn Turn_.took(t: Turn_) -> i64 { std.num.max(0i64, t.ended - t.began) }
+
+/// A helper that goes back to looking after so many steps has begun something new.
+priv const A_PART: u64 = 6
+priv fn Act.looks(a: Act) -> bool { a == .Read || a == .Search || a == .Web }
 
 /// The steps that are done, in turns. A question that hasn't been read yet starts none.
 pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
@@ -53,6 +84,8 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
     let now = Turn_ {}
     let seen: Map<str, bool> = Map.new<str, bool>()
     let (here, inside) = (l.node(), l.places())
+    let was: Act = .Read
+    let fresh = false
     for i in 0..(l.all.len() + 1) {
         let last = i == l.all.len()
         while k < asked.len() && (last || asked[k].at <= l.all[i].d.began) {
@@ -60,6 +93,8 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
                 now.to = rows.len()
                 // A command in the background may end long after the turn that started it.
                 now.ended = std.num.min(now.ended, asked[k].at)
+                now.tools.until(asked[k].at)
+                for c in mut now.clocks { c.1.until(asked[k].at) }
                 if now.asked != NOWHERE || now.to > now.from { out.push(move now) }
                 now = Turn_ { asked: k, from: rows.len(), to: rows.len(), began: asked[k].at, ended: asked[k].at }
                 seen = Map.new<str, bool>()
@@ -72,15 +107,26 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
         if ended == 0 || l.all[i].d.what.len() == 0 { continue }
         // What helpers do is theirs, but it was done for this question.
         if !(inside.get(l.all[i].by) ?? false) { continue }
+        let own = l.all[i].by == here
+        if own && here != 0 && now.did > 0 && (act == .Say || (now.did >= A_PART && act.looks() && !was.looks())) {
+            now.to = rows.len(); now.goes_on = true
+            // What still runs then has been counted.
+            let next = Turn_ { from: rows.len(), to: rows.len(), began, ended: began, joins: true, said: now.said, tools: Clock_ { to: now.tools.to } }
+            out.push(std.mem.replace(mut now, move next))
+            fresh = true
+        }
+        if own && act != .Say { was = act }
         if now.asked == NOWHERE && now.began == 0 { now.began = began }
         now.ended = std.num.max(now.ended, ended)
-        let own = l.all[i].by == here
         if own {
             rows.push(i)
             now.ends.push((if now.ends.len() > 0 { now.ends[now.ends.len() - 1] } else { 0.0 }) + l.all[i].tall())
         } else if act == .Say || l.all[i].made { continue }
-        if act == .Say { if now.said == NOWHERE { now.said = rows.len() - 1 }; continue }
+        if act == .Say { if now.said == NOWHERE || fresh { now.said = rows.len() - 1 }; fresh = false; continue }
+        fresh = false
         now.did += 1
+        // A helper's own steps say when a tool ran for it. In between it thinks.
+        if act != .Helper { now.tools.ran(began, ended); clock_in(mut now.clocks, l.all[i].d) }
         let q = now.kinds.find_index({ x => x.0 == act }) ?? NOWHERE
         if q == NOWHERE { now.kinds.push((act, 1)) } else { now.kinds[q].1 += 1 }
         if bad { now.bad += 1; continue }
@@ -91,7 +137,7 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
     now.to = rows.len()
     if now.asked != NOWHERE || now.to > now.from { out.push(move now) }
     let y: f64 = 0.0
-    for t in mut out { t.kinds.sort_by_key({ x => -x.1.to_i64() }); t.top = y; y += t.tall() + TURN_GAP }
+    for t in mut out { t.kinds.sort_by_key({ x => -x.1.to_i64() }); t.top = y; y += t.tall() + (if t.goes_on { 0.0 } else { TURN_GAP }) }
     (out, rows)
 }
 
@@ -99,13 +145,15 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
 pub fn Turn_.facts(t: Turn_) -> Vec<str> {
     let out: Vec<str> = []
     if brief_took(t.took()) != "" { out.push(brief_took(t.took())) }
+    if tools_text(t.tools) != "" { out.push(tools_text(t.tools)) }
     if t.steps() > 0 { out.push(if t.steps() == 1 { "1 step" } else { "${count_text(t.steps())} steps" }) }
     if t.files > 0 { out.push(if t.files == 1 { "1 file" } else { "${count_text(t.files)} files" }) }
     out
 }
 
-/// How much of a turn each kind of tool was, in percent.
-pub fn Turn_.shares(t: Turn_) -> Vec<(Act, u64)> { let n = std.num.max(1u64, t.steps()); t.kinds.map({ x => (x.0, (x.1 * 200 / n + 1) / 2) }) }
+/// How much of a turn each kind of tool was, in percent, and for how long.
+pub fn Turn_.shares(t: Turn_) -> Vec<(Act, u64, i64)> { shares_of(t.kinds, t.clocks, t.steps()) }
+pub fn shares_of(kinds: Vec<(Act, u64)>, clocks: Vec<(Act, Clock_)>, steps: u64) -> Vec<(Act, u64, i64)> { let n = std.num.max(1u64, steps); kinds.map({ x => (x.0, (x.1 * 200 / n + 1) / 2, clock_of(clocks, x.0)) }) }
 
 /// How long something took, in as few letters as it takes to compare.
 pub fn brief_took(ms: i64) -> str {
@@ -328,14 +376,22 @@ priv fn Scroll.turn_of(c: Scroll, i: u64) -> u64 {
     a
 }
 
+/// The first and the last turn of the block that one is in.
+pub fn Scroll.block(c: Scroll, k: u64) -> (u64, u64) {
+    let (a, b) = (k, k)
+    while a > 0 && c.turns[a].joins { a -= 1 }
+    while b + 1 < c.turns.len() && c.turns[b].goes_on { b += 1 }
+    (a, b)
+}
+
 /// The turn whose question stays at the top while its steps go by, and where that is.
 pub fn Scroll.pinned(c: Scroll, high: f64) -> Option<(u64, f64)> {
     if c.turns.len() == 0 { return .None }
     let at = c.start(high)
-    let k = c.turn_at(-at)
+    let (k, last) = c.block(c.turn_at(-at))
     let t = c.turns[k]
     if t.asked == NOWHERE || t.top + at >= 0.0 { return .None }
-    let end = t.top + t.tall() + at
+    let end = c.turns[last].top + c.turns[last].tall() + at
     if end <= 4.0 { return .None }
     .Some((k, std.f64.min(0.0, end - TURN_HEAD)))
 }

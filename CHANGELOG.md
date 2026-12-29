@@ -5,6 +5,8 @@
 ### Added
 
 - Make your own views next to Projects and Disk, such as your work repositories or your Downloads folder. The map, sessions, replays and search then stay within their folders. Add one under Settings > Views, or right-click a folder and pick "Save as View".
+- See how long tools ran in every round, subagent and session, next to the total time and by kind of tool.
+- Subagents now have an overview and a summary of their own, and the map goes to where they work. The names at the top lead back out.
 - Added ⌘3 to ⌘9 to switch between your views.
 - The app icon in the Dock and in the Windows taskbar now shows how the disk is while Bloodwork runs, with the same cells as the menu bar icon.
 
@@ -14,11 +16,13 @@
 - Links in agent messages are now clickable. Web addresses open in your browser, files open on the map.
 - Agent messages in the list of steps now show bold words, code, numbered lists and quotes.
 - Running steps in a followed session now look like finished ones, and sit right below your last question.
+- Point at a running subagent to see its latest steps and messages as they happen.
 - The agent's last message now stays in sight above the running steps when you scroll up.
 
 ### Fixed
 
 - Fixed Bloodwork staying at "Catching up", and keeping the processor busy, while programs write a lot of files (macOS).
+- Fixed Bloodwork reading the same changes again at the next start when it was quit while busy.
 - Fixed the camera flying past the projects when starting to follow live sessions.
 - Fixed wide tables in agent messages losing their columns.
 - Fixed the list of steps jumping while you read further up, when a running command prints more.

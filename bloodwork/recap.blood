@@ -34,24 +34,30 @@ pub struct Sum {
     pub plus: u64 = 0
     pub minus: u64 = 0
     pub changed: u64 = 0
+    /// For how long tools ran.
+    pub clock: Clock_ = Clock_ {}
     pub began: i64 = 0
     pub ended: i64 = 0
 }
 
 priv const SLOW: u64 = 4
 
+/// All of it, or what the helper did that's shown.
 pub fn Log.sum(l: Log) -> Sum {
     let out = Sum {}
+    let inside = l.places()
+    let clocks: Vec<(Act, Clock_)> = []
     let at: Map<str, u64> = Map.new<str, u64>()
     for i in 0..l.all.len() {
         let d = l.all[i].d
-        if d.what == "" || d.act == .Say || l.all[i].made { continue }
+        if d.what == "" || d.act == .Say || l.all[i].made || !(inside.get(l.all[i].by) ?? false) { continue }
+        if d.act != .Helper { out.clock.ran(d.began, d.ended) }
+        clock_in(mut clocks, d)
         if out.began == 0 || d.began < out.began { out.began = d.began }
         out.ended = std.num.max(out.ended, std.num.max(d.began, d.ended))
         let k = out.tools.find_index({ t => t.act == d.act }) ?? NOWHERE
         if k == NOWHERE { k = out.tools.len(); out.tools.push(Tooled { act: d.act }) }
         out.tools[k].count += 1
-        if d.ended > d.began { out.tools[k].ms += d.ended - d.began }
         if d.bad { out.tools[k].bad += 1 }
         if d.path == "" || d.bad || !(d.act.changes() || d.act == .Read) { continue }
         let f = at.get(d.path) ?? NOWHERE
@@ -62,11 +68,12 @@ pub fn Log.sum(l: Log) -> Sum {
         if out.files[f].act != .New || d.act == .Gone { out.files[f].act = d.act }
         out.plus += d.plus; out.minus += d.minus
     }
+    for t in mut out.tools { t.ms = clock_of(clocks, t.act) }
     for f in out.files { if f.edits > 0 { out.changed += 1 } }
     out.files.sort_by_key({ f => -((f.plus + f.minus) * 1000 + f.edits * 10 + f.reads).to_i64() - (if f.edits > 0 { 1_000_000_000_000 } else { 0 }) })
     out.tools.sort_by_key({ t => -t.count.to_i64() })
     let slow: Vec<u64> = []
-    for i in 0..l.all.len() { if l.all[i].d.ended - l.all[i].d.began >= 5000 && !l.all[i].d.act.changes() { slow.push(i) } }
+    for i in 0..l.all.len() { if l.all[i].d.ended - l.all[i].d.began >= 5000 && !l.all[i].d.act.changes() && (inside.get(l.all[i].by) ?? false) { slow.push(i) } }
     slow.sort_by_key({ i => l.all[i].d.began - l.all[i].d.ended })
     slow.truncate(SLOW)
     out.slow = slow
@@ -105,7 +112,7 @@ pub fn App.is_done(s: App) -> bool {
 }
 
 /// Whether what it did is shown, and not its steps.
-pub fn App.recaps(s: App) -> bool { s.viewed() != 0 && s.reel.what == .Nothing && (s.watch.recap.choice ?? s.is_done()) }
+pub fn App.recaps(s: App) -> bool { s.viewed() != 0 && s.reel.what == .Nothing && (s.watch.recap.choice ?? (s.is_done() && s.watch.log.node() == 0)) }
 
 /// Finds the places on the map, and lays lines to them.
 pub fn App.recap_on(mut s: App, t: Tree, version: u64, ms: f64) {
@@ -354,11 +361,14 @@ priv fn draw_recap(s: App, mut v: ui.View<Msg>) {
     let inner = wide - 28.0
     v.col("recap", ui.Box { w: .Fixed(wide), h: .Fixed(high), justify: .End, style: v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 10.0, pad: ui.Insets { bottom: 10.0 } }) }) { mut v =>
       v.col("box", ui.Box { w: .Fixed(wide), h: .Hug, style: v.style(ui.Style { bg: .Some(pane(0x0a1013u32, 0.8)), radius: 14.0, blocks_input: true, pad: ui.Insets.all(14.0) }), gap: 12.0 }) { mut v =>
-        let time = if c.took.known && c.took.worked >= 1000 { c.took.worked } else { c.sum.ended - c.sum.began }
+        // What the whole transcript says is about the session, and not about one of its helpers.
+        let whole = s.watch.log.node() == 0
+        let time = if whole && c.took.known && c.took.worked >= 1000 { c.took.worked } else { c.sum.ended - c.sum.began }
+        let ran = if c.sum.clock.ms >= 1000 { "tools ${took_text(c.sum.clock.ms)}" } else { "" }
         v.row("head", ui.Box { w: .Fixed(inner), h: .Fixed(18.0), align: .Center, gap: 8.0 }) { mut v =>
-            v.text("t", if s.is_done() { "Done" } else { "So far" }, words(mut v, 14.0, ui.FACE_MEDIUM, 0xffffffu32))
-            v.text_box("time", if time >= 1000 { "${took_text(time)} of work" } else { "" }, .Fill, .Fixed(15.0), words(mut v, 12.0, ui.FACE_REGULAR, MUTED))
-            let cost = cost_text(c.took.cost)
+            v.text("t", if (if whole { s.is_done() } else { !s.watch.log.works() }) { "Done" } else { "So far" }, words(mut v, 14.0, ui.FACE_MEDIUM, 0xffffffu32))
+            v.text_box("time", std.text.join([ x.clone() for x in [if time >= 1000 { "${took_text(time)} of work" } else { "" }, ran] if x != "" ], ", "), .Fill, .Fixed(15.0), words(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+            let cost = if whole { cost_text(c.took.cost) } else { "" }
             if cost != "" { caption(mut v, "cost", "$cost at list prices") }
         }
         if c.sum.changed > 0 { v.col("lines", ui.Box { w: .Fixed(inner), h: .Hug, gap: 6.0 }) { mut v =>
