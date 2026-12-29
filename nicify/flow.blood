@@ -17,26 +17,48 @@ pub struct Flow {
     t: Tally = Tally {}
     one: Tally = Tally {}
     ran: Tally = Tally {}
-    /// How many tests there are, when that's said, and the last step of how many.
+    /// How many tests this run has, when that's said, and the last step of how many.
     planned: u64 = 0
     step: u64 = 0
     steps: u64 = 0
+    /// Whether the steps are a percentage.
+    percent: bool = false
+    /// The test runs before this one: one command can start several.
+    before: Runs = Runs {}
     /// The test that runs now, when that's said.
     pub now: str = ""
     /// Goes up with everything that's taken in.
     pub told: u64 = 0
 }
 
-/// How the tests went until now.
-pub fn Flow.passed(f: Flow) -> u64 { std.num.max(f.t.passed, std.num.max(f.one.passed, f.ran.passed)) }
-pub fn Flow.failed(f: Flow) -> u64 { std.num.max(f.t.failed, std.num.max(f.one.failed, f.ran.failed)) }
-pub fn Flow.skipped(f: Flow) -> u64 { std.num.max(f.t.skipped, std.num.max(f.one.skipped, f.ran.skipped)) }
+struct Runs { passed: u64 = 0, failed: u64 = 0, skipped: u64 = 0 }
 
-/// How much is done, and of how much. Nothing when the program doesn't say.
-pub fn Flow.part(f: Flow) -> Option<(u64, u64)> {
-    let done = f.passed() + f.failed() + f.skipped()
-    if f.planned > 0 && done > 0 { return .Some((std.num.min(done, f.planned), f.planned)) }
-    if f.steps > 0 { return .Some((std.num.min(f.step, f.steps), f.steps)) }
+/// What `Flow.part` counts.
+@derive(Eq)
+pub enum Counts { Tests, Steps, Percent }
+
+/// How the tests went until now.
+pub fn Flow.passed(f: Flow) -> u64 { f.before.passed + std.num.max(f.t.passed, std.num.max(f.one.passed, f.ran.passed)) }
+pub fn Flow.failed(f: Flow) -> u64 { f.before.failed + std.num.max(f.t.failed, std.num.max(f.one.failed, f.ran.failed)) }
+pub fn Flow.skipped(f: Flow) -> u64 { f.before.skipped + std.num.max(f.t.skipped, std.num.max(f.one.skipped, f.ran.skipped)) }
+priv fn Flow.tested(f: Flow) -> u64 { f.passed() + f.failed() + f.skipped() }
+
+/// A new run of tests begins, with `n` of them. The one before is over, so it has as many as it did.
+priv fn Flow.plan(mut f: Flow, n: u64) {
+    f.before = Runs { passed: f.passed(), failed: f.failed(), skipped: f.skipped() }
+    f.t.passed = 0; f.t.failed = 0; f.t.skipped = 0
+    f.one = Tally {}
+    // The names of those that failed are still of use.
+    f.ran.passed = 0; f.ran.failed = 0; f.ran.skipped = 0
+    f.planned = n
+}
+
+/// How much is done, of how much, and of what. Nothing when the program doesn't say.
+pub fn Flow.part(f: Flow) -> Option<(u64, u64, Counts)> {
+    let (done, old) = (f.tested(), f.before.passed + f.before.failed + f.before.skipped)
+    // With more tests than were planned, the plan was about something else.
+    if f.planned > 0 && done > 0 && done - old <= f.planned { return .Some((done, old + f.planned, .Tests)) }
+    if f.steps > 0 { return .Some((f.step, f.steps, if f.percent { .Percent } else { .Steps })) }
     .None
 }
 
@@ -73,7 +95,7 @@ pub fn Flow.feed(mut f: Flow, piece: [u8]) {
         if c == 10 {
             let line = shown_line(f.open)
             f.open.clear(); f.back = false
-            f.hear(std.text.trim(line))
+            f.hear(line)
             // One empty line says as much as many.
             if std.text.trim(line) != "" || (f.lines.len() > 0 && f.lines[f.lines.len() - 1] != "") { f.lines.push(std.text.trim_end(line)) }
             if f.lines.len() > FLOW_LINES * 2 { f.lines = f.lines[FLOW_LINES..f.lines.len()].to_vec() }
@@ -88,21 +110,50 @@ pub fn Flow.feed(mut f: Flow, piece: [u8]) {
     if f.open.len() > 0 { f.progress(std.text.trim(shown_line(f.open))) }
 }
 
-priv fn Flow.hear(mut f: Flow, line: str) {
+priv fn Flow.hear(mut f: Flow, whole: str) {
+    let line = std.text.trim(whole)
     if line == "" { return }
     f.progress(line)
-    if f.ran_one(line) { return }
+    // Tests within a test aren't in the plan.
+    if whole.starts_with(" ") && (line.starts_with("ok ") || line.starts_with("not ok ") || line.starts_with("1..")) { return }
+    let were = f.tested()
+    f.count(line)
+    // The steps were done before the tests began, like those of a build.
+    if f.tested() > were && f.step == f.steps { f.steps = 0 }
+}
+
+priv fn Flow.count(mut f: Flow, line: str) {
+    if f.begins(line) || f.ran_one(line) { return }
     named_test(mut f.t, mut f.one, line)
     f.t.failed = std.num.max(f.t.failed, counted(line, "fail failed fails", "failed"))
     f.t.passed = std.num.max(f.t.passed, counted(line, "pass passed passes", "passed"))
     f.t.skipped = std.num.max(f.t.skipped, counted(line, "skip skipped skips", "skipped"))
 }
 
+/// Lines that say how many tests follow.
+priv fn Flow.begins(mut f: Flow, line: str) -> bool {
+    let b: [u8] = line
+    // Cargo: "running 12 tests"
+    if line.starts_with("running ") && (line.ends_with(" tests") || line.ends_with(" test")) { f.plan(number_in(line[8..past_digits(b, 8)])); return true }
+    // Pytest: "collected 12 items", and "collected 12 items / 3 deselected / 9 selected"
+    if line.starts_with("collected ") {
+        let n = number_in(line[10..past_digits(b, 10)])
+        for piece in line.split(" / ") { let p = std.text.trim(piece); if p.ends_with(" selected") { n = number_in(p[0..past_digits(p, 0)]) } }
+        f.plan(n)
+        return true
+    }
+    // TAP: "1..12". At the end it only says how many there were.
+    if line.starts_with("1..") && past_digits(b, 3) == b.len() && b.len() > 3 {
+        if f.planned > 0 || f.tested() == 0 { f.plan(number_in(line[3..b.len()])) }
+        return true
+    }
+    false
+}
+
 /// Lines about a single test that a summary at the end makes needless, but that tell how it goes until then.
 priv fn Flow.ran_one(mut f: Flow, line: str) -> bool {
     let b: [u8] = line
-    // Cargo: "running 12 tests", and "test shop::adds ... ok"
-    if line.starts_with("running ") && (line.ends_with(" tests") || line.ends_with(" test")) { f.planned += number_in(line[8..past_digits(b, 8)]); return true }
+    // Cargo: "test shop::adds ... ok"
     if line.starts_with("test ") {
         let ends: [(str, u8)] = [(" ... ok", 'p'), (" ... FAILED", 'f'), (" ... ignored", 's')]
         for (end, how) in ends {
@@ -123,7 +174,7 @@ priv fn Flow.ran_one(mut f: Flow, line: str) -> bool {
     }
     // Pytest: "tests/a.py::name PASSED [ 45%]". Its names are taken elsewhere, but not how many.
     if line.contains("::") {
-        let marks: [(str, u8)] = [(" PASSED", 'p'), (" FAILED", 'f'), (" SKIPPED", 's')]
+        let marks: [(str, u8)] = [(" PASSED", 'p'), (" FAILED", 'f'), (" SKIPPED", 's'), (" XFAIL", 's'), (" XPASS", 'p')]
         for (word, how) in marks { if line.contains(word) && !line.starts_with("FAILED ") { f.ran.count(how); return false } }
     }
     // A mark and a name, or a file with how many tests it has: "✓ src/a.test.ts (5 tests) 12ms"
@@ -147,12 +198,10 @@ priv fn quoted_part(line: str) -> str {
     line[from..std.bytes.find_byte(b, from, b.len(), 39)].clone()
 }
 
-/// How far it is, when a line says so: "[12/235]", "12/235 done", "[ 45%]", " 45%|####", "collected 12 items", "1..12".
+/// How far it is, when a line says so: "[12/235]", "12/235 done", "[ 45%]", " 45%|####".
 priv fn Flow.progress(mut f: Flow, line: str) {
     let b: [u8] = line
     if b.len() == 0 { return }
-    if line.starts_with("collected ") { f.planned = number_in(line[10..past_digits(b, 10)]); return }
-    if line.starts_with("1..") && past_digits(b, 3) == b.len() && b.len() > 3 { f.planned = number_in(line[3..b.len()]); return }
     let i: u64 = 0
     while i < b.len() {
         if !is_num(b[i]) { i += 1; continue }
@@ -167,12 +216,12 @@ priv fn Flow.progress(mut f: Flow, line: str) {
                 let stop = past_digits(b, end + 1)
                 let done = stop == b.len() || (if held { b[stop] == ']' || b[stop] == ')' } else { b[stop] == 32 })
                 let (n, all) = (number_in(line[i..end]), if stop - end < 9 { number_in(line[(end + 1)..stop]) } else { 0 })
-                if done && all > 1 && n <= all { f.step = n; f.steps = all; return }
+                if done && all > 1 && n <= all { f.step = n; f.steps = all; f.percent = false; return }
             }
         }
         if (first || held) && end - i < 4 && end < b.len() && b[end] == '%' {
             let n = number_in(line[i..end])
-            if n <= 100 { f.step = n; f.steps = 100; return }
+            if n <= 100 { f.step = n; f.steps = 100; f.percent = true; return }
         }
         i = end
     }

@@ -44,7 +44,10 @@ test "the words a program was started with come without its settings" {
 
 test "how far a command is, in a few words" {
     assert Going { passed: 120, failed: 1, done: 121, all: 235 }.said() == "✕1 ✓120 of 235"
-    assert Going { done: 45, all: 100 }.said() == "45%" && Going { done: 3, all: 12 }.said() == "3 of 12"
+    assert Going { done: 45, all: 100, counts: .Percent }.said() == "45%" && Going { done: 3, all: 12, counts: .Steps }.said() == "3 of 12"
+    // Two different things.
+    assert Going { passed: 218, done: 45, all: 100, counts: .Percent }.said() == "✓218  45%"
+    assert Going { passed: 40, done: 3, all: 12, counts: .Steps }.said() == "✓40  3 of 12"
     assert Going {}.said() == "" && Going {}.part().is_none()
 }
 
@@ -75,6 +78,24 @@ test "a command is watched from its first line until it's gone" {
                 std.tasks.Task.join_ok(move shell)
                 assert half && whole && f.of("/a.jsonl").len() == 0
             }
+        })?
+    }
+}
+
+test "how busy a program is doesn't look like how far it is" {
+    assert Worker { cores: 2.18 }.busy() == "2.2 cores" && Worker { cores: 1.0 }.busy() == "1 core"
+    assert Worker { cores: 0.42 }.busy() == "0.4 cores" && Worker { cores: 8.0 }.busy() == "8 cores" && Worker { cores: 0.01 }.busy() == ""
+}
+
+test "every test counts, however much came since the last look" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodwork-runs", |given: str| {
+            let out = "${tidy_path(given)}/b1.output"
+            let lines: Vec<str> = ["running 90000 tests"]
+            for i in 0..90_000 { lines.push("test shop::order_$i ... ok") }
+            std.sys.Fs.write(out, std.bytes.of_str("${std.text.join(lines, "\n")}\n"))?
+            let r = Command_ { pid: 1, owner: "", g: Going {}, out }
+            assert r.read_on() && r.g.passed == 90_000 && r.g.done == 90_000 && r.g.all == 90_000 && !r.read_on()
         })?
     }
 }

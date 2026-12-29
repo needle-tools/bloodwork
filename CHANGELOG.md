@@ -18,6 +18,8 @@
 - Fixed blurred projects and lines in the background reacting to the pointer.
 - Fixed names on the map staying sharp behind panels.
 - Fixed the text of panels showing through the card at the pointer and through tooltips.
+- Fixed the processor use of running programs looking like progress above 100%: it's now shown in cores.
+- Fixed wrong totals for running tests, for example when a command starts several test runs, leaves tests out or prints a lot at once.
 - Fixed the menu bar icon staying mostly grey on a nearly full disk: below 20 GB all its dots are filled, and they turn red one after another until all are red below 1 GB.
 
 ## 1.3.0 – 2026-12-28 – Live cells

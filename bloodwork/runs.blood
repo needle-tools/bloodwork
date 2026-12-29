@@ -22,9 +22,10 @@ pub struct Going {
     pub log: str = ""
     pub passed: u64 = 0
     pub failed: u64 = 0
-    /// How much is done, of how much. 0 when it doesn't say.
+    /// How much is done, of how much, and of what. 0 when it doesn't say.
     pub done: u64 = 0
     pub all: u64 = 0
+    pub counts: nicify.Counts = .Tests
     pub now: str = ""
     pub bad: Vec<str> = []
     pub workers: Vec<Worker> = []
@@ -33,18 +34,27 @@ pub struct Going {
 /// The step it's shown as: the one that started it, or itself when that's unknown.
 pub fn Going.step(g: Going) -> u64 { if g.deed != 0 { g.deed } else { mark_of(std.bytes.of_str("command ${g.pid} ${g.began}")) } }
 
+/// How busy it is: "2.2 cores". A percentage would look like how far it is.
+pub fn Worker.busy(w: Worker) -> str {
+    let tenths = (w.cores * 10.0 + 0.5).to_u64()
+    if tenths == 0 { "" } else if tenths == 10 { "1 core" } else if tenths % 10 == 0 { "${tenths / 10} cores" } else { "${tenths / 10}.${tenths % 10} cores" }
+}
+
 /// How many lines the window gets.
 pub const TOLD_LINES: u64 = 60
 
 /// How far it is, from 0 to 1.
-pub fn Going.part(g: Going) -> Option<f64> { if g.all == 0 { .None } else { .Some(std.f64.min(1.0, g.done.to_f64() / g.all.to_f64())) } }
-/// The same in a few words: "✓120 ✕1 of 235", or "45%".
+pub fn Going.part(g: Going) -> Option<f64> { if g.all == 0 { .None } else { .Some(g.done.to_f64() / g.all.to_f64()) } }
+/// The same in a few words: "✓120 ✕1 of 235", "45%", or both when they're about different things: "✓120  45%".
 pub fn Going.said(g: Going) -> str {
     let out: Vec<str> = []
     if g.failed > 0 { out.push("✕${g.failed}") }
     if g.passed > 0 { out.push("✓${g.passed}") }
-    if g.all == 100 && g.passed + g.failed == 0 { out.push("${g.done}%") }
-    else if g.all > 0 { out.push(if out.len() > 0 { "of ${g.all}" } else { "${g.done} of ${g.all}" }) }
+    if g.all > 0 { out.push(match g.counts {
+        .Percent => if out.len() > 0 { " ${g.done}%" } else { "${g.done}%" },
+        .Steps => if out.len() > 0 { " ${g.done} of ${g.all}" } else { "${g.done} of ${g.all}" },
+        .Tests => if out.len() > 0 { "of ${g.all}" } else { "${g.done} of ${g.all}" },
+    }) }
     std.text.join(out, " ")
 }
 
@@ -107,7 +117,7 @@ priv const YOUNG_NS: u64 = 3_000_000_000
 priv struct Shell { since: u64 = 0, out: str, words: str, at: i64 = 0 }
 
 /// A command that's being looked at.
-priv struct Command_ {
+struct Command_ {
     pid: i32
     /// The transcript it belongs to, and the tool.
     owner: str
@@ -163,6 +173,7 @@ priv const PROCS_NS: u64 = 700_000_000
 priv const CALM_NS: u64 = 2_000_000_000
 /// How much is read at once, and of a file that's long already.
 priv const PIECE_LEN: u64 = 262_144
+priv const LOOK_LEN: u64 = 8_388_608
 
 /// Looks at the commands of these sessions, and says whether there's something new.
 pub fn Floor.look(mut f: Floor, open: Vec<Tail>, tick: u64) needs { ProcSys, std.sys.Fs } {
@@ -263,7 +274,7 @@ priv fn Command_.meet(mut r: Command_, all: Vec<Proc>, open: Vec<Tail>, mut know
 }
 
 /// Reads what came since the last time.
-priv fn Command_.read_on(mut r: Command_) -> bool needs { std.sys.Fs } {
+fn Command_.read_on(mut r: Command_) -> bool needs { std.sys.Fs } {
     if r.g.log != "" && r.out != "" && size_of(r.out) > 0 { r.g.log = ""; r.from = ""; r.at = 0; r.flow = nicify.Flow {} }
     let path = if r.g.log != "" { r.g.log.clone() } else { r.out.clone() }
     if path == "" { return false }
@@ -271,16 +282,21 @@ priv fn Command_.read_on(mut r: Command_) -> bool needs { std.sys.Fs } {
     // It began again.
     if size < r.at { r.at = 0; r.flow = nicify.Flow {} }
     if size == r.at { return false }
-    if size - r.at > PIECE_LEN { r.at = size - PIECE_LEN }
-    let piece = read_piece(path, r.at, size - r.at)
-    if piece.len() == 0 { return false }
-    r.at += piece.len()
+    // All of it, or the count would be wrong. Much at once goes on at the next look.
+    let until = std.num.min(size, r.at + LOOK_LEN)
+    let from = r.at
+    while r.at < until {
+        let piece = read_piece(path, r.at, std.num.min(PIECE_LEN, until - r.at))
+        if piece.len() == 0 { break }
+        r.at += piece.len()
+        r.flow.feed(piece)
+    }
+    if r.at == from { return false }
     r.from = path
-    r.flow.feed(piece)
     r.g.lines = r.flow.last(TOLD_LINES)
     r.g.passed = r.flow.passed(); r.g.failed = r.flow.failed()
-    let (done, all) = r.flow.part() ?? (0, 0)
-    r.g.done = done; r.g.all = all
+    let (done, all, counts) = r.flow.part() ?? (0, 0, .Tests)
+    r.g.done = done; r.g.all = all; r.g.counts = counts
     r.g.now = r.flow.now.clone(); r.g.bad = r.flow.bad()
     true
 }

@@ -2,17 +2,18 @@
 namespace nicify
 
 priv fn heard(text: str) -> Flow { let f = Flow {}; f.feed(text); f }
+priv fn far(f: Flow) -> (u64, u64, Counts) { f.part() ?? (0, 0, .Steps) }
 
 test "tests are counted while they run, by what each tool prints" {
     let cargo = heard("running 4 tests\ntest shop::adds ... ok\ntest shop::breaks ... FAILED\ntest shop::later ... ignored\n")
     assert cargo.passed() == 1 && cargo.failed() == 1 && cargo.skipped() == 1 && cargo.bad() == ["shop::breaks"]
-    assert (cargo.part() ?? (0, 0)) == (3, 4)
+    assert far(cargo) == (3, 4, .Tests)
     let go = heard("=== RUN   TestAdds\n--- PASS: TestAdds (0.00s)\n=== RUN   TestSlow\n")
     assert go.passed() == 1 && go.now == "TestSlow"
     let bun = heard("a.test.ts:\n(pass) adds [0.1ms]\n(fail) breaks [2.19ms]\n")
     assert bun.passed() == 1 && bun.failed() == 1 && bun.bad().len() == 1
     let py = heard("collected 8 items\n\ntests/a.py::adds PASSED [ 12%]\ntests/a.py::breaks FAILED [ 25%]\n")
-    assert py.passed() == 1 && py.failed() == 1 && (py.part() ?? (0, 0)) == (2, 8)
+    assert py.passed() == 1 && py.failed() == 1 && far(py) == (2, 8, .Tests)
     let vitest = heard(" ✓ src/a.test.ts (5 tests) 12ms\n ✓ src/b.test.ts (3 tests) 4ms\n")
     assert vitest.passed() == 8
     let xcode = heard("Test Case '-[Shop adds]' started.\nTest Case '-[Shop adds]' passed (0.001 seconds).\nTest Case '-[Shop pays]' started.\n")
@@ -27,10 +28,10 @@ test "the count at the end doesn't come on top" {
 }
 
 test "how far it is comes from steps and percentages, not from dates and paths" {
-    assert (heard("[12/235] Compiling shop.c\n").part() ?? (0, 0)) == (12, 235)
-    assert (heard("[ 45%] Building shop.o\n").part() ?? (0, 0)) == (45, 100)
-    assert (heard(" 30%|###       | 3/10\r").part() ?? (0, 0)) == (30, 100)
-    assert (heard("120/700\n").part() ?? (0, 0)) == (120, 700)
+    assert far(heard("[12/235] Compiling shop.c\n")) == (12, 235, .Steps)
+    assert far(heard("[ 45%] Building shop.o\n")) == (45, 100, .Percent)
+    assert far(heard(" 30%|###       | 3/10\r")) == (30, 100, .Percent)
+    assert far(heard("120/700\n")) == (120, 700, .Steps)
     for text in ["Seen on 12/24 at noon\n", "/dev/disk3 45% full\n", "src/3/4/a.ts\n", "12/24/2026 all good\n", "nothing\n"] { assert heard(text).part().is_none() }
 }
 
@@ -45,7 +46,7 @@ test "it doesn't matter where a piece ends" {
 
 test "a line that's written over shows only how it is now" {
     let f = heard("Loading 10%\rLoading 90%\rDone\n10/20\r11/20")
-    assert f.last(9) == ["Done", "11/20"] && (f.part() ?? (0, 0)) == (11, 20)
+    assert f.last(9) == ["Done", "11/20"] && far(f) == (11, 20, .Steps)
 }
 
 test "long output keeps its end, and many empty lines are one" {
@@ -54,4 +55,43 @@ test "long output keeps its end, and many empty lines are one" {
     assert f.last(2) == ["line 4998", "line 4999"] && f.lines.len() <= FLOW_LINES * 2
     f.feed("a\n\n\n\nb\n")
     assert f.last(3) == ["a", "", "b"]
+}
+
+test "several test runs in one command add up, and so do their totals" {
+    let py = "collected 3 items\na.py::x PASSED [ 33%]\na.py::y PASSED [ 66%]\na.py::z PASSED [100%]\n== 3 passed in 0.1s ==\n"
+    let f = heard("${py}collected 2 items\nb.py::x PASSED [ 50%]\n")
+    assert f.passed() == 4 && far(f) == (4, 5, .Tests)
+    // One that stopped early has as many as it did.
+    let short = heard("running 9 tests\ntest a ... ok\ntest b ... FAILED\nrunning 3 tests\ntest c ... ok\n")
+    assert far(short) == (3, 5, .Tests) && short.bad() == ["b"]
+    // Only the ends of both.
+    let ends = heard("collected 8 items\n== 8 passed in 1s ==\ncollected 5 items\n== 5 passed in 1s ==\n")
+    assert ends.passed() == 13 && far(ends) == (13, 13, .Tests)
+    // The first doesn't say how many it has.
+    let mixed = heard("(pass) a [1ms]\n(pass) b [1ms]\nrunning 2 tests\ntest c ... ok\n")
+    assert far(mixed) == (3, 4, .Tests)
+}
+
+test "tests aren't counted as steps or percent of something else" {
+    // Without a plan the percentage stays one.
+    let some = heard("a.py::x PASSED [ 45%]\na.py::y PASSED [ 46%]\n")
+    assert some.passed() == 2 && far(some) == (46, 100, .Percent)
+    // A build that's done says nothing about the tests after it.
+    let built = heard("[1/2] Compiling a.c\n[2/2] Linking a\n(pass) x [1ms]\n")
+    assert built.passed() == 1 && built.part().is_none()
+}
+
+test "the plan has the tests that run, and only those" {
+    assert far(heard("collected 12 items / 3 deselected / 9 selected\na.py::x PASSED [ 11%]\n")) == (1, 9, .Tests)
+    assert far(heard("collected 2 items\na.py::x XFAIL [ 50%]\na.py::y XPASS [100%]\n")) == (2, 2, .Tests)
+    assert far(heard("1..2\n    ok 1 - inner\n    ok 2 - inner\n    1..2\nok 1 - outer\n")) == (1, 2, .Tests)
+    // At the end it's too late for a plan.
+    assert heard("ok 1 - a\nok 2 - b\n1..1\n").part().is_none()
+    // More than planned: it was about something else.
+    let f = heard("collected 2 items\n== 7 passed in 1s ==\n")
+    assert f.passed() == 7 && f.part().is_none()
+    // A piece that ends within the number.
+    let g = Flow {}
+    g.feed("collected 1"); g.feed("2 items\na.py::x PASSED\n")
+    assert far(g) == (1, 12, .Tests)
 }
