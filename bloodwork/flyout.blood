@@ -224,7 +224,7 @@ priv fn FlyPage.take_said(mut p: FlyPage, text: str) needs { DesktopSys } {
 }
 priv const SAID_STEP: f64 = 18.0
 /// How high the box of the code, or of what was said, is.
-fn FlyPage.code_h(p: FlyPage) -> f64 { if p.recent.len() > 0 { p.recent.len().to_f64() * RECENT_H + 12.0 } else if p.prose.len() > 0 { p.prose.len().to_f64() * SAID_STEP + FLY_INSET.to_f64() * 2.0 } else { box_h(p.rows.len()) } }
+fn FlyPage.code_h(p: FlyPage) -> f64 { if p.recent.len() > 0 { p.recent.fold(RECENT_PAD * 2.0, { n, e => n + e.tall() }) } else if p.prose.len() > 0 { p.prose.len().to_f64() * SAID_STEP + FLY_INSET.to_f64() * 2.0 } else { box_h(p.rows.len()) } }
 
 /// What a command printed, in the colours of code. What says how it went keeps a colour for that.
 priv fn FlyPage.take_out(mut p: FlyPage, out: str) {
@@ -507,11 +507,8 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
             p.wide = std.f32.min(room, 400.0)
             p.title = title_lines(if s.watch.log.node() != 0 { s.watch.log.part_name(c, k) } else if t.asked < s.watch.line.chapters.len() { s.watch.line.chapters[t.asked].text.clone() } else { "Before the first question" }, p.wide, 14)
             p.facts.push((when_text(t.began, s.zone_s), MUTED))
-            for f in t.facts() { p.facts.push((f.clone(), FACT)) }
-            if t.plus > 0 { p.facts.push(("+${count_text(t.plus)}", GREW_LINES)) }
-            if t.minus > 0 { p.facts.push(("−${count_text(t.minus)}", GONE)) }
-            if t.bad > 0 { p.facts.push(("${t.bad} failed", GONE)) }
-            p.shares = t.shares().filter({ x => x.1 > 0 })
+            for f in t.told() { p.facts.push(f.clone()) }
+            p.shares = t.shares()
         }
         .Step(id) => {
             let e = s.step_of(id)
@@ -521,7 +518,7 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
             p.said = d.act == .Say
             if e.inner is .Some(n) {
                 p.wide = std.f32.min(room, 620.0)
-                p.shares = n.shares()
+                p.shares = n.sum.shares()
                 // What it said last may be long ago while it works.
                 if n.busy { p.recent = s.watch.log.recent(id, MOST_RECENT); p.ran = s.watch.log.version + 1 }
                 if p.recent.len() == 0 && n.said != "" { p.take_said(without_keys(n.said)) }
@@ -551,9 +548,13 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
             p.wide = std.f32.min(room, p.wide)
             if !p.said { p.title = title_lines(d.what, p.wide, 6) }
             p.facts.push((when_text(d.began, s.zone_s), MUTED))
-            let (from, to) = if e.inner is .Some(n) { (n.began, n.ended) } else { (d.began, if d.ended == 0 { s.now_ms } else { d.ended }) }
-            if !p.said && took_text(to - from) != "" { p.facts.push((took_text(to - from), FACT)) }
-            if e.inner is .Some(n) { for x in n.facts() { p.facts.push(x.clone()) } }
+            if e.inner is .Some(n) {
+                if n.many > 1 { p.facts.push(("${count_text(n.many)} subagents", FACT)) }
+                for x in n.sum.told() { p.facts.push(x.clone()) }
+            } else {
+                let took = took_text((if d.ended == 0 { s.now_ms } else { d.ended }) - d.began)
+                if !p.said && took != "" { p.facts.push((took, FACT)) }
+            }
             for x in extras_of(d) { p.facts.push((x.0.clone(), if x.1 == MUTED { FACT } else { x.1 })) }
             if d.path != "" { p.path = wrap_words(near_home(d.path, s.home), ((p.wide - FLY_PAD * 2.0) / letter).to_u64(), 3) }
         }
@@ -829,22 +830,13 @@ priv fn draw_prose(mut v: ui.View<Msg>, lines: Vec<SaidLine>, down: f64, wide: f
     }
 }
 
-priv const RECENT_H: f64 = 21.0
 priv const MOST_RECENT: u64 = 9
-/// The last steps of a helper, as they'd be in its list. The newest is at the end.
+priv const RECENT_PAD: f64 = 6.0
+/// The last steps of a helper, as they are in its list. The newest is at the end.
 priv fn draw_recent(s: App, mut v: ui.View<Msg>, all: Vec<Done_>, wide: f32, tall: f32) {
     v.stack("recent", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pane(0x0a1115u32, 0.72)), radius: 6.0, snap_children: true, clip_children: true }) }) { mut v =>
-        for i in 0..all.len() {
-            let d = all[i].d
-            let says = d.act == .Say
-            v.stack("$i", ui.Box { w: .Fixed(wide), h: .Fixed(tall) }) { mut v => set_at(mut v, 1, FLY_INSET, 6.0 + i.to_f64() * RECENT_H, wide - FLY_INSET * 2.0, RECENT_H) { mut v =>
-                v.row("step", ui.Box { w: .Fixed(wide - FLY_INSET * 2.0), h: .Fixed(RECENT_H.to_f32()), align: .Center, gap: 8.0 }) { mut v =>
-                    if !says { icon(mut v, "icon", if d.bad { "failed" } else { d.act.icon() }, 13.0, if d.bad { GONE } else { d.act.tint() }) }
-                    v.text_box("t", d.what, .Fill, .Fixed(16.0), words(mut v, 12.0, ui.FACE_REGULAR, if says { 0xffffffu32 } else { 0xb4c2c7u32 }))
-                    if !says { v.text("took", brief_took((if d.ended == 0 { s.now_ms } else { d.ended }) - d.began), words(mut v, 10.5, ui.FACE_MONO, 0x7d8b90u32)) }
-                }
-            } }
-        }
+        let y = RECENT_PAD
+        for i in 0..all.len() { set_at(mut v, 1 + i, 0.0, y, wide, all[i].tall()) { mut v => draw_any(s, mut v, all[i], wide, false) }; y += all[i].tall() }
     }
 }
 

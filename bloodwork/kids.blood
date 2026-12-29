@@ -7,20 +7,12 @@ pub struct Kid_ { pub key: u64, pub call: u64 = 0, pub title: str = "", pub busy
 
 /// What helpers did for one step.
 pub struct Inner {
-    pub steps: u64 = 0
-    pub files: u64 = 0
-    pub plus: u64 = 0
-    pub minus: u64 = 0
-    pub bad: u64 = 0
-    pub began: i64 = 0
-    pub ended: i64 = 0
+    /// All of it, counted like a round.
+    pub sum: Turn_ = Turn_ {}
     pub busy: bool = false
     /// What it's doing now, or how many helpers there are when it's more than one.
     pub now: str = ""
     pub many: u64 = 0
-    pub kinds: Vec<(Act, u64)> = []
-    pub tools: Clock_ = Clock_ {}
-    pub clocks: Vec<(Act, Clock_)> = []
     /// What it said last, which is what it reports.
     pub said: str = ""
     seen: Map<str, bool> = Map.new<str, bool>()
@@ -117,7 +109,7 @@ pub fn Log.join_kids(mut l: Log) {
             let k = kid_of.get(node) ?? NOWHERE
             // A step with several helpers is its own row.
             let row = if k == NOWHERE { node } else { l.kids[k].row }
-            let n = sums.remove(row) ?? Inner { began: l.all[i].d.began }
+            let n = sums.remove(row) ?? Inner { sum: Turn_ { asked: 0, began: l.all[i].d.began } }
             n.count(l.all[i], first)
             sums.insert(row, move n)
             let r = l.at.get(row) ?? NOWHERE
@@ -150,18 +142,10 @@ pub fn Log.join_kids(mut l: Log) {
 
 fn Inner.count(mut n: Inner, e: Done_, own: bool) {
     let d = e.d
-    n.began = std.num.min(n.began, d.began); n.ended = std.num.max(n.ended, std.num.max(d.began, d.ended))
+    n.sum.began = std.num.min(n.sum.began, d.began); n.sum.ended = std.num.max(n.sum.ended, std.num.max(d.began, d.ended))
     if d.act == .Say { if own { n.said = d.how.clone() }; return }
     // A row for a helper isn't something it did.
-    if d.what == "" || e.made { return }
-    n.steps += 1
-    if d.act != .Helper { n.tools.ran(d.began, d.ended); clock_in(mut n.clocks, d) }
-    let q = n.kinds.find_index({ x => x.0 == d.act }) ?? NOWHERE
-    if q == NOWHERE { n.kinds.push((d.act, 1)) } else { n.kinds[q].1 += 1 }
-    if d.bad { n.bad += 1; return }
-    if !d.act.changes() { return }
-    n.plus += d.plus; n.minus += d.minus
-    if d.path != "" && !n.seen.contains(d.path) { n.seen.insert(d.path.clone(), true); n.files += 1 }
+    if d.what != "" && !e.made { n.sum.count(d, mut n.seen) }
 }
 
 /// For each helper, whether it's the one that's shown or works for that.
@@ -202,7 +186,7 @@ pub fn Log.about(l: Log) -> Vec<Chapter> {
     if n == 0 { return [] }
     let began: i64 = 0
     let r = l.at.get(l.into[n - 1].row) ?? NOWHERE
-    if r != NOWHERE { if l.all[r].inner is .Some(i) { began = i.began } }
+    if r != NOWHERE { if l.all[r].inner is .Some(i) { began = i.sum.began } }
     [Chapter { beat: 0, at: began, line: 0, text: l.into[n - 1].title.clone() }]
 }
 
@@ -259,7 +243,7 @@ pub fn Log.inside(l: Log) -> Turn_ {
     let r = l.at.get(l.into[n - 1].row) ?? NOWHERE
     if r == NOWHERE { return Turn_ {} }
     let .Some(i) = l.all[r].inner else { return Turn_ {} }
-    Turn_ { asked: 0, began: i.began, ended: i.ended, kinds: i.kinds.clone(), files: i.files, plus: i.plus, minus: i.minus, bad: i.bad, did: i.steps, tools: i.tools, clocks: i.clocks.clone() }
+    i.sum.clone()
 }
 /// Whether the helper that's shown is at work.
 pub fn Log.works(l: Log) -> bool {
@@ -288,23 +272,9 @@ pub fn Inner.words(n: Inner) -> str {
     if n.busy && n.now != "" { return n.now.clone() }
     let out: Vec<str> = []
     if n.many > 1 { out.push("${count_text(n.many)} subagents") }
-    out.push(if n.steps == 1 { "1 step" } else { "${count_text(n.steps)} steps" })
-    if n.files > 0 { out.push(if n.files == 1 { "1 file" } else { "${count_text(n.files)} files" }) }
+    if n.sum.did > 0 { out.push(many_steps(n.sum.did)) }
+    if n.sum.files > 0 { out.push(many_files(n.sum.files)) }
     std.text.join(out, "  ")
-}
-
-/// How much of it each kind of tool was, in percent, and what came of it, for its card.
-pub fn Inner.shares(n: Inner) -> Vec<(Act, u64, i64)> { let out = shares_of(n.kinds, n.clocks, n.steps); out.sort_by_key({ x => -x.1.to_i64() }); out.filter({ x => x.1 > 0 }) }
-pub fn Inner.facts(n: Inner) -> Vec<(str, u32)> {
-    let out: Vec<(str, u32)> = []
-    if n.many > 1 { out.push(("${count_text(n.many)} subagents", 0xb7c4c8u32)) }
-    if tools_text(n.tools) != "" { out.push((tools_text(n.tools), 0xb7c4c8u32)) }
-    out.push((if n.steps == 1 { "1 step" } else { "${count_text(n.steps)} steps" }, 0xb7c4c8u32))
-    if n.files > 0 { out.push((if n.files == 1 { "1 file" } else { "${count_text(n.files)} files" }, 0xb7c4c8u32)) }
-    if n.plus > 0 { out.push(("+${count_text(n.plus)}", GREW_LINES)) }
-    if n.minus > 0 { out.push(("−${count_text(n.minus)}", GONE)) }
-    if n.bad > 0 { out.push(("${n.bad} failed", GONE)) }
-    out
 }
 
 priv const BAR_W: f32 = 44.0
@@ -314,17 +284,15 @@ priv fn draw_inner(mut v: ui.View<Msg>, n: Inner, room: f32) {
     v.row("inner", ui.Box { w: .Fixed(room), h: .Fixed(15.0), align: .Center, gap: 8.0 }) { mut v =>
         v.canvas("bar", ui.Size { w: BAR_W, h: 15.0 }) { mut g, _t => {
             let x: f32 = 0.0
-            for k in n.kinds {
-                let w = BAR_W * k.1.to_f32() / std.num.max(1u64, n.steps).to_f32()
+            for k in n.sum.kinds {
+                let w = BAR_W * k.1.to_f32() / std.num.max(1u64, n.sum.did).to_f32()
                 g.line(ui.canvas.Pt { x, y: 7.5 }, ui.canvas.Pt { x: x + std.f32.max(0.5, w - 0.4), y: 7.5 }, ui.canvas.StrokeStyle { width: 3.0, ink: pane(k.0.tint(), 0.9) })
                 x += w
             }
         } }
         v.text_box("t", n.words(), .Fill, .Fixed(13.0), words(mut v, 10.0, ui.FACE_MONO, if n.busy { TEXT } else { 0x9fb0b5u32 }))
-        if n.plus > 0 { v.text("p", "+${count_text(n.plus)}", words(mut v, 10.0, ui.FACE_MONO, GREW_LINES)) }
-        if n.minus > 0 { v.text("m", "−${count_text(n.minus)}", words(mut v, 10.0, ui.FACE_MONO, GONE)) }
-        if n.bad > 0 { v.text("b", "${n.bad} failed", words(mut v, 10.0, ui.FACE_MONO, GONE)) }
-        if tools_text(n.tools) != "" { v.text("w", tools_text(n.tools), words(mut v, 10.0, ui.FACE_MONO, 0x7d8b90u32)) }
+        draw_told(mut v, n.sum.came())
+        if tools_text(n.sum.tools) != "" { v.text("w", tools_text(n.sum.tools), words(mut v, 10.0, ui.FACE_MONO, 0x7d8b90u32)) }
     }
 }
 

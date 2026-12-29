@@ -124,15 +124,7 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
         } else if act == .Say || l.all[i].made { continue }
         if act == .Say { if now.said == NOWHERE || fresh { now.said = rows.len() - 1 }; fresh = false; continue }
         fresh = false
-        now.did += 1
-        // A helper's own steps say when a tool ran for it. In between it thinks.
-        if act != .Helper { now.tools.ran(began, ended); clock_in(mut now.clocks, l.all[i].d) }
-        let q = now.kinds.find_index({ x => x.0 == act }) ?? NOWHERE
-        if q == NOWHERE { now.kinds.push((act, 1)) } else { now.kinds[q].1 += 1 }
-        if bad { now.bad += 1; continue }
-        if !act.changes() { continue }
-        now.plus += l.all[i].d.plus; now.minus += l.all[i].d.minus
-        if l.all[i].d.path.len() > 0 && !seen.contains(l.all[i].d.path) { seen.insert(l.all[i].d.path.clone(), true); now.files += 1 }
+        now.count(l.all[i].d, mut seen)
     }
     now.to = rows.len()
     if now.asked != NOWHERE || now.to > now.from { out.push(move now) }
@@ -141,19 +133,50 @@ pub fn Log.turns(l: Log, asked: Vec<Chapter>) -> (Vec<Turn_>, Vec<u64>) {
     (out, rows)
 }
 
+/// Counts a step. Rounds, subagents and summaries all add up like this.
+pub fn Turn_.count(mut t: Turn_, d: Deed, mut seen: Map<str, bool>) {
+    t.did += 1
+    // A helper's own steps say when a tool ran for it. In between it thinks.
+    if d.act != .Helper { t.tools.ran(d.began, d.ended) }
+    clock_in(mut t.clocks, d)
+    let q = t.kinds.find_index({ x => x.0 == d.act }) ?? NOWHERE
+    if q == NOWHERE { t.kinds.push((d.act, 1)) } else { t.kinds[q].1 += 1 }
+    if d.bad { t.bad += 1; return }
+    if !d.act.changes() { return }
+    t.plus += d.plus; t.minus += d.minus
+    if d.path.len() > 0 && !seen.contains(d.path) { seen.insert(d.path.clone(), true); t.files += 1 }
+}
+
+/// All it came to, with the colours that go with it: how long and how much, then what changed and what failed.
+pub fn Turn_.told(t: Turn_) -> Vec<(str, u32)> { let out: Vec<(str, u32)> = t.facts().map({ f => (f.clone(), FACT_TINT) }); for x in t.came() { out.push(x.clone()) }; out }
+pub fn Turn_.came(t: Turn_) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    if t.plus > 0 { out.push(("+${count_text(t.plus)}", GREW_LINES)) }
+    if t.minus > 0 { out.push(("−${count_text(t.minus)}", GONE)) }
+    if t.bad > 0 { out.push(("${count_text(t.bad)} failed", GONE)) }
+    out
+}
+pub fn many_steps(n: u64) -> str { if n == 1 { "1 step" } else { "${count_text(n)} steps" } }
+pub fn many_files(n: u64) -> str { if n == 1 { "1 file" } else { "${count_text(n)} files" } }
+pub const FACT_TINT: u32 = 0xb7c4c8
+
 /// What it came to, in a few words.
 pub fn Turn_.facts(t: Turn_) -> Vec<str> {
     let out: Vec<str> = []
     if brief_took(t.took()) != "" { out.push(brief_took(t.took())) }
     if tools_text(t.tools) != "" { out.push(tools_text(t.tools)) }
-    if t.steps() > 0 { out.push(if t.steps() == 1 { "1 step" } else { "${count_text(t.steps())} steps" }) }
-    if t.files > 0 { out.push(if t.files == 1 { "1 file" } else { "${count_text(t.files)} files" }) }
+    if t.steps() > 0 { out.push(many_steps(t.steps())) }
+    if t.files > 0 { out.push(many_files(t.files)) }
     out
 }
 
 /// How much of a turn each kind of tool was, in percent, and for how long.
-pub fn Turn_.shares(t: Turn_) -> Vec<(Act, u64, i64)> { shares_of(t.kinds, t.clocks, t.steps()) }
-pub fn shares_of(kinds: Vec<(Act, u64)>, clocks: Vec<(Act, Clock_)>, steps: u64) -> Vec<(Act, u64, i64)> { let n = std.num.max(1u64, steps); kinds.map({ x => (x.0, (x.1 * 200 / n + 1) / 2, clock_of(clocks, x.0)) }) }
+pub fn Turn_.shares(t: Turn_) -> Vec<(Act, u64, i64)> {
+    let n = std.num.max(1u64, t.did)
+    let out = t.kinds.map({ x => (x.0, (x.1 * 200 / n + 1) / 2, clock_of(t.clocks, x.0)) })
+    out.sort_by_key({ x => -x.1.to_i64() })
+    out.filter({ x => x.1 > 0 })
+}
 
 /// How long something took, in as few letters as it takes to compare.
 pub fn brief_took(ms: i64) -> str {

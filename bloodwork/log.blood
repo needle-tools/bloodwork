@@ -456,10 +456,11 @@ priv fn blend_tint(a: u32, b: u32, t: f32) -> u32 {
 
 priv fn draw_step(s: App, mut v: ui.View<Msg>, i: u64, y: f64, wide: f32, under: bool) {
     let e = s.watch.log.all[s.watch.scroll.rows[i]]
-    let d = e.d
-    if d.act == .Say { set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, e.tall()) { mut v => draw_said(mut v, e, wide, s.link) }; return }
-    set_at(mut v, d.id % 1_000_000_007, 0.0, y, wide, e.tall()) { mut v => draw_step_row(s, mut v, e, wide, under) }
+    set_at(mut v, e.d.id % 1_000_000_007, 0.0, y, wide, e.tall()) { mut v => draw_any(s, mut v, e, wide, under) }
 }
+
+/// A row of steps, wherever it's shown: in the list, in what goes on now, or on the card of a helper.
+priv fn draw_any(s: App, mut v: ui.View<Msg>, e: Done_, wide: f32, under: bool) { if e.d.act == .Say { draw_said(mut v, e, wide, s.link) } else { draw_step_row(s, mut v, e, wide, under) } }
 
 /// What the agent said, over the steps that it did for that.
 priv fn draw_said(mut v: ui.View<Msg>, e: Done_, wide: f32, lit: str) {
@@ -472,8 +473,8 @@ priv fn draw_said(mut v: ui.View<Msg>, e: Done_, wide: f32, lit: str) {
 priv fn draw_step_row(s: App, mut v: ui.View<Msg>, e: Done_, wide: f32, under: bool) {
     let d = e.d
     let on = d.ended == 0
-    let began = if e.inner is .Some(n) { n.began } else { d.began }
-    let took = brief_took((if on { s.now_ms } else if e.inner is .Some(n) { n.ended } else { d.ended }) - began)
+    let began = if e.inner is .Some(n) { n.sum.began } else { d.began }
+    let took = brief_took((if on { s.now_ms } else if e.inner is .Some(n) { n.sum.ended } else { d.ended }) - began)
     let beat: f32 = if on { (0.6 + 0.4 * std.f64.abs(std.f64.sin(s.now_ms.to_f64() / 420.0))).to_f32() } else { 1.0 }
     let left: f32 = (if e.part { INSET } else { 0.0 }) + (if under { UNDER } else { 0.0 })
     let lit = if s.fly.of == .Some(FlyOf.Step(d.id)) { smooth(s.fly.much).to_f32() } else { 0.0 }
@@ -554,7 +555,7 @@ priv fn draw_overview(s: App, mut v: ui.View<Msg>, high: f32) {
         for b in bands { if b.near > 0.5 && b.h >= 16.0 {
             let t = c.turns[b.turn]
             let light = (std.f64.min(1.0, (b.h - 16.0) / 4.0) * (b.near * 2.0 - 1.0)).to_f32()
-            let files = if t.files > 0 { if t.files == 1 { "1 file" } else { "${count_text(t.files)} files" } } else { "" }
+            let files = if t.files > 0 { many_files(t.files) } else { "" }
             set_at(mut v, 0x1000 + b.turn, TOOLS_X.to_f32(), b.y + b.h - 13.5, MAP_W - 10.0, 12.0) { mut v => v.text_box("t", std.text.join([ x.clone() for x in [brief_took(t.took()), files.clone()] if x != "" ], "  "), .Fixed(MAP_W - 10.0), .Fixed(11.0), v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_MONO), color: .Some(pane(0xffffffu32, 0.85 * light)) })) }
         } }
     }
@@ -592,23 +593,18 @@ priv fn draw_window(s: App, mut v: ui.View<Msg>, high: f32) {
 priv fn draw_facts(s: App, mut v: ui.View<Msg>, t: Turn_, room: f32) {
     v.row("facts", ui.Box { w: .Fixed(room), h: .Fixed(14.0), align: .Center, gap: 10.0 }) { mut v =>
         caption(mut v, "at", clock_time(t.began, s.zone_s))
-        draw_counts(mut v, t, room)
-        if t.bad > 0 { v.text("b", "${t.bad} failed", words(mut v, 10.0, ui.FACE_MONO, GONE)) }
+        draw_told(mut v, fitting(t.told(), room - 50.0))
     }
 }
 
-priv fn draw_counts(mut v: ui.View<Msg>, t: Turn_, room: f32) {
-    let facts = t.facts()
-    // How many steps it had says the least, so that makes room for the rest.
-    let long_: u64 = 5
-    for f in facts { long_ += f.char_count() + 2 }
-    if t.plus > 0 { long_ += count_text(t.plus).char_count() + 3 }
-    if t.minus > 0 { long_ += count_text(t.minus).char_count() + 3 }
-    if t.bad > 0 { long_ += "${t.bad} failed".char_count() + 2 }
-    if long_.to_f32() * 6.2 > room { facts.retain({ f => !(f.ends_with(" steps") || f == "1 step") }) }
-    for i in 0..facts.len() { v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", facts[i], words(mut v, 10.0, ui.FACE_MONO, 0xb7c4c8u32)) } }
-    if t.plus > 0 { v.text("p", "+${count_text(t.plus)}", words(mut v, 10.0, ui.FACE_MONO, GREW_LINES)) }
-    if t.minus > 0 { v.text("m", "−${count_text(t.minus)}", words(mut v, 10.0, ui.FACE_MONO, GONE)) }
+/// Without how many steps it had when there isn't room for all: that says the least.
+priv fn fitting(all: Vec<(str, u32)>, room: f32) -> Vec<(str, u32)> {
+    let long_: u64 = 0
+    for f in all { long_ += f.0.char_count() + 2 }
+    if long_.to_f32() * 6.2 <= room { all.clone() } else { all.filter({ f => !(f.0.ends_with(" steps") || f.0 == "1 step") }) }
+}
+priv fn draw_told(mut v: ui.View<Msg>, all: Vec<(str, u32)>) {
+    for i in 0..all.len() { v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", all[i].0, words(mut v, 10.0, ui.FACE_MONO, all[i].1)) } }
 }
 
 /// What a step came to, and how long it took at the right end.
