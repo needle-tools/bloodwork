@@ -309,6 +309,34 @@ test "a project that many use gets its lines in bundles, and at rest nothing hap
     assert s.tie_up(8.0) && s.cables.all[0].run.tie == 0 && s.cables.all[4].run.count == 9
 }
 
+test "what's out of focus is out of reach for the pointer" {
+    let s = busy_map(3)
+    let _first = s.tie_up(1.0e9)
+    // Somewhere on the second line.
+    let (x, y) = (0.0f64, 0.0f64)
+    for a in 0..120 { for b in 0..120 { if x == 0.0 && s.wire_at(a.to_f64() * 10.0, b.to_f64() * 10.0) == .Some(1) { x = a.to_f64() * 10.0; y = b.to_f64() * 10.0 } } }
+    assert x > 0.0
+    assert s.wire_at(x, y) == .Some(1)
+    // Further along the chain, a line runs below the others.
+    s.link_dip[1] = 1.0
+    assert s.wire_at(x, y) != .Some(1)
+    s.link_dip[1] = 0.0
+    // One end that isn't in focus takes the line along.
+    s.clear_[2] = 0.0
+    assert s.wire_at(x, y) != .Some(1)
+    let cell = s.graph.tops[2]
+    s.graph.cells = [Drawn { id: cell.id, up: NONE, weight: 1, depth: 0u32, x: 300.0, y: 300.0, r: 40.0, open: 0.0, alpha: 1.0, look: Look {}, top: 2 }]
+    assert s.cell_at(300.0, 300.0) is .None && s.folder_at(300.0, 300.0) == 0u32
+    s.point(300.0, 300.0)
+    assert s.hover == NONE
+    s.clear_[2] = 1.0
+    s.point(300.0, 300.0)
+    assert s.hover == cell.id
+    // A filter puts it in the background as well.
+    s.there[2] = 0.2
+    assert s.cell_at(300.0, 300.0) is .None
+}
+
 test "a tie tells how many it holds, and a click lists them" {
     let s = busy_map(40)
     let _first = s.tie_up(1.0e9)

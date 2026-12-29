@@ -14,6 +14,7 @@
 ### Fixed
 
 - Fixed the camera flying past the projects when starting to follow live sessions.
+- Fixed blurred projects and lines in the background reacting to the pointer.
 
 ## 1.3.0 – 2026-12-28 – Live cells
 

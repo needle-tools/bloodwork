@@ -1487,7 +1487,7 @@ priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
         if s.lane_of() is .Some(n) { signs.push(Sign { text: "↑↓ ${n.0}/${n.1}", color: 0xb4c6d8u32 }) }
         return s.set_down(Card { title, icon: "uses", tint: USES, signs })
     }
-    let .Some(i) = m.hit(s.px.to_f64(), s.py.to_f64()) else { return Card {} }
+    let .Some(i) = s.cell_at(s.px.to_f64(), s.py.to_f64()) else { return Card {} }
     let d = m.cells[i]
     if d.id == 0u32 || d.open > 0.12 { return Card {} }
     let c = Card { title: if s.seat_title(t, d.id) is .Some(k) { k.0 } else { cell_name(t, m, d) }, icon: "folder", tint: 0xb4c6d8u32 }
@@ -2096,12 +2096,31 @@ pub fn App.closer(mut s: App, by: f64) {
     if s.mode == .Disk { s.disk.zoom_at(s.disk.cx(), s.disk.cy(), by) } else { s.graph.zoom_at(s.graph.cx(), s.graph.cy(), by) }
 }
 
+/// Whether a project is clearly visible, and not in the background because of what's selected, followed or filtered.
+pub fn App.is_clear(s: App, i: u64) -> bool {
+    let only = s.graph.only
+    let id = s.projects.list[i].id.to_u64()
+    s.sunk(i) < 0.5 && (only.len() == 0 || id < only.len() && only[id] > 0)
+}
+
+/// The cell at a point, by its place on the map. What's out of focus is only background, and the pointer
+/// goes past it.
+pub fn App.cell_at(s: App, x: f64, y: f64) -> Option<u64> {
+    let m = s.map()
+    let .Some(i) = m.hit(x, y) else { return .None }
+    let d = m.cells[i]
+    if s.mode == .Projects { if d.top < s.projects.order.len() { if !s.is_clear(s.projects.order[d.top]) { return .None } } }
+    // In a replay, so is what wasn't there yet.
+    if s.reeled > 0.5 && s.reel.lanes.any({ l => l.whole }) { if m.born_as(d) is .Some(key) { if s.reel.there(key) < 0.5 { return .None } } }
+    .Some(i)
+}
+
 pub fn App.point(mut s: App, x: f32, y: f32) {
     s.hover = NONE
     s.hover_up = NONE
     s.hover_leaf = 0u32
     let m = s.map()
-    let hit = m.hit(x.to_f64(), y.to_f64())
+    let hit = s.cell_at(x.to_f64(), y.to_f64())
     if hit is .Some(i) { let d = m.cells[i]; s.hover = d.id; s.hover_up = d.up; s.hover_leaf = d.leaf }
     s.tie = s.tie_near(x.to_f64(), y.to_f64())
     s.strand = if s.tie == 0 { s.strand_at(x.to_f64(), y.to_f64()) } else { .None }
@@ -2120,7 +2139,7 @@ pub fn App.select_at(mut s: App, x: f32, y: f32) needs { DesktopSys } {
 pub fn App.takes_along(s: App, x: f32, y: f32) -> bool {
     if !s.has_file() || s.folder_at(x, y) != s.selected || s.file_at(x, y) != s.file { return false }
     let m = s.map()
-    let .Some(i) = m.hit(x.to_f64(), y.to_f64()) else { return false }
+    let .Some(i) = s.cell_at(x.to_f64(), y.to_f64()) else { return false }
     m.cells[i].r * 2.0 < std.f64.min(m.free_w(), m.free_h()) * 0.6
 }
 
@@ -2140,7 +2159,7 @@ priv fn App.hold(mut s: App, path: str) needs { DesktopSys } {
 /// Goes into the cell for the rest at a point, or for `files`, unless it fills the view already.
 priv fn App.dive_in(mut s: App, x: f32, y: f32, files: bool) -> bool {
     let m = s.map()
-    let .Some(i) = m.hit(x.to_f64(), y.to_f64()) else { return false }
+    let .Some(i) = s.cell_at(x.to_f64(), y.to_f64()) else { return false }
     let d = m.cells[i]
     if !(d.id == REST || (files && d.id == FILES) || (d.id == LEAF && d.leaf == NONE)) || d.r * 2.0 > std.f64.min(m.free_w(), m.free_h()) * 0.8 { return false }
     let to = m.centred(m.cam.x + (d.x - m.cx()) / m.cam.zoom, m.cam.y + (d.y - m.cy()) / m.cam.zoom, std.f64.min(m.free_w(), m.free_h()) * 0.46 * m.cam.zoom / d.r)
@@ -2151,14 +2170,14 @@ priv fn App.dive_in(mut s: App, x: f32, y: f32, files: bool) -> bool {
 /// The name of the file at a point, or nothing.
 pub fn App.file_at(s: App, x: f32, y: f32) -> str {
     let m = s.map()
-    let .Some(i) = m.hit(x.to_f64(), y.to_f64()) else { return "" }
+    let .Some(i) = s.cell_at(x.to_f64(), y.to_f64()) else { return "" }
     if m.leaf(m.cells[i]) is .Some(f) { f.name } else { "" }
 }
 
 /// The folder a cell belongs to: itself, or its parent when it stands for loose files or the rest.
 pub fn App.folder_at(s: App, x: f32, y: f32) -> u32 {
     let m = s.map()
-    let .Some(i) = m.hit(x.to_f64(), y.to_f64()) else { return 0u32 }
+    let .Some(i) = s.cell_at(x.to_f64(), y.to_f64()) else { return 0u32 }
     if m.cells[i].id == FILES || m.cells[i].id == REST || m.cells[i].id == LEAF { m.cells[i].up } else { m.cells[i].id }
 }
 
