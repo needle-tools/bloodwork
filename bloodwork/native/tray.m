@@ -68,6 +68,8 @@ void bloodwork_ring(void);
 #include "growth.inc"
 
 static atomic_bool g_opened, g_asks;
+// Its rows are only filled while someone sees them.
+static bool g_open;
 static NSArray<NSString *> *g_sessions;
 static NSString *g_session;
 static void fill_recent(void);
@@ -84,7 +86,8 @@ static bool settings_open(void) { for (NSWindow *w in NSApp.windows) if (w.visib
 // A session's file, or a folder.
 - (void)pickNamed:(NSMenuItem *)item { g_session = item.representedObject; bloodwork_ui_send((uint8_t)item.tag); }
 // The times in it are as old as the last time it was filled.
-- (void)menuWillOpen:(NSMenu *)menu { (void)menu; atomic_store(&g_opened, true); atomic_store(&g_asks, true); bloodwork_ring(); g_over = -1; g_pin = 0; fill_movers(); fill_recent(); }
+- (void)menuDidClose:(NSMenu *)menu { (void)menu; g_open = false; }
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; g_open = true; atomic_store(&g_opened, true); atomic_store(&g_asks, true); bloodwork_ring(); g_over = -1; g_pin = 0; fill_movers(); fill_recent(); }
 // Activating the app usually opens the map. Settings asked for in the menu bar come without it.
 - (void)pickSettings:(NSMenuItem *)item {
     (void)item;
@@ -359,6 +362,7 @@ static NSString *list_head(double shown) {
 
 // Shows the list that belongs to the span of the diagram, or to what's picked in it.
 static void fill_movers(void) {
+    if (!g_open) return;
     const double shown = time_shown();
     NSString *head = g_shows & 2 ? list_head(shown) : nil;
     NSArray<NSArray<NSString *> *> *rows = head ? list_rows(shown) : @[];
