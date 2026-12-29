@@ -30,13 +30,13 @@ pub enum Msg {
     TurnHold(f32, f32)
     TurnLet
     /// The pointer came onto the card of a step, or left it, and scrolls its code.
-    FlyOver(bool, bool)
-    FlyAt(f32, f32, bool)
-    FlyHit(f32, f32, bool)
+    FlyOver(bool, u64)
+    FlyAt(f32, f32, u64)
+    FlyHit(f32, f32, u64)
     FlyLet
     /// Opens an address in the browser, or a file here.
     GoLink(str)
-    FlyWheel(f32, f32, bool)
+    FlyWheel(f32, f32, u64)
     /// What the session did altogether, or its steps.
     Recap
     Wheel { x: f32, y: f32, dx: f32, dy: f32, zoom: bool }
@@ -438,9 +438,9 @@ pub struct App {
     pub caught_up: bool = false
     /// How far the time here is from UTC, in seconds.
     pub zone_s: i64 = 0
-    /// The list of steps of the session one looks at, and the same on the card of a helper.
+    /// The list of steps of the session one looks at, and those on the cards of helpers, one on the other.
     pub deck: Deck = Deck {}
-    pub inlay: Deck = Deck {}
+    pub inlays: Vec<Deck> = []
     /// How much is free on the disk, and how much fits.
     pub free: i64 = 0
     pub fits: i64 = 0
@@ -467,6 +467,12 @@ pub struct App {
     shown: bool = true
     /// Another window covers this one completely, so drawing would be wasted.
     covered: bool = false
+    laps: Laps = Laps {}
+    /// What grew most in the index, for the menu, until the places are known.
+    grown_asked: bool = false
+    grown_rows: Vec<(str, i64)> = []
+    pub widths: Widths = Widths {}
+    pub slow: str = ""
     /// Another app is being used.
     beside: bool = false
     /// Draw everything again, even if nothing changed.
@@ -1292,19 +1298,24 @@ pub fn folder_text(path: str, home: str) -> str {
 
 /// Works out everything on screen again.
 pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+    s.laps = Laps { from: std.perf.now_ns(), last: std.perf.now_ns() }
     s.learn(study)
+    s.lap("learn")
     s.take_answers(live, study)
     s.take_sought(study)
     // The GPU gets ready while the first file may be open already.
     if s.reader.open { let _new = s.reader.learn_colours() }
     s.now_s = std.time.wall_ns() / 1_000_000_000
     s.now_ms = std.time.wall_ns() / 1_000_000
+    s.lap("answers")
     s.mind = study.with { mut u => u.mind }
+    s.lap("study")
     s.zone_s = DesktopSys.zone()
     s.follow_edit()
     // What's left to review changes with every commit.
     if s.reviewing && s.tales && s.rounds_of != s.learned { s.rounds_of = s.learned; s.rounds = study.with { mut u => u.rounds() } }
     live.with { mut l =>
+        s.lap("index")
         s.due = 0
         s.looked = std.perf.now_ns()
         l.told = false
@@ -1317,7 +1328,9 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { s
             // Until it's known where else to look, there's what the index knows.
             if !told_.any({ m => m.rows.len() > 0 }) {
                 let own = Moved { since: l.place.based, inside: if l.seats.len() > 1 { "" } else { place_name(l.main_path()) } }
-                for m in l.index.tree.grown(5, LEAST_MOVE) { own.rows.push((path_str(l.index.tree, m.0), m.1)) }
+                // That goes through all folders, and soon it's known better.
+                if !s.grown_asked && l.phase != .Scanning { s.grown_asked = true; for m in l.index.tree.grown(5, LEAST_MOVE) { s.grown_rows.push((path_str(l.index.tree, m.0), m.1)) } }
+                own.rows = s.grown_rows.clone()
                 told_ = [own.clone(), own.clone(), own]
             }
             for m in mut told_ { m.explain(l.index.tree, s.home) }
@@ -1329,8 +1342,21 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { s
                 DesktopSys.set_steps(std.bytes.of_str(steps_text(l.steps)))
             }
         }
+        s.lap("menu")
         if s.shown && !s.covered { s.look(mut l, study) } else { s.tell_study(mut l, study) }
+        s.lap("rest")
     }
+    if s.laps.last - s.laps.from > SLOW_NS { s.slow = s.laps.text() }
+}
+
+/// A look that takes longer than this is written down, with what took the time.
+priv const SLOW_NS: u64 = 150_000_000
+pub struct Laps { pub from: u64 = 0, pub last: u64 = 0, pub all: Vec<(str, u64)> = [] }
+pub fn App.lap(mut s: App, name: str) { let now = std.perf.now_ns(); if now - s.laps.last > 5_000_000 { s.laps.all.push((name.clone(), (now - s.laps.last) / 1_000_000)) }; s.laps.last = now }
+pub fn Laps.text(l: Laps) -> str {
+    let all: Vec<str> = []
+    for p in l.all { all.push("${p.0} ${p.1}") }
+    "${(l.last - l.from) / 1_000_000} ms: ${std.text.join(all, ", ")}"
 }
 
 /// Moves everything on by `after` milliseconds in small steps, and stops time there.
@@ -1354,7 +1380,9 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         // Places in the list may have moved, so a narrower map starts over from all of them.
         if s.scope_ == .Crew { s.rescope(.Crew, home) } else { s.rescope(.All, home || s.scope_ != .All) }
     }
+    s.lap("projects")
     s.tell_study(mut l, study)
+    s.lap("tell")
     s.seat_sight(l.index.tree, l.version)
     s.refit_view(l.index.tree, l.version)
     let now_ = std.perf.now_ns()
@@ -1373,7 +1401,9 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.crew_up()
     s.play_on(l.index.tree, l.version, ms)
     if s.caught_up { s.caught_up = false; s.back_live(study) }
+    s.lap("before watch")
     s.watch_on(l.index.tree, l.version, ms, study)
+    s.lap("watch")
     if !s.framed { s.framed = true; s.fit() }
     if s.waiting && l.phase != .Scanning { s.waiting = false; s.turn_to(.Projects); s.selected = 0u32; s.listed += 1 }
     if !s.asked && l.phase != .Scanning { s.asked = true; s.sized = s.settings.size; l.orders.projects = true; l.orders.size = s.sized; EventSys.poke() }
@@ -1381,6 +1411,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if s.mode == .Disk { s.disk.layout(l.index.tree, l.version) }
     else if s.graph.tops.len() > 0 { s.arrange_now(s.now_s, ms); s.graph.layout(l.index.tree, l.version) }
     else { s.graph.cells.clear() }
+    s.lap("layout")
     s.hold_page(l.index.tree, l.version)
     if s.map().moving { s.fading = true }
     s.follow(l.index.tree)
@@ -1395,12 +1426,15 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.ask_churn(study)
     if s.string_up(l.index.tree, l.version, ms) { s.fading = true }
     s.fetch_files(l.index.tree, study)
+    s.lap("strings")
     s.open_pages(l.index.tree, l.version, study)
+    s.lap("pages")
     s.live_on(ms)
     let far = s.aim.path.clone()
     if s.take_aim(l.index.tree) && far != "" { s.read_full(far, study) }
     s.light(ms)
     if s.tie_up(ms) { s.fading = true }
+    s.lap("marks")
     s.set_marks(ms)
     let names = std.mem.replace(mut s.names, Fader {})
     let labels = s.labels_for(l.index.tree, s.map(), mut names)
@@ -1409,7 +1443,9 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     for l in mut labels { l.alpha *= (names.of(l.key) * (1.0 - std.f64.min(1.0, s.away * 2.4))).to_f32() }
     s.names = move names
     s.labels = labels.filter({ l => l.alpha > 0.012 })
+    s.lap("labels")
     s.paint(l.index.tree, s.map())
+    s.lap("paint")
     // Letters stay in the plane that's in focus.
     for l in mut s.labels { l.alpha *= (1.0 - l.sunk) * leaves(if s.reel.what != .Nothing { s.chase.tags } else { s.watch.tags }, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
     // Nor are they behind the steps of a session, or what it did.
@@ -1433,9 +1469,11 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         s.lens = Quad { a: s.ruler_at().0 + x, b: s.list_y() + s.deck.fly.off_y + y.to_f32(), c: w, d: h.to_f32() }
         s.lensed = std.f64.max(s.lensed, smooth(s.deck.fly.much))
     }
+    s.lap("cards")
     s.turn_names()
     s.glaze(ms)
     s.pile_up(l.index.tree, l.version)
+    s.lap("pile")
     s.still = !s.fading && !s.flying && s.grown >= 1.0 && s.turn >= 1.0
     s.hum()
     // The words beside the map don't change while it moves.
@@ -2344,38 +2382,37 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.deck.scroll.band_at(s.deck.scroll.over, high) is .Some(b) { s.deck.scroll.go_turn(b.0, 0.0, high) }
             return
         }
-        // `deep` is the card of the list that's on the card of a helper.
-        .FlyOver(on, deep) => {
-            if deep { s.inlay.fly.over = on }
-            s.deck.fly.over = on
-            if !on || deep { s.point_inlay(-1.0, -1.0) }
+        // `n` is how deep the list is that the card belongs to.
+        .FlyOver(on, n) => {
+            s.over_card(n, on)
+            if !on { s.point_card(s.inlays.len(), -1.0, -1.0) }
             if on { s.hover = NONE; s.hover_up = NONE; s.wire = .None; s.strand = .None; s.tie = 0 }
             s.fading = true
             return
         }
-        .FlyAt(x, y, deep) => {
-            if deep { s.inlay.fly.at_x = x; s.inlay.fly.at_y = y.to_f64() } else { s.deck.fly.at_x = x; s.deck.fly.at_y = y.to_f64(); s.inlay.fly.over = false }
-            s.on(.FlyOver(true, deep), live, study, model)
-            if !deep { s.point_inlay(x, y.to_f64()) }
+        .FlyAt(x, y, n) => {
+            if n > s.inlays.len() { return }
+            if n == 0 { s.deck.fly.at_x = x; s.deck.fly.at_y = y.to_f64() } else { s.inlays[n - 1].fly.at_x = x; s.inlays[n - 1].fly.at_y = y.to_f64() }
+            s.on(.FlyOver(true, n), live, study, model)
+            s.point_card(n, x, y.to_f64())
             return
         }
-        .FlyHit(x, y, deep) => {
-            s.on(.FlyAt(x, y, deep), live, study, model)
-            let inlaid = s.inlay.inner
-            if inlaid { s.swap_decks() }
-            let link = s.link_under()
-            if inlaid { s.swap_decks() }
+        .FlyHit(x, y, n) => {
+            if n > s.inlays.len() { return }
+            s.on(.FlyAt(x, y, n), live, study, model)
+            let link = s.link_here()
             if link != "" { s.on(.GoLink(link), live, study, model); return }
-            if inlaid && !deep { let file = s.hit_inlay(x, y.to_f64()); if file != "" { s.on(.ShowFull(file), live, study, model) } }
+            let file = s.hit_card(n, x, y.to_f64())
+            if file != "" { s.on(.ShowFull(file), live, study, model) }
             return
         }
-        .FlyLet => { s.inlay.scroll.held = false; s.fading = true; return }
+        .FlyLet => { for d in mut s.inlays { d.scroll.held = false }; s.fading = true; return }
         .GoLink(to) => if to.starts_with("/") { s.on(.ShowFull(file_at(to)), live, study, model) } else { DesktopSys.browse(std.bytes.of_str(to)); return }
-        .FlyWheel(dy, y, deep) => {
+        .FlyWheel(dy, y, n) => {
             let tall = s.fly_h().to_f64()
-            if deep { s.inlay.fly.wheel(dy.to_f64(), y.to_f64(), tall) }
-            else if s.inlay.inner { s.inlay.scroll.wheel(dy.to_f64(), true, s.inlay.high.to_f64()) }
-            else { s.deck.fly.wheel(dy.to_f64(), y.to_f64(), tall) }
+            if n < s.inlays.len() { s.inlays[n].scroll.wheel(dy.to_f64(), true, s.inlays[n].high.to_f64()) }
+            else if n == 0 { s.deck.fly.wheel(dy.to_f64(), y.to_f64(), tall) }
+            else if n == s.inlays.len() { s.inlays[n - 1].fly.wheel(dy.to_f64(), y.to_f64(), tall) }
             s.fading = true
             return
         }

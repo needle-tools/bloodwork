@@ -253,101 +253,131 @@ pub fn Log.works(l: Log) -> bool {
     if l.all[r].inner is .Some(i) { i.busy } else { false }
 }
 
-/// The list on the card goes by the same code as the other one, which is put aside for that long.
-pub fn App.swap_decks(mut s: App) {
-    let was = std.mem.replace(mut s.deck, Deck {})
-    s.deck = std.mem.replace(mut s.inlay, Deck {})
-    s.inlay = was
-    let into = std.mem.replace(mut s.watch.log.into, [])
-    s.watch.log.into = std.mem.replace(mut s.deck.into, [])
-    s.inlay.into = into
+/// A list by how deep it is: 0 for the one of the session, 1 for the one on the card there, and so on.
+pub fn App.deck_at(s: App, n: u64) -> view Deck { if n == 0 { s.deck } else { s.inlays[n - 1] } }
+
+/// All lists go by the same code, which works on `deck`. This puts another one there, and the same again puts it back.
+pub fn App.swap_deck(mut s: App, n: u64) {
+    if n == 0 { return }
+    std.mem.swap(mut s.deck, mut s.inlays[n - 1])
+    std.mem.swap(mut s.watch.log.into, mut s.deck.into)
+    std.mem.swap(mut s.inlays[n - 1].into, mut s.deck.into)
 }
 
-/// The helper that the card is about.
-fn App.carded(s: App) -> u64 {
-    if s.deck.fly.page.deck_h <= 0.0 { return 0 }
-    if s.deck.fly.of is .Some(.Step(id)) { id } else { 0 }
+/// The helper that a card is about.
+fn Deck.carded(d: Deck) -> u64 {
+    if d.fly.page.deck_h <= 0.0 { return 0 }
+    if d.fly.of is .Some(.Step(id)) { id } else { 0 }
 }
 
-/// Goes on with the list on the card of a helper.
-pub fn App.inlay_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, LexSys, DesktopSys } {
-    let id = s.carded()
-    if id == 0 { if s.inlay.inner { s.inlay = Deck {} }; return }
-    let fresh = !s.inlay.inner || s.inlay.into[0].row != id
-    if fresh {
-        let r = s.watch.log.at_id(id)
-        s.inlay = Deck { inner: true, into: [Level { node: s.watch.log.opens(id) ?? 0, row: id, title: if r == NOWHERE { "" } else { s.watch.log.all[r].d.what.clone() } }] }
-        s.inlay.high = s.fly_h()
+/// Goes on with the lists on cards, from the first one on.
+pub fn App.inlays_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, LexSys, DesktopSys } {
+    let n: u64 = 1
+    loop {
+        let id = s.deck_at(n - 1).carded()
+        if id == 0 { s.inlays.truncate(n - 1); return }
+        let fresh = s.inlays.len() < n || s.inlays[n - 1].into[0].row != id
+        if fresh {
+            s.inlays.truncate(n - 1)
+            let r = s.watch.log.at_id(id)
+            let title = if r == NOWHERE { "" } else { s.watch.log.all[r].d.what.clone() }
+            s.inlays.push(Deck { level: n, into: [Level { node: s.watch.log.opens(id) ?? 0, row: id, title }], high: s.fly_h() })
+        }
+        s.place_inlay(n)
+        s.swap_deck(n)
+        s.deck_on(ms, fresh, study)
+        s.swap_deck(n)
+        // As high as its steps, if there's room for all of them.
+        let tall = std.f64.max(60.0, s.inlays[n - 1].scroll.all() + s.inlays[n - 1].scroll.below())
+        let high = s.fly_h().to_f64()
+        s.swap_deck(n - 1)
+        if s.deck.fly.page.deck_h != tall { s.deck.fly.page.deck_h = tall; s.fading = true }
+        if fresh && s.deck.fly.much <= 0.2 { s.deck.fly.settle(high) }
+        s.swap_deck(n - 1)
+        if fresh { s.place_inlay(n) }
+        n += 1
     }
-    if s.inlay.fly.over { s.deck.fly.over = true }
-    s.place_inlay()
-    s.swap_decks()
-    s.deck_on(ms, fresh, study)
-    s.swap_decks()
-    // As high as its steps, if there's room for all of them.
-    let tall = std.f64.max(60.0, s.inlay.scroll.all() + s.inlay.scroll.below())
-    if s.deck.fly.page.deck_h != tall { s.deck.fly.page.deck_h = tall; s.fading = true }
-    if fresh { if s.deck.fly.much <= 0.2 { s.deck.fly.settle(s.fly_h().to_f64()) }; s.place_inlay() }
 }
 
-/// Where the list on the card is, from where the other one starts.
-fn App.place_inlay(mut s: App) {
-    let (x, w) = s.fly_x()
-    let f = s.deck.fly
-    let left = x + FLY_PAD
-    let top = f.y + f.page.deck_top()
-    let high = std.f64.max(20.0, f.page.boxes(f.h).0).to_f32()
-    let all = s.ruler_at().1
-    s.inlay.at_x = left; s.inlay.at_y = top; s.inlay.high = high
-    s.inlay.maps = w >= FLY_PAD * 2.0 + s.log_w() + s.map_w() && s.map_w() > 0.0
-    s.inlay.flip = all - x - w < FLY_GAP + 300.0
+/// Where a list on a card is, from where the one of the session starts. Its cards come where there's more room.
+fn App.place_inlay(mut s: App, n: u64) {
+    let on = s.deck_at(n - 1)
+    let (x, w) = s.fly_x_in(on)
+    let left = on.at_x + x + FLY_PAD
+    let top = on.at_y + on.fly.y + on.fly.page.deck_top()
+    let high = std.f64.max(20.0, on.fly.page.boxes(on.fly.h).0).to_f32()
+    let wide = std.f32.floor(s.fly_w_in(on, on.fly.page.wide)) - FLY_PAD * 2.0 - MAP_W - MAP_GAP
+    let right = s.ruler_at().1 - on.at_x - x - w - FLY_GAP
+    let flip = right < 300.0 && left - FLY_PAD - FLY_GAP > right
+    let k = n - 1
+    s.inlays[k].at_x = left; s.inlays[k].at_y = top; s.inlays[k].high = high; s.inlays[k].wide = wide; s.inlays[k].flip = flip
 }
 
-/// The pointer on the card of a helper, from the left end of the overview and from the card's top: it's in the list that's there.
-pub fn App.point_inlay(mut s: App, x: f32, y: f64) needs { EventSys } {
-    if !s.inlay.inner { return }
-    let (lx, ly) = (x - s.inlay.at_x, y - s.deck.fly.page.deck_top())
-    let high = s.inlay.high.to_f64()
-    let (from, to) = (s.list_x_in(s.inlay), s.map_x_in(s.inlay))
-    let foot = s.inlay.scroll.foot
-    let there = ly >= 0.0 && ly < high && x >= 0.0
-    let on_map = s.inlay.scroll.held || (there && s.inlay.maps && lx >= to && lx < to + MAP_W && ly >= s.inlay.scroll.map_top(high))
-    let on_list = there && !on_map && lx >= from && lx < from + s.log_w()
-    s.fading = true
-    if on_map {
-        s.inlay.scroll.y = -1.0; s.inlay.scroll.live_y = -1.0
-        s.inlay.scroll.over_at(ly, high)
-        if s.inlay.scroll.held { if s.inlay.scroll.band_at(s.inlay.scroll.over, high) is .Some(b) { s.inlay.scroll.go_turn(b.0, b.1, high) } }
+/// The pointer on a card, from the left end of its list's overview and from the card's top. If there's a list on it, it's in that.
+pub fn App.point_card(mut s: App, n: u64, x: f32, y: f64) {
+    for i in 0..s.inlays.len() { if i != n { s.inlays[i].scroll.leave(s.inlays[i].high.to_f64()) } }
+    if n >= s.inlays.len() { return }
+    let (from_x, top) = (s.deck_at(n).at_x, s.deck_at(n).fly.page.deck_top())
+    let (lx, ly) = (x + from_x - s.inlays[n].at_x, y - top)
+    let high = s.inlays[n].high.to_f64()
+    let (from, to) = (s.list_x_in(s.inlays[n]), s.map_x_in(s.inlays[n]))
+    let wide = s.log_w_in(s.inlays[n])
+    let there = ly >= 0.0 && ly < high
+    if s.inlays[n].scroll.held || (there && lx >= to && lx < to + MAP_W && ly >= s.inlays[n].scroll.map_top(high)) {
+        s.inlays[n].scroll.y = -1.0; s.inlays[n].scroll.live_y = -1.0
+        s.inlays[n].scroll.over_at(ly, high)
+        if s.inlays[n].scroll.held { if s.inlays[n].scroll.band_at(s.inlays[n].scroll.over, high) is .Some(b) { s.inlays[n].scroll.go_turn(b.0, b.1, high) } }
         return
     }
-    if s.inlay.scroll.over >= 0.0 { s.inlay.scroll.over_at(-1.0, high) }
-    s.inlay.scroll.x = lx - from
-    let low = foot > 1.0 && ly >= high - foot
-    s.inlay.scroll.y = if on_list && !low { ly } else { -1.0 }
-    s.inlay.scroll.live_y = if on_list && low { ly - high + foot } else { -1.0 }
+    if s.inlays[n].scroll.over >= 0.0 { s.inlays[n].scroll.over_at(-1.0, high) }
+    s.inlays[n].scroll.x = lx - from
+    let on_list = there && lx >= from && lx < from + wide
+    let low = s.inlays[n].scroll.foot > 1.0 && ly >= high - s.inlays[n].scroll.foot
+    s.inlays[n].scroll.y = if on_list && !low { ly } else { -1.0 }
+    s.inlays[n].scroll.live_y = if on_list && low { ly - high + s.inlays[n].scroll.foot } else { -1.0 }
 }
 
-/// A click there. What a step opens is opened from inside, and the rest of the card goes into its helper.
-pub fn App.hit_inlay(mut s: App, x: f32, y: f64) -> str needs { EventSys } {
-    s.point_inlay(x, y)
-    let high = s.inlay.high.to_f64()
-    let over = s.inlay.scroll.over
+/// The pointer comes to a card, or leaves it. The cards that one came from stay as long.
+pub fn App.over_card(mut s: App, n: u64, on: bool) {
+    s.deck.fly.over = on
+    for i in 0..s.inlays.len() { s.inlays[i].fly.over = on && i < n }
+}
+
+/// The address under the pointer, wherever that is.
+pub fn App.link_here(mut s: App) -> str {
+    let n: u64 = 0
+    while n < s.inlays.len() && s.deck_at(n).fly.over { n += 1 }
+    s.swap_deck(n)
+    let out = s.link_under()
+    s.swap_deck(n)
+    out
+}
+
+/// A click on a card with a list. A file of a step is returned, to be opened. The rest goes in: to what the step opens, or to
+/// the helper that the card is about.
+pub fn App.hit_card(mut s: App, n: u64, x: f32, y: f64) -> str {
+    s.point_card(n, x, y)
+    if n >= s.inlays.len() { return "" }
+    let high = s.inlays[n].high.to_f64()
+    let go: u64 = 0
+    let over = s.inlays[n].scroll.over
     if over >= 0.0 {
-        s.inlay.scroll.told = .Some(over); s.inlay.scroll.held = true
-        if s.inlay.scroll.band_at(over, high) is .Some(b) { s.inlay.scroll.go_turn(b.0, 0.0, high) }
+        s.inlays[n].scroll.told = .Some(over); s.inlays[n].scroll.held = true
+        if s.inlays[n].scroll.band_at(over, high) is .Some(b) { s.inlays[n].scroll.go_turn(b.0, 0.0, high) }
         return ""
     }
-    let go: u64 = 0
-    let c = s.inlay.scroll
-    if c.live_y >= 0.0 { go = live_go(s.inlay.live, c.live_y) }
+    if s.inlays[n].scroll.on_chip(s.inlays[n].wide, high) { s.inlays[n].scroll.wheel(1.0e9, false, high); return "" }
+    let c = s.inlays[n].scroll
+    if c.live_y >= 0.0 { go = live_go(s.inlays[n].live, c.live_y) }
     else if c.row_under(high) is .Some(.Did(i)) {
         let d = s.watch.log.all[c.rows[i]].d.clone()
         if s.watch.log.opens(d.id) is .Some(_) { go = d.id } else { return if d.act != .Gone { d.path.clone() } else { "" } }
     }
-    let id = s.carded()
-    s.inlay = Deck {}
-    s.go_into(id)
-    if go != 0 { s.go_into(go) }
+    let way: Vec<u64> = []
+    for i in 0..(n + 1) { way.push(s.deck_at(i).carded()) }
+    if go != 0 { way.push(go) }
+    s.inlays = []
+    for id in way { s.go_into(id) }
     ""
 }
 

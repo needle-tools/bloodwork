@@ -27,6 +27,10 @@
 - Fixed the camera flying past the projects when starting to follow live sessions.
 - Fixed wide tables in agent messages losing their columns.
 - Fixed the list of steps jumping while you read further up, when a running command prints more.
+- Fixed the window freezing when opening or coming back to a long session, and while the index is saved.
+- Fixed pictures missing from the card of a step when they were still being made as the card opened.
+- Fixed blurry pictures on the cards of steps.
+- Fixed commands that write an archive or a picture showing its bytes as their output, and a made-up percentage.
 - Fixed blurred projects and lines in the background reacting to the pointer.
 - Fixed names on the map staying sharp behind panels.
 - Fixed the text of panels showing through the card at the pointer and through tooltips.

@@ -444,12 +444,18 @@ fn App.fly_row(s: App, of: FlyOf, from_map: bool, high: f64) -> Option<(f64, f64
 /// How wide the card is and where, from the left end of the overview.
 pub fn App.fly_x(s: App) -> (f32, f32) { s.fly_x_in(s.deck) }
 fn App.fly_x_in(s: App, dk: Deck) -> (f32, f32) {
-    if dk.flip { let w = std.f32.min(dk.fly.w.to_f32(), std.f32.max(300.0, dk.at_x - FLY_PAD - FLY_GAP)); return (0.0 - FLY_PAD - FLY_GAP - w, w) }
-    let all = s.ruler_at().1 - dk.at_x
-    let edge = s.fly_edge(dk)
-    let w = std.f32.min(dk.fly.w.to_f32(), std.f32.max(300.0, all - edge - FLY_GAP))
-    (std.f32.max(0.0, std.f32.min(edge + FLY_GAP, all - w)), w)
+    let w = s.fly_w_in(dk, dk.fly.w.to_f32())
+    if dk.flip { return (std.f32.max(0.0 - dk.at_x, 0.0 - FLY_PAD - FLY_GAP - w), w) }
+    (std.f32.max(0.0 - dk.at_x, std.f32.min(s.fly_edge(dk) + FLY_GAP, s.ruler_at().1 - dk.at_x - w)), w)
 }
+/// As wide as it wants to be, if there's room. A list needs some in any case.
+fn App.fly_w_in(s: App, dk: Deck, want: f32) -> f32 {
+    let room = if dk.flip { dk.at_x - FLY_PAD - FLY_GAP } else { s.ruler_at().1 - dk.at_x - s.fly_edge(dk) - FLY_GAP }
+    std.f32.min(want, std.f32.max(if dk.fly.page.deck_h > 0.0 { CARD_LIST + LEAST_LIST } else { 300.0 }, room))
+}
+/// What a card with a list has beside the list, and how narrow that can get.
+priv const CARD_LIST: f32 = FLY_PAD * 2.0 + MAP_W + MAP_GAP
+priv const LEAST_LIST: f32 = 230.0
 /// Where the neck of the card starts.
 fn App.fly_edge(s: App, dk: Deck) -> f32 {
     if dk.flip { if dk.fly.from_map { s.map_x_in(dk) } else { 0.0 } } else if dk.fly.from_map { MAP_W } else { s.map_w_in(dk) + s.log_w_in(dk) }
@@ -492,6 +498,9 @@ priv fn App.renew_fly(mut s: App, high: f64) needs { DesktopSys } {
     let ran: u64 = 0
     let runs = s.watch.busy(s.viewed()).1
     for g in runs { if g.step() == id { ran = mark_of(std.bytes.of_str(std.text.join(g.lines, "\n"))) } }
+    // How long it has been running is on its card, too.
+    let it = s.step_of(id)
+    if ran == 0 && it.d.id != 0 && it.d.ended == 0 { ran = (s.now_ms / 1000).to_u64() }
     let k = s.watch.log.at_id(id)
     let works = k != NOWHERE && { if s.watch.log.all[k].inner is .Some(n) { n.busy } else { false } }
     if works { ran = s.watch.log.version + 1 }
@@ -535,10 +544,9 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
             if e.inner is .Some(n) {
                 p.wide = std.f32.min(room, 620.0)
                 p.shares = n.sum.shares()
-                if !s.deck.inner && s.watch.log.opens(id) is .Some(_) {
+                if s.watch.log.opens(id) is .Some(_) {
                     p.deck_h = 300.0
-                    let all = FLY_PAD * 2.0 + s.log_w()
-                    p.wide = if room >= all + s.map_w() { all + s.map_w() } else { all }
+                    p.wide = std.f32.max(CARD_LIST + LEAST_LIST, std.f32.min(room, CARD_LIST + s.log_w()))
                 }
                 if n.busy { p.ran = s.watch.log.version + 1 }
                 if p.deck_h == 0.0 && n.said != "" { p.take_said(without_keys(n.said)) }
@@ -557,16 +565,15 @@ priv fn App.fly_page(s: App, a: FlyAsk) -> FlyPage needs { DesktopSys } {
                 for r in p.out_rows { longest = std.num.max(longest, r.deep + r.to - r.from) }
                 p.wide = std.f32.min(620.0, std.f32.max(p.wide, longest.to_f32() * letter + (FLY_PAD + FLY_INSET) * 2.0 + 4.0))
             }
-            // Files are drawn below the lists, so a card over one can't show them.
             // What a command made is worth a look when it's something to look at.
-            if s.deck.inner {} else if d.seen_in != "" {
+            if d.seen_in != "" {
                 p.file = "${d.seen_in}#${d.seen[0]}"; p.seen_in = d.seen_in.clone(); p.seen = d.seen
                 p.wide = std.f32.max(p.wide, 460.0)
             } else if d.path != "" && d.act != .Gone && (p.rows.len() + p.prose.len() == 0 || sort_for(d.path) != .Text) {
                 p.file = d.path.clone(); p.ended = d.ended
                 p.wide = std.f32.max(p.wide, if sort_for(d.path) == .Text { 620.0 } else { 460.0 })
             }
-            p.wide = std.f32.min(room, p.wide)
+            if p.deck_h == 0.0 { p.wide = std.f32.min(room, p.wide) }
             if !p.said { p.title = title_lines(d.what, p.wide, 6) }
             p.facts.push((when_text(d.began, s.zone_s), MUTED))
             if e.inner is .Some(n) {
@@ -620,27 +627,39 @@ priv fn App.fit_file(mut s: App, high: f64) {
 
 /// Asks for the file that the card is about, the way files on the map are asked for.
 pub fn App.ask_card(mut s: App, version: u64, study: Mutex<Study>) needs { DesktopSys, EventSys } {
+    let n = s.filed()
+    s.swap_deck(n)
+    s.ask_file(version, study)
+    s.swap_deck(n)
+}
+priv const ASK_AGAIN_MS: i64 = 400
+/// Which list has the card with a file. Only the last one can, as the others are about helpers.
+fn App.filed(s: App) -> u64 { s.inlays.len() }
+priv fn App.ask_file(mut s: App, version: u64, study: Mutex<Study>) needs { DesktopSys, EventSys } {
     if s.deck.fly.page.plain && !s.deck.fly.page.asked { s.deck.fly.page.asked = true; study.with { mut u => u.colours = true }; EventSys.rouse() }
     let path = s.deck.fly.page.file.clone()
     if path != s.flown.path { DesktopSys.put_page(CARD_SLOT, [], 0); s.flown = Sheet { path: path.clone() } }
     if path == "" { return }
     if DesktopSys.page_lost(CARD_SLOT) == 1 { s.flown.asked = 0; s.flown.stamp = 0 }
-    if s.flown.asked == version + 1 { return }
+    // A step that still runs, or a command beside it, may only be writing the file. Not every drive tells when it's there.
+    let waits = s.flown.born == 0 || s.flown.paper.note != "" || s.step_of(s.deck.fly.page.of).d.ended == 0
+    if s.flown.asked == version + 1 && !(waits && s.now_ms >= s.flown.next) { return }
     s.flown.asked = version + 1
+    s.flown.next = s.now_ms + ASK_AGAIN_MS
     let stamp = s.flown.stamp
     let (seen_in, seen) = (s.deck.fly.page.seen_in.clone(), s.deck.fly.page.seen)
-    study.with { mut u => u.pages.push(PageAsk { path: path.clone(), stamp, card: true, seen_in: seen_in.clone(), seen }) }
+    study.with { mut u => u.pages.push(PageAsk { path: path.clone(), stamp, most: if sort_for(path) == .Text { PAGE_WRAP } else { WHOLE_PIC }, card: true, seen_in: seen_in.clone(), seen }) }
     EventSys.rouse()
 }
 
 /// Where the card has the file, in the window, and what of that is seen while the card grows.
-priv fn App.file_box(s: App) -> Option<(Pane, Pane)> {
-    let f = s.deck.fly
+priv fn App.file_box(s: App, dk: Deck) -> Option<(Pane, Pane)> {
+    let f = dk.fly
     if s.viewed() == 0 || s.reel.what != .Nothing || s.recaps() || f.much <= 0.0 || f.page.file_h <= 0.0 { return .None }
-    let (x, w) = s.fly_x()
+    let (x, w) = s.fly_x_in(dk)
     let (y, h) = f.now()
-    let top = (s.list_y() + s.deck.fly.off_y).to_f64()
-    let left = (s.ruler_at().0 + x + FLY_PAD).to_f64()
+    let top = (s.list_y() + s.deck.fly.off_y).to_f64() + dk.at_y
+    let left = (s.ruler_at().0 + dk.at_x + x + FLY_PAD).to_f64()
     let from = f.page.file_top()
     let box = Pane { x: left, y: std.f64.round((top + y + from) * 2.0) / 2.0, w: (w - FLY_PAD * 2.0).to_f64(), h: f.page.file_h }
     .Some((box, Pane { x: box.x, y: box.y, w: box.w, h: std.f64.max(0.0, std.f64.min(box.h, h - from)) }))
@@ -651,15 +670,15 @@ priv fn FlyPage.file_top(p: FlyPage) -> f64 { p.head_h() - FLY_PAD.to_f64() - wi
 
 /// The file on the card, drawn like the ones on the map: a picture, what the system shows for it, or its text.
 pub fn App.send_card(s: App, mut d: Drawing) needs { DesktopSys } {
-    let .Some((box, seen)) = s.file_box() else { return }
+    let dk = s.deck_at(s.filed())
+    let .Some((box, seen)) = s.file_box(dk) else { return }
     DesktopSys.page_card([seen.x.to_f32(), seen.y.to_f32(), seen.w.to_f32(), seen.h.to_f32()])
     let first = d.steps.len()
-    let e = smooth(s.deck.fly.much)
+    let e = smooth(dk.fly.much)
     let back = std.f64.min(1.0, e * 2.0)
     let much = std.f64.max(0.0, e * 2.0 - 1.0) * back
     let p = s.flown.paper
     let inset = FLY_INSET.to_f64()
-    d.plate(CARD_SLOT, box, FLY_TINT, back * s.deck.fly.alpha().to_f64(), 0.0, 2.0)
     d.plate(CARD_SLOT, box, 0x0a1115u32, back * 0.72, 6.0, 2.0)
     if p.pic_w > 0.0 {
         let by = std.f64.min(1.0, std.f64.min((box.w - inset * 2.0) / p.pic_w, (box.h - inset * 2.0) / p.pic_h))
@@ -668,13 +687,13 @@ pub fn App.send_card(s: App, mut d: Drawing) needs { DesktopSys } {
     } else if p.rows > 0 {
         let (letter, numbers) = file_letter(p, box.w)
         let pitch = letter / LETTER
-        let lane = d.lane(Lane { x: box.x + inset + numbers, y: box.y + inset - s.deck.fly.file_down, w: box.w, pitch }, letter, p.rows, 0.0, 1.0, much, 0.0)
-        let from = std.num.min(p.rows, (std.f64.max(0.0, s.deck.fly.file_down - inset) / pitch).to_u64())
-        let to = std.num.min(p.rows, ((s.deck.fly.file_down + box.h) / pitch).to_u64() + 1)
+        let lane = d.lane(Lane { x: box.x + inset + numbers, y: box.y + inset - dk.fly.file_down, w: box.w, pitch }, letter, p.rows, 0.0, 1.0, much, 0.0)
+        let from = std.num.min(p.rows, (std.f64.max(0.0, dk.fly.file_down - inset) / pitch).to_u64())
+        let to = std.num.min(p.rows, ((dk.fly.file_down + box.h) / pitch).to_u64() + 1)
         d.run(CARD_SLOT, lane, p.letters_at, (from, to))
-        if s.deck.fly.page.file_all > box.h + 1.0 {
-            let long_ = std.f64.max(12.0, box.h / s.deck.fly.page.file_all * (box.h - 6.0))
-            let far = s.deck.fly.file_down / (s.deck.fly.page.file_all - box.h) * (box.h - 6.0 - long_)
+        if dk.fly.page.file_all > box.h + 1.0 {
+            let long_ = std.f64.max(12.0, box.h / dk.fly.page.file_all * (box.h - 6.0))
+            let far = dk.fly.file_down / (dk.fly.page.file_all - box.h) * (box.h - 6.0 - long_)
             d.plate(CARD_SLOT, Pane { x: box.x + box.w - 5.0, y: box.y + 3.0 + far, w: 3.0, h: long_ }, 0xffffffu32, much * 0.2, 1.5, 2.0)
         }
     }
@@ -692,7 +711,7 @@ priv fn draw_fly(s: App, dk: Deck, mut v: ui.View<Msg>, high: f32) {
     let edge = s.fly_edge(dk)
     let from = std.f32.min(edge, x)
     let gap = if dk.flip { edge - x - w } else { x - from }
-    set_at(mut v, if dk.inner { 0x44 } else { 0x40 }, dk.at_x + from, 0.0, gap + w, high.to_f64()) { mut v => draw_fly_all(s, dk, mut v, gap, w, high) }
+    set_at(mut v, 0x100 + dk.level * 2, dk.at_x + from, 0.0, gap + w, high.to_f64()) { mut v => draw_fly_all(s, dk, mut v, gap, w, high) }
 }
 
 priv fn draw_fly_all(s: App, dk: Deck, mut v: ui.View<Msg>, gap: f32, w: f32, high: f32) {
@@ -715,8 +734,8 @@ priv fn draw_fly_hold(s: App, dk: Deck, mut v: ui.View<Msg>) {
     let from = if dk.flip { x } else { std.f32.min(x, edge) }
     // From its overview the way goes over the list, which has its own cards.
     let to = if dk.flip && !f.from_map { edge } else { x + w }
-    let deep = dk.inner
-    set_at(mut v, if deep { 0x45 } else { 0x41 }, dk.at_x + from, f.up + f.y, to - from, f.h) { mut v =>
+    let deep = dk.level
+    set_at(mut v, 0x101 + deep * 2, dk.at_x + from, f.up + f.y, to - from, f.h) { mut v =>
         v.rect("hold", ui.Box { w: .Fixed(to - from), h: .Fixed(f.h.to_f32()) })
         v.on_input { move e => match e.kind {
             .Move => .Send(.FlyAt(e.x + from, e.y, deep))
@@ -777,30 +796,11 @@ priv fn Flyout.alpha(_f: Flyout) -> f32 { FLY_ALPHA }
 priv const FLY_ROUND: f32 = PANE_ROUND
 
 priv fn draw_fly_card(s: App, dk: Deck, mut v: ui.View<Msg>, w: f32, h: f32, e: f32) {
-    // A file is drawn with the map, below all this, so the card has a hole for it.
-    let hole = dk.fly.page.file_h > 0.0
-    let look = v.style(ui.Style { bg: if hole { .None } else { .Some(pane(FLY_TINT, dk.fly.alpha())) }, radii: .Some(if dk.flip { ui.CornerRadii { tl: FLY_ROUND, tr: 0.0, br: 0.0, bl: FLY_ROUND } } else { ui.CornerRadii { tl: 0.0, tr: FLY_ROUND, br: FLY_ROUND, bl: 0.0 } }), snap_children: true, clip_children: true })
+    let look = v.style(ui.Style { bg: .Some(pane(FLY_TINT, dk.fly.alpha())), radii: .Some(if dk.flip { ui.CornerRadii { tl: FLY_ROUND, tr: 0.0, br: 0.0, bl: FLY_ROUND } } else { ui.CornerRadii { tl: 0.0, tr: FLY_ROUND, br: FLY_ROUND, bl: 0.0 } }), snap_children: true, clip_children: true })
     v.stack("card", ui.Box { w: .Fixed(w), h: .Fixed(h), style: look }) { mut v =>
-        if hole { draw_fly_back(s, dk, mut v, w, h) }
         // Its words come when there's room for them.
         v.stack("words", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { opacity: std.f32.max(0.0, e * 2.0 - 1.0), snap_children: true }) }) { mut v => draw_fly_words(s, dk, mut v, w, h) }
     }
-}
-
-/// The card's ground around the file.
-priv fn draw_fly_back(s: App, dk: Deck, mut v: ui.View<Msg>, w: f32, h: f32) {
-    let top = dk.fly.page.file_top()
-    let low = top + dk.fly.page.file_h
-    let bg: Option<ui.Color> = .Some(pane(FLY_TINT, dk.fly.alpha()))
-    let side = v.style(ui.Style { bg })
-    let over = std.f64.min(top, h.to_f64())
-    set_at(mut v, 11, 0.0, 0.0, w, over) { mut v => v.rect("r", ui.Box { w: .Fixed(w), h: .Fixed(over.to_f32()), style: v.style(ui.Style { bg, radii: .Some(ui.CornerRadii { tl: 0.0, tr: FLY_ROUND, br: 0.0, bl: 0.0 }) }) }) }
-    let beside = std.f64.min(low, h.to_f64()) - top
-    if beside <= 0.0 { return }
-    set_at(mut v, 12, 0.0, top, FLY_PAD, beside) { mut v => v.rect("r", ui.Box { w: .Fixed(FLY_PAD), h: .Fixed(beside.to_f32()), style: side }) }
-    set_at(mut v, 13, w - FLY_PAD, top, FLY_PAD, beside) { mut v => v.rect("r", ui.Box { w: .Fixed(FLY_PAD), h: .Fixed(beside.to_f32()), style: side }) }
-    let below = h.to_f64() - low
-    if below > 0.0 { set_at(mut v, 14, 0.0, low, w, below) { mut v => v.rect("r", ui.Box { w: .Fixed(w), h: .Fixed(below.to_f32()), style: v.style(ui.Style { bg, radii: .Some(ui.CornerRadii { tl: 0.0, tr: 0.0, br: FLY_ROUND, bl: 0.0 }) }) }) } }
 }
 
 priv fn draw_fly_words(s: App, dk: Deck, mut v: ui.View<Msg>, w: f32, h: f32) {
@@ -816,7 +816,7 @@ priv fn draw_fly_words(s: App, dk: Deck, mut v: ui.View<Msg>, w: f32, h: f32) {
     for q in 0..p.shares.len() { set_at(mut v, 300 + q, FLY_PAD + (q % 2).to_f32() * room / 2.0, y + (q / 2).to_f64() * FLY_SHARE, room / 2.0, FLY_SHARE) { mut v => draw_share(mut v, p.shares[q], room / 2.0) } }
     let (code, out) = p.boxes(h.to_f64())
     y = p.head_h() - FLY_PAD.to_f64() + BOX_GAP
-    if code >= 20.0 { set_at(mut v, 3, FLY_PAD, y, room, code) { mut v => if p.deck_h > 0.0 { if s.inlay.inner && !dk.inner { draw_inlay(s, s.inlay, mut v) } } else if p.prose.len() > 0 { draw_prose(mut v, p.prose, dk.fly.down, room, code.to_f32(), s.link) } else { draw_code_box(mut v, p, false, dk.fly.down, room, code.to_f32()) } }; y += code + BOX_GAP }
+    if code >= 20.0 { set_at(mut v, 3, FLY_PAD, y, room, code) { mut v => if p.deck_h > 0.0 { if dk.level < s.inlays.len() { draw_inlay(s, s.inlays[dk.level], mut v) } } else if p.prose.len() > 0 { draw_prose(mut v, p.prose, dk.fly.down, room, code.to_f32(), s.link) } else { draw_code_box(mut v, p, false, dk.fly.down, room, code.to_f32()) } }; y += code + BOX_GAP }
     if out >= 20.0 { set_at(mut v, 4, FLY_PAD, y, room, out) { mut v => draw_code_box(mut v, p, true, dk.fly.out_down, room, out.to_f32()) } }
 }
 

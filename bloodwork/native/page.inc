@@ -168,11 +168,12 @@ static void pages_draw(WGPURenderPassEncoder p, bool card) {
     }
 }
 
-// The page on the card, over the finished picture. Only what's in its box is drawn.
+// The page on the card. Only what's in its box is drawn.
 static void pages_draw_card(WGPURenderPassEncoder p, uint32_t width, uint32_t height, float scale) {
     const float x = fmaxf(0, P.card[0] * scale), y = fmaxf(0, P.card[1] * scale);
     const float right = fminf((float)width, (P.card[0] + P.card[2]) * scale), low = fminf((float)height, (P.card[1] + P.card[3]) * scale);
     if (right - x < 1 || low - y < 1) return;
+    wgpuRenderPassEncoderSetBindGroup(p, 0, M.group, 0, NULL);
     wgpuRenderPassEncoderSetScissorRect(p, (uint32_t)x, (uint32_t)y, (uint32_t)(right - x), (uint32_t)(low - y));
     pages_draw(p, true);
     wgpuRenderPassEncoderSetScissorRect(p, 0, 0, width, height);

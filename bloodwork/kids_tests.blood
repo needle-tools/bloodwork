@@ -125,20 +125,24 @@ test "a summary inside a helper is only about that, and the levels say where one
 }
 
 /// A session with a helper that did a lot, with the card of that helper open.
-priv fn with_card() -> App needs { EventSys, LexSys, DesktopSys } {
-    let s = App { mode: .Disk, w: 1500.0, h: 900.0 }
+priv fn with_card(w: f32 = 1500.0) -> App needs { EventSys, LexSys, DesktopSys } {
+    let s = App { mode: .Disk, w, h: 900.0 }
     let l = Log { of: 9, version: 1 }
     let _ = l.hear([act_at(1, .Helper, "Look at the oven", 1000, 90_000)], true)
     let all: Vec<Deed> = []
     for i in 0..60u64 { all.push(if i % 10 == 9 { say_at(100 + i, 2000 + i.to_i64() * 1000) } else { act_at(100 + i, .Run, "Step $i", 2000 + i.to_i64() * 1000, 2500 + i.to_i64() * 1000) }) }
+    // Its last step but one started another, which read a file.
+    all[58] = act_at(158, .Helper, "Read the manual", 60_000, 60_400)
     let _ = l.hear(all, false, 100)
+    let _ = l.hear([act_at(200, .Run, "ls", 60_010, 60_020), Deed { id: 201, act: .Read, what: "manual.md", path: "/b/manual.md", began: 60_030, ended: 60_040 }], false, 300)
     l.meet(Kid_ { key: 100, call: 1, title: "Look at the oven" })
+    l.meet(Kid_ { key: 300, call: 158, title: "Read the manual" })
     s.watch.log = move l
     s.watch.on = true; s.watch.only = [9]
     let study = Mutex.new(Study {})
     s.deck_on(16.0, true, study)
     s.deck.scroll.y = s.log_h().to_f64() - 24.0; s.deck.scroll.calm = 1000.0
-    for _i in 0..60 { s.deck_on(16.0, false, study); s.inlay_on(16.0, study) }
+    for _i in 0..60 { s.deck_on(16.0, false, study); s.inlays_on(16.0, study) }
     let _ = Mutex.into_inner(move study)
     s
 }
@@ -147,29 +151,29 @@ test "the card of a helper has the same list as when one goes into it: an overvi
     provide { std.sys.Host, std.tasks.PoolTasks, LexSys, DesktopSys, EventSys } {
         let s = with_card()
         let study = Mutex.new(Study {})
-        assert s.deck.fly.of == .Some(.Step(1u64)) && s.inlay.inner && s.inlay.maps
-        assert s.inlay.scroll.ids.len() == 60 && s.inlay.scroll.turns.len() > 3 && s.inlay.scroll.most(s.inlay.high.to_f64()) > 0.0
+        assert s.deck.fly.of == .Some(.Step(1u64)) && s.inlays.len() == 1
+        assert s.inlays[0].scroll.ids.len() == 60 && s.inlays[0].scroll.turns.len() > 3 && s.inlays[0].scroll.most(s.inlays[0].high.to_f64()) > 0.0
         // The other list is still where it was, and not in the helper.
         assert s.watch.log.node() == 0 && s.deck.scroll.ids == [1u64]
         // The pointer on a step there opens the step's card, and that of the helper stays.
         let top = s.deck.fly.page.deck_top()
-        let x = s.inlay.at_x + s.list_x_in(s.inlay) + 40.0
-        s.deck.fly.over = true
-        s.point_inlay(x, top + s.inlay.high.to_f64() - 90.0)
-        for _i in 0..40 { s.deck_on(16.0, false, study); s.inlay_on(16.0, study) }
-        let .Some(.Step(id)) = s.inlay.fly.of else { assert false }
+        let x = s.inlays[0].at_x + s.list_x_in(s.inlays[0]) + 40.0
+        s.over_card(0, true)
+        s.point_card(0, x, top + s.inlays[0].high.to_f64() - 90.0)
+        for _i in 0..40 { s.deck_on(16.0, false, study); s.inlays_on(16.0, study) }
+        let .Some(.Step(id)) = s.inlays[0].fly.of else { assert false }
         assert id >= 100 && s.deck.fly.of == .Some(.Step(1u64))
         // That's in the window, next to the list and not on it.
-        let (fx, fw) = s.fly_x_in(s.inlay)
-        assert s.inlay.at_x + fx >= 0.0 && s.inlay.at_x + fx + fw <= s.ruler_at().1 + 0.5
-        assert if s.inlay.flip { fx + fw < 0.0 } else { fx >= s.map_w_in(s.inlay) + s.log_w() }
-        assert s.inlay.at_y + s.inlay.fly.y >= -0.01 && s.inlay.at_y + s.inlay.fly.y + s.inlay.fly.h <= s.log_h().to_f64() + 0.01
+        let (fx, fw) = s.fly_x_in(s.inlays[0])
+        assert s.inlays[0].at_x + fx >= 0.0 && s.inlays[0].at_x + fx + fw <= s.ruler_at().1 + 0.5
+        assert if s.inlays[0].flip { fx + fw < 0.0 } else { fx >= s.map_w_in(s.inlays[0]) + s.log_w() }
+        assert s.inlays[0].at_y + s.inlays[0].fly.y >= -0.01 && s.inlays[0].at_y + s.inlays[0].fly.y + s.inlays[0].fly.h <= s.log_h().to_f64() + 0.01
         // The overview there has the pointer on its own.
-        s.point_inlay(s.inlay.at_x + s.map_x_in(s.inlay) + 20.0, top + s.inlay.high.to_f64() - 8.0)
-        assert s.inlay.scroll.over >= 0.0 && s.inlay.scroll.y < 0.0
+        s.point_card(0, s.inlays[0].at_x + s.map_x_in(s.inlays[0]) + 20.0, top + s.inlays[0].high.to_f64() - 8.0)
+        assert s.inlays[0].scroll.over >= 0.0 && s.inlays[0].scroll.y < 0.0
         // Away from it nothing is pointed at.
-        s.point_inlay(-1.0, -1.0)
-        assert s.inlay.scroll.over < 0.0 && s.inlay.scroll.y < 0.0 && s.inlay.scroll.live_y < 0.0
+        s.point_card(0, -1.0, -1.0)
+        assert s.inlays[0].scroll.over < 0.0 && s.inlays[0].scroll.y < 0.0 && s.inlays[0].scroll.live_y < 0.0
         let _ = Mutex.into_inner(move study)
     }
 }
@@ -177,7 +181,95 @@ test "the card of a helper has the same list as when one goes into it: an overvi
 test "a click on the card of a helper goes into it" {
     provide { std.sys.Host, std.tasks.PoolTasks, LexSys, DesktopSys, EventSys } {
         let s = with_card()
-        assert s.hit_inlay(s.inlay.at_x + 40.0, 10.0) == ""
-        assert s.watch.log.node() == 100 && !s.inlay.inner && s.watch.log.into.len() == 1
+        assert s.hit_card(0, s.inlays[0].at_x + 40.0, 10.0) == ""
+        assert s.watch.log.node() == 100 && s.inlays.len() == 0 && s.watch.log.into.len() == 1
+    }
+}
+
+/// Points at a row on the last card that has a list, until its own card is there.
+priv fn point_deep(mut s: App, id: u64) needs { EventSys, LexSys, DesktopSys } {
+    let study = Mutex.new(Study {})
+    let n = s.inlays.len() - 1
+    s.swap_deck(n + 1)
+    let row = s.fly_row(.Step(id), false, s.deck.high.to_f64()) ?? (0.0, 0.0)
+    s.swap_deck(n + 1)
+    let x = s.inlays[n].at_x - s.deck_at(n).at_x + s.list_x_in(s.inlays[n]) + 40.0
+    let y = s.deck_at(n).fly.page.deck_top() + (row.0 + row.1) / 2.0
+    s.over_card(n, true)
+    s.point_card(n, x, y)
+    for _i in 0..60 { s.deck_on(16.0, false, study); s.inlays_on(16.0, study) }
+    let _ = Mutex.into_inner(move study)
+}
+
+test "the card of a helper in a helper has all of the same again, in windows of any width" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LexSys, DesktopSys, EventSys } {
+        for w in [760.0f32, 960.0, 1240.0, 1700.0, 2560.0] {
+            let s = with_card(w)
+            point_deep(mut s, 158)
+            assert s.inlays.len() == 2 && s.inlays[1].scroll.ids == [200u64, 201]
+            point_deep(mut s, 201)
+            // The step in there has its card, with its file, and all of those before stay.
+            assert s.inlays[1].fly.of == .Some(.Step(201u64)) && s.inlays[1].fly.page.file == "/b/manual.md"
+            assert s.inlays[0].fly.of == .Some(.Step(158u64)) && s.deck.fly.of == .Some(.Step(1u64))
+            for n in 0..3u64 {
+                let (x, wide) = s.fly_x_in(s.deck_at(n))
+                assert s.deck_at(n).at_x + x >= -0.01 && s.deck_at(n).at_x + x + wide <= s.ruler_at().1 + 0.5
+            }
+            // Each has its overview and a list that can be read, and they fit on their card.
+            for n in 0..2u64 {
+                let wide = s.fly_x_in(s.deck_at(n)).1
+                assert s.inlays[n].wide >= 229.0 && s.inlays[n].wide + MAP_W + MAP_GAP + FLY_PAD * 2.0 <= wide + 1.0
+            }
+        }
+    }
+}
+
+test "a click on a card in a card goes all the way in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LexSys, DesktopSys, EventSys } {
+        let s = with_card()
+        point_deep(mut s, 158)
+        assert s.hit_card(1, s.inlays[1].at_x - s.inlays[0].at_x + 40.0, 10.0) == ""
+        assert s.watch.log.node() == 300 && s.watch.log.into.len() == 2 && s.inlays.len() == 0
+        assert s.go_out() && s.watch.log.node() == 100
+    }
+}
+
+test "the button back to the end works in the list on a card" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LexSys, DesktopSys, EventSys } {
+        let s = with_card()
+        let high = s.inlays[0].high.to_f64()
+        s.inlays[0].scroll.wheel(-300.0, true, high)
+        assert s.inlays[0].scroll.aim == 300.0
+        let x = s.inlays[0].at_x + s.list_x_in(s.inlays[0]) + s.inlays[0].wide - 20.0
+        assert s.hit_card(0, x, s.deck.fly.page.deck_top() + high - s.inlays[0].scroll.foot - 20.0) == ""
+        assert s.inlays[0].scroll.aim == 0.0 && s.watch.log.node() == 0
+    }
+}
+
+test "a card asks for its file again until that's there, and as long as its step runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LexSys, DesktopSys, EventSys } {
+        let s = App { mode: .Disk, now_ms: 100_000 }
+        let study = Mutex.new(Study {})
+        let l = Log { of: 9 }
+        let _ = l.hear([act_at(1, .Read, "loaf.png", 1000, 2000)], true)
+        l.join_kids()
+        s.watch.log = move l
+        s.deck.fly.page = FlyPage { file: "/b/loaf.png", of: 1 }
+        let asks = 0u64
+        for i in 0..10 {
+            s.now_ms = 100_000 + i.to_i64() * 500
+            // It's there from the sixth time on.
+            if i == 5 { s.flown.born = 1 }
+            s.ask_card(7, study); s.ask_card(7, study)
+            asks += study.with { mut u => let n = u.pages.len(); u.pages = []; n }
+        }
+        assert asks == 5
+        // While the step runs, the file may still change.
+        s.watch.log.all[0].d.ended = 0
+        s.now_ms += 1000
+        s.ask_card(7, study)
+        // Pictures are read as large as they're shown, not as wide as text.
+        assert study.with { mut u => u.pages.len() == 1 && u.pages[0].most == WHOLE_PIC }
+        let _ = Mutex.into_inner(move study)
     }
 }

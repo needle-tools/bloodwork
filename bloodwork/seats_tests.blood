@@ -163,3 +163,24 @@ test "what a session touched is found in each of several places" {
     r.settle(t)
     assert r.spots[0].0 == one && r.spots[1].0 == two && r.spots[2].0 == NONE
 }
+
+test "what was read goes in piece by piece, and a copy saves the same index" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-pieces", |dir: str| {
+        two_places(dir)
+        let l = Live.open_many([site("$dir/one"), site("$dir/two")], "/nowhere", { _p => "$dir/none.bin" }, 100)
+        l.index.drain()
+        for i in 0..40 { std.sys.Fs.create_dir("$dir/one/new$i")?; std.sys.Fs.write("$dir/one/new$i/f", b"12345")? }
+        l.index.queue(l.seats[0].id, false)
+        let (version, before) = (l.version, l.index.tree.live)
+        let live = Mutex.new(move l)
+        for _i in 0..50 {
+            let jobs = live.with { mut m => if m.index.busy() { m.index.deal() } else { [] } }
+            if jobs.len() == 0 { break }
+            take_in(live, read_round(jobs, Sieve {}, 0u32, 2))
+        }
+        let l = Mutex.into_inner(move live)
+        assert l.index.tree.live == before + 40 && l.version > version
+        let place = Place { event: 5 }
+        assert std.bytes.eq(l.index.tree.bare().save(place).view_of().to_vec(), l.index.tree.save(place).view_of().to_vec())
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

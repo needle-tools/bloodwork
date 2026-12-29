@@ -3,6 +3,7 @@
 //   move X Y      down MODS X Y      up X Y      wheel MODS DX DY      key MODS CODE      text WORDS
 //   wait MS       shot PATH (PATH.done says it's there)               quit
 // MODS: 1 Command, 2 Shift, 4 Option, 8 Control. Points from the top left.
+#include <dlfcn.h>
 static void drive_headless(uint64_t host, UiMetal *metal) {
     static char at[1024], line[4096];
     static long read_to = 0;
@@ -26,6 +27,7 @@ static void drive_headless(uint64_t host, UiMetal *metal) {
             NSString *words = [NSString stringWithUTF8String:line + 5] ?: @"";
             for (NSUInteger i = 0; i < words.length; i++) blood_ui_post_event(host, 8u, 0, 0, [words characterAtIndex:i]);
         }
+        else if (strncmp(line, "tell ", 5) == 0) { void (*tell)(uint8_t) = (void (*)(uint8_t))dlsym(RTLD_DEFAULT, "bloodwork_ui_send"); if (tell) tell((uint8_t)line[5]); }
         else if (sscanf(line, "wait %lf", &a) == 1) resume = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)(a * 1e6);
         else if (strncmp(line, "shot ", 5) == 0) {
             char done[4200]; snprintf(done, sizeof done, "%s.done", line + 5);

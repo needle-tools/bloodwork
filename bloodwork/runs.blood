@@ -118,6 +118,8 @@ priv struct Shell { since: u64 = 0, out: str, words: str, at: i64 = 0 }
 
 /// A command that's being looked at.
 struct Command_ {
+    /// A file that it writes and that isn't text.
+    blob: str = ""
     pid: i32
     /// The transcript it belongs to, and the tool.
     owner: str
@@ -249,8 +251,8 @@ priv fn Command_.meet(mut r: Command_, all: Vec<Proc>, open: Vec<Tail>, mut know
         // A log that's written beside what the command prints.
         if log == "" {
             let to = written_by(p.pid, 1)
-            if to != "" && to != r.out && session_in(to) == "" { log = to.clone() }
-            else if p.name == "tee" { for path in all_written_by(p.pid) { if path != r.out { log = path.clone(); break } } }
+            if to != "" && to != r.out && to != r.blob && session_in(to) == "" { log = to.clone() }
+            else if p.name == "tee" { for path in all_written_by(p.pid) { if path != r.out && path != r.blob { log = path.clone(); break } } }
         }
         let l = load_of(p.pid)
         let (was, then) = r.busy.get(p.pid) ?? (0, 0)
@@ -288,6 +290,12 @@ fn Command_.read_on(mut r: Command_) -> bool needs { std.sys.Fs } {
     while r.at < until {
         let piece = read_piece(path, r.at, std.num.min(PIECE_LEN, until - r.at))
         if piece.len() == 0 { break }
+        // An archive or a picture that it writes says nothing.
+        if path == r.g.log && piece.contains(0u8) {
+            r.blob = path.clone(); r.g.log = ""; r.from = ""; r.at = 0; r.flow = nicify.Flow {}
+            r.g.lines = []; r.g.now = ""; r.g.bad = []; r.g.passed = 0; r.g.failed = 0; r.g.done = 0; r.g.all = 0
+            return true
+        }
         r.at += piece.len()
         r.flow.feed(piece)
     }

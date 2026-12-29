@@ -122,17 +122,18 @@ edit("linux/wgpu_linux.c",
       "    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);\n"
       "    g_drawing.encoder = enc; g_drawing.pass = rp; g_drawing.view = view; g_drawing.group = g->frame_bg; g_drawing.layer = -1;\n"
       "    rp = reach_layer(0);\n    draw_layer(g, rp, 0u, base_q,"),
-     ("    draw_layer(g, rp, base_q, ov_q,", "    rp = reach_layer(2);\n    draw_layer(g, rp, base_q, ov_q,"),
+     ("    draw_layer(g, rp, base_q, ov_q,", "    rp = reach_layer(3);\n    draw_layer(g, rp, base_q, ov_q,"),
      ("    for (uint32_t b = ui_band_mask_next(mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(mask, b + 1u)) {\n",
       "    for (uint32_t b = ui_band_mask_next(mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(mask, b + 1u)) {\n"
-      "        rp = reach_layer(b >= 192u ? 2 : b >= 64u ? 1 : 0);\n"))
-# A box with frost that isn't an overlay starts another layer, and is glass over everything before it.
-# Layers begin at fixed bands, 64 and 192, which is how the renderer knows them.
+      "        rp = reach_layer(b >= 192u ? 3 : b >= 160u ? 2 : b >= 64u ? 1 : 0);\n"))
+# A box with frost that isn't an overlay starts another layer, and is glass over everything before it. With less than
+# full frost it's no glass: the app draws something of its own there. Layers begin at fixed bands, 64, 160 and 192, which
+# is how the renderer knows them.
 edit("gpu/encode.blood",
      ("        let at_rot_end = shown.rotation_end > 0u64 && i == shown.rotation_end\n        if bands.focus_end",
       "        if i < n && shown.style[i].frost > 0.0 && !shown.style[i].overlay {\n"
       "            emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb, mut trace)\n"
-      "            bands.base.band = std.num.max<u32>(std.num.min<u32>(bands.base.band + 1u32, ui.engine.MAX_DRAW_BAND), if bands.base.band < 64u32 { 64u32 } else { 192u32 })\n"
+      "            bands.base.band = std.num.max<u32>(std.num.min<u32>(bands.base.band + 1u32, ui.engine.MAX_DRAW_BAND), if bands.base.band < 64u32 { 64u32 } else if shown.style[i].frost < 1.0 { 160u32 } else { 192u32 })\n"
       "            bands.base.count = 0u32\n"
       "        }\n"
       "        let at_rot_end = shown.rotation_end > 0u64 && i == shown.rotation_end\n        if bands.focus_end"))

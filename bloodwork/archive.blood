@@ -215,7 +215,7 @@ pub enum Ask {
     /// What a session took, with the ones it started.
     Took { file: str, helpers: Vec<str> }
     /// All that was done in it.
-    Steps { file: str, helpers: Vec<str>, teller: Teller }
+    Steps { file: str, helpers: Vec<str>, teller: Teller, wide: f32 }
 }
 
 pub struct Answer { pub to: Ask, pub wrote: Vec<Wrote_> = [], pub history: History = History {}, pub text: str = "", pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [], pub texts: Vec<str> = [], pub pasts: Vec<Past_> = [], pub moves: Option<Vec<Moved>> = .None, pub took: Took = Took {}, pub steps: Vec<Done_> = [], pub kids: Vec<Kid_> = [] }
@@ -236,7 +236,7 @@ pub fn answer_to(a: Ask, git: str) -> Answer needs { std.tasks.Tasks, UnpackSys,
         }
         .Said(_) | .Pasts { .. } => {}
         .Took { file, helpers } => { out.took = took_of(hear_session(file, helpers)) }
-        .Steps { file, helpers, teller } => { let r = read_log(file, helpers, teller); out.steps = r.0.clone(); out.kids = r.1.clone() }
+        .Steps { file, helpers, teller, wide: _ } => { let r = read_log(file, helpers, teller); out.steps = std.mem.take(mut r.0); out.kids = r.1.clone() }
         .Ties { path: _, around: _ } => {}
         .Wrote { path, root } => { if git_in(git, root, ["log", "-4", "--no-merges", "--format=%ct%x09%an%x09%s", "--", path.clone()]) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) } }
         .Changes { root, base, head } => { if git_in(git, root, churn_args(base, head, ["--numstat", "-z"])) is .Some(raw) { out.churn = read_churn(raw) } }
@@ -342,6 +342,8 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
     study.with { mut s => s.checked = checked.clone() }
     let (looked, saved, round): (u64, u64, u64) = (0, std.perf.now_ns(), 0)
     let unsaved = false
+    // The projects changed while the sessions were put together.
+    let stale = false
     let heard: u64 = 0
     let keyed: u64 = 0
     // There may be some that nobody has looked through.
@@ -356,7 +358,9 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
             if stop { return }
         }
         // Which project a path belongs to needs the projects.
-        if now_round != round {
+        if now_round != round || stale {
+            stale = false
+            roots = study.with { mut s => s.roots.clone() }
             round = now_round
             study.with { mut s => if s.round == round { s.briefs = brief(s.sessions, roots); flag(mut s.briefs, s.checked); s.told_of += 1; s.version += 1 } }
             DesktopSys.send('c')
@@ -382,7 +386,11 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
                 for s in mut all { s.understand(model) }
                 let names = try { codex_names(std.sys.Fs.read("${homes.codex}/session_index.jsonl")?) } catch { std.sys.IoError { .. } => Map.new<str, str>() }
                 for s in mut all { if s.teller == .Codex { let n = names.get(s.id) ?? ""; if n != "" { s.title = n.clone() } } }
-                study.with { mut s => s.briefs = brief(all, s.roots); flag(mut s.briefs, s.checked); s.sessions = move all; s.told_of += 1; s.version += 1 }
+                // The window waits for whoever has the study, so only what's finished goes in.
+                let (at_round, its_roots, its_checked) = study.with { mut s => (s.round, s.roots.clone(), s.checked.clone()) }
+                let briefs = brief(all, its_roots)
+                flag(mut briefs, its_checked)
+                study.with { mut s => s.briefs = move briefs; s.sessions = move all; s.told_of += 1; s.version += 1; if s.round != at_round { round = at_round; stale = true } }
                 if fresh > 2_000_000_000 { note(study, "") }
                 tell_menu(study)
                 DesktopSys.trim()

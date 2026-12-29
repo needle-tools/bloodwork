@@ -10,6 +10,8 @@ pub struct Done_ {
     pub by: u64 = 0
     /// What helpers did for it, when it started any.
     pub inner: Option<Inner> = .None
+    /// How wide the list was that its lines were broken for.
+    wide: f32 = 0.0
     /// It's only here to open a helper that no step tells about.
     pub made: bool = false
     /// It looks at something that the command before it is about.
@@ -29,7 +31,6 @@ pub struct Log {
     /// What was done before anyone looked has been asked for.
     pub asked: bool = false
     pub whole: bool = false
-    wide: f32 = 0.0
     /// Its helpers, and which of them the list shows: none for the session itself, and the innermost at the end.
     pub kids: Vec<Kid_> = []
     pub into: Vec<Level> = []
@@ -49,6 +50,7 @@ pub fn Log.hear(mut l: Log, all: Vec<Deed>, top: bool, by: u64 = 0) -> u64 {
             if same_deed(l.all[k].d, d) { continue }
             if l.all[k].d.ended == 0 && d.ended != 0 { done += 1 }
             l.all[k].d = d.clone()
+            l.all[k].wide = 0.0
         } else {
             if l.all.len() > 0 { if in_line(l.all[l.all.len() - 1].d) > in_line(d) { late = true } }
             l.at.insert(d.id, l.all.len())
@@ -70,12 +72,12 @@ priv fn Log.known(l: Log, asked: Vec<Chapter>) -> Vec<Chapter> {
 }
 
 /// Takes in what was read from the whole transcript. What's known from watching is newer.
-pub fn Log.recall(mut l: Log, all: Vec<Done_>) {
+pub fn Log.recall(mut l: Log, move all: Vec<Done_>) {
     l.whole = true
-    for e in all {
+    for e in mut all {
         if l.at.contains(e.d.id) { continue }
         l.at.insert(e.d.id, l.all.len())
-        let old = e.clone()
+        let old = std.mem.replace(mut e, Done_ { d: Deed {} })
         // Whatever it says, it's over when nobody saw it at work.
         if old.d.ended == 0 { old.d.ended = old.d.began + 1 }
         l.all.push(move old)
@@ -87,14 +89,25 @@ pub fn Log.recall(mut l: Log, all: Vec<Done_>) {
 /// Where it goes in the list. What's said comes before what's done then.
 priv fn in_line(d: Deed) -> i64 { d.began * 2 + (if d.act == .Say { 0 } else { 1 }) }
 
-/// Breaks up what was said, for a list this wide.
-pub fn Log.break_up(mut l: Log, wide: f32, size: |str, SaidAs| -> f32) {
-    let anew = wide != l.wide
-    l.wide = wide
-    for i in 0..l.all.len() { if l.all[i].d.act == .Say && (anew || l.all[i].lines.len() == 0) {
-        let (lines, cut) = said_start(without_keys(l.all[i].d.how), wide - SIGN_X - 14.0, SAID_MOST, size)
-        l.all[i].lines = lines; l.all[i].cut = cut
-    } }
+/// Breaks what's said into lines as wide as the list: what's in sight first, then from the end. After `until`, unless that's
+/// 0, the rest waits for the next time and keeps the lines it has. Says whether all of it is done.
+pub fn Log.break_up(mut l: Log, wide: f32, sight: Vec<u64>, until: u64, size: |str, SaidAs| -> f32) -> bool {
+    let here = l.node()
+    for id in sight { let i = l.at_id(id); if i != NOWHERE && l.all[i].by == here { l.all[i].break_up(wide, size) } }
+    for k in 0..l.all.len() {
+        let i = l.all.len() - 1 - k
+        if l.all[i].by == here && l.all[i].break_up(wide, size) && until != 0 && std.perf.now_ns() > until { return false }
+    }
+    true
+}
+
+/// Whether there was something to do.
+pub fn Done_.break_up(mut e: Done_, wide: f32, size: |str, SaidAs| -> f32) -> bool {
+    if e.d.act != .Say || e.wide == wide { return false }
+    e.wide = wide
+    let (lines, cut) = said_start(without_keys(e.d.how), wide - SIGN_X - 14.0, SAID_MOST, size)
+    e.lines = lines; e.cut = cut
+    true
 }
 
 /// What the agent said last since `from`, in what's shown.
@@ -218,7 +231,7 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
     let key = s.viewed()
     if key == 0 { return }
     let fresh = s.watch.log.of != key
-    if fresh { s.watch.log = Log { of: key }; s.deck.scroll = Scroll {}; s.deck.fly = Flyout {}; s.inlay = Deck {} }
+    if fresh { s.watch.log = Log { of: key }; s.deck.scroll = Scroll {}; s.deck.fly = Flyout {}; s.inlays = [] }
     for k in s.watch.tracks { if k.r.root == key { 
         let by = if k.top() { 0 } else { k.r.key }
         if by != 0 { s.watch.log.meet(Kid_ { key: by, call: k.r.call, title: k.r.title.clone(), busy: k.here && k.r.doing != .Finished, now: k.r.what.clone() }) }
@@ -230,31 +243,37 @@ pub fn App.log_on(mut s: App, ms: f64, study: Mutex<Study>) needs { EventSys, Le
         s.watch.log.asked = true
         let teller: Teller = .Claude
         for b in s.briefs { if b.key == key { teller = b.teller } }
-        study.with { mut u => u.ask.push(.Steps { file: files[0].clone(), helpers: files[1..files.len()].to_vec(), teller }); u.ask.push(.Took { file: files[0].clone(), helpers: files[1..files.len()].to_vec() }) }
+        study.with { mut u => u.ask.push(.Steps { file: files[0].clone(), helpers: files[1..files.len()].to_vec(), teller, wide: s.log_w() }); u.ask.push(.Took { file: files[0].clone(), helpers: files[1..files.len()].to_vec() }) }
         EventSys.nudge()
     }
     s.deck_on(ms, fresh, study)
-    s.inlay_on(ms, study)
-    let link = if s.inlay.inner && s.deck.fly.over { s.swap_decks(); let l = s.link_under(); s.swap_decks(); l } else { s.link_under() }
+    s.inlays_on(ms, study)
+    let link = s.link_here()
     if link != s.link { s.link = link; s.redraw = true }
 }
 
 /// Goes on with a list: what's in it, where it is, and the card at the pointer.
 pub fn App.deck_on(mut s: App, ms: f64, fresh: bool, study: Mutex<Study>) needs { EventSys, LexSys, DesktopSys } {
-    let inner = s.deck.inner
+    let inner = s.deck.level > 0
     let named: u64 = 0
     for c in s.watch.line.chapters { if c.text != "" { named += 1 } }
     let now: [u64; 3] = [s.watch.log.version * 4096 + s.log_w().to_u64(), s.watch.line_told, s.watch.line.chapters.len() * 1000 + named]
     let high = s.log_h().to_f64()
-    if s.deck.scroll.of != now {
+    let new = s.deck.scroll.of != now
+    if new || s.deck.unbroken {
         s.deck.scroll.of = now
         // The one on the card has the same steps, which are put together already.
-        if !inner {
+        if !inner && new {
             s.watch.log.join_kids()
             s.watch.log.join_parts()
             s.watch.log.within = if s.watch.log.node() == 0 { [] } else { [ p.0 for p in s.watch.log.places().entries() if p.1 ] }
-            s.watch.log.break_up(s.log_w(), { t, k => said_width(t, k) })
         }
+        // Another width breaks all that was ever said again, so that's done a bit at a time.
+        let sight: Vec<u64> = []
+        for i in s.deck.scroll.in_sight(high) { if i < s.deck.scroll.ids.len() { sight.push(s.watch.log.all[i].d.id) } }
+        let widths = std.mem.replace(mut s.widths, Widths {})
+        s.deck.unbroken = !s.watch.log.break_up(s.log_w(), sight, std.perf.now_ns() + BREAK_NS, { t, k => widths.of(t, k) })
+        s.widths = move widths
         s.deck.about = s.watch.log.about()
         s.deck.sum = s.watch.log.inside()
         // Until all of it has been read, only the questions since the first known step can have steps.
@@ -264,6 +283,7 @@ pub fn App.deck_on(mut s: App, ms: f64, fresh: bool, study: Mutex<Study>) needs 
         s.deck.scroll.take(move turns, move rows, move ids, high)
     }
     // The block of what goes on now is as high as that takes, and the steps before it make room.
+    if s.deck.unbroken { s.fading = true }
     s.deck.scroll.apart = s.terminal && !inner
     s.deck.scroll.tells = false
     let foot = std.f64.min(high * 0.8, live_high(s.live_rows(high)))
@@ -283,13 +303,15 @@ pub fn App.said_now(s: App) -> Option<u64> {
     if n == 0 { .None } else { s.watch.log.last_said(s.deck.scroll.turns[n - 1].began) }
 }
 
+/// How long a frame may break lines.
+priv const BREAK_NS: u64 = 5_000_000
 priv const DIVE_MS: f64 = 300.0
 /// Where the row of a step is in the list or in what goes on now.
 pub fn App.row_span(s: App, id: u64) -> (f64, f64) { let high = s.log_h().to_f64(); let (a, b) = s.fly_row(.Step(id), false, high) ?? (high / 2.0, high / 2.0); (std.f64.max(0.0, a), std.f64.min(high, b)) }
 
 /// How much room the steps have.
 pub fn App.log_h(s: App) -> f32 { s.log_h_in(s.deck) }
-fn App.log_h_in(s: App, dk: Deck) -> f32 { if dk.inner { dk.high } else { s.fly_h() } }
+fn App.log_h_in(s: App, dk: Deck) -> f32 { if dk.level > 0 { dk.high } else { s.fly_h() } }
 /// How high a card can be, which is as high as the list of the session.
 fn App.fly_h(s: App) -> f32 { std.f32.max(90.0, std.f32.min(640.0, s.h - TOP_H - s.watch_h() - 40.0 - LOG_LOW)) }
 /// Between the list and the sessions below it.
@@ -299,17 +321,18 @@ pub const LOG_LOW: f32 = 10.0
 pub struct Deck {
     pub scroll: Scroll = Scroll {}
     pub fly: Flyout = Flyout {}
+    /// Some of what was said has no lines for this width yet.
+    pub unbroken: bool = false
     pub dive: Dive = Dive { much: 1.0 }
     /// Of a helper: which one, and all it did. And what goes on now.
     pub about: Vec<Chapter> = []
     pub sum: Turn_ = Turn_ {}
     pub live: Vec<LiveRow> = []
-    /// The one on the card of a helper: the way into it, how high it is, whether it has an overview, and where it is in the
-    /// other list. Without room at its right its own cards come at its left, and its overview is at its right.
-    pub inner: bool = false
+    /// Those on cards: how deep, the way into it, its size, and where it is, from where the list of the session starts. Without room at its right its own cards come at its left, and its overview is at its right.
+    pub level: u64 = 0
     pub into: Vec<Level> = []
     pub high: f32 = 0.0
-    pub maps: bool = true
+    pub wide: f32 = 0.0
     pub flip: bool = false
     pub at_x: f32 = 0.0
     pub at_y: f64 = 0.0
@@ -321,14 +344,15 @@ fn App.map_x_in(s: App, dk: Deck) -> f32 { if dk.flip { s.log_w_in(dk) + MAP_GAP
 
 /// How wide the list is, and all of it with the overview.
 pub fn App.log_w(s: App) -> f32 { s.log_w_in(s.deck) }
-fn App.log_w_in(s: App, _dk: Deck) -> f32 {
+fn App.log_w_in(s: App, dk: Deck) -> f32 {
+    if dk.level > 0 { return dk.wide }
     let room = s.ruler_at().1 - (if s.ruler_at().1 > 560.0 { MAP_W + MAP_GAP } else { 0.0 })
     std.f32.min(room, std.f32.max(320.0, std.f32.min(500.0, room * 0.38)))
 }
 priv const MAP_GAP: f32 = 26.0
 /// It has its room from the start, or the list would jump when it comes.
 pub fn App.map_w(s: App) -> f32 { s.map_w_in(s.deck) }
-fn App.map_w_in(s: App, dk: Deck) -> f32 { if dk.maps && s.ruler_at().1 > 560.0 { MAP_W + MAP_GAP } else { 0.0 } }
+fn App.map_w_in(s: App, dk: Deck) -> f32 { if dk.level > 0 || s.ruler_at().1 > 560.0 { MAP_W + MAP_GAP } else { 0.0 } }
 
 /// Where the words of a row begin.
 priv const SIGN_X: f32 = 28.0
@@ -370,7 +394,8 @@ priv fn draw_log(s: App, mut v: ui.View<Msg>) {
         draw_live(s, s.deck, mut v, side, wide, high.to_f64())
         draw_fly(s, s.deck, mut v, high)
         draw_fly_hold(s, s.deck, mut v)
-        if s.inlay.inner { draw_fly(s, s.inlay, mut v, high); draw_fly_hold(s, s.inlay, mut v) }
+        for d in s.inlays { draw_fly(s, d, mut v, high); draw_fly_hold(s, d, mut v) }
+        pages_here(mut v)
     }
 }
 
@@ -435,13 +460,18 @@ priv fn draw_turns(s: App, dk: Deck, mut v: ui.View<Msg>, wide: f32, high: f32) 
     }
     if pin is .Some(p) { draw_question(s, dk, mut v, p.0, p.1, wide, true) }
     // Back to the end from far up.
-    if c.aim > LOG_ROW * 3.0 { set_at(mut v, 0x30_0000_0000, wide - 32.0, tall - c.foot - 32.0, 24.0, 24.0) { mut v =>
+    if c.is_far() { set_at(mut v, 0x30_0000_0000, wide - CHIP_IN, tall - c.foot - CHIP_IN.to_f64(), 24.0, 24.0) { mut v =>
         v.row("chip", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, gap: 5.0, style: v.style(ui.Style { bg: .Some(pane(0x22323au32, 0.96)), hover_bg: .Some(pane(0x2f444eu32, 1.0)), radius: 12.0, fade_enter: true }) }) { mut v =>
             v.on_click(.LogWheel(1.0e9, false))
             icon(mut v, "icon", "chevron-down", 9.0, TEXT)
         }
     } }
 }
+
+/// The button back to the end of the list, and how far that is from its lower right corner.
+priv const CHIP_IN: f32 = 32.0
+fn Scroll.is_far(c: Scroll) -> bool { c.aim > LOG_ROW * 3.0 }
+fn Scroll.on_chip(c: Scroll, wide: f32, high: f64) -> bool { let (x, y) = (c.x - wide + CHIP_IN, c.y - high + c.foot + CHIP_IN.to_f64()); c.is_far() && x >= 0.0 && x < 24.0 && y >= 0.0 && y < 24.0 }
 
 /// Something at a place of a stack.
 priv fn set_at(mut v: ui.View<Msg>, ix: u64, x: f32, y: f64, w: f32, h: f64, body: |mut ui.View<Msg>| -> ()) {

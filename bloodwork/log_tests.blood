@@ -540,7 +540,7 @@ test "what the agent says is above the steps it did for that, and isn't counted 
     let l = Log { of: 1 }
     let _ = l.hear([step_at(1, 100, 10), step_at(2, 300, 10)], true)
     let _ = l.hear([Deed { id: 50, act: .Say, what: "First I look at the bread, and then at everything else that is in the oven right now.", how: "First I look at the **bread**, and then at everything else that is in the oven right now.", began: 300, ended: 301 }], true)
-    l.break_up(300.0, { t, _k => t.char_count().to_f32() * 6.0 })
+    let _ = l.break_up(300.0, [], 0, { t, _k => t.char_count().to_f32() * 6.0 })
     let (turns, rows) = l.turns([Chapter { beat: 0, at: 50, line: 0, text: "Bake" }])
     assert rows.map({ i => l.all[i].d.id }) == [1, 50, 2]
     let t = turns[0]
@@ -580,7 +580,7 @@ priv fn words_at(id: u64, at: i64, text: str) -> Deed { Deed { id, act: .Say, wh
 test "a message in the list has its look and its addresses" {
     let l = Log { of: 1 }
     let _ = l.hear([words_at(50, 300, "**Baked.** See https://a.example/bread for all.\n\n| a |\n|--|\n| b |")], true)
-    l.break_up(400.0, { t, _k => t.char_count().to_f32() * 6.0 })
+    let _ = l.break_up(400.0, [], 0, { t, _k => t.char_count().to_f32() * 6.0 })
     let e = l.all[0]
     assert e.lines[0].bits[0].kind == .Strong && e.lines[0].bits[0].text == "Baked." && !e.shown()
     let .Some(b) = e.lines[0].bits.find({ b => b.to != "" }) else { assert false; return }
@@ -603,7 +603,7 @@ test "what goes on now doesn't move what one reads further up" {
     for i in 0..60u64 { steps.push(step_at(i + 1, 100 + i.to_i64() * 20, 10)) }
     let _ = l.hear(steps, true)
     let _ = l.hear([words_at(99, 1295, "Now the oven")], true)
-    l.break_up(300.0, { t, _k => t.char_count().to_f32() * 6.0 })
+    let _ = l.break_up(300.0, [], 0, { t, _k => t.char_count().to_f32() * 6.0 })
     let (turns, rows) = l.turns([Chapter { beat: 0, at: 50, line: 0, text: "Bake" }])
     let high: f64 = 400.0
     let c = Scroll {}
@@ -629,4 +629,25 @@ test "facts that don't fit are left out whole, the ones that say the least first
     assert facts_for(all, 290.0) == ["41 min", "tools 12 min", "10 files", "+139", "3 failed"]
     assert facts_for(all, 230.0) == ["41 min", "tools 12 min", "+139", "3 failed"]
     assert facts_for(all, 190.0) == ["41 min", "tools 12 min", "3 failed"]
+}
+
+test "a long session is broken into lines a bit at a time, what's in sight first" {
+    let l = Log { of: 1 }
+    let all: Vec<Deed> = []
+    for i in 0..200 { all.push(Deed { id: i + 1, act: .Say, what: "Bread", how: "The bread needs another hour in the oven", began: (i * 10 + 1).to_i64(), ended: (i * 10 + 2).to_i64() }) }
+    let _ = l.hear(all, true)
+    let asked: u64 = 0
+    // Its time was up long ago, so each call does what's in sight and one more.
+    assert !l.break_up(200.0, [7], 1, { t, _k => asked += 1; t.char_count().to_f32() * 6.0 })
+    assert l.all[6].lines.len() > 0 && l.all[199].lines.len() > 0 && l.all[198].lines.len() == 0 && l.all[0].lines.len() == 0
+    let rounds: u64 = 1
+    while !l.break_up(200.0, [7], 1, { t, _k => t.char_count().to_f32() * 6.0 }) { rounds += 1; assert rounds < 300 }
+    assert !l.all.any({ e => e.lines.len() == 0 })
+    // Nothing is measured again for the same width, only what's new or was changed.
+    asked = 0
+    assert l.break_up(200.0, [7], 1, { t, _k => asked += 1; t.char_count().to_f32() * 6.0 }) && asked == 0
+    let more = all[0].clone(); more.what = "Done"; more.how = "Done"
+    let _ = l.hear([more], true)
+    let _ = l.break_up(200.0, [], 0, { t, _k => asked += 1; t.char_count().to_f32() * 6.0 })
+    assert asked > 0 && asked < 5 && l.all[0].lines.len() == 1
 }

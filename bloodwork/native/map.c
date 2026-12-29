@@ -672,19 +672,20 @@ static WGPURenderPassEncoder lay(WGPUCommandEncoder encoder, WGPUTextureView vie
     return p;
 }
 
-// The ui comes in three layers: names on the map, panels, and what lies on top of those. Glass softens
-// everything that's below it, so names and panels are drawn apart first. Panels only are while a slip is over them.
+// The ui comes in layers: names on the map, panels, and what lies on top of those. Glass softens everything that's
+// below it, so names and panels are drawn apart first. Panels only are while a slip is over them. Between the last
+// two is the page on a card, over all lists and cards.
 static WGPURenderPassEncoder layer(void *ctx, WGPUCommandEncoder encoder, WGPURenderPassEncoder pass, WGPUTextureView view, int at) {
     (void)ctx;
-    if (!M.drawn || (at == 2 && !M.veiled)) return pass;
+    if (!M.drawn) return pass;
+    if (at == 2) { pages_draw_card(pass, M.w, M.h, M.scale); return pass; }
+    if (at == 3 && !M.veiled) return pass;
     if (at == 1) M.veiled = M.panes[15] > 0.002f || M.panes[26] > 0.002f;
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
     if (at == 0) { fit_veil(0, true); return begin(encoder, M.veil[0].all); }
-    pass = lay(encoder, view, at - 1);
-    if (at == 2) return pass;
-    pages_draw_card(pass, M.w, M.h, M.scale);
-    if (!M.veiled) return pass;
+    pass = lay(encoder, view, at == 3);
+    if (at == 3 || !M.veiled) return pass;
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
     fit_veil(1, true);

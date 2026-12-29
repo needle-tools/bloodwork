@@ -168,6 +168,27 @@ priv fn tell(live: Mutex<Live>, seen: u64) -> u64 needs { DesktopSys } {
     if wake { version } else { seen }
 }
 
+/// Puts what was read into the index. After a while without anyone looking that can be a lot, so the window gets its turn in between.
+fn take_in(live: Mutex<Live>, pieces: Vec<Vec<Piece>>) needs { FileSys, std.sys.Clock } {
+    let (lane, at): (u64, u64) = (0, 0)
+    while lane < pieces.len() {
+        let scans = live.with { mut l =>
+            let until = std.perf.now_ns() + HOLD_NS
+            while lane < pieces.len() {
+                if at >= pieces[lane].len() { lane += 1; at = 0; continue }
+                let _ = l.index.take(pieces[lane][at])
+                at += 1
+                if std.perf.now_ns() > until { break }
+            }
+            l.version += 1
+            l.phase == .Scanning
+        }
+        // Without a break, whoever waits would never get it.
+        if !scans && lane < pieces.len() { std.time.sleep(std.time.millis(1)) }
+    }
+}
+priv const HOLD_NS: u64 = 3_000_000
+
 /// Finds the projects and how they use each other. Finding them reads the index, so that part needs
 /// the lock. Reading their files doesn't, and the window can go on.
 priv fn look_for_projects(live: Mutex<Live>, model: Model) -> Projects needs { std.tasks.Tasks, std.sys.Fs } {
@@ -313,10 +334,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             if calm { EventSys.yield_way(0) }
             // What was read while a disk went away says nothing about it.
             if many { let m = EventSys.mounts(); if m != mounted { mounted = m; live.with { mut l => let _ = l.roll_call() } } }
-            live.with { mut l =>
-                let _ = l.index.settle(pieces)
-                l.version += 1
-            }
+            take_in(live, pieces)
             spent += (std.perf.now_ns() - began) / 1000
             continue
         }
@@ -337,8 +355,8 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         if due {
             // The files come first, so nothing of the last index is gone before the new one is there.
             let files = save_files(live, path)
-            // The window waits while it's written, which takes a few hundredths of a second once an hour.
-            let fine = if many { save_seats(live) } else { live.with { mut l => l.index.tree.save_to(l.place, path) } }
+            // Writing takes a while, and the window needs the index meanwhile.
+            let fine = if many { save_seats(live) } else { let (tree, place) = live.with { mut l => (l.index.tree.bare(), l.place) }; tree.save_to(place, path) }
             if fine { files_saved(files) }
             // Losing a snapshot costs a rescan at the next start, nothing more, so carry on.
             if !fine { std.sys.Stdio.eprintln("Couldn't save the index to $path") }

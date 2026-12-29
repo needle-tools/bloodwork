@@ -11,7 +11,7 @@ typedef void (*UiSceneHook)(void *ctx, WGPUDevice device, WGPUQueue queue, WGPUR
 void ui_gpu_set_scene_hook(UiSceneHook fn, void *ctx);
 
 // Called before each layer of the ui: 0 for what's drawn first, and one more for every box with `frost`
-// that isn't an overlay, up to 2. Returns the pass that the layer is drawn into: `pass`, or another one after ending
+// that isn't an overlay, up to 3. Returns the pass that the layer is drawn into: `pass`, or another one after ending
 // that. The last layer has to end up in `view`, which is what the window shows.
 typedef WGPURenderPassEncoder (*UiLayerHook)(void *ctx, WGPUCommandEncoder encoder, WGPURenderPassEncoder pass,
                                              WGPUTextureView view, int layer);

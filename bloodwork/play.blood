@@ -98,7 +98,7 @@ pub fn App.tell(mut s: App, what: Told, from: u64, live: Mutex<Live>, study: Mut
         let key = if i < s.briefs.len() { s.briefs[i].key } else { 0 }
         let known = s.told_of
         let news: Option<Vec<Brief>> = study.with { mut u => if u.told_of != known { known = u.told_of; .Some(u.briefs.clone()) } else { .None } }
-        if news is .Some(b) { s.told_of = known; s.new_briefs(b) }
+        if news is .Some(b) { s.told_of = known; s.new_briefs(b.clone()) }
         let k = s.briefs.find_index({ b => b.key == key }) ?? i
         r = s.reel_of_one(k, root, study)
     }
@@ -292,7 +292,7 @@ pub fn App.evidence(mut s: App, study: Mutex<Study>) needs { EventSys } {
 }
 
 /// Takes a new list of sessions. What's about one of them stays about the same one.
-pub fn App.new_briefs(mut s: App, all: Vec<Brief>) {
+pub fn App.new_briefs(mut s: App, move all: Vec<Brief>) {
     let at: Map<u64, u64> = Map.new<u64, u64>()
     for i in 0..all.len() { at.insert(all[i].key, i) }
     let to: Vec<u64> = s.briefs.map({ b => at.get(b.key) ?? NOWHERE })
@@ -304,7 +304,7 @@ pub fn App.new_briefs(mut s: App, all: Vec<Brief>) {
     for a in mut s.reel.along { if a.session < to.len() { a.session = to[a.session] } }
     for g in mut s.quotes { g.go = moved_to(g.go, to) }
     for g in mut s.found { g.go = moved_to(g.go, to) }
-    s.briefs = all.clone()
+    s.briefs = move all
     s.who_works()
     s.listed += 1
 }
@@ -328,9 +328,10 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
         (std.mem.take(mut u.answers), b, u.told_of)
     }
     s.told_of = told_of
-    if fresh is .Some(b) { s.new_briefs(b); if s.crew.place != "" { let at = s.crew.place.clone(); s.crew.among = study.with { mut u => who_was_in(u.sessions, u.briefs, at) } } }
-    for a in got {
-        match a.to {
+    if fresh is .Some(b) { s.new_briefs(b.clone()); if s.crew.place != "" { let at = s.crew.place.clone(); s.crew.among = study.with { mut u => who_was_in(u.sessions, u.briefs, at) } } }
+    for i in 0..got.len() {
+        let a = std.mem.replace(mut got[i], Answer { to: .Said("") })
+        match a.to.clone() {
             .Commits { project, root, branch } => {
                 if s.awaited != .Past(project) || branch != s.branch { continue }
                 s.awaited = .Nothing
@@ -346,7 +347,7 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
             .Chapters { file, lines, teller: _ } => { s.reel.name_chapters(file, lines, a.texts); s.watch.line.name_chapters(file, lines, a.texts); s.listed += 1 }
             .Took { file, helpers: _ } => { if s.reel.what is .One(_) && s.reel.lanes.len() > 0 { if s.reel.lanes[0].file == file { s.reel.took = a.took.clone(); s.listed += 1 } }
                 if s.watch.line.lanes.len() > 0 { if s.watch.line.lanes[0].file == file { s.watch.recap.took = a.took.clone() } } }
-            .Steps { file, helpers: _, teller: _ } => { if s.watch.line.lanes.len() > 0 { if s.watch.line.lanes[0].file == file { for k in a.kids { s.watch.log.meet(k.clone()) }; s.watch.log.recall(a.steps) } } }
+            .Steps { file, helpers: _, teller: _, wide: _ } => { if s.watch.line.lanes.len() > 0 { if s.watch.line.lanes[0].file == file { for k in a.kids { s.watch.log.meet(k.clone()) }; s.watch.log.recall(std.mem.take(mut a.steps)) } } }
             .Said(q) => s.take_said(q, a.goals)
             .Ties { path, around: _ } => s.take_ties(path, a.ties.clone())
             .Wrote { path, root: _ } => { if path == s.tied_to { s.wrote = a.wrote.clone(); s.listed += 1 } }
