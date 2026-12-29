@@ -4,62 +4,67 @@
 
 ### Added
 
-- Watch your coding agents work. Press L to follow all sessions of Claude Code, Codex, opencode and pi on the map, or pick the ones you want. You see where each one is, what it's doing, and when it's waiting for you.
-- Click a session to follow only that one, with every step it takes: point at one to read the command, what it printed, and the file it's about, be it code, a picture or a 3D model.
-- See what a command prints while it runs, how many tests passed and failed, and which programs are at work with their CPU and memory. Output is live for Claude Code on macOS and for opencode. For other agents you see the programs and the logs they write.
-- Go back in a live session: drag its timeline or pick a question, and it plays from there. Live takes you back to now.
-- Subagents are one row each. Click one to see its own steps, files and report, and those of the subagents it started.
-- An overview next to the steps shows every question of a session at once: how long it took, which tools it used, and how many lines were added and removed.
-- When a session is done, the map shows what it did: the projects it worked in, where code grew or shrank, its longest steps, time and cost.
-- See what a session took: working and waiting time, tokens, what they cost at list prices, and what fills its context.
-- See what your agents did in the last day, week or month: which projects changed, which session did how much, and what isn't committed yet. Pick Today, Week or Month in the Sessions list.
-- See who changed a file: its details list the sessions and commits that did. Pick a folder to get all sessions that worked in it, or pick sessions to see only the projects they worked in.
-- Replay sessions, the commits of any number of repositories and disk growth together, in the order they happened. The layers button in a replay adds something or leaves it out.
-- Replay how the disk filled up: History in Disk mode shows how much each place grew or shrank, when it filled up the most, and which session worked there at the time.
-- Search every file on the disk as you type, by name, kind, size, date and place: press ⌘K and write `kind:3d >100MB`, `.mp4 changed:7d` or `castle in:shop -backup`. "Show on the map" leaves only these files and the folders they're in.
-- See what can go when the disk is full: packages, build files, caches and Unity's import cache. A folder says whether it can be made again, and whether its project has work that isn't committed or pushed.
-- Click the picture of a 3D model, PDF, video or Office document to open it right there on the map with Quick Look. Turn the model, scroll or play, and press Escape to get back (Mac only).
-- Drag a file from Bloodwork into another app. ⌘O opens it in its usual app, and ⌘Y in Quick Look.
-- Find a session by what you remember of it, such as "the session where we converted the models". For better results, download EmbeddingGemma (334 MB) in the settings. It runs on your Mac.
-- See which sessions contain keys, tokens or passwords, and where. Bloodwork knows the keys of 23 services, and doesn't store or send what it finds.
-- Choose which disks and folders to measure, also several at once and external ones. Settings have their own window.
-- Hide folders from the map with rules, such as `**/node_modules`. Hidden folders still count, so totals and growth agree with the disk.
-- Connections that go the same way are bundled. Point at a tie to see what's in it.
-- Web pages that agents read are listed with the icon of the site. Bloodwork gets these icons from the sites themselves. "Load website icons" in the settings turns that off.
-- The menu lists the last three agent sessions. Click one to see where it is now.
-- Use Bloodwork in the terminal, for you and your agents: find sessions, projects and files, see where the space went, what a session left on the disk, and what can be made again. Every command has `--json`, and none changes anything. See the README.
-- Bloodwork runs on Windows 11, on NTFS drives. There's no download yet: see "Build it yourself" in the README.
+- Watch your coding agents work, live on the map! Press L to follow every session of Claude Code, Codex, opencode and pi: where each one is, what it's doing, and when it's waiting for you.
+- Click a session to follow only that one, with a list of every step. Point at a step to read the command, its output, and the code, picture or 3D model it's about.
+- See what a command prints while it runs, with passed and failed tests. Live output works for Claude Code on macOS and for opencode.
+- See which programs a session is running, with their CPU and memory.
+- Go back in a live session: drag its timeline or pick a question to replay from there. Live brings you back to now.
+- Open a subagent to see its own steps, files and report, and the subagents it started.
+- Added an overview next to the steps, with the time, tools and changed lines of every question at a glance.
+- Added a summary on the map when a session is done: the projects it worked in, where code grew or shrank, and its longest steps.
+- See the time, tokens, cost at list prices and context use of a session.
+- Catch up on what your agents did: pick Today, Week or Month in the Sessions list to see which projects changed and what isn't committed yet.
+- See who changed a file: its details list the sessions and commits.
+- Pick a folder to find all sessions that worked in it, or pick sessions to see only their projects.
+- Replay sessions, commits of several repositories and disk growth together, in the order they happened. The layers button in a replay adds or removes them.
+- Replay how your disk filled up with History in Disk mode: what grew, when, and which session was working there.
+- Search every file on your disk as you type, by name, kind, size, date and place. Press ⌘K and try `kind:3d >100MB`, `.mp4 changed:7d` or `castle in:shop -backup`.
+- "Show on the map" turns a search into a map of only the matching files and their folders.
+- Find space when the disk is full: packages, build files, caches and Unity's import cache are marked as "can be made again". Folders also show whether their project has uncommitted or unpushed work.
+- Turn 3D models, scroll PDFs and play videos right on the map with Quick Look. Click the picture to start, press Escape to get back (macOS).
+- Drag files from Bloodwork into any other app.
+- Open files in their usual app with ⌘O, or in Quick Look with ⌘Y.
+- Find a session by what you remember of it, such as "the session where we converted the models". Download EmbeddingGemma in the settings for even better results; it runs on your computer.
+- Find API keys, tokens and passwords that ended up in your sessions. Bloodwork doesn't store them or send them anywhere.
+- Map several disks and folders at once, including external disks.
+- Added a settings window.
+- Hide folders from the map with rules such as `**/node_modules`. Totals still include them, so they match your disk.
+- Dependencies that go the same way are now bundled, which keeps big maps readable. Point at a tie to see what's inside.
+- Web pages your agents read are listed with their site's icon. "Load website icons" in the settings turns this off.
+- The menu lists your last three agent sessions. Click one to see where it is now.
+- Added terminal commands for you and your agents: find sessions, projects and files, or see where the space went. Every command is read-only and has `--json`.
+- Bloodwork now runs on Windows 11 with NTFS drives. Build it from source for now, as described in the README.
 
 ### Improved
 
-- Names are found and ordered the way [uFuzzy](https://github.com/leeoniya/uFuzzy) does it: `needle engine` also finds `needle-engine`, and words can be in any order. Of names that fit equally well, what you touched last comes first. A misspelt word still finds similar names.
-- Point at the diagram in the menu to see which places grew or shrank at that time. It has times and free space at its sides.
-- When a gigabyte or more comes at once, the menu says within seconds what it was: the program whose memory was moved to the disk, or the file that's being written and by whom.
-- The menu knows within minutes what filled the disk, instead of after up to three hours.
-- Much less work in the background and at the start: only what changed is read again, and git is asked only about projects in which something changed.
-- Replays are easier to follow: the view moves steadily, trails are longer, and what changed stays lit for a while. They work in Projects too, not only in Disk.
-- A folder with very many files or folders no longer ends at "210 more": zoom in or click, and the cell opens.
-- Pictures, videos and 3D models fill their cell, and show up from further away.
-- Edit files of up to 16 MB, instead of 1 MB. When a file can't be edited, it says why.
-- A right click selects what it's on. Buttons have icons, and say what they do and their key when you point at them.
-- What agents do is said in words more often, for commands, scripts and the tools of MCP servers.
-- Sessions are listed by their title instead of their first question, and older Codex sessions, which Codex compresses, are included. All sessions are read once more after the update.
-- Keys and tokens are hidden in what Bloodwork shows of a session.
+- Search now matches and ranks names like [uFuzzy](https://github.com/leeoniya/uFuzzy): `needle engine` finds `needle-engine`, words can be in any order, and typos still find similar names. Among equal matches, recently changed files come first.
+- Point at the diagram in the menu to see what grew or shrank at that moment.
+- When a lot of space disappears at once, the menu names the program or file behind it within seconds.
+- Reduced work at startup and in the background: Bloodwork only reads what changed.
+- Replays are easier to follow, with a steadier camera, longer trails and changes that stay lit.
+- Session replays now work in Projects as well as in Disk.
+- Folders with very many files open up completely: zoom in or click "more".
+- Pictures, videos and 3D models fill their cells, and appear from further away.
+- Edit files of up to 16 MB, previously 1 MB.
+- Right-click opens the menu for the item under the pointer.
+- Buttons have icons and tooltips with their shortcuts.
+- More commands, scripts and MCP tools are described in plain words.
+- Sessions are listed by title.
+- Compressed Codex sessions are now included.
+- Keys and tokens are masked wherever Bloodwork shows a session.
+- Added a button to give Bloodwork Full Disk Access when macOS blocks folders.
 
 ### Fixed
 
-- Black dots no longer appear on cells and in the blur behind them on some Macs, such as those with an M5.
-- A folder that takes the place of another one with the same name is noticed. Builds and package managers do this often, and Bloodwork went on showing the old one. After the update, all folders are read once more in the background.
-- Changes are no longer missed when Bloodwork quits while it's still catching up.
-- When a lot changes at once and macOS can't deliver all of it, Bloodwork takes the rest from the change log of macOS, instead of reading every folder again.
-- Caches, temporary folders and apps are no longer measured from scratch every time, so the menu shows what grew right away.
-- An index that was damaged, for example by a power cut, is read again instead of showing wrong sizes.
-- When macOS keeps folders of the disk to itself, there's a button to give Bloodwork Full Disk Access.
-- Files that are only in a cloud, such as iCloud or Google Drive, are never downloaded.
-- Projects with more than 60,000 files show all of them.
-- Files that are seen as a whole no longer show patterns that aren't there.
-- Changes are noticed when someone commits in a submodule.
-- Bloodwork no longer keeps asking git about repositories with Git LFS in which nothing changed.
+- Fixed black dots on some Macs, such as those with an M5, so cells render cleanly at every zoom level.
+- Fixed folder sizes after a folder was replaced by another with the same name, as builds and package managers do. Bloodwork reads all folders once more after the update.
+- Changes are picked up reliably when Bloodwork quits while catching up, or when macOS reports very many at once.
+- Bloodwork recovers by itself when its index is damaged, for example by a power cut.
+- Files that are only in iCloud, Google Drive or another cloud stay there and aren't downloaded.
+- Projects show all of their files, however many there are.
+- Fixed false patterns in files seen from far away.
+- Commits made inside submodules now show up on the map.
+- Fixed repeated git checks in repositories that use Git LFS.
 
 ## 1.2.0 – 2026-12-24 – At your fingertips
 

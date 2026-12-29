@@ -49,7 +49,7 @@ The menu bar shows free space over a day, week or month, when the disk will be f
 
 Also: swap, caches, logs and temporary files.
 
-Point at the diagram to see what grew or shrank at that moment. When a gigabyte comes at once, the menu names the program or the file within seconds.
+Point at the diagram to see what grew or shrank at that moment. When a lot of space disappears at once, the menu names the program or file behind it within seconds.
 
 In Disk mode you see how much is free and what can be made again: packages, build files and caches. A folder says whether its project has work that isn't committed or pushed. Bloodwork itself deletes nothing.
 
@@ -71,7 +71,7 @@ Pick a package to group projects by the version they use. Here: three.js.
 
 ### Keys in your sessions
 
-Agents print environment files and commands with passwords in them, and all of it stays in the transcripts as plain text. Bloodwork marks sessions that contain keys of 23 services, private keys, or random values in anything called a password, token or secret. Click the key to see the place. Keys aren't stored or sent anywhere.
+Agents print environment files and commands with passwords in them, and all of it stays in the transcripts as plain text. Bloodwork marks sessions that contain API keys, private keys, or random values in anything called a password, token or secret. Click the key to see the place. Keys aren't stored or sent anywhere.
 
 ### Git history
 
@@ -165,7 +165,7 @@ Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, yo
 
 ### Code viewer and editor
 
-Zoom into a file to read it on the map, with syntax highlighting, line numbers and a minimap. Headings and regions are named; click one to go there. Pictures, SVGs, videos, PDFs, 3D models and fonts show in their cells. Click a 3D model, PDF, video or Office document to turn, scroll or play it right there with Quick Look. Drag any file into another app.
+Zoom into a file to read it on the map, with syntax highlighting, line numbers and a minimap. Headings and regions are named; click one to go there. Pictures, SVGs, videos, PDFs, 3D models and fonts show in their cells. Click a 3D model, PDF, video or Office document to turn, scroll or play it right there with Quick Look (macOS). Drag any file into another app.
 
 ⌘E edits a file in its cell. Unsaved changes are kept as drafts, and a file that changed meanwhile isn't overwritten.
 
@@ -181,7 +181,7 @@ Download the zip from the [latest release](https://github.com/needle-tools/blood
 
 It maps your home folder by default. In the settings, pick other folders and disks, also several at once and external ones, and hide what you don't want on the map, such as `**/node_modules`. Hidden folders still count, so the totals agree with the disk.
 
-To measure your home folder or the whole disk, give Bloodwork Full Disk Access in System Settings > Privacy & Security. Otherwise macOS asks for folders one by one, and Bloodwork waits for each answer. Files that are only in a cloud, such as iCloud or Google Drive, aren't downloaded.
+To measure your home folder or the whole disk, give Bloodwork Full Disk Access in System Settings > Privacy & Security. Otherwise macOS asks for folders one by one, and Bloodwork waits for each answer. Files that are only in iCloud, Google Drive or another cloud stay there.
 
 Indexing and search run on your Mac. Bloodwork loads the icons of web pages that your agents read from those sites. "Load website icons" in the settings turns that off. Your files only change when you edit and save them. The index and drafts are in `~/Library/Application Support/Bloodwork`.
 
@@ -204,6 +204,7 @@ With 1.16 million folders and 10 million files:
 | Reopening | 68 ms |
 | Search, per key press | 0.8 to 4 ms |
 | Search in 17 GB of agent transcripts | 50 to 110 ms |
+| Search by meaning, per text | 0.14 ms |
 | Memory, window open | about 550 MB |
 | Memory, menu bar only | about 430 MB |
 
@@ -211,7 +212,7 @@ With 1.16 million folders and 10 million files:
 
 - **Index:** `getattrlistbulk` reads a whole folder per call. After the first scan, FSEvents reports changes, and only those folders are read again, including changes from while the app was closed. A [model](bloodwork/ledger_tests.blood) checks that none is missed, whatever order they arrive in and wherever Bloodwork is stopped.
 - **Map:** layout and interface are written in Blood and drawn through [wgpu-native](https://github.com/gfx-rs/wgpu-native), using our macOS backend for Blood's `ui` package in [`ui-webgpu`](ui-webgpu).
-- **Search by meaning:** [potion-code-16M](https://huggingface.co/minishlab/potion-code-16M), a static embedding model, on the CPU at about 0.14 ms per text. Works best in English.
+- **Search by meaning:** [potion-code-16M](https://huggingface.co/minishlab/potion-code-16M), a static embedding model that runs on the CPU. Works best in English.
 - **Transcripts:** memory-mapped, and only new lines are read after the first time.
 
 The "Mine" filter uses the owners you set with `git config bloodwork.owners NAME` in any repository.
