@@ -135,6 +135,10 @@ pub fn Live.take_events(mut l: Live, raw: [u8], now_event: u64) {
     else if l.ledger.hear(heard, now_ms()) { l.index.ask_again(0u32) }
 }
 
+/// Whether what's there can be saved. A half-read index would pass for a complete one. Changed folders that still
+/// wait are fine when it stops: the saved position is from before them, so the next start hears about them again.
+pub fn Live.may_save(l: Live, stops: bool) -> bool { l.phase != .Scanning && l.index.deep.len() == 0 && (stops || l.index.shallow.len() == 0) }
+
 /// Everything heard about has been measured. `now` is in milliseconds.
 pub fn Live.settled(mut l: Live, now_s: i64, now: u64) {
     if l.seats.len() > 0 { l.settle_seats(now_s, now); return }
@@ -148,7 +152,7 @@ pub fn Live.settled(mut l: Live, now_s: i64, now: u64) {
         l.expect = 0
         l.version += 1
     }
-    if l.phase == .CatchingUp && l.ledger.replayed { l.phase = .Live; l.version += 1 }
+    if l.phase == .CatchingUp && l.ledger.replayed { l.phase = .Live; l.save_now = true; l.version += 1 }
     // What's read is saved, even if the next start hears of some of it once more.
     if l.ledger.settle(mut l.place.event, now) || l.ledger.heard > l.place.event { l.dirty = true }
 }
@@ -326,8 +330,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         }
         let due = live.with { mut l =>
             if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(std.time.wall_ns() / 1_000_000_000, now_ms()) }
-            // A half-read index is never saved: it would pass for a complete one.
-            let due = l.dirty && l.phase != .Scanning && !l.index.busy() && (orders.stop || orders.rebase || l.save_now || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else { SAVE_EVERY_MS }))
+            let due = l.dirty && l.may_save(orders.stop) && (orders.stop || orders.rebase || l.save_now || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else { SAVE_EVERY_MS }))
             if due { l.dirty = false; l.save_now = false }
             due
         }
