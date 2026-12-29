@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 – 2026-12-30 – Your own views
 
 ### Added
 
-- Make your own views next to Projects and Disk, such as your work repositories or your Downloads folder. The map, sessions, replays and search then stay within their folders. Add one under Settings > Views, or right-click a folder and pick "Save as View".
+- Your own views, right next to Projects and Disk! Make one for your work repositories, your Downloads folder, or anything else. The map, sessions, replays and search then stay within their folders. Add one under Settings > Views, or right-click a folder and pick "Save as View".
 - See how long tools ran in every round, subagent and session, next to the total time and by kind of tool.
 - Subagents now have an overview and a summary of their own, and the map goes to where they work. The names at the top lead back out.
 - Added ⌘3 to ⌘9 to switch between your views.
