@@ -6,15 +6,15 @@
 # To release: raise the version in app.sh, date its entry in CHANGELOG.md, and push to the `release`
 # branch. .github/workflows/release.yml runs this there. By hand:
 #
-#   ./release.sh --rehearse             everything but Apple. Nobody else's Mac opens the result.
-#   BLOODWORK_NOTARY=PROFILE ./release.sh    the real thing, notarized by Apple. Publishes nothing.
-#   ./release.sh --publish              puts what the real thing made on GitHub
+#   tools/release.sh --rehearse             everything but Apple. Nobody else's Mac opens the result.
+#   BLOODWORK_NOTARY=PROFILE tools/release.sh    the real thing, notarized by Apple. Publishes nothing.
+#   tools/release.sh --publish              puts what the real thing made on GitHub
 #
 # The workflow needs these secrets: MACOS_CERTIFICATE (Needle's Developer ID as .p12, in base64),
 # MACOS_CERTIFICATE_PASSWORD, APPLE_ID, APPLE_APP_PASSWORD (from account.apple.com) and SPARKLE_KEY
 # (from `generate_keys --account needle-tools -x FILE`).
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 repo="${BLOODWORK_REPO:-needle-tools/bloodwork}"
 stop() { echo "$1" >&2; exit 1; }
 
@@ -104,4 +104,4 @@ echo
 (cd "$out" && ls -lh | awk 'NR > 1 { print $5, $9 }')
 [ -z "$rehearse" ] || { echo "Only a rehearsal: Apple hasn't seen this one, so don't publish it."; exit 0; }
 git rev-parse HEAD > "$out/notarized"
-echo "Ready, and nothing is published. ./release.sh --publish does that."
+echo "Ready, and nothing is published. tools/release.sh --publish does that."

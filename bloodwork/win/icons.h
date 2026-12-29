@@ -1,4 +1,4 @@
-// Made by pack-icons.py. Each icon's place in icons.ttf, from U+E000 on.
+// Made by tools/pack-icons.py. Each icon's place in icons.ttf, from U+E000 on.
 enum { MAP_ICONS = 17 };
 static const struct { const char *name; int at; } ICON_AT[] = {
     { "bloodwork.0", 0 },

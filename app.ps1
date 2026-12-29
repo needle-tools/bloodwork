@@ -21,7 +21,7 @@ Copy-Item $headers .deps\clang-include -Recurse
 $env:INCLUDE = "$PWD\.deps\clang-include;$env:INCLUDE"
 
 $git = (Get-Command git).Source | Split-Path | Split-Path
-& "$git\bin\bash.exe" ./setup.sh; Must 'setup.sh'
+& "$git\bin\bash.exe" tools/setup.sh; Must 'setup.sh'
 New-Item -ItemType Directory -Force build | Out-Null
 blood build bloodwork.main -o build\bloodwork.exe; Must 'The build'
 

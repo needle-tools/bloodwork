@@ -1,6 +1,6 @@
 """Draws the app's icon: seven blood cells around each other, as in the menu bar, under a microscope.
 
-    uv run --with numpy --with pillow make-icon.py Bloodwork.icns
+    uv run --with numpy --with pillow tools/make-icon.py tools/Bloodwork.icns
 """
 import os, subprocess, sys, tempfile
 import numpy as np

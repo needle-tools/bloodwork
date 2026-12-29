@@ -3,7 +3,7 @@
 # macOS and Windows, and the wgpu-native library. Downloads go to .deps, and the patched packages to pkg/, where
 # their manifests expect to be. Safe to run again; it does nothing when up to date.
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 BLOOD_TAG=v0.0.25
 BLOOD_COMMIT=427981f4d5a53da52eaa1f70b75170bd23c2de46
@@ -40,7 +40,7 @@ LLAMA_SHA=f9de435f3b356d0be32198a3db551c100dcf2f6a4c85afb9c0f69a986a422fc0
 
 # Git for Windows has it under another name.
 command -v shasum >/dev/null || shasum() { shift 2; sha256sum "$@"; }
-stamp=$(cat setup.sh ui-webgpu/* meaning/* | shasum -a 256 | cut -d' ' -f1)
+stamp=$(cat tools/setup.sh ui-webgpu/* meaning/* | shasum -a 256 | cut -d' ' -f1)
 [ "$(cat .deps/stamp 2>/dev/null || true)" = "$stamp" ] && exit 0
 
 if [ "$(git -C .deps/blood rev-parse HEAD 2>/dev/null || true)" != "$BLOOD_COMMIT" ]; then
@@ -65,7 +65,7 @@ if [ ! -f .deps/model.bin ]; then
     curl -fsSL "$MODEL_URL/model.safetensors" -o .deps/model/model.safetensors
     curl -fsSL "$MODEL_URL/tokenizer.json" -o .deps/model/tokenizer.json
     (cd .deps/model && printf '%s  %s\n' "$WEIGHTS_SHA" model.safetensors "$PIECES_SHA" tokenizer.json | shasum -a 256 -c - >/dev/null)
-    "$python" -I pack-model.py .deps/model .deps/model.new
+    "$python" -I tools/pack-model.py .deps/model .deps/model.new
     mv .deps/model.new .deps/model.bin
     rm -rf .deps/model
 fi
@@ -76,7 +76,7 @@ if [ ! -f .deps/lexer/weights.bin ]; then
     curl -fsSL "$LEXER_URL" -o .deps/lexer/package.tgz
     echo "$LEXER_SHA  .deps/lexer/package.tgz" | shasum -a 256 -c - >/dev/null
     tar xzf .deps/lexer/package.tgz -C .deps/lexer --strip-components 1 package/LICENSE package/dist/index.js
-    "$python" -I pack-lexer.py .deps/lexer/dist/index.js .deps/lexer/lexer.wgsl .deps/lexer/weights.new
+    "$python" -I tools/pack-lexer.py .deps/lexer/dist/index.js .deps/lexer/lexer.wgsl .deps/lexer/weights.new
     mv .deps/lexer/weights.new .deps/lexer/weights.bin
     rm -r .deps/lexer/package.tgz .deps/lexer/dist
 fi

@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH"
-./setup.sh
+tools/setup.sh
 dest="${1:-$HOME/Applications}/Bloodwork.app"
 mkdir -p build "$dest/Contents/MacOS" "$dest/Contents/Resources"
 # With names of functions, so crash reports can be read.
@@ -32,8 +32,8 @@ cat > "$dest/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 sed -i "" "s/BUILD/$(git rev-list --count HEAD)/" "$dest/Contents/Info.plist"
-# Drawn by make-icon.py.
-cp Bloodwork.icns "$dest/Contents/Resources/Bloodwork.icns"
+# Drawn by tools/make-icon.py.
+cp tools/Bloodwork.icns "$dest/Contents/Resources/Bloodwork.icns"
 cp .deps/model.bin "$dest/Contents/Resources/model.bin"
 cp THIRD-PARTY.txt "$dest/Contents/Resources/THIRD-PARTY.txt"
 rm -f "$dest/Contents/Resources/gpu-lexer-LICENSE"

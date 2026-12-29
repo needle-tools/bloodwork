@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.blood/bin:$PATH"
-./setup.sh
+tools/setup.sh
 demo=/private/tmp/bloodwork-demo
 rm -rf "$demo"
 python3 -I docs/demo/make.py "$demo"

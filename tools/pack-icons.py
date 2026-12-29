@@ -1,7 +1,7 @@
 # /// script
 # dependencies = ["picosvg==0.22.3", "fonttools==4.60.1"]
 # ///
-"""Makes a font of the app's icons, for Windows: uv run pack-icons.py. The drawings are those in icons.m."""
+"""Makes a font of the app's icons, for Windows: uv run tools/pack-icons.py. The drawings are those in icons.m."""
 import re
 import pathlib
 from fontTools.fontBuilder import FontBuilder
@@ -11,7 +11,7 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.svgLib.path import parse_path
 from picosvg.svg import SVG
 
-here = pathlib.Path(__file__).parent / "bloodwork"
+here = pathlib.Path(__file__).parent.parent / "bloodwork"
 source = (here / "native" / "icons.m").read_text()
 drawn = re.findall(r'^\s*@"(<.*>)",', source, re.M)
 named = re.findall(r'^\s*\{ @"([\w-]+)", (\d+), @"(<.*>)" \}', source, re.M)
@@ -44,5 +44,5 @@ font.font["head"].created = font.font["head"].modified = 0
 font.font.recalcTimestamp = False
 font.save(here / "win" / "icons.ttf")
 rows = "\n".join(f'    {{ "bloodwork.{n}", {c - 0xE000} }},' for n, c in table)
-(here / "win" / "icons.h").write_text(f"// Made by pack-icons.py. Each icon's place in icons.ttf, from U+E000 on.\nenum {{ MAP_ICONS = {len(drawn)} }};\nstatic const struct {{ const char *name; int at; }} ICON_AT[] = {{\n{rows}\n}};\n")
+(here / "win" / "icons.h").write_text(f"// Made by tools/pack-icons.py. Each icon's place in icons.ttf, from U+E000 on.\nenum {{ MAP_ICONS = {len(drawn)} }};\nstatic const struct {{ const char *name; int at; }} ICON_AT[] = {{\n{rows}\n}};\n")
 print(len(drawn), "for the map,", len(named), "named")
