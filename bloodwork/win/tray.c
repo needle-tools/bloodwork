@@ -98,14 +98,14 @@ static void draw_cell(void *g, double x, double y, double r, double size, double
     }
     dot(g, x, y, r * (.5 + .5 * size), argb(mixed(line, red, heat), 1));
 }
-// Of the seven cells of the icon, with the middle one first. Red is only for a disk with next to nothing left. See
-// `shortage` in growth.blood.
+// Of the seven cells of the icon, with the middle one first. Red is only for a disk that runs full, the middle
+// first and then clockwise. See `shortage` in growth.blood.
 static double level_of(size_t i, double alarm, const double *grown, size_t many, uint64_t shortage) {
     if (shortage) return 1;
     if (i == 0) return alarm < .02 ? 0 : alarm;
     return i <= many ? grown[i - 1] : 0;
 }
-static bool is_red(size_t i, uint64_t shortage) { return shortage > 2 || (shortage == 2 && i < 2); }
+static bool is_red(size_t i, uint64_t shortage) { return shortage > i + 1; }
 
 // ---- The lists: a time and a name in the first line, then a line for each row, with tabs in between
 
@@ -792,7 +792,7 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
             GdipCreateFromHDC(dc, &g);
             GdipSetSmoothingMode(g, 4);
             GdipSetPixelOffsetMode(g, 4);
-            static const double shown[8][8] = { { 0 }, { 0, .2 }, { 0, .5, .3, .2 }, { .2, .65, .4 }, { .8, 1, .8, .6, .4, .3, .2 }, { [7] = 1 }, { [7] = 2 }, { [7] = 3 } };
+            static const double shown[8][8] = { { 0 }, { .5, .7, .5, .3, .2 }, { [7] = 1 }, { [7] = 2 }, { [7] = 4 }, { [7] = 6 }, { [7] = 7 }, { [7] = 8 } };
             for (int i = 0; i < 12; i++) for (int little = 0; little < 2; little++) {
                 GdipTranslateWorldTransform(g, (float)(little ? 1140 + i * 48 : 24 + i * 88), (float)(light * h + (little ? 36 : 20)), 1);
                 draw_icon(g, little ? 32 : 72, i < 8 ? shown[i][0] : 0, i < 8 ? shown[i] + 1 : NULL, i < 8 ? 6 : 0, i < 8 ? (uint64_t)shown[i][7] : 0, i < 8 ? -1 : (i - 8) / 4.0, look->text, RGB(255, 59, 48));

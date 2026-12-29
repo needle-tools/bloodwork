@@ -48,17 +48,17 @@ static void draw_cell(double x, double y, double r, double size, double heat, NS
 
 // The cell in the middle is the disk, and fills as that does. The six around it are the rows of the
 // menu, clockwise from the top: one for each place that grew, with a dot for how much. Red is only for a disk
-// with next to nothing left. See `shortage` in growth.blood.
+// that runs full, the middle first and then clockwise. See `shortage` in growth.blood.
 static double level_of(NSUInteger i, double alarm, NSArray<NSNumber *> *grown, NSUInteger shortage) {
     if (shortage) return 1;
     if (i == 0) return alarm < .02 ? 0 : alarm;
     return i <= grown.count ? grown[i - 1].doubleValue : 0;
 }
-static bool is_red(NSUInteger i, NSUInteger shortage) { return shortage > 2 || (shortage == 2 && i < 2); }
+static bool is_red(NSUInteger i, NSUInteger shortage) { return shortage > i + 1; }
 
 // Without red it's a template, which the menu bar colours as it likes.
 static NSImage *icon_of(double alarm, NSArray<NSNumber *> *grown, NSUInteger shortage) {
-    BOOL calm = shortage < 2;
+    BOOL calm = !is_red(0, shortage);
     NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect box) {
         const double r = 2.5, far = 6.3, x = NSMidX(box), y = NSMidY(box);
         NSColor *line = calm ? NSColor.blackColor : NSColor.labelColor;
@@ -368,7 +368,7 @@ uint64_t bloodwork_tray_preview(const uint8_t *path, uint64_t len) {
                 [(dark ? [NSColor colorWithWhite:.16 alpha:1] : [NSColor colorWithWhite:.95 alpha:1]) setFill];
                 NSRectFill(NSMakeRect(0, h * dark, w, h));
                 // From nothing at all to everything, and the one for what's in the list.
-                static const double shown[9][8] = { { 0 }, { 0, .2 }, { 0, .5, .3, .2 }, { .2, .65, .4 }, { .5, .7, .5, .3, .2 }, { .8, 1, .8, .6, .4, .3, .2 }, { [7] = 1 }, { [7] = 2 }, { [7] = 3 } };
+                static const double shown[9][8] = { { 0 }, { 0, .5, .3, .2 }, { .5, .7, .5, .3, .2 }, { [7] = 1 }, { [7] = 2 }, { [7] = 4 }, { [7] = 6 }, { [7] = 7 }, { [7] = 8 } };
                 for (int i = 0; i < 10; i++) {
                     NSMutableArray<NSNumber *> *grown = [NSMutableArray new];
                     if (i < 9) for (int k = 1; k < 7; k++) [grown addObject:@(shown[i][k])];
