@@ -56,8 +56,15 @@ priv fn watch_command(root: str, path: str, seconds: u64) -> u8
     scope {
         let engine = fork { run_engine(live, path, "", Model {}, 0) }
         let seen: u64 = 0
+        let longest: u64 = 0
         while timer.elapsed_ms() < seconds * 1000 {
-            std.time.sleep(std.time.millis(20))
+            std.time.sleep(std.time.millis(4))
+            // As long as the window would have to wait for it.
+            let asked = std.perf.now_ns()
+            live.with { mut l => let _ = l.version }
+            let waited = (std.perf.now_ns() - asked) / 1000
+            if waited > longest { longest = waited }
+            if waited > 8000 { std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: waited $waited us, longest $longest us") }
             let (version, line) = live.with { mut l =>
                 let phase = match l.phase { .Scanning => "scanning", .CatchingUp => "catching up", .Live => "live" }
                 let d = l.index.tree.dir(0u32)
