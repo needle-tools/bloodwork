@@ -2,30 +2,171 @@
 /// looked at now and then, so they can be packed: each is found on its own, and all of them come out as they went in.
 namespace bloodwork
 
-/// The steps of a session, in the order they were taken. While it's read they're loose.
-pub struct Strides { loose: Vec<Step> = [] }
+/// The steps of a session, in the order they were taken. While it's read they're loose, and after that packed.
+pub struct Strides {
+    loose: Vec<Step> = []
+    many: u64 = 0
+    /// Where the time and the line of each block of steps begin, and how far each step is from that.
+    ats: Vec<i64> = []
+    lines: Vec<u64> = []
+    at: Slim = Slim {}
+    line: Slim = Slim {}
+    place: Slim = Slim {}
+    /// What was done, and in the lowest byte how it ended.
+    deed: Slim = Slim {}
+}
 
 pub fn Strides.of(move all: Vec<Step>) -> Strides { Strides { loose: all } }
-pub fn Strides.len(s: Strides) -> u64 { s.loose.len() }
-pub fn Strides.at(s: Strides, i: u64) -> Step { s.loose[i] }
-pub fn Strides.all(s: Strides) -> Vec<Step> { s.loose.clone() }
-pub fn Strides.push(mut s: Strides, t: Step) { s.loose.push(t) }
-pub fn Strides.clear(mut s: Strides) { s.loose.clear() }
-/// How step `i` ended.
-pub fn Strides.end(mut s: Strides, i: u64, outcome: u8) { s.loose[i].outcome = outcome }
+pub fn Strides.len(s: Strides) -> u64 { s.many + s.loose.len() }
 
-/// The files and folders of a session, each once.
-pub struct Paths { loose: Vec<str> = [] }
+/// Puts them where they take a third of the room. Steps that are too far apart for that stay as they are.
+pub fn Strides.pack(mut s: Strides) {
+    if s.many > 0 { if s.loose.len() == 0 { return }; s.unpack() }
+    let all = std.mem.take(mut s.loose)
+    if all.len() == 0 { return }
+    let blocks = (all.len() + BLOCK - 1) / BLOCK
+    let out = Strides { many: all.len(), ats: Vec.with_capacity(blocks), lines: Vec.with_capacity(blocks) }
+    for b in 0..blocks {
+        let (from, to) = (b * BLOCK, std.num.min(all.len(), (b + 1) * BLOCK))
+        let (at, line, last, end) = (all[from].at, all[from].line, all[from].at, all[from].line)
+        for i in from..to { let t = all[i]; at = std.num.min(at, t.at); last = std.num.max(last, t.at); line = std.num.min(line, t.line); end = std.num.max(end, t.line) }
+        // The difference of the furthest two may not even be a number, so it's taken without a sign.
+        if last.to_u64().wrapping_sub(at.to_u64()) >= 0xFFFF_FFFF || end - line >= 0xFFFF_FFFF { s.loose = move all; return }
+        out.ats.push(at); out.lines.push(line)
+        for i in from..to {
+            let t = all[i]
+            out.at.push(t.at.to_u64().wrapping_sub(at.to_u64()).to_u32()); out.line.push((t.line - line).to_u32())
+            out.place.push(t.place); out.deed.push((t.kind.to_u32() << 8u32) | t.outcome.to_u32())
+        }
+    }
+    out.at.close(); out.line.close(); out.place.close(); out.deed.close()
+    s = move out
+}
+
+/// Before steps are added or changed.
+priv fn Strides.unpack(mut s: Strides) {
+    if s.many == 0 { return }
+    let all = s.all()
+    s = Strides { loose: move all }
+}
+
+pub fn Strides.at(s: Strides, i: u64) -> Step {
+    if s.many == 0 { return s.loose[i] }
+    let deed = s.deed.at(i)
+    Step { at: s.ats[i / BLOCK] + s.at.at(i).to_i64(), line: s.lines[i / BLOCK] + s.line.at(i).to_u64(), place: s.place.at(i), kind: (deed >> 8u32).to_u8(), outcome: (deed & 255u32).to_u8() }
+}
+
+/// All of them. It's much faster than one by one.
+pub fn Strides.all(s: Strides) -> Vec<Step> {
+    if s.many == 0 { return s.loose.clone() }
+    let out: Vec<Step> = Vec.with_capacity(s.many)
+    let (at, line, place, deed): ([u32; 128], [u32; 128], [u32; 128], [u32; 128]) = ([0u32; 128], [0u32; 128], [0u32; 128], [0u32; 128])
+    for b in 0..s.ats.len() {
+        let from = b * BLOCK
+        let n = std.num.min(BLOCK, s.many - from)
+        s.at.fill(from, mut at[0..n]); s.line.fill(from, mut line[0..n]); s.place.fill(from, mut place[0..n]); s.deed.fill(from, mut deed[0..n])
+        for i in 0..n { out.push(Step { at: s.ats[b] + at[i].to_i64(), line: s.lines[b] + line[i].to_u64(), place: place[i], kind: (deed[i] >> 8u32).to_u8(), outcome: (deed[i] & 255u32).to_u8() }) }
+    }
+    out
+}
+
+pub fn Strides.push(mut s: Strides, t: Step) { s.unpack(); s.loose.push(t) }
+pub fn Strides.clear(mut s: Strides) { if s.many > 0 { s = Strides {} } else { s.loose.clear() } }
+/// How step `i` ended.
+pub fn Strides.end(mut s: Strides, i: u64, outcome: u8) { s.unpack(); s.loose[i].outcome = outcome }
+
+/// The files and folders of a session, each once. Packed, every folder is there once, and each path is one of them and a name.
+pub struct Paths {
+    loose: Vec<str> = []
+    many: u64 = 0
+    folders: Bunch = Bunch {}
+    names: Bunch = Bunch {}
+    /// Which folder each name is in.
+    of: Slim = Slim {}
+}
+
+/// Texts one after the other, and where each ends.
+priv struct Bunch { text: std.bytes.Bytes = std.bytes.Bytes.new(), ends: Slim = Slim {} }
+priv fn Bunch.push(mut b: Bunch, raw: [u8]) { b.text.push_bytes(raw); b.ends.push(b.text.len().to_u32()) }
+priv fn Bunch.close(mut b: Bunch) { b.ends.close(); let t = std.bytes.Bytes.with_capacity(b.text.len()); t.push_bytes(b.text.view_of()); b.text = move t }
+priv fn Bunch.span(b: Bunch, i: u64) -> (u64, u64) { (if i == 0 { 0 } else { b.ends.at(i - 1).to_u64() }, b.ends.at(i).to_u64()) }
 
 pub fn Paths.of(move all: Vec<str>) -> Paths { Paths { loose: all } }
-pub fn Paths.len(p: Paths) -> u64 { p.loose.len() }
-pub fn Paths.at(p: Paths, i: u64) -> str { p.loose[i].clone() }
-pub fn Paths.all(p: Paths) -> Vec<str> { p.loose.clone() }
-pub fn Paths.push(mut p: Paths, move path: str) { p.loose.push(path) }
+pub fn Paths.len(p: Paths) -> u64 { p.many + p.loose.len() }
+
+/// How long the folder part of a path is, with the slash at its end.
+priv fn folder_len(raw: [u8]) -> u64 { if std.bytes.rfind_byte(raw, '/') is .Some(i) { i + 1 } else { 0 } }
+
+pub fn Paths.pack(mut p: Paths) {
+    if p.many > 0 { if p.loose.len() == 0 { return }; p.unpack() }
+    let sum: u64 = 0
+    for q in p.loose { sum += q.len() }
+    // Where one ends is a small number.
+    if p.loose.len() == 0 || sum >= 0xFFFF_FFFF { return }
+    let out = Paths { many: p.loose.len() }
+    let at: Map<str, u32> = Map.new<str, u32>()
+    for q in p.loose {
+        let raw = std.bytes.of_str(q)
+        let n = folder_len(raw)
+        let folder = std.text.from_utf8_lossy(raw[0..n])
+        let k = at.get(folder) ?? NONE
+        if k == NONE { k = out.folders.ends.n.to_u32(); out.folders.push(raw[0..n]); at.insert(folder, k) }
+        out.names.push(raw[n..raw.len()]); out.of.push(k)
+    }
+    out.folders.close(); out.names.close(); out.of.close()
+    p = move out
+}
+
+priv fn Paths.unpack(mut p: Paths) {
+    if p.many == 0 { return }
+    let all = p.all()
+    p = Paths { loose: move all }
+}
+
+pub fn Paths.at(p: Paths, i: u64) -> str {
+    if p.many == 0 { return p.loose[i].clone() }
+    let ((a, b), (c, d)) = (p.folders.span(p.of.at(i).to_u64()), p.names.span(i))
+    let out = std.bytes.Bytes.with_capacity(b - a + d - c)
+    out.push_bytes(p.folders.text.view_of()[a..b]); out.push_bytes(p.names.text.view_of()[c..d])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn Paths.all(p: Paths) -> Vec<str> {
+    if p.many == 0 { return p.loose.clone() }
+    let out: Vec<str> = Vec.with_capacity(p.many)
+    for i in 0..p.many { out.push(p.at(i)) }
+    out
+}
+
+pub fn Paths.push(mut p: Paths, move path: str) { p.unpack(); p.loose.push(path) }
+
 /// Which one is `path`.
-pub fn Paths.find(p: Paths, path: str) -> Option<u64> { p.loose.find_index({ q => q == path }) }
+pub fn Paths.find(p: Paths, path: str) -> Option<u64> {
+    if p.many == 0 { return p.loose.find_index({ q => q == path }) }
+    let raw = std.bytes.of_str(path)
+    let n = folder_len(raw)
+    for k in 0..p.folders.ends.n {
+        let (a, b) = p.folders.span(k)
+        if b - a != n || !std.bytes.eq(p.folders.text.view_of()[a..b], raw[0..n]) { continue }
+        for i in 0..p.many {
+            if p.of.at(i).to_u64() != k { continue }
+            let (c, d) = p.names.span(i)
+            if d - c == raw.len() - n && std.bytes.eq(p.names.text.view_of()[c..d], raw[n..raw.len()]) { return .Some(i) }
+        }
+        return .None
+    }
+    .None
+}
+
 /// For each whether it's `folder` or in it.
 pub fn Paths.below(p: Paths, folder: str) -> Vec<bool> {
     let inside = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
-    p.loose.map({ q => q == folder || q.starts_with(inside) })
+    if p.many == 0 { return p.loose.map({ q => q == folder || q.starts_with(inside) }) }
+    let raw = std.bytes.of_str(inside)
+    let deep: Vec<bool> = Vec.with_capacity(p.folders.ends.n)
+    for k in 0..p.folders.ends.n { let (a, b) = p.folders.span(k); deep.push(b - a >= raw.len() && std.bytes.eq(p.folders.text.view_of()[a..(a + raw.len())], raw)) }
+    let out: Vec<bool> = Vec.with_capacity(p.many)
+    for i in 0..p.many { out.push(deep[p.of.at(i).to_u64()]) }
+    if p.find(folder) is .Some(i) { out[i] = true }
+    out
 }

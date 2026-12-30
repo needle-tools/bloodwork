@@ -1,0 +1,77 @@
+namespace bloodwork
+
+priv fn same_steps(a: Vec<Step>, b: Vec<Step>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].at != b[i].at || a[i].line != b[i].line || a[i].place != b[i].place || a[i].kind != b[i].kind || a[i].outcome != b[i].outcome { return false } }
+    true
+}
+
+test "packed steps come back as they were, all at once and one by one" {
+    let d = Dice { at: 11 }
+    for n in [0u64, 1, 127, 128, 129, 1000, 5000] {
+        let plain: Vec<Step> = []
+        let (at, line) = (1_700_000_000_000i64, 0u64)
+        for _i in 0..n {
+            // Now and then a session goes on days later, and the clock may be set back.
+            at += if d.next(200) == 0 { 500_000_000i64 } else { d.next(90_000).to_i64() - 100 }
+            line += d.next(40_000)
+            plain.push(Step { at, line, place: d.next(700).to_u32(), kind: d.next(12).to_u8(), outcome: d.next(4).to_u8() })
+        }
+        let s = Strides.of(plain.clone())
+        s.pack()
+        assert s.len() == n && s.loose.len() == 0 && same_steps(s.all(), plain)
+        for i in 0..n { assert same_steps([s.at(i)], [plain[i]]) }
+        // It's read on: one more, another end, and packed again.
+        s.push(Step { at: 5, line: 1, place: 3u32, kind: READ })
+        plain.push(Step { at: 5, line: 1, place: 3u32, kind: READ })
+        s.end(n / 2, FAILED); plain[n / 2].outcome = FAILED
+        s.pack()
+        assert s.len() == n + 1 && same_steps(s.all(), plain)
+    }
+}
+
+test "steps that are too far apart to be packed stay as they are" {
+    let far: Vec<Step> = [Step { at: i64.MIN, line: 0, place: 0u32, kind: READ }, Step { at: i64.MAX, line: u64.MAX, place: u32.MAX, kind: 255u8, outcome: 255u8 }]
+    let s = Strides.of(far.clone())
+    s.pack()
+    assert s.len() == 2 && same_steps(s.all(), far) && same_steps([s.at(1)], [far[1]])
+    let wide: Vec<Step> = [Step { at: i64.MAX - 1, line: u64.MAX - 7, place: u32.MAX, kind: 255u8, outcome: 255u8 }, Step { at: i64.MAX, line: u64.MAX, place: 0u32, kind: 0u8 }]
+    let t = Strides.of(wide.clone())
+    t.pack()
+    assert t.loose.len() == 0 && same_steps(t.all(), wide)
+}
+
+test "packed places come back, and are found like those that aren't" {
+    let d = Dice { at: 5 }
+    let odd = ["", "/", "//", "a", "/work", "/work/", "/work/a", "/workshop/a", "say hello / wave", "/work/ä/ö.ts", "/work/a/"]
+    let (plain, seen): (Vec<str>, Map<str, bool>) = ([], Map.new<str, bool>())
+    for o in odd { plain.push(o.clone()); seen.insert(o.clone(), true) }
+    for _i in 0..900 { let q = "/work/p${d.next(9)}/${if d.next(2) == 0 { "src/" } else { "" }}f${d.next(300)}.ts"; if !seen.contains(q) { seen.insert(q.clone(), true); plain.push(q) } }
+    let (p, loose) = (Paths.of(plain.clone()), Paths.of(plain.clone()))
+    p.pack()
+    assert p.loose.len() == 0 && p.len() == plain.len() && p.all() == plain
+    for i in 0..plain.len() { assert p.at(i) == plain[i] && p.find(plain[i]) == .Some(i) }
+    for q in ["/nowhere", "/work/p1", "/work/p1/f", "b", "/work/p1/src/none.ts"] { assert p.find(q) is .None }
+    for f in ["/work", "/work/", "/work/p1", "/work/p1/src", "/", "", "a", "/work/a", "/wor", "/work/p1/src/f7.ts"] { assert p.below(f) == loose.below(f) }
+    p.push("/new/one"); plain.push("/new/one")
+    p.pack()
+    assert p.all() == plain && p.find("/new/one") == .Some(plain.len() - 1)
+}
+
+priv fn reads(k: u64, id: str) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-01-0${k}T10:00:00.000Z\",\"cwd\":\"/work/app\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"Read\",\"input\":{\"file_path\":\"/work/app/f$k.ts\"}}]}}\n"
+}
+
+test "a session that was packed is read on as if it had never been" {
+    let end = "{\"type\":\"user\",\"timestamp\":\"2026-01-05T10:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"is_error\":true,\"content\":\"no\"}]}}\n"
+    let first = "${reads(1, "t1")}${reads(2, "t2")}"
+    let whole = "$first$end${reads(1, "t3")}"
+    let (a, b) = (Session {}, Session {})
+    a.read_more(std.bytes.of_str(whole), .Claude)
+    b.read_more(std.bytes.of_str(first), .Claude)
+    b.settle(); b.unsettle()
+    assert b.steps.loose.len() == 0 && b.places.loose.len() == 0
+    b.read_more(std.bytes.of_str(whole), .Claude)
+    assert a.steps.len() == 3 && a.steps.at(1).outcome == FAILED
+    assert same_steps(a.steps.all(), b.steps.all()) && a.places.all() == b.places.all() && a.began == b.began && a.ended == b.ended
+}
