@@ -211,10 +211,10 @@ priv fn Tree.squeeze(mut t: Tree) {
             new.size.push(s.size[i]); new.time.push(s.time[i])
         }
     }
-    s.take_late(move new)
+    s.take_late(mut new)
     t.shelf = move s
 }
-priv fn Shelf.take_late(mut s: Shelf, move new: Shelf) {
+priv fn Shelf.take_late(mut s: Shelf, mut new: Shelf) {
     std.mem.swap(mut s.text, mut new.text); std.mem.swap(mut s.starts, mut new.starts); std.mem.swap(mut s.hashes, mut new.hashes); std.mem.swap(mut s.slots, mut new.slots)
     std.mem.swap(mut s.name, mut new.name); std.mem.swap(mut s.size, mut new.size); std.mem.swap(mut s.time, mut new.time); std.mem.swap(mut s.lines, mut new.lines)
     s.waste = 0
@@ -610,7 +610,9 @@ pub fn Tree.tidy(mut t: Tree, top: u32, index: str, id: u64) -> Option<u64> need
     let .Some(w) = write_stock(shelf_path(index, id), id, c.old, c.text, c.starts, { mut h => t.fill_haul(c, mut h) }) else { return .None }
     let s = t.switch_to(top, w)
     while t.switch_on(mut s) {}
-    .Some(t.tidied(top, w, mut s))
+    let old = t.tidied(top, w, mut s)
+    s.close()
+    .Some(old)
 }
 
 priv fn Shelf.drop_base(mut s: Shelf, k: u64) {
@@ -627,7 +629,21 @@ priv fn first_from(all: Vec<u32>, least: u32) -> u64 {
     a
 }
 /// Going over to a new file: which folder each of its runs is for, and where all folders will have theirs.
-pub struct Switch { dirs: Vec<u32>, from: u64, parts: Vec<Slim> = [], k: u64 = 0, i: u64 = 0, at: u64 = 0 }
+pub struct Switch {
+    dirs: Vec<u32>
+    from: u64
+    parts: Vec<Slim> = []
+    k: u64 = 0
+    i: u64 = 0
+    at: u64 = 0
+    /// Where folders that changed since everything was packed will have theirs. It's all of them after a first reading.
+    rows: Vec<u32> = []
+    /// What isn't needed any more.
+    late: Shelf = Shelf {}
+    gone: u64 = 0
+}
+/// Lets go of what was only needed before that. It takes a moment, so nobody should wait for it.
+pub fn Switch.close(mut s: Switch) needs { FileSys } { if s.gone != 0 { FileSys.close_shelf(s.gone); s.gone = 0 } }
 pub fn Tree.switch_to(t: Tree, top: u32, w: Written) -> Switch {
     let dirs: Vec<u32> = Vec.filled(w.stock.runs, 0u32)
     w.owners.fill(0, mut dirs)
@@ -636,7 +652,14 @@ pub fn Tree.switch_to(t: Tree, top: u32, w: Written) -> Switch {
 }
 /// Looks at some more folders. Says whether any are left.
 pub fn Tree.switch_on(t: Tree, mut s: Switch) -> bool {
-    if s.k >= t.dense.len() { return false }
+    if s.k >= t.dense.len() {
+        for r in s.rows.len()..std.num.min(t.rows.len(), s.rows.len() + 8192) {
+            let id = if t.packed() { t.ids[r] } else { r.to_u32() }
+            let i = first_from(s.dirs, id)
+            s.rows.push(if i < s.dirs.len() && s.dirs[i] == id { (s.from + i).to_u32() } else { t.rows[r].run })
+        }
+        return s.rows.len() < t.rows.len()
+    }
     let (first, n) = (t.dense[s.k].from, t.dense[s.k].n)
     if s.i == 0 {
         s.parts.push(Slim {})
@@ -651,23 +674,22 @@ pub fn Tree.switch_on(t: Tree, mut s: Switch) -> bool {
     }
     s.i += some.len()
     if s.i >= n { s.parts[s.k].close(); s.k += 1; s.i = 0 }
-    s.k < t.dense.len()
+    s.k < t.dense.len() || t.rows.len() > 0
 }
 /// Goes over to the new file. Returns the number of the one it replaces. `s` keeps what isn't needed any more, for whoever has time to let go of it.
-pub fn Tree.tidied(mut t: Tree, top: u32, w: Written, mut s: Switch) -> u64 needs { FileSys } {
+pub fn Tree.tidied(mut t: Tree, top: u32, w: Written, mut s: Switch) -> u64 {
     let old: u64 = 0
-    if t.shelf.seat_base(top) is .Some(k) { old = t.shelf.bases[k].id; FileSys.close_shelf(t.shelf.bases[k].handle); t.shelf.drop_base(k) }
-    let from = t.shelf.add_base(base_for(w.stock, top), w.stock, w.owners)
+    if t.shelf.seat_base(top) is .Some(k) { old = t.shelf.bases[k].id; s.gone = t.shelf.bases[k].handle; t.shelf.drop_base(k) }
+    let _ = t.shelf.add_base(base_for(w.stock, top), w.stock, w.owners)
     t.shelf.rest()
     for k in 0..t.dense.len() { std.mem.swap(mut t.dense[k].runs, mut s.parts[k]); t.dense[k].runs_from = 0u32 }
-    // Folders that changed since everything was packed.
     for r in 0..t.rows.len() {
-        let id = if t.packed() { t.ids[r] } else { r.to_u32() }
-        let i = first_from(s.dirs, id)
-        if i >= s.dirs.len() || s.dirs[i] != id { continue }
-        if t.rows[r].run != NONE && (t.rows[r].run & LATE) != 0u32 { t.shelf.empty_line((t.rows[r].run & ~LATE).to_u64()) }
-        t.rows[r].run = from + i.to_u32()
+        let was = t.rows[r].run
+        if was == s.rows[r] { continue }
+        // Of a single place, no line stays.
+        if top != 0u32 && was != NONE && (was & LATE) != 0u32 { t.shelf.empty_line((was & ~LATE).to_u64()) }
+        t.rows[r].run = s.rows[r]
     }
-    t.squeeze()
+    if top == 0u32 { t.shelf.take_late(mut s.late) } else { t.squeeze() }
     old
 }
