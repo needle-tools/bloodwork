@@ -1,0 +1,58 @@
+/// A file of many things of one kind, packed about a megabyte at a time. So neither the one who writes it nor the one who
+/// reads it ever holds all of it unpacked. Every piece carries on the sum of those before it, and the last one says how many
+/// there were: a file that was damaged, cut short or put together from two is noticed.
+namespace bloodwork
+
+/// Each piece begins with its size unpacked and packed, how many things are in it, and the sum so far.
+priv const PIECE_HEAD: u64 = 24
+priv const CRATE: u64 = 1_048_576
+
+/// Packs what's put into `b`.
+pub struct Crates { pub b: std.bytes.Bytes = std.bytes.Bytes.new(), things: u64 = 0, pieces: u64 = 0, sum: u64 = 0, packed: Vec<u8> = [], tools: std.compress.zstd.CompressScratch = std.compress.zstd.CompressScratch.new() }
+
+/// After each thing.
+pub fn Crates.pass(mut c: Crates, mut out: std.bytes.Bytes) { c.things += 1; if c.b.len() >= CRATE { c.ship(mut out) } }
+
+priv fn Crates.ship(mut c: Crates, mut out: std.bytes.Bytes) {
+    if c.things == 0 { return }
+    c.packed.clear()
+    let _ = std.compress.zstd.compress_with_scratch_into(c.b.view_of(), mut c.tools, mut c.packed)
+    let head = head_of(c.b.len(), c.packed.len(), c.things)
+    c.sum = sum_on(sum_on(c.sum, head.view_of()), c.packed)
+    out.push_bytes(head.view_of()); out.push_u64_le(c.sum); out.push_bytes(c.packed)
+    c.b.clear(); c.things = 0; c.pieces += 1
+}
+priv fn head_of(plain: u64, packed: u64, things: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u32_le(plain.to_u32()); b.push_u32_le(packed.to_u32()); b.push_u64_le(things)
+    b
+}
+
+/// After the last thing.
+pub fn Crates.close(mut c: Crates, mut out: std.bytes.Bytes) {
+    c.ship(mut out)
+    let head = head_of(0, 0, c.pieces)
+    out.push_bytes(head.view_of()); out.push_u64_le(sum_on(c.sum, head.view_of()))
+}
+
+/// Unpacks them again, one piece after the other.
+pub struct Uncrate { at: u64, pub plain: Vec<u8> = [], pub things: u64 = 0, pieces: u64 = 0, sum: u64 = 0, whole: bool = false, tools: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new() }
+
+/// The next piece, if there's one. After that `done` says whether that was all, and all was well.
+pub fn Uncrate.next(mut u: Uncrate, raw: [u8]) -> bool {
+    u.plain.clear(); u.things = 0
+    if u.whole || u.at > raw.len() || raw.len() - u.at < PIECE_HEAD { return false }
+    let head = raw[u.at..(u.at + 16)]
+    let (plain, packed, things) = (std.bytes.load_u32_le(head, 0).to_u64(), std.bytes.load_u32_le(head, 4).to_u64(), std.bytes.load_u64_le(head, 8))
+    let from = u.at + PIECE_HEAD
+    if packed > raw.len() - from { return false }
+    let sum = sum_on(u.sum, head)
+    if packed > 0 { sum = sum_on(sum, raw[from..(from + packed)]) }
+    if sum != std.bytes.load_u64_le(raw, u.at + 16) { return false }
+    if packed == 0 { u.whole = plain == 0 && things == u.pieces && from == raw.len(); return false }
+    let _ = try { std.compress.zstd.decompress_with_scratch_into(raw[from..(from + packed)], plain, mut u.tools, mut u.plain)? } catch { _ => { u.plain.clear(); 0u64 } }
+    if u.plain.len() != plain { u.plain.clear(); return false }
+    u.sum = sum; u.at = from + packed; u.pieces += 1; u.things = things
+    true
+}
+pub fn Uncrate.done(u: Uncrate) -> bool { u.whole }

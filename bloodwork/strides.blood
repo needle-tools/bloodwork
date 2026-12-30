@@ -170,3 +170,84 @@ pub fn Paths.below(p: Paths, folder: str) -> Vec<bool> {
     if p.find(folder) is .Some(i) { out[i] = true }
     out
 }
+
+// ---- On disk ----
+
+pub fn Strides.put(s: Strides, mut b: std.bytes.Bytes) {
+    let p = s.clone()
+    p.pack()
+    b.push_u64_le(p.many); b.push_u64_le(p.loose.len())
+    for t in p.loose { b.push_u64_le(t.at.to_u64()); b.push_u64_le(t.line); b.push_u32_le(t.place); b.push_u32_le(t.kind.to_u32() | (t.outcome.to_u32() << 8u32)) }
+    if p.many == 0 { return }
+    for x in p.ats { b.push_u64_le(x.to_u64()) }
+    for x in p.lines { b.push_u64_le(x) }
+    p.at.put(mut b); p.line.put(mut b); p.place.put(mut b); p.deed.put(mut b)
+}
+
+pub fn Eye.strides(mut e: Eye, raw: [u8]) -> Strides {
+    let many = e.whole(raw)
+    let s = e.flat_strides(raw)
+    if many == 0 { return s }
+    let blocks = many / BLOCK + (if many % BLOCK > 0 { 1 } else { 0 })
+    if !e.ok || s.loose.len() > 0 || blocks > (raw.len() - e.at) / 16 { e.ok = false; return Strides {} }
+    let ((a, b), (c, d)) = (e.span(raw, blocks * 8), e.span(raw, blocks * 8))
+    Strides {
+        many, ats: Vec.from_fn((b - a) / 8, { i => std.bytes.load_u64_le(raw, a + i * 8).to_i64() }), lines: Vec.from_fn((d - c) / 8, { i => std.bytes.load_u64_le(raw, c + i * 8) })
+        at: e.slim(raw, many), line: e.slim(raw, many), place: e.slim(raw, many), deed: e.slim(raw, many)
+    }
+}
+
+/// Steps one after the other, as they were kept before.
+pub fn Eye.flat_strides(mut e: Eye, raw: [u8]) -> Strides {
+    let n = e.count(raw)
+    let all: Vec<Step> = Vec.with_capacity(if n > (raw.len() - e.at) / 24 { 0 } else { n })
+    for _k in 0..n {
+        let t = Step { at: e.whole(raw).to_i64(), line: e.whole(raw), place: e.short(raw), kind: 0u8 }
+        let k = e.short(raw)
+        if !e.ok { return Strides {} }
+        t.kind = (k & 255u32).to_u8(); t.outcome = ((k >> 8u32) & 255u32).to_u8()
+        all.push(t)
+    }
+    Strides.of(move all)
+}
+
+/// Whether they're all of a kind that's known, and at one of so many places.
+pub fn Strides.fit(s: Strides, places: u64) -> bool {
+    for t in s.all() { if t.place.to_u64() >= places || (t.kind > HANDOFF && t.kind != REMOVED && t.kind != FOUND && t.kind != RAN) || t.outcome > UNCHANGED { return false } }
+    true
+}
+
+pub fn Paths.put(p: Paths, mut b: std.bytes.Bytes) {
+    let q = p.clone()
+    q.pack()
+    b.push_u64_le(q.many); b.push_u64_le(q.loose.len())
+    for x in q.loose { put_text(mut b, x) }
+    if q.many == 0 { return }
+    q.folders.put(mut b); q.names.put(mut b); q.of.put(mut b)
+}
+priv fn Bunch.put(b: Bunch, mut out: std.bytes.Bytes) { out.push_u64_le(b.ends.n); put_block(mut out, b.text.view_of()); b.ends.put(mut out) }
+
+pub fn Eye.paths(mut e: Eye, raw: [u8]) -> Paths {
+    let many = e.whole(raw)
+    let p = e.flat_paths(raw)
+    if many == 0 { return p }
+    let q = Paths { many, folders: e.bunch(raw), names: e.bunch(raw), of: e.slim(raw, many) }
+    if !e.ok || p.loose.len() > 0 || q.names.ends.n != many { e.ok = false; return Paths {} }
+    for i in 0..many { if q.of.at(i).to_u64() >= q.folders.ends.n { e.ok = false; return Paths {} } }
+    q
+}
+priv fn Eye.bunch(mut e: Eye, raw: [u8]) -> Bunch {
+    let n = e.whole(raw)
+    let (a, z) = e.block(raw)
+    let b = Bunch { text: std.bytes.Bytes.with_capacity(z - a), ends: e.slim(raw, n) }
+    b.text.push_bytes(raw[a..z])
+    let last = 0u32
+    if e.ok { for i in 0..n { let x = b.ends.at(i); if x < last { e.ok = false }; last = x } }
+    if last.to_u64() != b.text.len() { e.ok = false }
+    b
+}
+pub fn Eye.flat_paths(mut e: Eye, raw: [u8]) -> Paths {
+    let all: Vec<str> = []
+    for _k in 0..e.count(raw) { all.push(e.text(raw)) }
+    Paths.of(move all)
+}

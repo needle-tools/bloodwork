@@ -4,13 +4,17 @@
 namespace bloodwork
 
 priv const PROJECTS_MAGIC: u64 = 0x3230_4A50_534E_454Cu64
-priv const SESSIONS_MAGIC: u64 = 0x3630_5345_534E_454Cu64
+/// These two are made of pieces, see `Crates`.
+priv const SESSIONS_MAGIC: u64 = 0x3730_5345_534E_454Cu64
+priv const STUDY_MAGIC: u64 = 0x3330_5453_534E_454Cu64
+/// Everything in one piece, as it was before.
+priv const FLAT_SESSIONS: u64 = 0x3630_5345_534E_454Cu64
+priv const FLAT_STUDY: u64 = 0x3230_5453_534E_454Cu64
 /// The same without the files that a command found, and with what it removed as looked at.
 priv const OLD_SESSIONS: u64 = 0x3530_5345_534E_454Cu64
-priv const STUDY_MAGIC: u64 = 0x3230_5453_534E_454Cu64
 
 pub fn put_text(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len().to_u32()); b.push_bytes(std.bytes.of_str(s)) }
-priv fn put_block(mut b: std.bytes.Bytes, raw: [u8]) { b.push_u64_le(raw.len()); b.push_bytes(raw) }
+pub fn put_block(mut b: std.bytes.Bytes, raw: [u8]) { b.push_u64_le(raw.len()); b.push_bytes(raw) }
 priv fn put_flag(mut b: std.bytes.Bytes, on: bool) { b.push_byte(if on { 1u8 } else { 0u8 }) }
 /// Exact to a millionth, which is more than a weight or a scale needs.
 priv fn put_share(mut b: std.bytes.Bytes, x: f64) { b.push_u64_le((x * 1_000_000_000_000.0 + 0.5).to_u64()) }
@@ -35,6 +39,9 @@ pub fn Eye.count(mut e: Eye, raw: [u8]) -> u64 {
     if n > raw.len() - e.at { e.ok = false; return 0 }
     n
 }
+
+/// Where a block is that `put_block` wrote.
+pub fn Eye.block(mut e: Eye, raw: [u8]) -> (u64, u64) { let n = e.count(raw); e.span(raw, n) }
 
 priv fn put_vectors(mut b: std.bytes.Bytes, v: Vectors) {
     put_block(mut b, v.cells.view_of())
@@ -132,13 +139,14 @@ pub struct Known {
 }
 
 pub fn pack_known(all: Vec<Known>) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(4_194_304)
-    put_known_head(mut b, all.len())
-    for k in all { put_known(mut b, k) }
+    let (b, c) = (std.bytes.Bytes.new(), Crates {})
+    put_known_head(mut b)
+    for k in all { put_known(mut c.b, k); c.pass(mut b) }
+    c.close(mut b)
     b
 }
 
-pub fn put_known_head(mut b: std.bytes.Bytes, many: u64) { b.push_u64_le(STUDY_MAGIC); b.push_u64_le(many) }
+pub fn put_known_head(mut b: std.bytes.Bytes) { b.push_u64_le(STUDY_MAGIC) }
 
 pub fn put_known(mut b: std.bytes.Bytes, k: Known) {
     put_text(mut b, k.path)
@@ -152,13 +160,7 @@ pub fn put_known(mut b: std.bytes.Bytes, k: Known) {
     for c in g.commits { b.push_u64_le(c.at.to_u64()); put_text(mut b, c.id); put_text(mut b, c.who); put_text(mut b, c.title) }
     b.push_u64_le(g.changes.len())
     for c in g.changes { put_text(mut b, c.mark); put_text(mut b, c.path) }
-    // Whole paths, and where each starts.
-    let all = std.bytes.Bytes.new()
-    let starts: Vec<u32> = [0u32]
-    for i in 0..k.files.len() { k.files.put(i, mut all); starts.push(all.len().to_u32()) }
-    put_block(mut b, all.view_of())
-    b.push_u64_le(starts.len())
-    for x in starts { b.push_u32_le(x) }
+    k.files.put_all(mut b)
     b.push_u64_le(k.about.len())
     for x in k.about { b.push_u32_le(x) }
     put_vectors(mut b, k.vectors)
@@ -167,9 +169,20 @@ pub fn put_known(mut b: std.bytes.Bytes, k: Known) {
 /// Empty when the file is no good.
 pub fn unpack_known(raw: [u8]) -> Vec<Known> {
     let e = Eye {}
-    if e.whole(raw) != STUDY_MAGIC { return [] }
+    let kind = e.whole(raw)
     let out: Vec<Known> = []
-    for _i in 0..e.count(raw) {
+    if kind == FLAT_STUDY { let n = e.count(raw); return if take_known(raw, 8 + 8, n, true, mut out) { move out } else { [] } }
+    if kind != STUDY_MAGIC { return [] }
+    let u = Uncrate { at: 8 }
+    while u.next(raw) { if !take_known(u.plain, 0, u.things, false, mut out) { return [] } }
+    if u.done() { out } else { [] }
+}
+
+/// Reads `many` of them from `at` to the end of `raw`.
+priv fn take_known(raw: [u8], at: u64, many: u64, flat: bool, mut out: Vec<Known>) -> bool {
+    let e = Eye { at }
+    for _i in 0..many {
+        if !e.ok { return false }
         let k = Known { path: e.text(raw) }
         k.git.known = e.flag(raw)
         k.git.head = e.text(raw); k.git.branch = e.text(raw); k.git.upstream = e.text(raw); k.git.default = e.text(raw)
@@ -179,87 +192,89 @@ pub fn unpack_known(raw: [u8]) -> Vec<Known> {
         k.git.mine = e.whole(raw); k.git.total = e.whole(raw); k.git.counted = e.text(raw)
         for _n in 0..e.count(raw) { k.git.commits.push(Commit { at: e.whole(raw).to_i64(), id: e.text(raw), who: e.text(raw), title: e.text(raw) }) }
         for _n in 0..e.count(raw) { k.git.changes.push(Change { mark: e.text(raw), path: e.text(raw) }) }
-        let n = e.count(raw)
-        let (a, b) = e.span(raw, n)
-        let last: u64 = 0
-        let many = e.count(raw)
-        if many == 0 { return [] }
-        for f in 0..many {
-            let x = e.short(raw).to_u64()
-            if x < last || x > n { return [] }
-            if f > 0 { k.files.add(raw[(a + last)..(a + x)]) }
-            last = x
+        if !flat { k.files = e.file_list(raw) } else {
+            // Whole paths, and where each starts.
+            let n = e.count(raw)
+            let (a, b) = e.span(raw, n)
+            let last: u64 = 0
+            let many_ = e.count(raw)
+            if many_ == 0 { return false }
+            for f in 0..many_ {
+                let x = e.short(raw).to_u64()
+                if x < last || x > n || b - a != n { return false }
+                if f > 0 { k.files.add(raw[(a + last)..(a + x)]) }
+                last = x
+            }
+            k.files = k.files.fitted()
         }
-        if !e.ok { return [] }
-        k.files = k.files.fitted()
-        for _n in 0..e.count(raw) { let x = e.short(raw); if x.to_u64() >= k.files.len() { return [] }; k.about.push(x) }
+        if !e.ok { return false }
+        for _n in 0..e.count(raw) { let x = e.short(raw); if x.to_u64() >= k.files.len() { return false }; k.about.push(x) }
         k.vectors = e.vectors(raw)
-        if !e.ok || k.vectors.scales.len() != k.about.len() { return [] }
+        if !e.ok || k.vectors.scales.len() != k.about.len() { return false }
         out.push(move k)
     }
-    if e.at != raw.len() { return [] }
-    out
+    e.ok && e.at == raw.len()
 }
 
 /// Sessions without what anybody said, except for how each of them starts.
 pub fn pack_sessions(all: Vec<Session>) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(4_194_304)
-    put_sessions_head(mut b, all.len())
-    for s in all { put_session(mut b, s) }
+    let (b, c) = (std.bytes.Bytes.new(), Crates {})
+    put_sessions_head(mut b)
+    for s in all { put_session(mut c.b, s); c.pass(mut b) }
+    c.close(mut b)
     b
 }
 
-pub fn put_sessions_head(mut b: std.bytes.Bytes, many: u64) { b.push_u64_le(SESSIONS_MAGIC); b.push_u64_le(many) }
+pub fn put_sessions_head(mut b: std.bytes.Bytes) { b.push_u64_le(SESSIONS_MAGIC) }
 
 pub fn put_session(mut b: std.bytes.Bytes, s: Session) {
     b.push_u64_le(s.teller.number()); put_flag(mut b, s.named)
     put_text(mut b, s.file); put_text(mut b, s.id); put_text(mut b, s.parent); put_text(mut b, s.title); put_text(mut b, s.cwd)
     b.push_u64_le(s.done); b.push_u64_le(s.changed.to_u64())
-    b.push_u64_le(s.places.len())
-    for p in s.places.all() { put_text(mut b, p) }
+    s.places.put(mut b)
     b.push_u64_le(s.asks.len())
     for a in s.asks { put_text(mut b, a) }
     put_vectors(mut b, s.about); put_vectors(mut b, s.ends)
     b.push_u64_le(s.end_lines.len())
     for l in s.end_lines { b.push_u64_le(l) }
     put_flag(mut b, s.loose)
-    b.push_u64_le(s.steps.len())
-    for t in s.steps.all() { b.push_u64_le(t.at.to_u64()); b.push_u64_le(t.line); b.push_u32_le(t.place); b.push_u32_le(t.kind.to_u32() | (t.outcome.to_u32() << 8u32)) }
+    s.steps.put(mut b)
 }
 
 /// Empty when the file is no good.
 pub fn unpack_sessions(raw: [u8]) -> Vec<Session> {
     let e = Eye {}
     let kind = e.whole(raw)
-    if kind != SESSIONS_MAGIC && kind != OLD_SESSIONS { return [] }
     let out: Vec<Session> = []
-    for _i in 0..e.count(raw) {
+    if kind == FLAT_SESSIONS || kind == OLD_SESSIONS { let n = e.count(raw); return if take_sessions(raw, 8 + 8, n, kind, mut out) { move out } else { [] } }
+    if kind != SESSIONS_MAGIC { return [] }
+    let u = Uncrate { at: 8 }
+    while u.next(raw) { if !take_sessions(u.plain, 0, u.things, kind, mut out) { return [] } }
+    if u.done() { out } else { [] }
+}
+
+/// Reads `many` of them from `at` to the end of `raw`.
+priv fn take_sessions(raw: [u8], at: u64, many: u64, kind: u64, mut out: Vec<Session>) -> bool {
+    let e = Eye { at }
+    for _i in 0..many {
+        if !e.ok { return false }
         let s = Session { teller: teller_of(e.whole(raw)) }
         s.named = e.flag(raw)
         s.file = e.text(raw); s.id = e.text(raw); s.parent = e.text(raw); s.title = e.text(raw); s.cwd = e.text(raw)
         s.done = e.whole(raw); s.changed = e.whole(raw).to_i64()
-        for _k in 0..e.count(raw) { s.places.push(e.text(raw)) }
+        s.places = if kind == SESSIONS_MAGIC { e.paths(raw) } else { e.flat_paths(raw) }
         for _k in 0..e.count(raw) { s.asks.push(e.text(raw)) }
         s.about = e.vectors(raw); s.ends = e.vectors(raw)
         for _k in 0..e.count(raw) { s.end_lines.push(e.whole(raw)) }
         s.loose = e.flag(raw)
-        if s.end_lines.len() != s.ends.scales.len() { return [] }
-        let n = e.count(raw)
-        let steps: Vec<Step> = Vec.with_capacity(n)
-        for _k in 0..n {
-            let t = Step { at: e.whole(raw).to_i64(), line: e.whole(raw), place: e.short(raw), kind: 0u8 }
-            let k = e.short(raw)
-            t.kind = (k & 255u32).to_u8(); t.outcome = ((k >> 8u32) & 255u32).to_u8()
-            if !e.ok || t.place.to_u64() >= s.places.len() || (t.kind > HANDOFF && t.kind != REMOVED && t.kind != FOUND && t.kind != RAN) || t.outcome > UNCHANGED { return [] }
-            steps.push(t)
-        }
-        s.steps = Strides.of(move steps)
-        if s.steps.len() > 0 { s.began = s.steps.at(0).at; s.ended = s.steps.at(s.steps.len() - 1).at }
+        if s.end_lines.len() != s.ends.scales.len() { return false }
+        s.steps = if kind == SESSIONS_MAGIC { e.strides(raw) } else { e.flat_strides(raw) }
+        if !e.ok || !s.steps.fit(s.places.len()) { return false }
+        s.done_reading()
         // It's read again as soon as anyone looks.
         if kind == OLD_SESSIONS { s.old = true; s.changed = -1 }
         s.settle()
         out.push(move s)
     }
-    if !e.ok || e.at != raw.len() { return [] }
-    out
+    e.ok && e.at == raw.len()
 }

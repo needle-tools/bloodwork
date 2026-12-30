@@ -1,0 +1,138 @@
+namespace bloodwork
+
+priv fn some_sessions(mut d: Dice, many: u64) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for i in 0..many {
+        let s = Session { file: "/t/$i.jsonl", id: "id$i", title: "Session $i", cwd: "/work/p${i % 7}", teller: if i % 2 == 0 { .Claude } else { .Codex }, done: d.next(1_000_000), changed: d.next(1_000_000).to_i64(), named: i % 3 == 0, loose: i % 5 == 0 }
+        let n = if i % 9 == 0 { 0 } else { d.next(400) }
+        let places: Vec<str> = []
+        for k in 0..(n / 4) { places.push("/work/p${i % 7}/${if k % 3 == 0 { "src/" } else { "" }}f$k.ts") }
+        s.places = Paths.of(move places)
+        let at: i64 = 1_700_000_000_000
+        if n >= 4 { for k in 0..n { at += d.next(50_000).to_i64(); s.steps.push(Step { at, line: k * 700 + d.next(600), place: d.next(n / 4).to_u32(), kind: d.next(5).to_u8(), outcome: d.next(4).to_u8() }) } }
+        for k in 0..d.next(4) { s.asks.push("Question $k of $i"); s.about.add(Vector { cells: std.bytes.Bytes.zeroed(16), scale: 0.5 }) }
+        s.done_reading()
+        out.push(move s)
+    }
+    out
+}
+
+priv fn same_sessions(a: Vec<Session>, b: Vec<Session>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let (x, y) = (a[i].clone(), b[i].clone())
+        if x.file != y.file || x.id != y.id || x.title != y.title || x.cwd != y.cwd || x.teller != y.teller || x.done != y.done || x.changed != y.changed || x.named != y.named || x.loose != y.loose { return false }
+        if x.began != y.began || x.ended != y.ended || x.asks != y.asks || x.about.scales != y.about.scales || x.places.all() != y.places.all() || !same_steps(x.steps.all(), y.steps.all()) { return false }
+    }
+    true
+}
+
+/// How sessions were kept before, in one piece.
+priv fn flat_sessions(all: Vec<Session>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(FLAT_SESSIONS); b.push_u64_le(all.len())
+    for s in all {
+        b.push_u64_le(s.teller.number()); put_flag(mut b, s.named)
+        for t in [s.file.clone(), s.id.clone(), s.parent.clone(), s.title.clone(), s.cwd.clone()] { put_text(mut b, t) }
+        b.push_u64_le(s.done); b.push_u64_le(s.changed.to_u64())
+        b.push_u64_le(s.places.len()); for p in s.places.all() { put_text(mut b, p) }
+        b.push_u64_le(s.asks.len()); for a in s.asks { put_text(mut b, a) }
+        put_vectors(mut b, s.about); put_vectors(mut b, s.ends)
+        b.push_u64_le(s.end_lines.len()); for l in s.end_lines { b.push_u64_le(l) }
+        put_flag(mut b, s.loose)
+        b.push_u64_le(s.steps.len())
+        for t in s.steps.all() { b.push_u64_le(t.at.to_u64()); b.push_u64_le(t.line); b.push_u32_le(t.place); b.push_u32_le(t.kind.to_u32() | (t.outcome.to_u32() << 8u32)) }
+    }
+    b
+}
+
+/// The same for what was known about projects, with whole paths.
+priv fn flat_known(all: Vec<Known>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(FLAT_STUDY); b.push_u64_le(all.len())
+    for k in all {
+        let g = k.git
+        put_text(mut b, k.path); put_flag(mut b, g.known)
+        for t in [g.head.clone(), g.branch.clone(), g.upstream.clone(), g.default.clone()] { put_text(mut b, t) }
+        for n in [g.ahead, g.behind, g.staged, g.unstaged, g.untracked, g.conflicted, g.default_ahead, g.default_behind] { b.push_u64_le(n) }
+        put_flag(mut b, g.unpublished); b.push_u64_le(g.mine); b.push_u64_le(g.total); put_text(mut b, g.counted)
+        b.push_u64_le(0); b.push_u64_le(0)
+        let (text, starts): (std.bytes.Bytes, Vec<u32>) = (std.bytes.Bytes.new(), [0u32])
+        for i in 0..k.files.len() { k.files.put(i, mut text); starts.push(text.len().to_u32()) }
+        put_block(mut b, text.view_of()); put_all(mut b, starts); put_all(mut b, k.about)
+        put_vectors(mut b, k.vectors)
+    }
+    b
+}
+
+test "sessions in many pieces come back as they were, and so do those of older files" {
+    let d = Dice { at: 3 }
+    for many in [0u64, 1, 700] {
+        let all = some_sessions(mut d, many)
+        let raw = pack_sessions(all)
+        assert same_sessions(unpack_sessions(raw.view_of()), all)
+        let old = flat_sessions(all)
+        assert same_sessions(unpack_sessions(old.view_of()), all)
+        if many == 700 { assert raw.len() * 4 < old.len() }
+    }
+}
+
+test "a file in pieces that was damaged, cut or put together wrong gives nothing" {
+    let d = Dice { at: 8 }
+    let raw = pack_sessions(some_sessions(mut d, 40))
+    for n in 0..raw.len() { if n < 200 || n % 97 == 0 || n + 60 > raw.len() { assert unpack_sessions(raw.view_of()[0..n]).len() == 0 } }
+    for _i in 0..600 {
+        let bad = raw.view_of().to_vec()
+        let at = d.next(raw.len())
+        bad[at] = raw.view_of()[at] ^ (1u64 << d.next(8).to_u32()).to_u8()
+        assert unpack_sessions(bad).len() == 0
+    }
+    let more = raw.clone()
+    more.push_byte(0u8)
+    assert unpack_sessions(more.view_of()).len() == 0
+    // Two pieces that change places are both fine on their own.
+    let (out, c) = (std.bytes.Bytes.new(), Crates {})
+    let ends: Vec<u64> = [0]
+    for k in 0..3 { c.b.push_bytes(Vec.filled(CRATE, k.to_u8())); c.pass(mut out); ends.push(out.len()) }
+    c.close(mut out)
+    let (u, sizes): (Uncrate, Vec<u64>) = (Uncrate { at: 0 }, [])
+    while u.next(out.view_of()) { assert u.plain.all({ x => x.to_u64() == sizes.len() }); sizes.push(u.plain.len()) }
+    assert u.done() && sizes == [CRATE, CRATE, CRATE]
+    let swapped = std.bytes.Bytes.new()
+    for (a, z) in [(ends[1], ends[2]), (ends[0], ends[1]), (ends[2], out.len())] { swapped.push_bytes(out.view_of()[a..z]) }
+    let w = Uncrate { at: 0 }
+    while w.next(swapped.view_of()) {}
+    assert !w.done()
+    // And one that's missing.
+    let short = std.bytes.Bytes.new()
+    for (a, z) in [(ends[0], ends[2]), (ends[3], out.len())] { short.push_bytes(out.view_of()[a..z]) }
+    let x = Uncrate { at: 0 }
+    while x.next(short.view_of()) {}
+    assert !x.done()
+}
+
+test "what's known about projects comes back from a new file and from an older one" {
+    let d = Dice { at: 21 }
+    let all: Vec<Known> = []
+    for i in 0..30 {
+        let names = std.bytes.Bytes.new()
+        for k in 0..d.next(900) { names.push_bytes(std.bytes.of_str("${["", "src/", "src/deep/er/", "docs/"][(k / 40) % 4]}file$k.${if k % 5 == 0 { "md" } else { "ts" }}\0")) }
+        let one = Known { path: "/work/p$i", files: FileList.read(names.view_of()) }
+        one.git.known = i % 2 == 0; one.git.branch = "main"; one.git.ahead = i
+        if one.files.len() > 3 { one.about.push(2u32); one.vectors.add(Vector { cells: std.bytes.Bytes.zeroed(16), scale: 0.25 }) }
+        all.push(move one)
+    }
+    let raw = pack_known(all)
+    for from in [raw.clone(), flat_known(all)] {
+        let back = unpack_known(from.view_of())
+        assert back.len() == all.len()
+        for i in 0..all.len() { assert back[i].path == all[i].path && back[i].files.same(all[i].files) && back[i].about == all[i].about && back[i].git.ahead == i && back[i].git.known == all[i].git.known && back[i].vectors.scales == all[i].vectors.scales }
+        assert std.bytes.eq(pack_known(back).view_of(), raw.view_of())
+    }
+    for _i in 0..300 {
+        let bad = raw.view_of().to_vec()
+        let at = d.next(raw.len())
+        bad[at] = raw.view_of()[at] ^ 16u8
+        assert unpack_known(bad).len() == 0
+    }
+}

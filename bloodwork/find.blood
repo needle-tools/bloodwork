@@ -65,6 +65,32 @@ pub fn FileList.same(f: FileList, g: FileList) -> bool {
     f.len() == g.len() && std.bytes.eq(f.names.view_of(), g.names.view_of()) && std.bytes.eq(f.dirs.view_of(), g.dirs.view_of()) && f.starts == g.starts && f.firsts == g.firsts && f.dir_ends == g.dir_ends
 }
 
+pub fn FileList.put_all(f: FileList, mut b: std.bytes.Bytes) {
+    b.push_u64_le(f.len()); put_block(mut b, f.names.view_of()); Slim.of(f.starts).put(mut b)
+    b.push_u64_le(f.firsts.len()); put_block(mut b, f.dirs.view_of()); Slim.of(f.dir_ends).put(mut b); Slim.of(f.firsts).put(mut b)
+}
+/// Reads one back. `ok` is off when a name of it can't be there.
+pub fn Eye.file_list(mut e: Eye, raw: [u8]) -> FileList {
+    let f = FileList {}
+    let n = e.whole(raw)
+    let (a, b) = e.block(raw)
+    f.names = std.bytes.Bytes.with_capacity(b - a); f.names.push_bytes(raw[a..b])
+    let starts = e.slim(raw, n.wrapping_add(1))
+    let runs = e.whole(raw)
+    let (c, d) = e.block(raw)
+    f.dirs = std.bytes.Bytes.with_capacity(d - c); f.dirs.push_bytes(raw[c..d])
+    let (ends, firsts) = (e.slim(raw, runs), e.slim(raw, runs))
+    if !e.ok || n >= 0xFFFF_FFFF || (n > 0 && runs == 0) || runs > n { e.ok = false; return FileList {} }
+    f.starts = Vec.filled(n + 1, 0u32); starts.fill(0, mut f.starts[0..(n + 1)])
+    f.dir_ends = Vec.filled(runs, 0u32); ends.fill(0, mut f.dir_ends[0..runs])
+    f.firsts = Vec.filled(runs, 0u32); firsts.fill(0, mut f.firsts[0..runs])
+    let fine = f.starts[0] == 0u32 && f.starts[n].to_u64() == f.names.len() && (runs == 0 || (f.firsts[0] == 0u32 && f.firsts[runs - 1].to_u64() < n)) && (if runs == 0 { 0 } else { f.dir_ends[runs - 1].to_u64() }) == f.dirs.len()
+    for i in 0..n { if f.starts[i] > f.starts[i + 1] { fine = false } }
+    for r in 1..runs { if f.firsts[r] <= f.firsts[r - 1] || f.dir_ends[r] < f.dir_ends[r - 1] { fine = false } }
+    if !fine { e.ok = false; return FileList {} }
+    f
+}
+
 priv fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
 
 /// Where `want`, in lower case, is in `name` at or after `from`.
