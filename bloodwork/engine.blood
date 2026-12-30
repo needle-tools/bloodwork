@@ -297,7 +297,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
     let mounted = EventSys.mounts()
     defer { EventSys.stop() }
     let raw = std.bytes.Bytes.zeroed(EVENT_BYTES)
-    let saved = std.time.Timer.start()
+    let (saved, wholly) = (std.time.Timer.start(), std.time.Timer.start())
     let told: u64 = 0
     // Projects on other disks go by their whole path.
     let root_ = std.text.from_utf8_lossy(root)
@@ -392,14 +392,14 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             due
         }
         if due {
-            let brief = !many && live.with { mut l => l.diary.fits && (orders.stop || !(l.diary.is_long() || l.index.tree.shelf.untidy())) }
+            let brief = !many && live.with { mut l => l.diary.fits && (orders.stop || !(l.index.tree.shelf.flat() || l.diary.is_done(l.index.tree.shelf.untidy(), wholly.elapsed_ms()))) }
             let fine = brief && write_entry(live, path)
             if !fine {
                 // The files come first, so nothing of the last index is gone before the new one is there.
                 let files = save_files(live, path)
                 // Writing takes a while, and the window needs the index meanwhile.
                 fine = if many { save_seats(live) } else { save_whole(live, path) }
-                if fine { files_saved(files) }
+                if fine { files_saved(files); wholly = std.time.Timer.start() }
             }
             // Losing a snapshot costs a rescan at the next start, nothing more, so carry on.
             if !fine { std.sys.Stdio.eprintln("Couldn't save the index to $path") }
