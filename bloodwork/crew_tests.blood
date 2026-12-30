@@ -262,3 +262,39 @@ test "a step about the folder of a project itself opens that project" {
         let _ = Mutex.into_inner(move study)
     }
 }
+
+priv fn goal_for(m: Msg) -> Goal { Goal { name: "", about: "", icon: "", go: m.clone() } }
+
+test "all that's about a project stays about it when others come and go" {
+    provide { DesktopSys } {
+        let s = office()
+        for i in 0..6 { s.git.push(Git { known: true, head: "h$i" }); s.file_counts.push(i * 10) }
+        s.full.packages = [Package { eco: .Npm, name: "three" }, Package { eco: .Npm, name: "vite" }]
+        s.scope_ = .Around(3); s.tied = .Some((2, 4)); s.shut = .Some((Stop { id: 3u32 }, .Some((2, 4))))
+        s.rounds = [Round { session: 0, project: 0, root: "/work/p0", files: [] }, Round { session: 1, project: 5, root: "/work/p5", files: [] }]
+        s.heaps = [Heap { kind: "caches", piles: [Pile { id: 1u32, project: 0, bytes: 9 }, Pile { id: 5u32, project: 4, bytes: 5 }] }]
+        s.found = [goal_for(.Browse_(0)), goal_for(.Isolate(3)), goal_for(.Tie(1, 2)), goal_for(.Package(1)), goal_for(.CommitOf(5, 7))]
+        s.chosen = 3
+        s.next = .Some([goal_for(.Browse_(2)), goal_for(.Browse_(0))])
+        s.choices = [Choice { text: "a", go: .Isolate(0) }, Choice { text: "b", go: .Isolate(1) }]
+        let fewer = s.full.clone()
+        fewer.list = s.full.list[1..6].to_vec()
+        fewer.packages = [Package { eco: .Npm, name: "vite" }]
+        s.new_projects(fewer.clone())
+        assert s.scope_ == .Around(2) && s.tied == .Some((1, 3)) && (s.shut ?? (Stop {}, .None)).1 == .Some((1, 3))
+        assert s.rounds.map({ r => (r.project, r.root.clone()) }) == [(4u64, "/work/p5")]
+        assert s.heaps[0].piles.map({ p => p.project }) == [3u64]
+        assert s.git.map({ g => g.head.clone() }) == ["h1", "h2", "h3", "h4", "h5"] && s.file_counts == [10u64, 20, 30, 40, 50]
+        assert s.found.map({ g => g.go.clone() }) == [Msg.Isolate(2), .Tie(0, 1), .Package(0), .CommitOf(4, 7)]
+        assert s.chosen == 2
+        assert (s.next ?? []).map({ g => g.go.clone() }) == [Msg.Browse_(1)]
+        // The menu answers with a place in its list, so nothing may move in there.
+        assert s.choices.map({ c => c.go.clone() }) == [Msg.Refresh, .Isolate(0)]
+        // What's gone leaves nothing behind that points at someone else.
+        fewer.list.truncate(1)
+        fewer.packages = []
+        s.new_projects(fewer.clone())
+        assert s.scope_ == .All && s.tied is .None && s.rounds.len() == 0 && s.heaps[0].piles.len() == 0 && s.git.len() == 1
+        assert s.found.len() == 0 && s.chosen == 0
+    }
+}

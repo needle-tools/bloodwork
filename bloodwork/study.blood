@@ -18,6 +18,9 @@ pub struct Study {
     /// The project whose files are on screen, and whether something changed in it since they were listed.
     front: str = ""
     front_moved: bool = false
+    /// When the files last changed that say what a project needs, by its folder, and whether some did.
+    manifests: Map<str, u64> = Map.new<str, u64>()
+    pub relink: bool = false
     /// Folders of all projects. Everything below is in the same order.
     roots: Vec<str> = []
     /// Goes up when `roots` changes, so late answers about the old ones are dropped.
@@ -394,12 +397,30 @@ priv fn one_task(task: Task, which: Vec<u64>, k: u64, roots: Vec<str>, round: u6
         .List => {
             if git_files(git, roots[i]) is .Some(raw) {
                 let f = FileList.read(raw)
+                let mark = manifest_mark(roots[i], f)
+                study.with { mut s => if (s.manifests.get(roots[i]) ?? 0u64) != mark { s.manifests.insert(roots[i].clone(), mark); s.relink = true } }
                 study.with { mut s => if s.round == round { if !s.files[i].same(f) { s.files[i] = f.clone(); s.relisted += 1; s.about[i] = []; s.vectors[i] = Vectors {}; s.unsaved = true; s.told(i) } } }
             }
         }
         .Read => read_about(study, round, roots[i], i, model)
     }
     true
+}
+
+/// The files that say what a project is and needs.
+priv const MANIFESTS: [str; 16] = ["npm-shrinkwrap.json", "package.json", "manifest.json", "Cargo.toml", "go.mod", "pyproject.toml", ".gitmodules", "package-lock.json", "bun.lock", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "go.sum", "uv.lock", "poetry.lock", "packages-lock.json"]
+
+/// Changes whenever one of these does, or the project's git settings.
+@overflow(wrap) pub fn manifest_mark(root: str, f: FileList) -> u64 needs { std.sys.Fs } {
+    let mark: u64 = 0xcbf2_9ce4_8422_2325u64 ^ stamp_of("$root/.git/config").to_u64()
+    for i in 0..f.len() {
+        let name = f.name(i)
+        if !MANIFESTS.any({ m => std.bytes.eq(std.bytes.of_str(m), name) }) { continue }
+        let path = f.path(i)
+        for b in std.bytes.of_str(path) { mark = (mark ^ b.to_u64()) * 0x100_0000_01B3u64 }
+        mark = (mark ^ stamp_of("$root/$path").to_u64()) * 0x100_0000_01B3u64
+    }
+    mark
 }
 
 /// Which files of a project to read, best first.

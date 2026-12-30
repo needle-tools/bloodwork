@@ -132,13 +132,16 @@ For the disk: kind of file, size, last change.
 | ⌘B ⌘I | List, details |
 | L | Follow live sessions, or stop |
 | [ and ] | To the round before, or the next one |
-| ⌘C | Copy the path |
+| ⌘A | Select all text in the code viewer |
+| ⌘C | Copy the selected text, or the path |
 | ⌘E | Edit the file |
 | ⌘, | Settings |
 
 ### Code viewer and editor
 
 Zoom into a file to read it on the map, with syntax highlighting, line numbers and a minimap. Headings and regions are named; click one to go there. Pictures, SVGs, videos, PDFs, 3D models and fonts show in their cells. Click a 3D model, PDF, video or Office document to turn, scroll or play it right there with Quick Look (macOS). Drag any file into another app.
+
+Press Space on a project to browse its files as a tree. You can select and copy text there, and the viewer follows files that are moved or renamed.
 
 ⌘E edits a file in its cell. Unsaved changes are kept as drafts, and a file that changed meanwhile isn't overwritten.
 

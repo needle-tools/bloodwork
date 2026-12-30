@@ -87,6 +87,13 @@ pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u
     (kept, read)
 }
 
+/// Why git gave no changes for these commits.
+pub fn why_no_changes(git: str, root: str, ids: Vec<str>) -> str needs { std.sys.Process } {
+    if git_in(git, root, ["rev-parse", "--git-dir"]) is .None { return "This project was moved or deleted." }
+    for id in ids { if id != "" && git_in(git, root, ["cat-file", "-e", "$id^{commit}"]) is .None { return "This commit isn't in the repository any more." } }
+    "These changes are too big to show here."
+}
+
 priv fn append_in_turn(turn: Mutex<bool>, path: str, pages: std.bytes.Bytes) -> bool needs { std.sys.Fs } { turn.with { mut _on => append_words(path, pages.view_of()) } }
 
 /// Reads a session from its start again for its steps, when they were kept by a version that knew less of them. What was
@@ -311,11 +318,11 @@ pub fn answer_to(a: Ask, git: str) -> Answer needs { std.tasks.Tasks, UnpackSys,
         .Patch { root, id, base, path } if base != "" || path != "" => {
             let args = churn_args(base, id, ["--patch"])
             if path != "" { args.push("--"); args.push(path.clone()) }
-            if git_in(git, root, args) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) } else { out.text = "Git can't show these changes, or they're too big to show here." }
+            if git_in(git, root, args) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) } else { out.text = why_no_changes(git, root, [base.clone(), id.clone()]) }
         }
         .Patch { root, id, base: _, path: _ } => {
             if git_in(git, root, ["show", "--no-ext-diff", "--no-textconv", "--first-parent", "--stat=100", "--patch", "--format=%B", id.clone()]) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) }
-            else { out.text = "Git can't show this commit, or it's too big to show here." }
+            else { out.text = why_no_changes(git, root, [id.clone()]) }
         }
         .Chapters { file, lines, teller } => {
             for line in lines_at(file, lines, MOST_LINE) {

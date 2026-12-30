@@ -52,6 +52,9 @@ pub struct Reader {
     pub left: f64 = 0.0
     /// Its colours come from the model, not from the simpler lexer that fills in.
     pub learned: bool = false
+    pub pick: Pick = Pick {}
+    /// Where a tab is shown as spaces: line, first and last byte.
+    tabs: Vec<(u64, u64, u64)> = []
 }
 
 pub const LINE_H: f64 = 17.0
@@ -113,12 +116,12 @@ pub fn Reader.take(mut r: Reader, path: str, raw: [u8]) {
     r.on = path.clone(); r.on_dir = false; r.gone = ""
     r.size = raw.len()
     r.lines.clear(); r.rows.clear(); r.per = 0; r.inks.clear(); r.starts.clear(); r.starts.push(0u32)
-    r.note = ""; r.learned = false
+    r.note = ""; r.learned = false; r.pick = Pick {}; r.tabs.clear()
     r.top = 0.0; r.left = 0.0
     if raw.len() == 0 { r.note = "This file is empty."; return }
     let probe = if raw.len() < 8000 { raw.len() } else { 8000 }
     for i in 0..probe { if raw[i] == 0 { r.note = "This file isn't text."; return } }
-    for line in std.text.from_utf8_lossy(raw).split("\n") { r.lines.push(tidy(line)) }
+    for line in std.text.from_utf8_lossy(raw).split("\n") { let n = r.lines.len(); r.lines.push(tidy(line, n, mut r.tabs)) }
     if r.lines.len() > 1 && r.lines[r.lines.len() - 1] == "" { let n = r.lines.len() - 1; r.lines.truncate(n) }
     r.lay(0)
 }
@@ -262,14 +265,20 @@ priv fn Reader.ink_line(mut r: Reader, len: u64, tint: u32) {
     r.starts.push(r.inks.len().to_u32())
 }
 
-/// Tabs as spaces, and no carriage returns.
-priv fn tidy(line: str) -> str {
+/// The tabs of line `i`, as first and last byte.
+pub fn Reader.tabs_of(r: Reader, i: u64) -> Vec<(u64, u64)> {
+    if r.tabs.len() == 0 { return [] }
+    r.tabs.filter({ t => t.0 == i }).map({ t => (t.1, t.2) })
+}
+
+/// Tabs as spaces, and no carriage returns. `tabs` gets where they were in line `i`.
+priv fn tidy(line: str, i: u64, mut tabs: Vec<(u64, u64, u64)>) -> str {
     let raw = std.bytes.of_str(line)
     if !raw.contains(9u8) && !raw.contains(13u8) { return line.clone() }
     let out: Vec<u8> = []
     for b in raw {
         if b == 13 { continue }
-        if b == 9 { out.push(32u8); while out.len() % 4 != 0 { out.push(32u8) } } else { out.push(b) }
+        if b == 9 { let at = out.len(); out.push(32u8); while out.len() % 4 != 0 { out.push(32u8) }; tabs.push((i, at, out.len())) } else { out.push(b) }
     }
     std.text.from_utf8_lossy(out)
 }

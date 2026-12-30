@@ -177,7 +177,13 @@ priv fn draw_reader(s: App, mut v: ui.View<Msg>) {
                         }
                     }
                 }
-                v.on_input { move e => match e.kind { .Wheel { dx, dy, precise: _ } => .Send(.ScrollText { dx, dy }), _ => .Pass } }
+                v.on_input { move e => match e.kind {
+                    .Wheel { dx, dy, precise: _ } => .Send(.ScrollText { dx, dy })
+                    .Down { button, clicks } => if button == .Left { .Send(.PickText { x: e.x, y: e.y, clicks, more: e.mods.shift }) } else { .Pass }
+                    .Move => .Send(.DragText { x: e.x, y: e.y })
+                    .Up { button: _ } | .Cancel => .Send(.DropText)
+                    _ => .Pass
+                } }
             }
         }
     }
@@ -199,17 +205,32 @@ priv fn draw_file(mut v: ui.View<Msg>, i: u64, r: Reader, b: Bough) {
     }
 }
 
+/// How wide a part of a line is.
+priv fn code_wide(mut v: ui.View<Msg>, raw: [u8], from: u64, to: u64, step: f32) -> f32 {
+    if to <= from { return 0.0 }
+    if raw[from..to].any({ b => b >= 0x80u8 }) { v.measure_text(std.text.from_utf8_lossy(raw[from..to]), ui.Font.sized(READ_SIZE, ui.FACE_MONO)) } else { (to - from).to_f32() * step }
+}
+
 /// `step` is how wide a letter is.
 priv fn draw_line(mut v: ui.View<Msg>, i: u64, r: Reader, step: f32) {
     let k = r.rows[i]
-    v.row_ix(i, ui.Box { h: .Fixed(LINE_H.to_f32()), align: .Center }) { mut v =>
+    v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed(LINE_H.to_f32()) }) { mut v =>
+    if r.picked_in(k) is .Some((a, b, end)) {
+        let raw = std.bytes.of_str(r.lines[k.line])
+        let from = if r.per > 0 { k.from } else { first_shown(raw, r.left) }
+        let (x, w) = (code_wide(mut v, raw, from, a, step), code_wide(mut v, raw, std.num.max(a, from), b, step))
+        v.row("picked", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("before", .Fixed(NUMBER_W + k.deep.to_f32() * step + x), .Fixed(1.0))
+            // An end of a line shows as a letter, or empty lines would seem left out.
+            v.rect("part", ui.Box { w: .Fixed(w + (if end { step } else { 0.0 })), h: .Fill, style: v.style(ui.Style { bg: .Some(pane(0x3f6f96u32, 0.6)) }) })
+        }
+    }
+    v.row("row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
         v.text_box("number", if k.from == 0 { "${k.line + 1}" } else { "" }, .Fixed(NUMBER_W - 14.0), .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right), color: .Some(ink(0x4d6b5cu32)) }))
         v.spacer("gap", .Fixed(14.0 + k.deep.to_f32() * step), .Fixed(1.0))
         if r.per > 0 { draw_code_row(mut v, r, k, step, READ_SIZE); return }
-        // A cut in the middle of a letter would show as a box, so it moves to the next one.
-        let raw = std.bytes.of_str(r.lines[k.line])
-        let skip = std.num.min(r.left.to_u64(), raw.len())
-        while skip < raw.len() && raw[skip] & 0xC0u8 == 0x80u8 { skip += 1 }
+        let skip = first_shown(std.bytes.of_str(r.lines[k.line]), r.left)
         draw_code_row(mut v, r, CodeRow { from: skip, to: std.num.min(k.to, skip + 400), ..k }, step, READ_SIZE)
+    }
     }
 }

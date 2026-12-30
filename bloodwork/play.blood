@@ -310,6 +310,8 @@ pub fn App.new_briefs(mut s: App, move all: Vec<Brief>) {
     for a in mut s.reel.along { if a.session < to.len() { a.session = to[a.session] } }
     for g in mut s.quotes { g.go = moved_to(g.go, to) }
     for g in mut s.found { g.go = moved_to(g.go, to) }
+    if s.next is .Some(n) { let q = n.clone(); for g in mut q { g.go = moved_to(g.go, to) }; s.next = .Some(q) }
+    for c in mut s.choices { c.go = moved_to(c.go, to) }
     s.briefs = move all
     s.who_works()
     s.listed += 1
@@ -331,36 +333,75 @@ pub fn App.new_projects(mut s: App, move all: Projects) {
     let at: Map<str, u64> = Map.new<str, u64>()
     for i in 0..all.list.len() { at.insert(all.list[i].path.clone(), i) }
     let to: Vec<u64> = s.full.list.map({ p => at.get(p.path) ?? NOWHERE })
-    if s.reel.what is .Past(k) {
-        if k < to.len() && to[k] != NOWHERE { s.reel.what = .Past(to[k]) } else { s.untell() }
-    }
-    if s.awaited is .Past(k) { if k < to.len() && to[k] != NOWHERE { s.awaited = .Past(to[k]) } else { s.awaited = .Nothing; s.doing = "" } }
+    let named: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..all.packages.len() { named.insert(package_key(all.packages[i]), i) }
+    let packs: Vec<u64> = s.full.packages.map({ p => named.get(package_key(p)) ?? NOWHERE })
+    if s.reel.what is .Past(k) { if moved_at(to, k) != NOWHERE { s.reel.what = .Past(to[k]) } else { s.untell() } }
+    if s.awaited is .Past(k) { if moved_at(to, k) != NOWHERE { s.awaited = .Past(to[k]) } else { s.awaited = .Nothing; s.doing = "" } }
     // The viewer still has the folder of one that's gone.
-    if s.reader.project < to.len() { s.reader.project = to[s.reader.project] } else if s.reader.root != "" { s.reader.project = at.get(s.reader.root) ?? NOWHERE }
-    s.quotes = in_projects(s.quotes, to)
-    s.found = in_projects(s.found, to)
+    s.reader.project = if s.reader.project < to.len() { to[s.reader.project] } else if s.reader.root != "" { at.get(s.reader.root) ?? NOWHERE } else { NOWHERE }
+    match s.scope_ {
+        .Around(k) => { let n = moved_at(to, k); s.scope_ = if n != NOWHERE { .Around(n) } else { .All } }
+        .Package(k) => { let n = moved_at(packs, k); s.scope_ = if n != NOWHERE { .Package(n) } else { .All } }
+        _ => {}
+    }
+    s.tied = moved_ends(s.tied, to)
+    if s.shut is .Some(a) { let q = a.clone(); s.shut = .Some((q.0, moved_ends(q.1, to))) }
+    let rounds: Vec<Round> = []
+    for r in s.rounds { let n = moved_at(to, r.project); if n != NOWHERE { let q = r.clone(); q.project = n; rounds.push(move q) } }
+    s.rounds = move rounds
+    for h in mut s.heaps { for q in mut h.piles { q.project = moved_at(to, q.project) }; h.piles.retain({ q => q.project != NOWHERE }) }
+    // What's being added up is about the old list.
+    s.piling = Piling {}; s.heaped = [0, 0]; s.heap_due = 0
+    // Until the study has answered for the new list, what's known goes along.
+    let git: Vec<Git> = Vec.filled(all.list.len(), Git {})
+    let counts: Vec<u64> = Vec.filled(all.list.len(), 0u64)
+    for i in 0..std.num.min(to.len(), std.num.min(s.git.len(), s.file_counts.len())) { if to[i] != NOWHERE { git[to[i]] = s.git[i].clone(); counts[to[i]] = s.file_counts[i] } }
+    s.git = move git; s.file_counts = move counts
+    let chosen: Option<Msg> = if s.chosen < s.found.len() { in_project(s.found[s.chosen].go, to, packs) } else { .None }
+    s.quotes = in_projects(s.quotes, to, packs)
+    s.found = in_projects(s.found, to, packs)
+    s.chosen = if chosen is .Some(go) { s.found.find_index({ g => g.go == go }) ?? 0 } else { 0 }
+    if s.next is .Some(n) { let q = in_projects(n, to, packs); s.next = .Some(q) }
+    // The menu that's open gives back a place in this list, so what's gone stays in it and does nothing.
+    for c in mut s.choices { c.go = in_project(c.go, to, packs) ?? .Refresh }
     s.full = move all
 }
 
+priv fn package_key(p: Package) -> str { "${match p.eco { .Npm => "npm", .Cargo => "cargo", .Go => "go", .Python => "python" }} ${p.name}" }
+priv fn moved_at(to: Vec<u64>, i: u64) -> u64 { if i < to.len() { to[i] } else { NOWHERE } }
+
+priv fn moved_ends(e: Option<(u64, u64)>, to: Vec<u64>) -> Option<(u64, u64)> {
+    let .Some(a) = e else { return .None }
+    let (x, y) = (moved_at(to, a.0), moved_at(to, a.1))
+    if x == NOWHERE || y == NOWHERE { .None } else { .Some((x, y)) }
+}
+
+/// The same message in a new list of projects and packages, or nothing when what it's about is gone.
+pub fn in_project(m: Msg, to: Vec<u64>, packs: Vec<u64>) -> Option<Msg> {
+    if m is .Package(i) { let n = moved_at(packs, i); return if n != NOWHERE { .Some(.Package(n)) } else { .None } }
+    if m is .Tie(a, b) { return if moved_ends(.Some((a, b)), to) is .Some(e) { .Some(.Tie(e.0, e.1)) } else { .None } }
+    let i = match m { .Tell(.Past(i)) | .TellTime(.Past(i), _) | .Read(i, _) | .ReadLine(i, _, _) | .ReadPath(i, _) | .CommitOf(i, _) | .Isolate(i) | .Browse_(i) => i, _ => NOWHERE }
+    if i == NOWHERE { return .Some(m.clone()) }
+    let k = moved_at(to, i)
+    if k == NOWHERE { return .None }
+    .Some(match m.clone() {
+        .Tell(_) => .Tell(.Past(k))
+        .TellTime(_, t) => .TellTime(.Past(k), t)
+        .Read(_, p) => .Read(k, p)
+        .ReadLine(_, p, l) => .ReadLine(k, p, l)
+        .ReadPath(_, p) => .ReadPath(k, p)
+        .CommitOf(_, t) => .CommitOf(k, t)
+        .Isolate(_) => .Isolate(k)
+        .Browse_(_) => .Browse_(k)
+        other => other
+    })
+}
+
 /// What leads somewhere in the new list of projects.
-priv fn in_projects(all: Vec<Goal>, to: Vec<u64>) -> Vec<Goal> {
+priv fn in_projects(all: Vec<Goal>, to: Vec<u64>, packs: Vec<u64>) -> Vec<Goal> {
     let out: Vec<Goal> = []
-    for g in all {
-        let i = match g.go { .Tell(.Past(i)) | .TellTime(.Past(i), _) | .Read(i, _) | .ReadLine(i, _, _) | .ReadPath(i, _) => i, _ => NOWHERE }
-        if i == NOWHERE { out.push(g.clone()); continue }
-        if i >= to.len() || to[i] == NOWHERE { continue }
-        let k = to[i]
-        let n = g.clone()
-        n.go = match g.go.clone() {
-            .Tell(_) => .Tell(.Past(k))
-            .TellTime(_, t) => .TellTime(.Past(k), t)
-            .Read(_, p) => .Read(k, p)
-            .ReadLine(_, p, l) => .ReadLine(k, p, l)
-            .ReadPath(_, p) => .ReadPath(k, p)
-            other => other
-        }
-        out.push(move n)
-    }
+    for g in all { if in_project(g.go, to, packs) is .Some(go) { let n = g.clone(); n.go = go.clone(); out.push(move n) } }
     out
 }
 
@@ -376,8 +417,10 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
     for i in 0..got.len() {
         let a = std.mem.replace(mut got[i], Answer { to: .Said("") })
         match a.to.clone() {
-            .Commits { project, root, branch } => {
-                if s.awaited != .Past(project) || branch != s.branch { continue }
+            // Its place in the list may be another one since it was asked for.
+            .Commits { project: _, root, branch } => {
+                let .Past(project) = s.awaited else { continue }
+                if project >= s.full.list.len() || s.full.list[project].path != root || branch != s.branch { continue }
                 s.awaited = .Nothing
                 s.doing = ""
                 if a.history.commits.len() == 0 { s.say("No commits"); continue }

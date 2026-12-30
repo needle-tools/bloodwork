@@ -300,3 +300,18 @@ test "a file that can't be shown says why" {
         }
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
+
+test "what a project needs counts as changed only when that changed" {
+    provide { std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-needs", |raw: str| {
+        let dir = tidy_path(raw)
+        std.sys.Fs.write("$dir/package.json", b"{}")?
+        std.sys.Fs.write("$dir/a.ts", b"1")?
+        let f = FileList.read(b"a.ts\0package.json\0")
+        let mark = manifest_mark(dir, f)
+        std.sys.Fs.write("$dir/a.ts", b"2")?
+        assert manifest_mark(dir, f) == mark && manifest_mark(dir, FileList.read(b"a.ts\0b.ts\0package.json\0")) == mark
+        std.sys.Fs.write("$dir/package.json", b"{ }")?
+        assert manifest_mark(dir, f) != mark
+        assert manifest_mark(dir, FileList.read(b"a.ts\0")) != mark
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

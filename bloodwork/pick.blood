@@ -1,0 +1,139 @@
+namespace bloodwork
+
+/// A place between two letters of a file that's shown: its line, and how many bytes of it come before.
+@derive(Copy, Eq)
+pub struct Caret { pub line: u64 = 0, pub at: u64 = 0 }
+
+/// The text that's selected in the viewer, from where it began to where the pointer went.
+@derive(Copy)
+pub struct Pick {
+    pub from: Caret = Caret {}
+    pub to: Caret = Caret {}
+    /// The word or line it began with, which stays selected whichever way it goes.
+    first: Caret = Caret {}
+    first_end: Caret = Caret {}
+    clicks: u32 = 1
+    pub held: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+priv fn Caret.before(a: Caret, b: Caret) -> bool { a.line < b.line || (a.line == b.line && a.at < b.at) }
+
+/// Both ends of what's selected, the earlier one first.
+pub fn Pick.ends(p: Pick) -> (Caret, Caret) { if p.to.before(p.from) { (p.to, p.from) } else { (p.from, p.to) } }
+pub fn Pick.any(p: Pick) -> bool { p.from != p.to }
+
+/// How many columns the letter takes that starts with byte `b`, and how many bytes it has.
+priv fn letter_of(b: u8) -> (u64, u64) {
+    if b < 0x80u8 { (1, 1) } else if b < 0xE0u8 { (1, 2) } else if b < 0xF0u8 { (if b >= 0xE3u8 && b <= 0xEDu8 { 2 } else { 1 }, 3) } else { (2, 4) }
+}
+
+/// Where a line that isn't wrapped begins on screen when `left` columns are scrolled away.
+pub fn first_shown(raw: [u8], left: f64) -> u64 {
+    let skip = std.num.min(left.to_u64(), raw.len())
+    // A cut in the middle of a letter would show as a box, so it moves to the next one.
+    while skip < raw.len() && raw[skip] & 0xC0u8 == 0x80u8 { skip += 1 }
+    skip
+}
+
+/// The place closest to `x`, `y` in the text, where a letter is `step` wide.
+pub fn Reader.caret_at(r: Reader, x: f64, y: f64, step: f64) -> Caret {
+    if r.rows.len() == 0 { return Caret {} }
+    let down = std.f64.floor((y + r.top) / LINE_H)
+    if down < 0.0 { return Caret {} }
+    let last = r.rows.len() - 1
+    if down.to_u64() > last { let k = r.rows[last]; return Caret { line: k.line, at: k.to } }
+    let k = r.rows[down.to_u64()]
+    let raw = std.bytes.of_str(r.lines[k.line])
+    let at = if r.per > 0 { k.from } else { first_shown(raw, r.left) }
+    let room = (x - NUMBER_W.to_f64()) / step - k.deep.to_f64()
+    while at < k.to {
+        let (wide, long) = letter_of(raw[at])
+        if room < wide.to_f64() / 2.0 { break }
+        room -= wide.to_f64()
+        at += long
+    }
+    Caret { line: k.line, at: std.num.min(at, k.to) }
+}
+
+priv fn sort_of_letter(b: u8) -> u8 { if b == ' ' { 0 } else if b >= 0x80u8 || b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { 1 } else { 2 } }
+
+/// The word or the line around a place.
+priv fn Reader.around(r: Reader, c: Caret, clicks: u32) -> (Caret, Caret) {
+    if clicks < 2u32 || c.line >= r.lines.len() { return (c, c) }
+    let raw = std.bytes.of_str(r.lines[c.line])
+    if clicks > 2u32 { return (Caret { line: c.line, at: 0 }, if c.line + 1 < r.lines.len() { Caret { line: c.line + 1, at: 0 } } else { Caret { line: c.line, at: raw.len() } }) }
+    if raw.len() == 0 { return (c, c) }
+    let of = sort_of_letter(raw[std.num.min(c.at, raw.len() - 1)])
+    let (a, b) = (std.num.min(c.at, raw.len() - 1), c.at)
+    while a > 0 && sort_of_letter(raw[a - 1]) == of { a -= 1 }
+    while b < raw.len() && sort_of_letter(raw[b]) == of { b += 1 }
+    (Caret { line: c.line, at: a }, Caret { line: c.line, at: b })
+}
+
+/// Starts to select, or with `more` goes on with what's selected.
+pub fn Reader.pick_from(mut r: Reader, c: Caret, clicks: u32, more: bool) {
+    r.pick.held = true
+    r.pick.clicks = clicks
+    if more { r.pick.first = r.pick.from; r.pick.first_end = r.pick.from; r.pick.clicks = 1; r.pick.to = c; return }
+    let (a, b) = r.around(c, clicks)
+    r.pick.first = a; r.pick.first_end = b
+    r.pick.from = a; r.pick.to = b
+}
+
+/// Selects up to a place, by letters, words or lines, as it began.
+pub fn Reader.pick_to(mut r: Reader, c: Caret) {
+    let (a, b) = r.around(c, r.pick.clicks)
+    let (p, q) = (r.pick.first, r.pick.first_end)
+    if a.before(p) { r.pick.from = q; r.pick.to = a } else { r.pick.from = p; r.pick.to = if q.before(b) { b } else { q } }
+}
+
+pub fn Reader.pick_all(mut r: Reader) {
+    if r.lines.len() == 0 { return }
+    let n = r.lines.len() - 1
+    r.pick = Pick { to: Caret { line: n, at: r.lines[n].len() } }
+}
+
+/// While the pointer is held above or below the text, that scrolls. Says whether it did.
+pub fn Reader.pick_on(mut r: Reader, h: f64, step: f64) -> bool {
+    let over = if r.pick.y < 0.0 { r.pick.y } else if r.pick.y > h { r.pick.y - h } else { 0.0 }
+    if !r.pick.held || over == 0.0 { return false }
+    let was = r.top
+    r.top = scrolled(r.top, std.f64.max(-40.0, std.f64.min(40.0, over / 4.0)), r.rows.len() + 2, LINE_H, h)
+    let c = r.caret_at(r.pick.x, r.pick.y, step)
+    r.pick_to(c)
+    r.top != was
+}
+
+/// What's selected as it is in the file, where a tab isn't spaces.
+pub fn Reader.picked_text(r: Reader) -> str {
+    let (a, b) = r.pick.ends()
+    let out = std.bytes.Bytes.with_capacity(256)
+    for i in a.line..(b.line + 1) {
+        if i >= r.lines.len() { break }
+        let raw = std.bytes.of_str(r.lines[i])
+        let at = if i == a.line { std.num.min(a.at, raw.len()) } else { 0 }
+        let to = if i == b.line { std.num.min(b.at, raw.len()) } else { raw.len() }
+        for t in r.tabs_of(i) {
+            if t.1 <= at || t.0 >= to { continue }
+            if t.0 > at { for q in at..t.0 { out.push_byte(raw[q]) } }
+            out.push_byte(9u8)
+            at = t.1
+        }
+        if at < to { for q in at..to { out.push_byte(raw[q]) } }
+        if i < b.line { out.push_byte(10u8) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Which part of a row is selected, in bytes of its line, and whether the line's end is as well.
+pub fn Reader.picked_in(r: Reader, k: CodeRow) -> Option<(u64, u64, bool)> {
+    let (a, b) = r.pick.ends()
+    if !r.pick.any() || k.line < a.line || k.line > b.line { return .None }
+    let from = if k.line == a.line { std.num.max(a.at, k.from) } else { k.from }
+    let to = if k.line == b.line { std.num.min(b.at, k.to) } else { k.to }
+    let end = k.line < b.line && k.to == r.lines[k.line].len() && from <= k.to
+    if from > to || (from == to && !end) { return .None }
+    .Some((from, to, end))
+}

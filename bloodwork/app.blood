@@ -167,6 +167,11 @@ pub enum Msg {
     Sift(str)
     /// The files of a project, one of them, or one by its path.
     Browse_(u64)
+    /// Selects text in the viewer.
+    PickText { x: f32, y: f32, clicks: u32, more: bool }
+    DragText { x: f32, y: f32 }
+    DropText
+    PickAll
     Read(u64, str)
     /// The file that's selected on the map.
     View
@@ -706,6 +711,9 @@ pub struct App {
     crumbs: Vec<(u32, str)> = []
     /// Goes up when the project list needs to be drawn again.
     listed: u64 = 0
+    /// The version of the index the projects have their sizes from, and when that was.
+    weighed: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    weighed_at: u64 = 0
     /// The project the lines are shown for, and per project whether it's in its chain.
     focus: Option<u64> = .None
     near: Vec<bool> = []
@@ -1156,7 +1164,7 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         let q = s.full.packages[k]
         p.title = q.name.clone()
         p.size = if q.versions.len() == 1 { "1 version" } else { "${q.versions.len()} versions" }
-        p.facts = "Used by ${q.users} projects"
+        p.facts = "Used by ${projects_text(q.users)}"
         p.heads.push((0, "Versions"))
         for i in 0..q.versions.len() {
             let v = q.versions[i]
@@ -1284,7 +1292,7 @@ pub fn App.tell_packages(s: App, q: Project, mut p: Panel) {
     }
     if list.len() == 0 { return }
     list.sort_by_key({ l => (if s.full.packages[l.0].split { 0i64 } else { 1_000_000i64 }) + (if q.needs_[l.1].dev { 100_000i64 } else { 0i64 }) - s.full.packages[l.0].users.to_i64() })
-    p.heads.push((p.rows.len(), "${list.len()} packages"))
+    p.heads.push((p.rows.len(), if list.len() == 1 { "1 package" } else { "${list.len()} packages" }))
     for i in 0..list.len() {
         if i >= 14 { break }
         let n = q.needs_[list[i].1]
@@ -1420,14 +1428,17 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
         s.new_projects(Option.unwrap_or(std.mem.replace(mut l.projects, .None), Projects {}))
         s.by_id = Map.new<u32, u64>()
         // Connections go by place in the list.
-        s.tied_to = ""; s.ties = []; s.strands = []; s.strand = .None; s.tied = .None
+        s.tied_to = ""; s.ties = []; s.strands = []; s.strand = .None
         for i in 0..s.full.list.len() { s.by_id.insert(s.full.list[i].id, i) }
         s.who_works()
         study.with { mut t => t.set_roots(s.full) }
         EventSys.ring()
-        // Places in the list may have moved, so a narrower map starts over from all of them.
-        if s.scope_ == .Crew { s.rescope(.Crew, home) } else { s.rescope(.All, home || s.scope_ != .All) }
+        let group = if s.cluster is .Some(c) { if c < s.projects.clusters.len() { s.projects.clusters[c].name.clone() } else { "" } } else { "" }
+        let around = s.scope_
+        s.rescope(around, home)
+        if group != "" { s.cluster = s.projects.clusters.find_index({ c => c.name == group }) }
     }
+    s.weigh(l.index.tree, l.version)
     s.lap("projects")
     s.tell_study(mut l, study)
     s.lap("tell")
@@ -1522,6 +1533,8 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.glaze(ms)
     s.pile_up(l.index.tree, l.version)
     s.lap("pile")
+    // Selecting goes on while the pointer rests beyond the text.
+    if s.reader.open && s.reader.pick.held && s.reader.pick_on(s.reader_h(), letter_step()) { s.fading = true }
     s.still = !s.fading && !s.easing && !s.flying && s.grown >= 1.0 && s.turn >= 1.0
     s.hum()
     // The words beside the map don't change while it moves.
@@ -1837,7 +1850,7 @@ pub fn App.take_picture(mut s: App) needs { DesktopSys } {
         lines = "$lines${l.x}\t${l.y}\t${l.w}\t${l.size}\t${l.tint}\t${l.text.replace("\t", " ").replace("\n", " ")}\n"
         if l.sub != "" { lines = "$lines${l.x}\t${l.y + 16.0}\t${l.w}\t9.5\t${FOLDER_TINT}\t${l.sub}\n" }
     }
-    let about = if s.mode == .Projects { "${count_text(s.projects.list.len())} projects, ${count_text(s.projects.links.len())} connections, ${s.detail}" } else { s.detail.clone() }
+    let about = if s.mode == .Projects { "${projects_text(s.projects.list.len())}, ${count_text(s.projects.links.len())} ${if s.projects.links.len() == 1 { "connection" } else { "connections" }}, ${s.detail}" } else { s.detail.clone() }
     let m = s.map()
     let ok = DesktopSys.copy_picture(std.bytes.of_str(lines), std.bytes.of_str(about), m.left.to_f32(), (m.w - m.right).to_f32())
     s.say(if ok != 0 { "Picture copied. Paste it anywhere." } else { "Couldn't make the picture." })
@@ -2042,6 +2055,8 @@ pub fn App.append(mut s: App, head: str, more: str, all: Vec<Goal>) {
 }
 
 /// `used` says when someone last worked in each project.
+pub fn projects_text(n: u64) -> str { if n == 1 { "1 project" } else { "${count_text(n)} projects" } }
+
 pub fn App.project_goal(s: App, i: u64, used: Vec<i64>) -> Goal {
     let p = s.full.list[i]
     let when = if i < used.len() && used[i] > 0 { ", ${ago_text(used[i], s.now_s)}" } else { "" }
@@ -2050,7 +2065,7 @@ pub fn App.project_goal(s: App, i: u64, used: Vec<i64>) -> Goal {
 
 priv fn App.package_goal(s: App, i: u64) -> Goal {
     let k = s.full.packages[i]
-    Goal { name: k.name.clone(), about: "${k.versions.len()} ${if k.versions.len() == 1 { "version" } else { "versions" }}, ${k.users} projects", icon: "package", go: .Package(i) }
+    Goal { name: k.name.clone(), about: "${k.versions.len()} ${if k.versions.len() == 1 { "version" } else { "versions" }}, ${projects_text(k.users)}", icon: "package", go: .Package(i) }
 }
 
 priv fn file_goal(full: Projects, files: Vec<FileList>, h: Hit) -> Goal {
@@ -2641,6 +2656,19 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.reader.left = if s.reader.per > 0 { 0.0 } else { std.f64.max(0.0, std.f64.min(400.0, s.reader.left + dx.to_f64() / 7.2)) }
             return
         }
+        .PickText { x, y, clicks, more } => {
+            let c = s.reader.caret_at(x.to_f64(), y.to_f64(), letter_step())
+            s.reader.pick_from(c, clicks, more)
+            s.reader.pick.x = x.to_f64(); s.reader.pick.y = y.to_f64()
+        }
+        .DragText { x, y } => {
+            if !s.reader.pick.held { return }
+            s.reader.pick.x = x.to_f64(); s.reader.pick.y = y.to_f64()
+            let c = s.reader.caret_at(x.to_f64(), y.to_f64(), letter_step())
+            s.reader.pick_to(c)
+        }
+        .DropText => s.reader.pick.held = false
+        .PickAll => { if !s.reader.open { return }; s.reader.pick_all() }
         .ScrollFiles(dy) => { s.reader.list_top = scrolled(s.reader.list_top, dy.to_f64(), s.reader.list.len(), FILE_H, s.reader_h() - 40.0); return }
         .Edit => { DesktopSys.edit_file(std.bytes.of_str("${s.reader.root}/${s.reader.path}")); return }
         .ShowFile => { DesktopSys.show_in_finder(std.bytes.of_str("${s.reader.root}/${s.reader.path}")); return }
@@ -2712,6 +2740,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .OpenPicked => { if from_top(s.panel.path) && s.selected != 0u32 { DesktopSys.open_file(std.bytes.of_str(s.panel.path)) }; return }
         .GlanceAt(path) => { DesktopSys.quick_look(std.bytes.of_str(path), false); return }
         .Over(path) => { s.hold(path); return }
+        .CopyPath if s.reader.open && s.reader.pick.any() => { DesktopSys.copy_text(std.bytes.of_str(s.reader.picked_text())); return }
         .CopyPath => { if from_top(s.panel.path) { DesktopSys.copy_text(std.bytes.of_str(s.panel.path)); s.say("Path copied.") } }
         .Pace => s.reel.faster()
         .Trail => s.reel.longer()
@@ -2736,6 +2765,9 @@ pub fn App.reader_at(s: App) -> (f32, f32, bool) {
     (left, right, s.reader.root != "" && s.w - left - right > 620.0)
 }
 
+/// How wide a letter in the viewer is.
+priv fn letter_step() -> f64 needs { DesktopSys } { (DesktopSys.text_width(b"0000000000", READ_SIZE, true) / 10.0).to_f64() }
+
 /// Wraps what the viewer shows to the room it has now, and remembers which file it is.
 priv fn App.lay_reader(mut s: App) needs { DesktopSys, DiskSys } {
     if !s.reader.open { return }
@@ -2746,7 +2778,7 @@ priv fn App.lay_reader(mut s: App) needs { DesktopSys, DiskSys } {
     }
     let (left, right, files) = s.reader_at()
     let room = s.w - left - right - 24.0 - (if files { FILES_W + 1.0 } else { 0.0 }) - NUMBER_W - 12.0
-    let letter = DesktopSys.text_width(b"0000000000", READ_SIZE, true) / 10.0
+    let letter = letter_step().to_f32()
     s.reader.lay(if s.settings.wrap { std.num.max((room / letter).to_u64(), 20) } else { 0 })
 }
 

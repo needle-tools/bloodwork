@@ -203,8 +203,8 @@ fn take_in(live: Mutex<Live>, pieces: Vec<Vec<Piece>>) needs { FileSys, std.sys.
     }
 }
 priv const HOLD_NS: u64 = 3_000_000
-/// How soon after each other projects are looked for.
-priv const SEEK_EVERY_NS: u64 = 1_000_000_000
+/// How long no repository has to come or go before projects are looked for.
+priv const SETTLED_NS: u64 = 2_000_000_000
 
 /// Does something with the whole index a bit at a time, so nobody waits long for it. `step` says whether there's more. Only for the
 /// thread that changes it, or for what doesn't mind that it changes in between.
@@ -322,6 +322,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
     let (check, checked) = (false, false)
     // How many repositories had come or gone when the projects were looked for, when that was, and how long it took.
     let (repos, looked, look_took) = (0u64, 0u64, 0u64)
+    let (stirred, stirred_at) = (0u64, 0u64)
     let dir = std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(std.bytes.rfind_byte(std.bytes.of_str(path), '/') ?? 0)])
     let growth_at: str = ""
     let heard: u64 = 0
@@ -396,11 +397,13 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             continue
         }
         if live.with({ mut l => l.phase == .Live && std.mem.take(mut l.seek) }) { check = true }
-        // Something that makes repositories all the time isn't looked at each time.
-        let since_look = std.perf.now_ns() - looked
-        let pause = std.num.max(SEEK_EVERY_NS, look_took * 20)
-        let moved = checked && live.with { mut l => l.index.tree.repos != repos }
-        if moved && since_look >= pause { check = true }
+        // Something that makes repositories all the time, as tests do, has to be done with it first.
+        let count = live.with { mut l => l.index.tree.repos }
+        if count != stirred { stirred = count; stirred_at = std.perf.now_ns() }
+        let moved = checked && count != repos
+        let from = std.num.max(looked + look_took * 20, stirred_at + SETTLED_NS)
+        let left = if from > std.perf.now_ns() { from - std.perf.now_ns() } else { 0 }
+        if moved && left == 0 { check = true }
         if check && !orders.stop && live.with({ mut l => l.phase == .Live }) {
             check = false
             checked = true
@@ -444,7 +447,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         }
         let ask = live.with { mut l => l.ledger_rest(now_ms()) }
         if ask < nap { nap = ask }
-        if moved && !check { nap = std.num.min(nap, (pause - std.num.min(since_look, pause)) / 1_000_000 + 1) }
+        if moved && left > 0 { nap = std.num.min(nap, left / 1_000_000 + 1) }
         if n == 0 { let most = std.num.min(nap, (SAMPLE_S * 1000).to_u64()); EventSys.wait(most) }
         // Something writes all the time, often to the same folders. While nobody looks closely, a few seconds' worth is read at once.
         let lull: u64 = live.with { mut l => if l.phase == .Scanning || l.orders.waiting() || (l.phase != .Live && !l.away) { 0 } else { lull_ms(if l.away { .Away } else if l.beside { .Beside } else { .Here }, spent) } }

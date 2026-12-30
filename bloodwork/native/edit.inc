@@ -144,17 +144,22 @@ void bloodwork_edit_colours(const uint32_t *runs, uint64_t n) {
 }
 
 // Puts a new text in a file's place in one go. Its permissions and tags stay, and so does a link to it.
+static uint64_t why_not_saved(NSError *e) {
+    return e.code == NSFileWriteOutOfSpaceError ? 3 : e.code == NSFileWriteNoPermissionError || e.code == NSFileWriteVolumeReadOnlyError ? 2 : 0;
+}
 uint64_t bloodwork_replace_file(const uint8_t *path, uint64_t path_len, const uint8_t *raw, uint64_t len) { if (kept_in("a file saved", path, path_len)) return 0;
     @autoreleasepool {
         NSURL *to = [NSURL fileURLWithPath:text(path, path_len)].URLByResolvingSymlinksInPath;
         NSFileManager *files = NSFileManager.defaultManager;
-        if (![files isWritableFileAtPath:to.path]) return 0;
-        NSURL *dir = [files URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:to create:YES error:nil];
-        if (!dir) return 0;
+        if (![files fileExistsAtPath:to.path]) return 4;
+        if (![files isWritableFileAtPath:to.path]) return 2;
+        NSError *why = nil;
+        NSURL *dir = [files URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:to create:YES error:&why];
+        if (!dir) return why_not_saved(why);
         NSURL *fresh = [dir URLByAppendingPathComponent:to.lastPathComponent];
-        BOOL ok = [[NSData dataWithBytes:raw length:len] writeToURL:fresh options:0 error:nil]
-            && [files replaceItemAtURL:to withItemAtURL:fresh backupItemName:nil options:0 resultingItemURL:nil error:nil];
+        BOOL ok = [[NSData dataWithBytes:raw length:len] writeToURL:fresh options:0 error:&why]
+            && [files replaceItemAtURL:to withItemAtURL:fresh backupItemName:nil options:0 resultingItemURL:nil error:&why];
         [files removeItemAtURL:dir error:nil];
-        return ok;
+        return ok ? 1 : why_not_saved(why);
     }
 }

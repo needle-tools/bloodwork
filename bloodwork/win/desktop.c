@@ -194,8 +194,10 @@ void bloodwork_login_toggle(void) {
 uint64_t bloodwork_replace_file(const uint8_t *path, uint64_t path_len, const uint8_t *raw, uint64_t len) {
     wchar_t *given = win_path(path, path_len), *at = malloc(33000 * 2);
     uint64_t done = 0;
+    DWORD why = 0;
     HANDLE f = given && at ? CreateFileW(given, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL) : INVALID_HANDLE_VALUE;
-    if (f != INVALID_HANDLE_VALUE) {
+    if (f == INVALID_HANDLE_VALUE) why = GetLastError();
+    else {
         const DWORD n = GetFinalPathNameByHandleW(f, at, 32900, VOLUME_NAME_DOS);
         CloseHandle(f);
         if (n && n < 32900) {
@@ -203,12 +205,15 @@ uint64_t bloodwork_replace_file(const uint8_t *path, uint64_t path_len, const ui
             if (beside) {
                 swprintf(beside, n + 32, L"%ls.%lu.new", at, GetCurrentProcessId());
                 HANDLE to = CreateFileW(beside, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-                if (to != INVALID_HANDLE_VALUE) {
+                if (to == INVALID_HANDLE_VALUE) why = GetLastError();
+                else {
                     bool ok = true;
                     for (uint64_t i = 0; ok && i < len;) { DWORD k = 0; ok = WriteFile(to, raw + i, len - i > 1 << 30 ? 1 << 30 : (DWORD)(len - i), &k, NULL) && k; i += k; }
                     ok = ok && FlushFileBuffers(to);
+                    if (!ok) why = GetLastError();
                     CloseHandle(to);
                     done = ok && ReplaceFileW(at, beside, NULL, REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL);
+                    if (ok && !done) why = GetLastError();
                     if (!done) DeleteFileW(beside);
                 }
                 free(beside);
@@ -217,7 +222,8 @@ uint64_t bloodwork_replace_file(const uint8_t *path, uint64_t path_len, const ui
     }
     free(given);
     free(at);
-    return done;
+    if (done) return 1;
+    return why == ERROR_ACCESS_DENIED || why == ERROR_WRITE_PROTECT ? 2 : why == ERROR_DISK_FULL || why == ERROR_HANDLE_DISK_FULL ? 3 : why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND ? 4 : 0;
 }
 
 // Only when what's written would be lost: in a terminal it stays there. One old file is kept.

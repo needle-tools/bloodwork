@@ -303,6 +303,25 @@ priv fn App.recut(mut s: App) {
     s.skin_ids = cut.1.clone()
 }
 
+/// How often the sizes of the projects are looked up again.
+priv const WEIGH_NS: u64 = 2_000_000_000
+
+/// Projects grow and shrink while they're shown.
+pub fn App.weigh(mut s: App, t: Tree, version: u64) {
+    let now = std.perf.now_ns()
+    if version == s.weighed || (s.weighed_at != 0 && now - s.weighed_at < WEIGH_NS) { return }
+    s.weighed = version; s.weighed_at = now
+    let any = false
+    for p in mut s.full.list {
+        if !t.is_at(p.id, p.path) { continue }
+        let n = t.total(p.id)
+        if n != p.bytes { p.bytes = n; any = true }
+    }
+    if !any { return }
+    for p in mut s.projects.list { let i = s.by_id.get(p.id) ?? NOWHERE; if i < s.full.list.len() { p.bytes = s.full.list[i].bytes } }
+    s.listed += 1
+}
+
 /// Takes over what the study found out since last time.
 pub fn App.learn(mut s: App, study: Mutex<Study>) {
     let news = study.with { mut t =>
@@ -333,7 +352,7 @@ pub fn App.who_works(mut s: App) {
 }
 
 /// Asks git again about the projects something changed in.
-pub fn App.tell_study(mut s: App, mut l: Live, study: Mutex<Study>) {
+pub fn App.tell_study(mut s: App, mut l: Live, study: Mutex<Study>) needs { EventSys } {
     // Until the projects are here, what changed has to wait for them.
     if l.phase == .Scanning || s.full.list.len() == 0 { return }
     let (all, ids) = (l.all_changed, std.mem.take(mut l.changed))
@@ -351,5 +370,6 @@ pub fn App.tell_study(mut s: App, mut l: Live, study: Mutex<Study>) {
     }
     // Everything up to there has been passed on now.
     let heard = if l.phase == .Live { l.place.event } else { 0u64 }
-    study.with { mut st => for i in which { st.touch(i) }; if heard != 0 { st.heard = heard } }
+    // What they need may be something else now.
+    if study.with({ mut st => for i in which { st.touch(i) }; if heard != 0 { st.heard = heard }; std.mem.take(mut st.relink) }) { l.seek = true; EventSys.poke() }
 }
