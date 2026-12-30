@@ -143,6 +143,9 @@ pub fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
 /// Takes in a batch of events.
 pub fn Live.take_events(mut l: Live, raw: [u8], now_event: u64) {
     let heard = l.index.hear(raw)
+    l.heard(heard, now_event)
+}
+priv fn Live.heard(mut l: Live, heard: Heard, now_event: u64) {
     if heard.reset { l.start_scan(now_event) }
     else if l.ledger.hear(heard, now_ms()) { l.index.ask_again(0u32) }
 }
@@ -206,6 +209,15 @@ priv const HOLD_NS: u64 = 3_000_000
 pub fn by_turns(live: Mutex<Live>, step: |mut Live| -> bool) needs { std.sys.Clock } {
     // Without a break, whoever waits would never get it.
     while live.with({ mut l => step(mut l) }) { std.time.sleep(std.time.nanos(50_000)) }
+}
+
+/// Takes in a batch of events. After being away it's megabytes, so the window gets its turn in between. Only this thread saves,
+/// so nothing is written down with half a batch.
+pub fn hear_out(live: Mutex<Live>, raw: [u8], root: [u8]) needs { EventSys, std.sys.Clock } {
+    let (at, heard) = (0u64, Heard {})
+    if live.with({ mut l => l.seats.len() > 0 }) { by_turns(live, { mut l => l.hear_seats_on(raw, mut at, std.perf.now_ns() + HOLD_NS) }); return }
+    by_turns(live, { mut l => l.index.hear_on(raw, mut at, mut heard, std.perf.now_ns() + HOLD_NS) })
+    live.with { mut l => l.heard(heard, EventSys.now_at(root)) }
 }
 
 /// Finds the projects and how they use each other. Finding them reads the index, so that part needs
@@ -338,7 +350,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         if n == EVENTS_LOST { live.with { mut l => if on_windows() { l.scan_again() } else { l.miss_all() } } }
         else if n > 0 {
             let (lost, waits) = live.with { mut l => (l.index.again.len(), l.naming) }
-            live.with { mut l => if many { l.hear_seats(raw.view_of()[0..n]) } else { l.take_events(raw.view_of()[0..n], EventSys.now_at(root)) } }
+            hear_out(live, raw.view_of()[0..n], root)
             // It takes minutes of reading, so the log says why.
             let now_lost: Vec<str> = live.with { mut l => if l.index.again.len() > lost && !waits { let all: Vec<str> = []; for id in l.index.again { all.push(path_str(l.index.tree, id)) }; all } else { [] } }
             if now_lost.len() > 0 { std.sys.Stdio.eprintln("The system lost track of changes, so this is read again: ${std.text.join(now_lost, ", ")}") }

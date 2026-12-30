@@ -115,9 +115,16 @@ priv fn above(path: [u8], root: [u8]) -> bool {
 /// Queues the folders that `raw` names, once each. A folder the index doesn't have yet is found by
 /// listing the nearest one above it that it does have.
 pub fn Index.hear(mut ix: Index, raw: [u8]) -> Heard {
-    let out = Heard {}
-    let at: u64 = 0
+    let (out, at) = (Heard {}, 0u64)
+    let _ = ix.hear_on(raw, mut at, mut out, 0xFFFF_FFFF_FFFF_FFFFu64)
+    out
+}
+/// The same from `at` on until it's `until`, and one of them at least. After being away it's a hundred thousand. Says whether
+/// there's more. `out` counts only once there isn't.
+pub fn Index.hear_on(mut ix: Index, raw: [u8], mut at: u64, mut out: Heard, until: u64) -> bool {
+    let began = at
     while at + 16 <= raw.len() {
+        if at != began && std.perf.now_ns() > until { return true }
         let event = std.bytes.load_u64_le(raw, at)
         let flags = std.bytes.load_u32_le(raw, at + 8)
         let n = std.bytes.load_u32_le(raw, at + 12).to_u64()
@@ -138,7 +145,7 @@ pub fn Index.hear(mut ix: Index, raw: [u8]) -> Heard {
         }
         if ix.can_read(id) { ix.queue(id, (flags & DEEP_FLAGS) != 0u32) }
     }
-    out
+    false
 }
 
 /// Rests for about so long, or until it rings. `heard` is how often it had rung before, so a ring while

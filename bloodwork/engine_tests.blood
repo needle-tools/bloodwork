@@ -227,3 +227,21 @@ test "wherever saving stops, the next start has the names of all files" {
         }
     })? }
 }
+
+test "a long batch of events is taken in with the index free in between, and nothing of it is lost" {
+    provide { std.sys.Host, EventSys } {
+        let raw = std.bytes.Bytes.new()
+        for k in 0..30_000u64 { event(mut raw, 10 + k, 0u32, if k % 3 == 0 { "/r/a/" } else if k % 3 == 1 { "/r/b/" } else { "/r/a/new$k/" }) }
+        event(mut raw, 9, 0x10u32, "/r")
+        let (once, l) = (live_with(.CatchingUp), live_with(.CatchingUp))
+        once.take_events(raw.view_of(), 100)
+        let live = Mutex.new(move l)
+        hear_out(live, raw.view_of(), "/r")
+        let l2 = Mutex.into_inner(move live)
+        assert l2.index.shallow == once.index.shallow && l2.index.shallow.len() == 2
+        once.settled(0, 1000); l2.settled(0, 1000)
+        assert l2.phase == .Live && once.phase == .Live && l2.place == once.place && l2.place.event == 9
+        once.settled(0, 1000 + SKEW_MS); l2.settled(0, 1000 + SKEW_MS)
+        assert l2.place.event == 30_009 && once.place.event == 30_009
+    }
+}

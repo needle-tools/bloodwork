@@ -139,3 +139,17 @@ test "the sum is the same however a file is cut into pieces" {
     for cut in [8u64, 16, 40, 56] { assert sum_on(sum_on(0, raw[0..cut]), raw[cut..raw.len()]) == sum_on(0, raw) }
     assert sum_on(0, raw[0..60]) != sum_on(0, raw)
 }
+
+test "a batch of events heard a bit at a time does the same as all at once" {
+    let raw = std.bytes.Bytes.new()
+    for (id, flags, path) in [(5u64, 0u32, "/r/a/"), (6u64, 0u32, "/r/a/"), (12u64, 0u32, "/r/a/new/"), (8u64, 0u32, "/elsewhere/"), (9u64, 1u32, "/r/b/"), (7u64, 2u32, "/r/b/"), (10u64, 0x10u32, "/r"), (11u64, 0x20u32, "/r")] { event(mut raw, id, flags, path) }
+    let (whole, bits) = (Index { tree: sample(), dev: 0u32 }, Index { tree: sample(), dev: 0u32 })
+    let all = whole.hear(raw.view_of())
+    let (at, heard, turns) = (0u64, Heard {}, 1u64)
+    // Its time is always up, so it's one for each turn.
+    while bits.hear_on(raw.view_of(), mut at, mut heard, 0) { turns += 1 }
+    assert turns == 8 && at == raw.len()
+    assert heard.last == 12 && heard.caught_up && heard.reset && heard.missed && heard.until == 10 && !heard.past
+    assert all.last == heard.last && all.caught_up == heard.caught_up && all.reset == heard.reset && all.missed == heard.missed && all.until == heard.until && all.past == heard.past
+    assert whole.shallow == bits.shallow && whole.again == bits.again && whole.shallow.len() == 1 && whole.again.len() == 1
+}
