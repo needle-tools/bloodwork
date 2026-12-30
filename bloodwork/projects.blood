@@ -217,19 +217,32 @@ pub fn attach_modules(t: Tree, mut all: Projects, from: u64, said: Vec<Vec<Modul
 }
 
 /// Works out who owns what, how many worktrees each has, and where their manifests can be.
-pub fn settle_places(t: Tree, mut all: Projects, owners: Vec<str>) {
-    for p in mut all.list {
-        let git = t.child(p.id, ".git")
-        if git != NONE {
-            let trees = t.child(git, "worktrees")
-            let at = if trees == NONE { NONE } else { t.first(trees) }
-            while at != NONE { p.linked += 1; at = t.next(at) }
-        }
-        for o in owners { if p.owner == o || "${p.host}/${p.owner}" == o { p.mine = true } }
+pub fn settle_places(t: Tree, mut all: Projects, owners: Vec<str>) { let u = Settling {}; while settle_on(t, mut all, owners, mut u) {} }
+
+/// How far that is: which project comes next, first for its worktrees and then for its places.
+pub struct Settling { at: u64 = 0, taken: Map<u32, u64> = Map.new<u32, u64>() }
+priv const SETTLED_AT_ONCE: u64 = 16
+
+/// Does a few of them, and says whether there are more.
+pub fn settle_on(t: Tree, mut all: Projects, owners: Vec<str>, mut u: Settling) -> bool {
+    let n = all.list.len()
+    for _k in 0..SETTLED_AT_ONCE {
+        if u.at >= n * 2 { return false }
+        let i = u.at % n
+        let id = all.list[i].id
+        if u.at < n {
+            let git = t.child(id, ".git")
+            if git != NONE {
+                let trees = t.child(git, "worktrees")
+                let at = if trees == NONE { NONE } else { t.first(trees) }
+                while at != NONE { all.list[i].linked += 1; at = t.next(at) }
+            }
+            for o in owners { if all.list[i].owner == o || "${all.list[i].host}/${all.list[i].owner}" == o { all.list[i].mine = true } }
+            u.taken.insert(id, 1)
+        } else { all.list[i].places = places_in(t, id, u.taken) }
+        u.at += 1
     }
-    let taken: Map<u32, u64> = Map.new<u32, u64>()
-    for p in all.list { taken.insert(p.id, 1) }
-    for p in mut all.list { p.places = places_in(t, p.id, taken) }
+    true
 }
 
 priv fn places_in(t: Tree, id: u32, taken: Map<u32, u64>) -> Vec<(u32, str)> {
