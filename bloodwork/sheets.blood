@@ -130,14 +130,14 @@ priv fn in_view(top: f64, rows: u64, row_h: f64, h: f64) -> ui.ListAt {
 
 priv fn draw_reader(s: App, mut v: ui.View<Msg>) {
     let r = s.reader
-    let left: f32 = if s.browse && !s.map_only { BROWSE_W } else { 0.0 }
-    let right: f32 = if s.has_panel() { PANEL_W } else { 0.0 }
+    let (left, right, wide) = s.reader_at()
+    let look = file_look(r.path)
     let around = v.style(ui.Style { pad: ui.Insets { left: left + 12.0, top: TOP_H + 10.0, right: right + 12.0, bottom: 12.0 } })
     v.col("reader", ui.Box { w: .Fill, h: .Fill, style: around }) { mut v =>
         let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pane(PANEL, 0.88)), radius: 9.0, shadow_blur: 40.0, shadow_dy: 14.0, fade_enter: true, fade_exit: true, enter_dy: 6.0 })
         v.col("sheet", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(45.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                icon(mut v, "icon", "file", 16.0, MUTED)
+                icon(mut v, "icon", look.0, 16.0, look.1)
                 v.text("project", shorter(r.title, 60), words(mut v, 13.0, ui.FACE_SEMIBOLD, TEXT))
                 v.text_box("path", if r.root == "" { "" } else { r.path.clone() }, .Fill, .Fixed(16.0), words(mut v, 12.5, ui.FACE_REGULAR, MUTED))
                 if r.root == "" { v.text("size", "${count_text(r.lines.len())} ${if r.lines.len() == 1 { "line" } else { "lines" }}", words(mut v, 11.0, ui.FACE_REGULAR, MUTED)) } else if r.path != "" {
@@ -148,15 +148,16 @@ priv fn draw_reader(s: App, mut v: ui.View<Msg>) {
                     tool(mut v, "open", "outside", "Open", false, TEXT, .OpenWith("${r.root}/${r.path}"))
                     tool(mut v, "finder", "folder", files_app(), false, TEXT, .ShowFile)
                 }
+                if r.rows.len() > 0 { tool(mut v, "wrap", "wrap", "", s.settings.wrap, TEXT, .Wrap) }
                 tool(mut v, "close", "close", "", false, TEXT, .CloseReader)
             }
             v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(LINE)) }) })
             v.row("both", ui.Box.fill()) { mut v =>
-                let wide = r.root != "" && s.w - left - right > 620.0
                 if wide {
-                    v.col("files", ui.Box { w: .Fixed(236.0), h: .Fill }) { mut v =>
+                    v.col("files", ui.Box { w: .Fixed(FILES_W), h: .Fill }) { mut v =>
                         v.row("narrow", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => small_field(mut v, "words", "Find a file", r.narrow, { move q => .Narrow(q) }) }
-                        v.list("names", ui.Box { w: .Fill, h: .Fill }, in_view(r.list_top, r.list.len(), FILE_H, s.reader_h() - 40.0)) { mut v =>
+                        // Rows that scroll away are gone at once. They'd fade with the viewer otherwise, over those that come.
+                        v.list("names", ui.Box { w: .Fill, h: .Fill, snap: true }, in_view(r.list_top, r.list.len(), FILE_H, s.reader_h() - 40.0)) { mut v =>
                             let at = in_view(r.list_top, r.list.len(), FILE_H, s.reader_h() - 40.0)
                             for i in at.first..at.end { draw_file(mut v, i, r, r.list[i]) }
                         }
@@ -167,9 +168,9 @@ priv fn draw_reader(s: App, mut v: ui.View<Msg>) {
                 v.stack("text", ui.Box.fill()) { mut v =>
                     if r.note != "" { v.row("note", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => v.text("t", r.note, words(mut v, 13.0, ui.FACE_REGULAR, MUTED)) } }
                     else {
-                        let at = in_view(r.top, r.lines.len(), LINE_H, s.reader_h())
-                        v.list("lines", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
-                            let step = v.measure_text("0000000000", ui.Font.sized(12.0, ui.FACE_MONO)) / 10.0
+                        let at = in_view(r.top, r.rows.len(), LINE_H, s.reader_h())
+                        v.list("lines", ui.Box { w: .Fill, h: .Fill, snap: true }, at) { mut v =>
+                            let step = v.measure_text("0000000000", ui.Font.sized(READ_SIZE, ui.FACE_MONO)) / 10.0
                             for i in at.first..at.end { draw_line(mut v, i, r, step) }
                         }
                     }
@@ -180,41 +181,31 @@ priv fn draw_reader(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_file(mut v: ui.View<Msg>, i: u64, r: Reader, file: u32) {
-    let path = r.files.path(file.to_u64())
-    let raw = std.bytes.of_str(path)
-    let at = raw.len()
-    while at > 0 && raw[at - 1] != '/' { at -= 1 }
-    let on = path == r.path
-    let look = v.style(ui.Style { bg: if on { .Some(pane(0x2a363cu32, 0.8)) } else { .None }, hover_bg: .Some(pane(0x232d32u32, 0.8)), pad: ui.Insets.xy(10.0, 0.0) })
-    v.row_ix(i, ui.Box { h: .Fixed(FILE_H.to_f32()), style: look, align: .Center, gap: 7.0 }) { mut v =>
-        v.on_click(.Read(r.project, file))
-        v.text("name", std.text.from_utf8_lossy(raw[at..raw.len()]), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
-        if at > 1 { v.text_box("dir", std.text.from_utf8_lossy(raw[0..(at - 1)]), .Fill, .Fixed(14.0), words(mut v, 10.5, ui.FACE_REGULAR, MUTED)) }
+priv fn draw_file(mut v: ui.View<Msg>, i: u64, r: Reader, b: Bough) {
+    let dir = b.file == NONE
+    let path = if dir { r.folder_of(b) } else { r.files.path(b.file.to_u64()) }
+    let on = !dir && path == r.path
+    let look = v.style(ui.Style { bg: if on { .Some(pane(0x2a363cu32, 0.8)) } else { .None }, hover_bg: .Some(pane(0x232d32u32, 0.8)), pad: ui.Insets { left: 10.0 + b.deep.to_f32() * 14.0, right: 8.0 } })
+    v.row_ix(i, ui.Box { h: .Fixed(FILE_H.to_f32()), style: look, align: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(if dir { .Branch_(path.clone()) } else { .Read(r.project, b.file) })
+        v.row("turn", ui.Box { w: .Fixed(9.0), align: .Center }) { mut v => if dir { icon(mut v, "icon", if b.open { "chevron-down" } else { "chevron" }, 9.0, MUTED) } }
+        let kind = if dir { ("folder", FOLDER_TINT) } else { file_look(path) }
+        icon(mut v, "icon", kind.0, 14.0, kind.1)
+        v.text_box("name", name_part(path), .Fill, .Fixed(15.0), words(mut v, 12.0, ui.FACE_REGULAR, TEXT))
     }
 }
 
-/// `step` is how wide a letter is. Every run gets its full width, so a long line runs off the edge
-/// instead of squeezing its parts.
+/// `step` is how wide a letter is.
 priv fn draw_line(mut v: ui.View<Msg>, i: u64, r: Reader, step: f32) {
+    let k = r.rows[i]
     v.row_ix(i, ui.Box { h: .Fixed(LINE_H.to_f32()), align: .Center }) { mut v =>
-        v.text_box("number", "${i + 1}", .Fixed(46.0), .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right), color: .Some(ink(0x4d6b5cu32)) }))
-        v.spacer("gap", .Fixed(14.0), .Fixed(1.0))
-        let line = r.lines[i]
-        let raw = std.bytes.of_str(line)
+        v.text_box("number", if k.from == 0 { "${k.line + 1}" } else { "" }, .Fixed(NUMBER_W - 14.0), .Fixed(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right), color: .Some(ink(0x4d6b5cu32)) }))
+        v.spacer("gap", .Fixed(14.0 + k.deep.to_f32() * step), .Fixed(1.0))
+        if r.per > 0 { draw_code_row(mut v, r, k, step, READ_SIZE); return }
         // A cut in the middle of a letter would show as a box, so it moves to the next one.
-        let skip = r.left.to_u64()
+        let raw = std.bytes.of_str(r.lines[k.line])
+        let skip = std.num.min(r.left.to_u64(), raw.len())
         while skip < raw.len() && raw[skip] & 0xC0u8 == 0x80u8 { skip += 1 }
-        let k: u64 = 0
-        for n in r.inks_of(i) {
-            let from = if n.from.to_u64() > skip { n.from.to_u64() } else { skip }
-            let to = if n.to.to_u64() < skip + 400 { n.to.to_u64() } else { skip + 400 }
-            if from >= to { continue }
-            let part = std.text.from_utf8_lossy(raw[from..to])
-            // Letters outside ASCII, like emoji, can be wider than the rest.
-            let w = if raw[from..to].any({ b => b >= 0x80u8 }) { v.measure_text(part, ui.Font.sized(12.0, ui.FACE_MONO)) } else { (to - from).to_f32() * step } + 0.5
-            v.row_ix(k, ui.Box { w: .Fixed(w - 0.5) }) { mut v => v.text_box("t", part, .Fixed(w), .Fixed(16.0), words(mut v, 12.0, ui.FACE_MONO, n.tint)) }
-            k += 1
-        }
+        draw_code_row(mut v, r, CodeRow { from: skip, to: std.num.min(k.to, skip + 400), ..k }, step, READ_SIZE)
     }
 }

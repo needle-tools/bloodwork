@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Improved
+
+- The file viewer now shows your files in folders, with an icon for each type of file. Search results have these icons as well.
+- The file viewer now wraps long lines. A new button in its header turns that off.
+
+### Fixed
+
+- Fixed old lines showing through the text for a moment while scrolling in the file viewer.
+
 ## 1.4.0 – 2026-12-30 – Your own views
 
 ### Added

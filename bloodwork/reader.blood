@@ -6,6 +6,10 @@ namespace bloodwork
 @derive(Copy)
 pub struct Ink { pub from: u32, pub to: u32, pub tint: u32 }
 
+/// A row in the list of files: a folder, or a file when `file` isn't `NONE`. A folder is the first `to` bytes of where `run` is.
+@derive(Copy)
+pub struct Bough { pub file: u32 = NONE, run: u32 = 0, to: u32 = 0, pub deep: u32 = 0, pub open: bool = false }
+
 pub struct Reader {
     pub open: bool = false
     /// The project, as its place in the full list, and what it has.
@@ -13,14 +17,22 @@ pub struct Reader {
     pub title: str = ""
     pub root: str = ""
     pub files: FileList = FileList {}
-    /// What the list is narrowed to, and the files left.
+    /// What the list is narrowed to, and the rows that are left with the folders that are open.
     pub narrow: str = ""
-    pub list: Vec<u32> = []
+    pub list: Vec<Bough> = []
+    /// The folders' runs in the order of the tree.
+    order: Vec<u32> = []
+    /// Folders that were opened, and those closed while the list is narrowed, where all others are open.
+    opened: Vec<str> = []
+    closed: Vec<str> = []
     pub list_top: f64 = 0.0
     /// The file being shown, below `root`.
     pub path: str = ""
     pub size: u64 = 0
     pub lines: Vec<str> = []
+    /// The lines as they're shown, wrapped to `per` letters, or whole when that's 0.
+    pub rows: Vec<CodeRow> = []
+    pub per: u64 = 0
     inks: Vec<Ink> = []
     /// Where the colours of each line start.
     starts: Vec<u32> = [0u32]
@@ -35,6 +47,10 @@ pub struct Reader {
 
 pub const LINE_H: f64 = 17.0
 pub const FILE_H: f64 = 24.0
+/// How big its letters are, how wide its list of files is, and the numbers of the lines with the gap after them.
+pub const READ_SIZE: f32 = 12.0
+pub const FILES_W: f32 = 236.0
+pub const NUMBER_W: f32 = 60.0
 priv const MOST_BYTES: u64 = 1_500_000
 /// Longer files than this keep the simple colours, which are quicker for them.
 priv const MOST_LEARNED: u64 = 400_000
@@ -86,7 +102,7 @@ pub fn Reader.fill(mut r: Reader, path: str, raw: [u8]) { r.take(path, raw); r.c
 pub fn Reader.take(mut r: Reader, path: str, raw: [u8]) {
     r.path = path.clone()
     r.size = raw.len()
-    r.lines.clear(); r.inks.clear(); r.starts.clear(); r.starts.push(0u32)
+    r.lines.clear(); r.rows.clear(); r.per = 0; r.inks.clear(); r.starts.clear(); r.starts.push(0u32)
     r.note = ""; r.learned = false
     r.top = 0.0; r.left = 0.0
     if raw.len() == 0 { r.note = "This file is empty."; return }
@@ -94,6 +110,7 @@ pub fn Reader.take(mut r: Reader, path: str, raw: [u8]) {
     for i in 0..probe { if raw[i] == 0 { r.note = "This file isn't text."; return } }
     for line in std.text.from_utf8_lossy(raw).split("\n") { r.lines.push(tidy(line)) }
     if r.lines.len() > 1 && r.lines[r.lines.len() - 1] == "" { let n = r.lines.len() - 1; r.lines.truncate(n) }
+    r.lay(0)
 }
 
 /// Colours the lines with what a model said about every byte of `whole`.
@@ -273,13 +290,110 @@ pub fn first_file(f: FileList) -> str {
 /// Lists the files with every word of `want` in their path.
 pub fn Reader.narrow_to(mut r: Reader, want: str) {
     r.narrow = want.clone()
-    r.list.clear()
+    r.closed.clear()
     r.list_top = 0.0
-    let words_ = words_in(want)
-    for i in 0..r.files.len() {
-        if words_.len() > 0 { let low_ = lower(r.files.path(i)); if words_.any({ w => !low_.contains(w) }) { continue } }
-        r.list.push(i.to_u32())
+    if r.order.len() == 0 { r.order = tree_order(r.files) }
+    r.grow()
+}
+
+/// Which of two folders or names comes first in a tree. Case only counts when nothing else differs, and what's in a folder comes
+/// before the folder's own files.
+priv fn tree_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    let same: std.Ordering = .Equal
+    for i in 0..std.num.min(a.len(), b.len()) {
+        // Two folders whose names only differ in case don't mix.
+        if a[i] == '/' && b[i] == '/' && same != .Equal { return same }
+        let (x, y) = (low_of(a[i]), low_of(b[i]))
+        if x != y { return if x == '/' { .Less } else if y == '/' { .Greater } else { x.cmp(y) } }
+        if a[i] != b[i] && same == .Equal { same = a[i].cmp(b[i]) }
     }
+    if a.len() != b.len() { b.len().cmp(a.len()) } else { same }
+}
+
+priv fn tree_order(f: FileList) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..f.firsts.len() { out.push(i.to_u32()) }
+    out.sort_by({ a, b => let c = tree_cmp(f.folder(a.to_u64()), f.folder(b.to_u64())); if c != .Equal { c } else { a.cmp(b) } })
+    out
+}
+
+/// Makes the rows of the list from the folders that are open.
+priv fn Reader.grow(mut r: Reader) {
+    let words_ = words_in(r.narrow)
+    let all = words_.len() > 0
+    let out: Vec<Bough> = []
+    // The folders around what comes next: where their path ends, and whether they and all around them are open.
+    let around: Vec<(u64, bool)> = []
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < r.order.len() {
+        let run = r.order[at].to_u64()
+        let dir = r.files.folder(run)
+        let end = at + 1
+        while end < r.order.len() && std.bytes.eq(r.files.folder(r.order[end].to_u64()), dir) { end += 1 }
+        let mine: Vec<u32> = []
+        if all { r.gather(at, end, words_, mut mine) }
+        if !all || mine.len() > 0 {
+            let old = r.files.folder(last)
+            while around.len() > 0 {
+                let e = around[around.len() - 1].0
+                if e <= dir.len() && e <= old.len() && std.bytes.eq(old[0..e], dir[0..e]) { break }
+                around.truncate(around.len() - 1)
+            }
+            last = run
+            let from = if around.len() > 0 { around[around.len() - 1].0 } else { 0 }
+            for i in from..dir.len() {
+                if dir[i] != '/' { continue }
+                let seen = around.len() == 0 || around[around.len() - 1].1
+                let path = std.text.from_utf8_lossy(dir[0..i])
+                let open = if all { !r.closed.contains(path) } else { r.opened.contains(path) }
+                if seen { out.push(Bough { run: run.to_u32(), to: i.to_u32(), deep: around.len().to_u32(), open }) }
+                around.push((i + 1, seen && open))
+            }
+            if around.len() == 0 || around[around.len() - 1].1 {
+                if !all { r.gather(at, end, words_, mut mine) }
+                mine.sort_by({ a, b => tree_cmp(r.files.name(a.to_u64()), r.files.name(b.to_u64())) })
+                for m in mine { out.push(Bough { file: m, deep: around.len().to_u32() }) }
+            }
+        }
+        at = end
+    }
+    r.list = move out
+}
+
+/// The files with all `words_` in the runs from `at` to `end` of the order.
+priv fn Reader.gather(r: Reader, at: u64, end: u64, words_: Vec<str>, mut out: Vec<u32>) {
+    for k in at..end {
+        let run = r.order[k].to_u64()
+        for i in r.files.firsts[run].to_u64()..r.files.run_end(run) {
+            if words_.len() > 0 { let low_ = lower(r.files.path(i)); if words_.any({ w => !low_.contains(w) }) { continue } }
+            out.push(i.to_u32())
+        }
+    }
+}
+
+/// The path of a folder in the list.
+pub fn Reader.folder_of(r: Reader, b: Bough) -> str { std.text.from_utf8_lossy(r.files.folder(b.run.to_u64())[0..b.to.to_u64()]) }
+
+/// Opens the folder at `path` in the list, or closes it.
+pub fn Reader.turn_branch(mut r: Reader, path: str) {
+    let turned = if words_in(r.narrow).len() > 0 { r.closed.clone() } else { r.opened.clone() }
+    if turned.contains(path) { turned = turned.filter({ p => p != path }) } else { turned.push(path.clone()) }
+    if words_in(r.narrow).len() > 0 { r.closed = move turned } else { r.opened = move turned }
+    r.grow()
+}
+
+/// Wraps the lines to `per` letters, or not at all when that's 0. The line at the top stays there.
+pub fn Reader.lay(mut r: Reader, per: u64) {
+    if r.per == per && r.rows.len() > 0 { return }
+    let at = (r.top / LINE_H).to_u64()
+    let line = if at < r.rows.len() { r.rows[at].line } else { 0 }
+    r.per = per
+    if per > 0 { r.rows = wrap_code(r.lines, per); r.left = 0.0 } else {
+        r.rows.clear()
+        for i in 0..r.lines.len() { r.rows.push(CodeRow { line: i, from: 0, to: r.lines[i].len(), deep: 0 }) }
+    }
+    if at > 0 { r.top = (r.rows.find_index({ k => k.line == line }) ?? 0).to_f64() * LINE_H }
 }
 
 /// Scrolls, and stops at the ends. `h` is how much of it is in view.
@@ -287,9 +401,17 @@ pub fn scrolled(top: f64, by: f64, rows: u64, row_h: f64, h: f64) -> f64 {
     std.f64.max(0.0, std.f64.min(top + by, std.f64.max(0.0, rows.to_f64() * row_h - h)))
 }
 
-/// Brings the file being shown into view in the list.
+/// Opens the folders around the file being shown, and brings it into view in the list.
 pub fn Reader.reveal(mut r: Reader, h: f64) {
-    for i in 0..r.list.len() { if r.files.path(r.list[i].to_u64()) == r.path {
+    let raw = std.bytes.of_str(r.path)
+    for i in 0..raw.len() {
+        if raw[i] != '/' { continue }
+        let dir = std.text.from_utf8_lossy(raw[0..i])
+        r.closed = r.closed.filter({ p => p != dir })
+        if !r.opened.contains(dir) { r.opened.push(dir) }
+    }
+    r.grow()
+    for i in 0..r.list.len() { if r.list[i].file != NONE && r.files.path(r.list[i].file.to_u64()) == r.path {
         let y = i.to_f64() * FILE_H
         if y < r.list_top || y + FILE_H > r.list_top + h { r.list_top = scrolled(0.0, y - h / 2.0, r.list.len(), FILE_H, h) }
         return

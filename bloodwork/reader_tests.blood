@@ -23,9 +23,9 @@ test "binary files are said to be so" {
 test "the list narrows to files with every word, and scrolling stops at the ends" {
     let r = Reader { files: FileList.read(std.bytes.of_str("src/App.ts\0src/map.ts\0test/map.ts\0")) }
     r.narrow_to("")
-    assert r.list.len() == 3
+    assert r.list.len() == 2
     r.narrow_to("MAP src")
-    assert r.list.len() == 1 && r.list[0] == 1u32
+    assert r.list.len() == 2 && r.list[1].file == 1u32
     assert scrolled(0.0, -5.0, 10, 10.0, 50.0) == 0.0
     assert scrolled(40.0, 50.0, 10, 10.0, 50.0) == 50.0
     assert scrolled(0.0, 50.0, 2, 10.0, 50.0) == 0.0
@@ -54,4 +54,62 @@ test "the model's colours land on the letters they were meant for" {
     let note_ = r.inks_of(1)
     assert note_.len() == 1 && note_[0].to == 5 && note_[0].tint == 0x74897d
     assert r.learned
+}
+
+priv fn tree_text(r: Reader) -> str {
+    let out = ""
+    for b in r.list {
+        for _i in 0..b.deep { out = "$out  " }
+        out = if b.file == NONE { "$out${if b.open { "-" } else { "+" }} ${name_part(r.folder_of(b))}\n" } else { "$out${name_part(r.files.path(b.file.to_u64()))}\n" }
+    }
+    out
+}
+
+test "the files are a tree, with folders first and only those open that lead to the file being shown" {
+    let r = Reader { files: FileList.read(std.bytes.of_str(".gitignore\0README.md\0bench/a.py\0src/App.ts\0src/Zoo/z.ts\0src/map/deep/one.ts\0src/map/two.ts\0src-old/a.ts\0")) }
+    r.narrow_to("")
+    assert tree_text(r) == "+ bench\n+ src\n+ src-old\n.gitignore\nREADME.md\n"
+    r.path = "src/map/two.ts"
+    r.reveal(500.0)
+    assert tree_text(r) == "+ bench\n- src\n  - map\n    + deep\n    two.ts\n  + Zoo\n  App.ts\n+ src-old\n.gitignore\nREADME.md\n"
+    r.turn_branch("src/map")
+    assert tree_text(r) == "+ bench\n- src\n  + map\n  + Zoo\n  App.ts\n+ src-old\n.gitignore\nREADME.md\n"
+}
+
+test "looking for a file opens the folders it's in, and hides the rest" {
+    let r = Reader { files: FileList.read(std.bytes.of_str("README.md\0src/App.ts\0src/map/two.ts\0test/two.ts\0")) }
+    r.narrow_to("TWO")
+    assert tree_text(r) == "- src\n  - map\n    two.ts\n- test\n  two.ts\n"
+    r.turn_branch("src")
+    assert tree_text(r) == "+ src\n- test\n  two.ts\n"
+    r.narrow_to("")
+    assert tree_text(r) == "+ src\n+ test\nREADME.md\n"
+}
+
+test "folders that only differ in case, and files listed later, stay in one place each" {
+    let r = Reader { files: FileList.read(std.bytes.of_str("Src/x.ts\0src/a.ts\0Src/b/c.ts\0src/new.ts\0Src/late.ts\0")) }
+    r.narrow_to("ts")
+    assert tree_text(r) == "- Src\n  - b\n    c.ts\n  late.ts\n  x.ts\n- src\n  a.ts\n  new.ts\n"
+}
+
+test "long lines are wrapped to the width there is, and the same line stays at the top" {
+    let r = Reader {}
+    r.fill("a.md", std.bytes.of_str("one two three four five six seven\nshort\nlast"))
+    assert r.rows.len() == 3 && r.rows[0].to == r.lines[0].len()
+    r.top = LINE_H
+    r.left = 9.0
+    r.lay(12)
+    assert r.rows.len() > 4 && r.left == 0.0
+    let first = r.rows[(r.top / LINE_H).to_u64()]
+    assert first.line == 1 && first.from == 0
+    for k in r.rows { assert k.to - k.from <= 12 }
+    r.lay(0)
+    assert r.rows.len() == 3 && r.top == LINE_H
+}
+
+test "files have the icon of their type" {
+    assert file_look("a.png").0 == "picture" && file_look("a.mp4").0 == "film" && file_look("a.ts").0 == "code"
+    assert file_look("notes.md").0 == "file" && file_look("Makefile").0 == "file"
+    assert file_look("app/.gitignore").0 == "15" && file_look("a.rs").0 == "5"
+    assert file_look("a.png").1 != file_look("a.ts").1
 }

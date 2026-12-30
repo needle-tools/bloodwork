@@ -172,3 +172,29 @@ test "a press in the header is either for a button or moves the window" {
     }
     assert clicks > 60 && grabs > 60
 }
+
+test "lines that are scrolled away don't stay over the ones that come" {
+    let s = App {}
+    s.mode = .Projects
+    s.resize(1200.0, 780.0)
+    let code = ""
+    for i in 0..200 { code = "${code}let a = $i\n" }
+    s.reader.root = "/work/one"
+    s.reader.open = true
+    s.reader.fill("f1.ts", std.bytes.of_str(code))
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(4096u64, 1200.0, 780.0)
+    let now: u64 = 0
+    // Until it has faded in.
+    for _i in 0..60 {
+        now += 16_000_000
+        w.input_with(mut s, .Tick { now_ns: now }, draw_app, viewer_on)
+        let _ = w.step_with(s, mut sh, text, draw_app)
+    }
+    ui.dispatch_with(mut w, mut s, .ScrollText { dx: 0.0, dy: 400.0 }, draw_app, viewer_on)
+    w.input_with(mut s, .Tick { now_ns: now + 16_000_000 }, draw_app, viewer_on)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    assert s.reader.top == 400.0
+    assert w.slab.shown.exiting_from.to_u64() == w.slab.shown.id.len()
+}

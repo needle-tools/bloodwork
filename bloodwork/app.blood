@@ -173,6 +173,7 @@ pub enum Msg {
     ReadPath(u64, str)
     CloseReader
     Narrow(str)
+    Branch_(str)
     ScrollText { dx: f32, dy: f32 }
     ScrollFiles(f32)
     Edit
@@ -265,6 +266,9 @@ priv struct Label { x: f32, y: f32, w: f32, text: str, sub: str, role: Role, tin
 /// A number with a symbol that says what it counts. The size needs none.
 pub struct Sign { pub icon: str = "", pub text: str = "", pub color: u32 = 0, w: f32 = 0.0 }
 
+/// The colour of a folder's icon.
+pub const FOLDER_TINT: u32 = 0xb4c6d8
+
 /// What's under the pointer: what it is, its name, and a line of signs.
 priv struct Card { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, icon: str = "", tint: u32 = 0, title: str = "", signs: Vec<Sign> = [] }
 
@@ -276,7 +280,7 @@ pub const SIGN_ICON: f32 = 16.0
 priv const CARD_MOST: f32 = 320.0
 
 pub fn project_signs(bytes: i64, uses: u64, used: u64, changed: u64) -> Vec<Sign> {
-    let out: Vec<Sign> = [Sign { text: size_text(bytes), color: 0xb4c6d8u32 }]
+    let out: Vec<Sign> = [Sign { text: size_text(bytes), color: FOLDER_TINT }]
     if uses > 0 { out.push(Sign { icon: "uses", text: "$uses", color: USES }) }
     if used > 0 { out.push(Sign { icon: "used-by", text: "$used", color: USED_BY }) }
     if changed > 0 { out.push(Sign { icon: "changed", text: "$changed", color: 0xf4a8bau32 }) }
@@ -284,7 +288,7 @@ pub fn project_signs(bytes: i64, uses: u64, used: u64, changed: u64) -> Vec<Sign
 }
 
 pub fn place_signs(bytes: i64, grew: i64) -> Vec<Sign> {
-    let out: Vec<Sign> = [Sign { text: size_text(bytes), color: 0xb4c6d8u32 }]
+    let out: Vec<Sign> = [Sign { text: size_text(bytes), color: FOLDER_TINT }]
     if grew > 1_000_000 { out.push(Sign { icon: "grew", text: size_text(grew), color: GREW }) }
     if grew < -1_000_000 { out.push(Sign { icon: "shrank", text: size_text(-grew), color: SHRANK }) }
     out
@@ -1562,21 +1566,21 @@ priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
     }
     if s.strand is .Some(n) {
         let e = s.ties[s.strands[n].tie].clone()
-        let signs: Vec<Sign> = [Sign { text: if e.uses { "used on line ${e.line}" } else { "uses it on line ${e.line}" }, color: 0xb4c6d8u32 }]
-        if e.project != (s.project_at(s.tied_to) ?? NOWHERE) { signs.push(Sign { text: s.full.list[e.project].name.clone(), color: 0xb4c6d8u32 }) }
-        if s.lane_of() is .Some(k) { signs.push(Sign { text: "↑↓ ${k.0}/${k.1}", color: 0xb4c6d8u32 }) }
+        let signs: Vec<Sign> = [Sign { text: if e.uses { "used on line ${e.line}" } else { "uses it on line ${e.line}" }, color: FOLDER_TINT }]
+        if e.project != (s.project_at(s.tied_to) ?? NOWHERE) { signs.push(Sign { text: s.full.list[e.project].name.clone(), color: FOLDER_TINT }) }
+        if s.lane_of() is .Some(k) { signs.push(Sign { text: "↑↓ ${k.0}/${k.1}", color: FOLDER_TINT }) }
         return s.set_down(Card { title: name_part(e.path), icon: if e.uses { "uses" } else { "used-by" }, tint: if e.uses { USES } else { USED_BY }, signs })
     }
     if s.hover == NONE {
         let .Some(k) = s.wire else { return Card {} }
         let (title, signs) = wire_words(s.full, s.ends_of(k))
-        if s.lane_of() is .Some(n) { signs.push(Sign { text: "↑↓ ${n.0}/${n.1}", color: 0xb4c6d8u32 }) }
+        if s.lane_of() is .Some(n) { signs.push(Sign { text: "↑↓ ${n.0}/${n.1}", color: FOLDER_TINT }) }
         return s.set_down(Card { title, icon: "uses", tint: USES, signs })
     }
     let .Some(i) = s.cell_at(s.px.to_f64(), s.py.to_f64()) else { return Card {} }
     let d = m.cells[i]
     if d.id == 0u32 || d.open > 0.12 { return Card {} }
-    let c = Card { title: if s.seat_title(t, d.id) is .Some(k) { k.0 } else { cell_name(t, m, d) }, icon: "folder", tint: 0xb4c6d8u32 }
+    let c = Card { title: if s.seat_title(t, d.id) is .Some(k) { k.0 } else { cell_name(t, m, d) }, icon: "folder", tint: FOLDER_TINT }
     if s.mode == .Projects && d.depth == 0u32 {
         let k = s.projects.order[d.top]
         let p = s.projects.list[k]
@@ -1587,7 +1591,7 @@ priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
         return s.set_down(move c)
     }
     if d.r > 40.0 && c.title.char_count().to_f64() * 6.5 < d.r * 1.8 { return Card {} }
-    if m.leaf(d) is .Some(f) { c.icon = "file"; c.tint = blend(type_of(f.name).1, 0xffffffu32, 0.35, 1.0) } else if d.id == FILES || d.id == LEAF { c.icon = "file" }
+    if m.leaf(d) is .Some(f) { let look = file_look(f.name); c.icon = look.0.clone(); c.tint = look.1 } else if d.id == FILES || d.id == LEAF { c.icon = "file" }
     let known = d.id != LEAF && d.id != FILES && d.id != REST && t.base(0u32) > 0
     c.signs = place_signs(d.weight, if known { growth_of(t, d.id) } else { 0 })
     s.set_down(move c)
@@ -1828,7 +1832,7 @@ pub fn App.take_picture(mut s: App) needs { DesktopSys } {
     let lines: str = ""
     for l in s.labels {
         lines = "$lines${l.x}\t${l.y}\t${l.w}\t${l.size}\t${l.tint}\t${l.text.replace("\t", " ").replace("\n", " ")}\n"
-        if l.sub != "" { lines = "$lines${l.x}\t${l.y + 16.0}\t${l.w}\t9.5\t${0xb4c6d8u32}\t${l.sub}\n" }
+        if l.sub != "" { lines = "$lines${l.x}\t${l.y + 16.0}\t${l.w}\t9.5\t${FOLDER_TINT}\t${l.sub}\n" }
     }
     let about = if s.mode == .Projects { "${count_text(s.projects.list.len())} projects, ${count_text(s.projects.links.len())} connections, ${s.detail}" } else { s.detail.clone() }
     let m = s.map()
@@ -2052,7 +2056,7 @@ priv fn file_goal(full: Projects, files: Vec<FileList>, h: Hit) -> Goal {
     let at = raw.len()
     while at > 0 && raw[at - 1] != '/' { at -= 1 }
     let dir = if at > 1 { "/${std.text.from_utf8_lossy(raw[0..(at - 1)])}" } else { "" }
-    Goal { name: std.text.from_utf8_lossy(raw[at..raw.len()]), about: "${full.list[h.project.to_u64()].name}$dir", icon: "file", go: .Read(h.project.to_u64(), h.file) }
+    Goal { name: std.text.from_utf8_lossy(raw[at..raw.len()]), about: "${full.list[h.project.to_u64()].name}$dir", icon: file_look(path).0, go: .Read(h.project.to_u64(), h.file) }
 }
 
 priv fn kind_word(p: Project) -> str { if p.kind == "" { "" } else { "${p.kind}, " } }
@@ -2628,9 +2632,10 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .OnMap => { let full = "${s.reader.root}/${s.reader.path}"; s.show_there(full, 0, live, study) }
         .CloseReader => s.reader.open = false
         .Narrow(q) => s.reader.narrow_to(q)
+        .Branch_(path) => s.reader.turn_branch(path)
         .ScrollText { dx, dy } => {
-            s.reader.top = scrolled(s.reader.top, dy.to_f64(), s.reader.lines.len() + 2, LINE_H, s.reader_h())
-            s.reader.left = std.f64.max(0.0, std.f64.min(400.0, s.reader.left + dx.to_f64() / 7.2))
+            s.reader.top = scrolled(s.reader.top, dy.to_f64(), s.reader.rows.len() + 2, LINE_H, s.reader_h())
+            s.reader.left = if s.reader.per > 0 { 0.0 } else { std.f64.max(0.0, std.f64.min(400.0, s.reader.left + dx.to_f64() / 7.2)) }
             return
         }
         .ScrollFiles(dy) => { s.reader.list_top = scrolled(s.reader.list_top, dy.to_f64(), s.reader.list.len(), FILE_H, s.reader_h() - 40.0); return }
@@ -2715,6 +2720,23 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Everything => { s.heap = ""; s.selected = 0u32; s.cluster = .None; s.listed += 1; s.make_room(); s.fly_to(s.map().home()) }
     }
     s.refresh(live, study)
+    s.lay_reader()
+}
+
+/// Where the viewer is between the lists: how much is covered on the left and right, and whether there's room for its files.
+pub fn App.reader_at(s: App) -> (f32, f32, bool) {
+    let left: f32 = if s.browse && !s.map_only { BROWSE_W } else { 0.0 }
+    let right: f32 = if s.has_panel() { PANEL_W } else { 0.0 }
+    (left, right, s.reader.root != "" && s.w - left - right > 620.0)
+}
+
+/// Wraps what the viewer shows to the room it has now.
+priv fn App.lay_reader(mut s: App) needs { DesktopSys } {
+    if !s.reader.open { return }
+    let (left, right, files) = s.reader_at()
+    let room = s.w - left - right - 24.0 - (if files { FILES_W + 1.0 } else { 0.0 }) - NUMBER_W - 12.0
+    let letter = DesktopSys.text_width(b"0000000000", READ_SIZE, true) / 10.0
+    s.reader.lay(if s.settings.wrap { std.num.max((room / letter).to_u64(), 20) } else { 0 })
 }
 
 /// How much height the viewer has for lines.
