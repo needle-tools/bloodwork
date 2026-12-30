@@ -1,0 +1,102 @@
+/// Which files the output of a command is about.
+namespace nicify
+
+/// The files that an output tells something about, as they're written there and each once: what a search found, what a
+/// compiler complains about, what git changed and which tests ran. A file that's only mentioned in a sentence or in
+/// code isn't one. A name without a folder only counts where nothing else can be meant.
+pub fn files_told(output: str) -> Vec<str> {
+    let all = FoundFiles {}
+    for l in output.lines() { all.line(l) }
+    all.files
+}
+
+priv struct FoundFiles { files: Vec<str> = [], has: Map<str, bool> = Map.new<str, bool>() }
+
+fn FoundFiles.add(mut t: FoundFiles, name: str) {
+    // Git writes one of these in front for before and after.
+    let path = if name.starts_with("./") { name[2..name.len()].clone() } else { name.clone() }
+    if t.has.contains(path) { return }
+    t.has.insert(path.clone(), true)
+    t.files.push(path)
+}
+
+fn FoundFiles.line(mut t: FoundFiles, line: str) {
+    let b: [u8] = line
+    if b.len() == 0 || b.len() > 4000 { return }
+    if line.starts_with("diff --git a/") {
+        let k = std.bytes.rfind(b, b" b/") ?? 0
+        if k > 0 { t.add(line[(k + 3)..b.len()].clone()) }
+        return
+    }
+    if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@") { return }
+    let i = past_ws(b, 0)
+    // "-rw-r--r--  1 ada  staff  120 Jan  1 10:00 a.ts"
+    if b.len() - i > 10 && (b[i] == '-' || b[i] == 'l') && (b[i + 1] == 'r' || b[i + 1] == '-') && (b[i + 2] == 'w' || b[i + 2] == '-') && (b[i + 3] == 'x' || b[i + 3] == '-') {
+        let from = std.bytes.rfind_byte(b, 32) ?? 0
+        if named(b, from + 1, b.len()) { t.add(line[(from + 1)..b.len()].clone()) }
+        return
+    }
+    for word in ["modified:", "new file:", "deleted:", "create mode ", "delete mode "] {
+        if !has_at(b, i, std.bytes.of_str(word)) { continue }
+        i = past_ws(b, i + word.len())
+        if word.ends_with("mode ") { i = past_ws(b, past_digits(b, i)) }
+        if named(b, i, b.len()) { t.add(line[i..b.len()].clone()) }
+        return
+    }
+    let end = name_end(b, i)
+    if t.at_start(line, i, end, false) { return }
+    // After a mark, as in "M  a.ts", "PASS a.test.ts" or "✓ a.test.ts".
+    if end - i <= 5 && end < b.len() { let k = past_ws(b, end); if t.at_start(line, k, name_end(b, k), true) { return } }
+    // With the number of a line, as in "at bake (src/oven.ts:12:3)" or "--> src/oven.rs:3:4".
+    let k = i
+    while k < b.len() {
+        let colon = std.bytes.find_byte(b, k, b.len(), ':')
+        if colon + 1 >= b.len() { break }
+        k = colon + 1
+        if !is_num(b[k]) { continue }
+        let from = colon
+        while from > i && in_name(b[from - 1]) { from -= 1 }
+        // The rest of an address.
+        if from > 0 && b[from - 1] == ':' { continue }
+        if holds_slash(b, from, colon) && named(b, from, colon) { t.add(line[from..colon].clone()) }
+    }
+    // File "src/oven.py", line 3
+    if has_at(b, i, b"file \"") { let to = std.bytes.find_byte(b, i + 6, b.len(), '"'); if to < b.len() && named(b, i + 6, to) { t.add(line[(i + 6)..to].clone()) } }
+}
+
+/// Takes the word from `from` to `end` when it's the name of a file with nothing or its details behind it.
+fn FoundFiles.at_start(mut t: FoundFiles, line: str, from: u64, end: u64, marked: bool) -> bool {
+    let b: [u8] = line
+    // "a.ts:12: more", "a.ts(12,3): more"
+    let stop = from
+    while stop < end && in_name(b[stop]) { stop += 1 }
+    if stop == from { return false }
+    let whole = stop == end
+    if !whole && b[stop] != ':' && b[stop] != '(' { return false }
+    if !named(b, from, stop) { return false }
+    let next = past_ws(b, end)
+    let last = next >= b.len()
+    if !holds_slash(b, from, stop) {
+        // "a.ts | 3 +-"
+        let table = whole && next < b.len() && b[next] == '|'
+        let numbered = !whole && stop + 1 < b.len() && is_num(b[stop + 1])
+        if !(table || numbered || (whole && last)) { return false }
+    } else if whole && !last && !marked && b[next] != '|' && b[next] != '(' && !is_num(b[next]) { return false }
+    t.add(line[from..stop].clone())
+    true
+}
+
+priv fn name_end(b: [u8], at: u64) -> u64 { let i = at; while i < b.len() && !is_ws(b[i]) { i += 1 }; i }
+priv fn holds_slash(b: [u8], from: u64, end: u64) -> bool { std.bytes.find_byte(b, from, end, '/') < end }
+priv fn in_name(c: u8) -> bool { is_letter(c) || is_num(c) || c == '/' || c == '.' || c == '_' || c == '-' || c == '@' || c == '+' || c == '~' || c == '[' || c == ']' || c >= 128u8 }
+
+/// Whether this is the name of a file: with an ending that starts with a letter.
+priv fn named(b: [u8], from: u64, end: u64) -> bool {
+    if end < from + 3 || end - from > 1000 { return false }
+    for i in from..end { if !in_name(b[i]) { return false } }
+    let dot = end
+    while dot > from && b[dot - 1] != '.' && b[dot - 1] != '/' { dot -= 1 }
+    if dot <= from + 1 || dot >= end || b[dot - 1] != '.' || b[dot - 2] == '/' || b[dot - 2] == '.' || end - dot > 10 || !is_letter(b[dot]) { return false }
+    if from + 1 < end && b[from] == '/' && b[from + 1] == '/' { return false }
+    true
+}

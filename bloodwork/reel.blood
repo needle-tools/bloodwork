@@ -125,6 +125,8 @@ pub const MOST_TRAIL: u64 = 700
 /// A place nobody has looked up yet.
 priv const UNSEEN: u32 = 0xfffffffe
 
+/// Whether a place was only looked at, or something ran there.
+pub fn is_look(kind: u8) -> bool { kind == READ || kind == FOUND || kind == RAN }
 pub fn is_size(kind: u8) -> bool { kind == SWELLED || kind == FREED }
 pub fn is_write(kind: u8) -> bool { kind == EDIT || kind == COMMIT || kind == PUSH || kind == ADDED || kind == REMOVED }
 
@@ -174,7 +176,7 @@ pub fn Reel.add_session(mut r: Reel, s: Session, up: u32, root: str) -> u32 {
         let b = r.beats.len() - 1
         // The same file read twice in one go is still one touch.
         let twice = false
-        for k in r.beats[b].first..r.beats[b].end { if r.touches[k.to_u64()].place == place && r.touches[k.to_u64()].kind == t.kind { twice = true } }
+        for k in r.beats[b].first..r.beats[b].end { if r.touches[k.to_u64()].place == place && (r.touches[k.to_u64()].kind == t.kind || t.kind == FOUND) { twice = true } }
         if twice { continue }
         r.touches.push(Touch { place, kind: t.kind })
         r.beats[b].end += 1u32
@@ -223,7 +225,7 @@ pub fn Reel.counts(r: Reel, i: u64) -> bool {
     for k in b.first..b.end {
         let kind = r.touches[k.to_u64()].kind
         if r.only != 255u8 { if kind == r.only { return true }; continue }
-        if is_size(kind) || kind == PROMPT || kind == HANDOFF || (is_write(kind) && r.writes) || (kind == READ && r.reads) { return true }
+        if is_size(kind) || kind == PROMPT || kind == HANDOFF || (is_write(kind) && r.writes) || (is_look(kind) && r.reads) { return true }
     }
     false
 }
@@ -448,11 +450,16 @@ priv fn folder_of(t: Tree, mut known: Map<str, (u32, bool)>, path: str) -> (u32,
 pub fn Reel.settle(mut r: Reel, t: Tree) {
     r.spots.clear()
     let known: Map<str, (u32, bool)> = Map.new<str, (u32, bool)>()
+    // What only an output names may never have been a file.
+    let named: Vec<bool> = Vec.filled(r.places.len(), false)
+    for q in r.touches { if q.kind == FOUND { named[q.place.to_u64()] = true } }
+    for q in r.touches { if q.kind != FOUND { named[q.place.to_u64()] = false } }
     for p in r.places {
         let raw = std.bytes.of_str(p)
         let cut = std.bytes.rfind_byte(raw, '/') ?? 0
         let (up, whole) = folder_of(t, mut known, std.text.from_utf8_lossy(raw[0..cut]))
         // Only when its folder is still there. Otherwise the closest one that is stands for it.
+        if !whole && named[r.spots.len()] { r.spots.push((NONE, "")); continue }
         if !whole { r.spots.push((if p == std.text.from_utf8_lossy(t.root) { 0u32 } else if t.many() { t.on_map(raw).0 } else { up }, "")); continue }
         let kid = t.child(up, raw[(cut + 1)..raw.len()])
         r.spots.push(if kid != NONE { (kid, "") } else { (up, std.text.from_utf8_lossy(raw[(cut + 1)..raw.len()])) })

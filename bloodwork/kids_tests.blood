@@ -273,3 +273,60 @@ test "a card asks for its file again until that's there, and as long as its step
         let _ = Mutex.into_inner(move study)
     }
 }
+
+test "pointing at the overview on a card shows its card right beside that" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LexSys, DesktopSys, EventSys } {
+        for w in [960.0f32, 1240.0, 1700.0, 2560.0] {
+            let s = with_card(w)
+            let study = Mutex.new(Study {})
+            let high = s.inlays[0].high.to_f64()
+            let mark = s.inlays[0].scroll.overview(high)
+            let x = s.inlays[0].at_x + s.map_x_in(s.inlays[0]) + 40.0
+            s.over_card(0, true)
+            s.point_card(0, x, s.deck.fly.page.deck_top() + mark[mark.len() - 1].y + 2.0)
+            for _i in 0..90 { s.deck_on(16.0, false, study); s.inlays_on(16.0, study) }
+            let dk = s.inlays[0].clone()
+            assert dk.fly.from_map && dk.fly.of is .Some(.Turn(_))
+            let (from, wide) = s.fly_x_in(dk)
+            let map = s.map_x_in(dk)
+            // Its edge is a gap away from the overview, on the side of the list.
+            if dk.flip { assert std.f32.abs(map - FLY_GAP - (from + wide)) < 0.5 } else { assert std.f32.abs(from - MAP_W - FLY_GAP) < 0.5 }
+            let _ = Mutex.into_inner(move study)
+        }
+    }
+}
+
+test "cards that are open at the same time each get their own colours" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LexSys, DesktopSys, EventSys } {
+        let s = with_card()
+        let study = Mutex.new(Study {})
+        let text = Reader {}
+        text.take("command.sh", std.bytes.of_str("ls bread"))
+        text.colour_as(Vec.filled(8, 0u8))
+        s.deck.fly.page.of = 1; s.deck.fly.page.code = text.clone()
+        s.inlays[0].fly.page.of = 2; s.inlays[0].fly.page.code = text.clone()
+        let red = text.clone()
+        for n in mut red.inks { n.tint = 0xff0000 }
+        study.with { mut u => u.tinted = [TintAsk { of: 2, code: red.clone(), out: Reader {} }, TintAsk { of: 77, code: red.clone(), out: Reader {} }] }
+        // The first card looks first, and leaves those of the second one alone.
+        s.tint_fly(study)
+        assert s.deck.fly.page.code.inks_of(0)[0].tint != 0xff0000
+        s.swap_deck(1); s.tint_fly(study); s.swap_deck(1)
+        assert s.inlays[0].fly.page.code.inks_of(0)[0].tint == 0xff0000
+        assert study.with { mut u => u.tinted.len() == 0 }
+        let _ = Mutex.into_inner(move study)
+    }
+}
+
+test "what a helper does right now is in its row without the list being put together again" {
+    let l = with_helpers()
+    l.meet(Kid_ { key: 100, call: 2, title: "Look at the oven", busy: true, now: "Reading a.ts" })
+    l.join_kids()
+    let before = l.version
+    l.meet(Kid_ { key: 100, call: 2, title: "Look at the oven", busy: true, now: "Reading b.ts" })
+    let row = l.all[l.all.find_index({ e => e.d.id == 2 }) ?? 99]
+    assert l.version == before && Option.unwrap_or(row.inner.clone(), Inner {}).now == "Reading b.ts"
+    // One that's done changes more than that.
+    l.meet(Kid_ { key: 100, call: 2, title: "Look at the oven" })
+    assert l.version == before + 1
+}

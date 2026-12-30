@@ -8,15 +8,21 @@
 - See how long tools ran in every round, subagent and session, next to the total time and by kind of tool.
 - Subagents now have an overview and a summary of their own, and the map goes to where they work. The names at the top lead back out.
 - Added ⌘3 to ⌘9 to switch between your views.
-- Choose how much of a session you see, with the new slider below its steps: only your questions and the answers, which tools were used, a line for what was done in between, every step, or every step with all its files.
+- Choose how much of a session you see, with the new Detail button below the map: only your questions and the final answers, which tools were used, a line for what was done in between, every step, or every step with all its files.
 - The filters now work for the disk, too: show only 3D files, videos, or whatever is big or new.
 - The overview of a session now has a time ruler, so you can see what happened minutes, hours or days ago.
 - When a command works with several files, the map now shows all of them, tied to the step. That works for live sessions and in replays.
+- The map now shows the files that a command finds or complains about, such as search results, compiler errors, test files and what git changed. Each one is tied to the step, live and in replays.
+- A folder now has light going around its edge while a command, test or build runs there, also for subagents and in the background. It fills up when the progress is known, and turns green or red at the end.
+- Files that an agent changed now stay lit until they're committed.
+- Folders light up while a running command writes to them.
 - Search only projects, sessions, files or folders with the new buttons below the search field, or with `kind:project` and `kind:session`. Click a heading such as "412 files" to list all of them.
 - The app icon in the Dock and in the Windows taskbar now shows how the disk is while Bloodwork runs, with the same cells as the menu bar icon.
 
 ### Improved
 
+- Commands that name no file now show up in the folder they ran in, and files that a script works on show up as well.
+- Bloodwork now writes much less to the disk while agents are at work.
 - The buttons above the map now share one row with the buttons of the window, so lists and panels have more room.
 - The folders of the disk now lie side by side and use the whole window. Before, one big cell was around all of them.
 - The buttons above the map are now evenly spaced, with icons of the same size, and Sessions has a label.
@@ -35,6 +41,12 @@
 
 ### Fixed
 
+- Fixed crashes when pointing at steps, when projects come or go while a session is open, and with emoji or other special characters in messages.
+- Fixed the card of a subagent's overview opening in the wrong place.
+- Fixed missing colours in the code on cards, mostly those of subagents.
+- Fixed files that a command moved, removed or changed in place showing up as only read.
+- Fixed search patterns with a slash showing up as files.
+- Fixed short freezes while files change outside of projects, and while following a session with thousands of steps.
 - Fixed clicks between the buttons above the map reaching the map behind an open panel (Windows).
 - Fixed Bloodwork staying at "Catching up", and keeping the processor busy, while programs write a lot of files (macOS).
 - Fixed Bloodwork reading the same changes again at the next start when it was quit while busy.

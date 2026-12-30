@@ -12,16 +12,16 @@ pub const KEPT_: u32 = 0xace777
 pub const GONE: u32 = 0xf2a0b5
 
 pub fn kind_tint(kind: u8) -> u32 {
-    if kind == READ { LOOKED } else if kind == PROMPT || kind == HANDOFF { SAID } else if kind == COMMIT || kind == PUSH { KEPT_ } else if kind == REMOVED { GONE } else if kind == FREED { SHRANK } else { WROTE }
+    if kind == READ || kind == FOUND { LOOKED } else if kind == RAN { 0x9fd6e4 } else if kind == PROMPT || kind == HANDOFF { SAID } else if kind == COMMIT || kind == PUSH { KEPT_ } else if kind == REMOVED { GONE } else if kind == FREED { SHRANK } else { WROTE }
 }
 
 pub fn kind_verb(kind: u8) -> str {
-    if kind == PROMPT { "Asked" } else if kind == READ { "Read" } else if kind == EDIT { "Changed" } else if kind == COMMIT { "Committed" } else if kind == PUSH { "Pushed" }
+    if kind == PROMPT { "Asked" } else if kind == READ { "Read" } else if kind == FOUND { "Found" } else if kind == RAN { "Ran in" } else if kind == EDIT { "Changed" } else if kind == COMMIT { "Committed" } else if kind == PUSH { "Pushed" }
     else if kind == HANDOFF { "Handed over" } else if kind == ADDED { "Added" } else if kind == SWELLED { "Grew" } else if kind == FREED { "Shrank" } else { "Removed" }
 }
 
 /// What the reel adds to a frame, by place in the map's list of cells.
-pub struct Scene_ { pub heat: Vec<f64> = [], pub there: Vec<f64> = [], pub wires: Vec<Wire> = [] }
+pub struct Scene_ { pub heat: Vec<f64> = [], pub walls: Vec<Wall> = [], pub there: Vec<f64> = [], pub wires: Vec<Wire> = [] }
 
 /// Where a place is on screen: the cells that stand for it, and how much each of them does. As a cell
 /// opens it hands over to the one inside it.
@@ -326,6 +326,44 @@ priv fn moved_to(m: Msg, to: Vec<u64>) -> Msg {
     }
 }
 
+/// Takes a new list of projects. What's about one of them stays about the same one.
+pub fn App.new_projects(mut s: App, move all: Projects) {
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..all.list.len() { at.insert(all.list[i].path.clone(), i) }
+    let to: Vec<u64> = s.full.list.map({ p => at.get(p.path) ?? NOWHERE })
+    if s.reel.what is .Past(k) {
+        if k < to.len() && to[k] != NOWHERE { s.reel.what = .Past(to[k]) } else { s.untell() }
+    }
+    if s.awaited is .Past(k) { if k < to.len() && to[k] != NOWHERE { s.awaited = .Past(to[k]) } else { s.awaited = .Nothing; s.doing = "" } }
+    // The viewer still has the folder of one that's gone.
+    if s.reader.project < to.len() { s.reader.project = to[s.reader.project] }
+    s.quotes = in_projects(s.quotes, to)
+    s.found = in_projects(s.found, to)
+    s.full = move all
+}
+
+/// What leads somewhere in the new list of projects.
+priv fn in_projects(all: Vec<Goal>, to: Vec<u64>) -> Vec<Goal> {
+    let out: Vec<Goal> = []
+    for g in all {
+        let i = match g.go { .Tell(.Past(i)) | .TellTime(.Past(i), _) | .Read(i, _) | .ReadLine(i, _, _) | .ReadPath(i, _) => i, _ => NOWHERE }
+        if i == NOWHERE { out.push(g.clone()); continue }
+        if i >= to.len() || to[i] == NOWHERE { continue }
+        let k = to[i]
+        let n = g.clone()
+        n.go = match g.go.clone() {
+            .Tell(_) => .Tell(.Past(k))
+            .TellTime(_, t) => .TellTime(.Past(k), t)
+            .Read(_, f) => .Read(k, f)
+            .ReadLine(_, p, l) => .ReadLine(k, p, l)
+            .ReadPath(_, p) => .ReadPath(k, p)
+            other => other
+        }
+        out.push(move n)
+    }
+    out
+}
+
 /// Takes what the study read for the window.
 pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { LexSys, DesktopSys, EventSys, std.sys.Clock } {
     let known = s.told_of
@@ -353,7 +391,7 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
             .Chapters { file, lines, teller: _ } => { s.reel.name_chapters(file, lines, a.texts); s.watch.line.name_chapters(file, lines, a.texts); s.listed += 1 }
             .Took { file, helpers: _ } => { if s.reel.what is .One(_) && s.reel.lanes.len() > 0 { if s.reel.lanes[0].file == file { s.reel.took = a.took.clone(); s.listed += 1 } }
                 if s.watch.line.lanes.len() > 0 { if s.watch.line.lanes[0].file == file { s.watch.recap.took = a.took.clone() } } }
-            .Steps { file, helpers: _, teller: _, wide: _ } => { if s.watch.line.lanes.len() > 0 { if s.watch.line.lanes[0].file == file { for k in a.kids { s.watch.log.meet(k.clone()) }; s.watch.log.recall(std.mem.take(mut a.steps)) } } }
+            .Steps { file, helpers: _, teller: _, wide: _ } => { if s.watch.line.lanes.len() > 0 { if s.watch.line.lanes[0].file == file { if a.finds.len() > 0 { s.finds = a.finds.clone(); s.watch.line_told = u64.MAX; s.reel_again(live, study) }; for k in a.kids { s.watch.log.meet(k.clone()) }; s.watch.log.recall(std.mem.take(mut a.steps)) } } }
             .Said(q) => s.take_said(q, a.goals)
             .Ties { path, around: _ } => s.take_ties(path, a.ties.clone())
             .Wrote { path, root: _ } => { if path == s.tied_to { s.wrote = a.wrote.clone(); s.listed += 1 } }
@@ -397,12 +435,17 @@ priv fn App.show_text(mut s: App, name: str, text: str) needs { LexSys } {
 }
 
 /// The start of a text, as much as fits in `most` letters.
+/// How many bytes the first `n` letters take.
+pub fn first_letters(text: str, n: u64) -> u64 {
+    let raw = std.bytes.of_str(text)
+    let i: u64 = 0
+    for _k in 0..n { if i >= raw.len() { break }; i += 1; while i < raw.len() && raw[i] & 0xC0u8 == 0x80u8 { i += 1 } }
+    i
+}
+
 pub fn shorter(text: str, most: u64) -> str {
     if text.char_count() <= most { return text.clone() }
-    let raw = std.bytes.of_str(text)
-    let (i, n) = (0u64, 0u64)
-    while i < raw.len() && n < most - 1 { i += 1; while i < raw.len() && raw[i] & 0xC0u8 == 0x80u8 { i += 1 }; n += 1 }
-    "${std.text.from_utf8_lossy(raw[0..i])}…"
+    "${text[0..first_letters(text, most - 1)]}…"
 }
 
 priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

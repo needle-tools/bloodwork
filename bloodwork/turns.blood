@@ -77,13 +77,15 @@ pub fn Turn_.took(t: Turn_) -> i64 { std.num.max(0i64, t.ended - t.began) }
 priv const A_PART: u64 = 6
 priv fn Act.looks(a: Act) -> bool { a == .Read || a == .Search || a == .Web }
 
-/// Ends a turn. When only what the tools add up to is shown, that comes after what was said.
-priv fn Turn_.close(mut t: Turn_, mut r: Rows_, l: Log, detail: Detail, lead: u64) {
+/// Ends a turn. With the least detail that's only its answer, the last thing that was said, and what the tools before
+/// that add up to.
+priv fn Turn_.close(mut t: Turn_, mut r: Rows_, l: Log, detail: Detail, lead: u64, answer: u64) {
     if detail == .Tools && lead != NOWHERE && t.did > 0 {
         let sum = Turn_ { began: t.began, ended: t.ended, kinds: t.kinds.clone(), files: t.files, plus: t.plus, minus: t.minus, bad: t.bad, did: t.did, tools: t.tools, clocks: t.clocks.clone() }
         r.sums.insert(l.all[lead].d.id, move sum)
         t.add_row(mut r, lead, LOG_ROW)
     }
+    if answer != NOWHERE { t.said = r.rows.len(); t.add_row(mut r, answer, l.all[answer].tall()) }
     t.to = r.rows.len()
 }
 priv fn Turn_.add_row(mut t: Turn_, mut r: Rows_, i: u64, tall: f64) {
@@ -101,6 +103,8 @@ pub fn Log.rows_of(l: Log, asked: Vec<Chapter>, detail: Detail) -> Rows_ {
     let r = Rows_ {}
     // The first step of the turn, and the row that adds up the steps since something was said.
     let (lead, group) = (NOWHERE, NOWHERE)
+    let brief = detail == .Answers || detail == .Tools
+    let answer = NOWHERE
     let counted: Map<str, bool> = Map.new<str, bool>()
     let k: u64 = 0
     let now = Turn_ {}
@@ -116,7 +120,7 @@ pub fn Log.rows_of(l: Log, asked: Vec<Chapter>, detail: Detail) -> Rows_ {
                 now.ended = std.num.min(now.ended, asked[k].at)
                 now.tools.until(asked[k].at)
                 for c in mut now.clocks { c.1.until(asked[k].at) }
-                now.close(mut r, l, detail, lead); lead = NOWHERE; group = NOWHERE
+                now.close(mut r, l, detail, lead, answer); lead = NOWHERE; group = NOWHERE; answer = NOWHERE
                 if now.asked != NOWHERE || now.to > now.from { out.push(move now) }
                 now = Turn_ { asked: k, from: r.rows.len(), to: r.rows.len(), began: asked[k].at, ended: asked[k].at }
                 seen = Map.new<str, bool>()
@@ -130,8 +134,8 @@ pub fn Log.rows_of(l: Log, asked: Vec<Chapter>, detail: Detail) -> Rows_ {
         // What helpers do is theirs, but it was done for this question.
         if !(inside.get(l.all[i].by) ?? false) { continue }
         let own = l.all[i].by == here
-        if own && here != 0 && now.did > 0 && (act == .Say || (now.did >= A_PART && act.looks() && !was.looks())) {
-            now.close(mut r, l, detail, lead); lead = NOWHERE; group = NOWHERE; now.goes_on = true
+        if own && !brief && here != 0 && now.did > 0 && (act == .Say || (now.did >= A_PART && act.looks() && !was.looks())) {
+            now.close(mut r, l, detail, lead, answer); lead = NOWHERE; group = NOWHERE; now.goes_on = true
             // What still runs then has been counted.
             let next = Turn_ { from: r.rows.len(), to: r.rows.len(), began, ended: began, joins: true, said: now.said, tools: Clock_ { to: now.tools.to } }
             out.push(std.mem.replace(mut now, move next))
@@ -142,6 +146,7 @@ pub fn Log.rows_of(l: Log, asked: Vec<Chapter>, detail: Detail) -> Rows_ {
         now.ended = std.num.max(now.ended, ended)
         if own {
             if lead == NOWHERE && act != .Say { lead = i }
+            if act == .Say && brief { answer = i; continue }
             if act == .Say || detail == .Steps || detail == .Files { now.add_row(mut r, i, l.all[i].tall()); group = NOWHERE }
             else if detail == .Summaries && group == NOWHERE { group = i; counted = Map.new<str, bool>(); r.sums.insert(l.all[i].d.id, Turn_ { began, ended }); now.add_row(mut r, i, LOG_ROW) }
         } else if act == .Say || l.all[i].made { continue }
@@ -150,7 +155,7 @@ pub fn Log.rows_of(l: Log, asked: Vec<Chapter>, detail: Detail) -> Rows_ {
         now.count(l.all[i].d, mut seen)
         if group != NOWHERE { let id = l.all[group].d.id; let sum = r.sums.get(id) ?? Turn_ {}; sum.count(l.all[i].d, mut counted); sum.ended = std.num.max(sum.ended, ended); r.sums.insert(id, move sum) }
     }
-    now.close(mut r, l, detail, lead)
+    now.close(mut r, l, detail, lead, answer)
     if now.asked != NOWHERE || now.to > now.from { out.push(move now) }
     let y: f64 = 0.0
     for t in mut out { t.kinds.sort_by_key({ x => -x.1.to_i64() }); t.top = y; y += t.tall() + (if t.goes_on { 0.0 } else { TURN_GAP }) }
@@ -253,18 +258,16 @@ pub fn wrap_words(text: str, per: u64, most: u64) -> Vec<str> {
             let long_ = rest.char_count()
             // A long path starts right here instead of leaving most of a line empty.
             if n > 0 && n + 1 + long_ > per && long_ > 24 && n + 9 < per {
-                let head = std.bytes.of_str(shorter(rest, per - n))
-                let cut = head.len() - 3
-                out.push("$line ${std.text.from_utf8_lossy(head[0..cut])}")
+                let cut = first_letters(rest, per - n - 1)
+                out.push("$line ${rest[0..cut]}")
                 rest = "${rest[cut..rest.len()]}"; long_ = rest.char_count(); line = ""; n = 0
                 if out.len() > most { break }
             }
             if n > 0 && n + 1 + long_ > per { out.push(line); line = ""; n = 0; if out.len() > most { break } }
             // A path or a key may be longer than a line.
             while long_ > per {
-                let head = std.bytes.of_str(shorter(rest, per + 1))
-                let cut = head.len() - 3
-                out.push(std.text.from_utf8_lossy(head[0..cut]))
+                let cut = first_letters(rest, per)
+                out.push(rest[0..cut].clone())
                 rest = "${rest[cut..rest.len()]}"
                 long_ = rest.char_count()
                 if out.len() > most { break }

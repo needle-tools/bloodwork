@@ -30,7 +30,7 @@ pub fn Track.take_deeds(mut k: Track, all: Vec<Deed>, new: bool) {
         if d.act.changes() && d.path != "" && !d.bad { k.bursts.push(Burst { act: d.act, plus: d.plus, minus: d.minus, path: d.path.clone(), seed: d.id % 9973 }) }
         else if d.bad || d.act == .Test || d.act == .Build { k.ripples.push(Ripple { age: 0.0, tint: if d.bad { GONE } else { KEPT_ }, wide: 38.0 }) }
     }
-    k.seen = k.seen.filter({ id => all.any({ d => d.id == id }) })
+    k.seen.retain({ id => all.any({ d => d.id == id }) })
     k.deeds = all.clone()
 }
 
@@ -44,7 +44,7 @@ pub fn Track.at_work(k: Track) -> u64 { let n: u64 = 0; for d in k.deeds { if d.
 /// Goes on by `ms`. True while something is to be seen.
 pub fn Track.spark(mut k: Track, ms: f64) -> bool {
     let moving = false
-    if k.r.doing == .Running && k.here { k.spin += ms / 1000.0; moving = true }
+    if k.r.doing == .Running && k.here { k.spin += ms / 1000.0 }
     let n = k.been.len()
     for b in mut k.bursts {
         moving = true
@@ -55,7 +55,7 @@ pub fn Track.spark(mut k: Track, ms: f64) -> bool {
         if k.next.any({ x => x.has(path) }) || (n > 0 && k.part < 1.0 && k.been[n - 1].has(path)) { continue }
         for i in 0..n { for a in k.been[i].places() { if a.path == path && a.known { b.spot = a.spot; b.age = 0.0 } } }
     }
-    k.bursts = k.bursts.filter({ b => b.age < BURST_MS && b.waited < LONGEST_WAIT })
+    k.bursts.retain({ b => b.age < BURST_MS && b.waited < LONGEST_WAIT })
     moving
 }
 
@@ -104,28 +104,28 @@ pub fn Track.draw_bursts(k: Track, mut out: Vec<Wire>, much: f64, m: DiskMap) {
 
 /// While a command runs, arcs turn around the mark, one more for each command beside it, and a thin line
 /// closes once a minute.
-pub fn Track.draw_run(k: Track, mut out: Vec<Wire>, c: Pt, much: f64, now: i64, m: DiskMap) {
+pub fn Track.draw_run(k: Track, mut out: Vec<Wire>, c: Pt, much: f64, now: i64, m: DiskMap, big: f64) {
     let .Some(i) = k.current() else { return }
     if k.r.doing != .Running { return }
     let tint = k.deeds[i].act.tint()
     let turn = k.spin * 2.6
-    for q in 0..3 { push_arc(mut out, c, 13.5, turn + q.to_f64() * 2.0944, 1.15, 1.7, much * 0.95, tint, m) }
+    for q in 0..3 { push_arc(mut out, c, 13.5 * big, turn + q.to_f64() * 2.0944, 1.15, 1.7, much * 0.95, tint, m) }
     let n = std.num.min(k.at_work(), 6u64)
     for q in 0..n {
         // The ones beside it go around further out.
         let way = 0.0 - k.spin * 1.7 + q.to_f64() * 6.2832 / n.to_f64()
-        let p = Pt { x: c.x + std.f64.cos(way) * 19.0, y: c.y + std.f64.sin(way) * 19.0 }
-        push_line(mut out, p, p, 6.4, much * 0.25, tint, m)
-        push_line(mut out, p, p, 3.0, much, 0xffffffu32, m)
+        let p = Pt { x: c.x + std.f64.cos(way) * 19.0 * big, y: c.y + std.f64.sin(way) * 19.0 * big }
+        push_line(mut out, p, p, 6.4 * big, much * 0.25, tint, m)
+        push_line(mut out, p, p, 3.0 * big, much, 0xffffffu32, m)
     }
     // How much of it is done, when it says so.
     if k.going_now() is .Some(g) { if g.part() is .Some(part) {
-        push_arc(mut out, c, 24.0, 0.0, 6.2832, 1.6, much * 0.18, tint, m)
-        push_arc(mut out, c, 24.0, -1.5708, part * 6.2832, 2.2, much * 0.95, if g.failed > 0 { GONE } else { tint }, m)
+        push_arc(mut out, c, 24.0 * big, 0.0, 6.2832, 1.6, much * 0.18, tint, m)
+        push_arc(mut out, c, 24.0 * big, -1.5708, part * 6.2832, 2.2, much * 0.95, if g.failed > 0 { GONE } else { tint }, m)
         return
     } }
     let took = std.num.max(0i64, now - k.deeds[i].began)
-    if took > 3000 { push_arc(mut out, c, 24.0, -1.5708, (took % 60_000).to_f64() / 60_000.0 * 6.2832, 1.0, much * 0.55, tint, m) }
+    if took > 3000 { push_arc(mut out, c, 24.0 * big, -1.5708, (took % 60_000).to_f64() / 60_000.0 * 6.2832, 1.0, much * 0.55, tint, m) }
 }
 
 /// The words over a change.
@@ -223,8 +223,8 @@ pub fn App.live_rows(s: App, high: f64) -> Vec<LiveRow> {
     // Only of the one that's shown. The helpers it started have one row each.
     let l = s.watch.log
     let here = l.node()
-    open = open.filter({ a => (if s.watch.tracks[a.0].top() { 0 } else { s.watch.tracks[a.0].r.key }) == here && !(s.watch.tracks[a.0].deeds[a.1].act == .Helper && l.opens(s.watch.tracks[a.0].deeds[a.1].id) is .Some(_)) })
-    if l.kids.len() > 0 { runs = runs.filter({ g => let i = l.at.get(g.deed) ?? NOWHERE; if i != NOWHERE { l.all[i].by == here } else { here == 0 } }) }
+    open.retain({ a => (if s.watch.tracks[a.0].top() { 0 } else { s.watch.tracks[a.0].r.key }) == here && !(s.watch.tracks[a.0].deeds[a.1].act == .Helper && l.opens(s.watch.tracks[a.0].deeds[a.1].id) is .Some(_)) })
+    if l.kids.len() > 0 { runs.retain({ g => let i = l.at.get(g.deed) ?? NOWHERE; if i != NOWHERE { l.all[i].by == here } else { here == 0 } }) }
     if s.deck.scroll.tells { if s.said_now() is .Some(i) { out.push(live_row(l.all[i])) } }
     let helpers = l.at_work()
     for i in 0..helpers.len() {

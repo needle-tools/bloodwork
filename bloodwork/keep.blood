@@ -4,7 +4,9 @@
 namespace bloodwork
 
 priv const PROJECTS_MAGIC: u64 = 0x3230_4A50_534E_454Cu64
-priv const SESSIONS_MAGIC: u64 = 0x3530_5345_534E_454Cu64
+priv const SESSIONS_MAGIC: u64 = 0x3630_5345_534E_454Cu64
+/// The same without the files that a command found, and with what it removed as looked at.
+priv const OLD_SESSIONS: u64 = 0x3530_5345_534E_454Cu64
 priv const STUDY_MAGIC: u64 = 0x3230_5453_534E_454Cu64
 
 pub fn put_text(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len().to_u32()); b.push_bytes(std.bytes.of_str(s)) }
@@ -227,7 +229,8 @@ pub fn put_session(mut b: std.bytes.Bytes, s: Session) {
 /// Empty when the file is no good.
 pub fn unpack_sessions(raw: [u8]) -> Vec<Session> {
     let e = Eye {}
-    if e.whole(raw) != SESSIONS_MAGIC { return [] }
+    let kind = e.whole(raw)
+    if kind != SESSIONS_MAGIC && kind != OLD_SESSIONS { return [] }
     let out: Vec<Session> = []
     for _i in 0..e.count(raw) {
         let s = Session { teller: teller_of(e.whole(raw)) }
@@ -246,10 +249,12 @@ pub fn unpack_sessions(raw: [u8]) -> Vec<Session> {
             let t = Step { at: e.whole(raw).to_i64(), line: e.whole(raw), place: e.short(raw), kind: 0u8 }
             let k = e.short(raw)
             t.kind = (k & 255u32).to_u8(); t.outcome = ((k >> 8u32) & 255u32).to_u8()
-            if !e.ok || t.place.to_u64() >= s.places.len() || t.kind > HANDOFF || t.outcome > UNCHANGED { return [] }
+            if !e.ok || t.place.to_u64() >= s.places.len() || (t.kind > HANDOFF && t.kind != REMOVED && t.kind != FOUND && t.kind != RAN) || t.outcome > UNCHANGED { return [] }
             s.steps.push(t)
         }
         if s.steps.len() > 0 { s.began = s.steps[0].at; s.ended = s.steps[s.steps.len() - 1].at }
+        // It's read again as soon as anyone looks.
+        if kind == OLD_SESSIONS { s.old = true; s.changed = -1 }
         out.push(move s)
     }
     if !e.ok || e.at != raw.len() { return [] }

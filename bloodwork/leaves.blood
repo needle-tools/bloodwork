@@ -161,6 +161,7 @@ pub fn run_leaves(study: Mutex<Study>, model: Model, words: str, places: str) ne
         }
         for m in more {
             if m is .Said(_) { continue }
+            let round = study.with { mut s => s.round }
             let a = if m is .Ties { path, around } { ties_of(study, path, around, m, git) } else if m is .Pasts { wants, disk } {
                 let moves: Option<Vec<Moved>> = if disk { .Some(try { Places.unpack(std.sys.Fs.read(places)?).story() } catch { std.sys.IoError { .. } => [] }) } else { .None }
                 Answer { to: .Pasts { wants: [], disk }, pasts: read_pasts(git, wants), moves }
@@ -174,7 +175,8 @@ pub fn run_leaves(study: Mutex<Study>, model: Model, words: str, places: str) ne
             } else { answer_to(m, git) }
             // A long session has thousands of messages, and the window would stand still while it broke them into lines.
             if m is .Steps { file: _, helpers: _, teller: _, wide } { let widths = Widths {}; for e in mut a.steps { if e.by == 0 { let _ = e.break_up(wide, { t, k => widths.of(t, k) }) } } }
-            study.with { mut s => s.answers.push(std.mem.replace(mut a, Answer { to: m.clone() })) }
+            // Connections go by place in the list of projects, and the window asks again after that has changed.
+            study.with { mut s => if !(m is .Ties { .. }) || s.round == round { s.answers.push(std.mem.replace(mut a, Answer { to: m.clone() })) } }
         }
         DesktopSys.send('l')
     }

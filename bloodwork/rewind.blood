@@ -80,14 +80,40 @@ pub fn App.load_line(mut s: App, root: str, study: Mutex<Study>) needs { EventSy
     if s.watch.line.chapters.len() > 0 { s.watch.line.ask_chapters(study) }
 }
 
+/// Adds a session with what its commands found, once that's known.
+priv fn App.add_whole(s: App, mut r: Reel, one: Session, up: u32, root: str) -> u32 {
+    if s.finds.find_index({ f => f.file == one.file }) is .Some(k) { return r.add_session(one.with_finds(s.finds[k]), up, root) }
+    r.add_session(one, up, root)
+}
+
 pub fn App.reel_of_one(s: App, i: u64, root: str, study: Mutex<Study>) -> Reel {
     let r = Reel { what: .One(i) }
     study.with { mut u => if i < u.sessions.len() && i < u.briefs.len() {
         r.title = u.sessions[i].title.clone()
-        let lane = r.add_session(u.sessions[i], NONE, root)
-        for k in u.briefs[i].kids { let _ = r.add_session(u.sessions[k], lane, root) }
+        let lane = s.add_whole(mut r, u.sessions[i], NONE, root)
+        for k in u.briefs[i].kids { let _ = s.add_whole(mut r, u.sessions[k], lane, root) }
     } }
     r
+}
+
+/// Puts what commands found into the replay that's shown. That's part of the steps that found it, so everything else
+/// stays as it is.
+pub fn App.reel_again(mut s: App, live: Mutex<Live>, study: Mutex<Study>) {
+    let .One(i) = s.reel.what else { return }
+    let root = live.with { mut l => std.text.from_utf8_lossy(l.index.tree.root) }
+    let r = s.reel_of_one(i, root, study)
+    r.order()
+    if s.reel.take_places(move r) { live.with { mut l => s.reel.settle(l.index.tree) } }
+}
+
+/// Takes the places of the same steps from `r`. False when those aren't the same.
+pub fn Reel.take_places(mut q: Reel, move r: Reel) -> bool {
+    if r.beats.len() != q.beats.len() || r.lanes.len() != q.lanes.len() { return false }
+    for i in 0..r.beats.len() { if r.beats[i].source != q.beats[i].source || r.beats[i].lane != q.beats[i].lane { return false } }
+    if q.picked is .Some(p) { q.picked = r.places.find_index({ x => x == q.places[p] }) }
+    q.beats = std.mem.take(mut r.beats); q.touches = std.mem.take(mut r.touches)
+    q.places = std.mem.take(mut r.places); q.place_at = r.place_at.clone()
+    true
 }
 
 /// Leaves what's going on now, and plays from a beat of the one that's followed.

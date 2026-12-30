@@ -178,7 +178,7 @@ priv fn repos_of(all: Vec<Session>, who: Vec<u64>, changes: bool) -> Vec<str> ne
     let much: Vec<(str, u64)> = []
     for i in who {
         let per: Vec<u64> = Vec.filled(all[i].places.len(), 0)
-        for t in all[i].steps { if t.kind == EDIT || t.kind == COMMIT || (!changes && t.kind == READ) { per[t.place.to_u64()] += 1 } }
+        for t in all[i].steps { if t.kind == EDIT || t.kind == REMOVED || t.kind == COMMIT || (!changes && t.kind == READ) { per[t.place.to_u64()] += 1 } }
         for k in 0..per.len() {
             if per[k] == 0 { continue }
             let root = repo_of(all[i].places[k], mut known)
@@ -371,7 +371,7 @@ priv fn show_session(a: Asked, dir: str, home: str, model: Model, now: i64) -> u
     let (edits, commits, reads): (Vec<(str, u64)>, u64, u64) = ([], 0, 0)
     for k in who {
         let per: Vec<u64> = Vec.filled(t.all[k].places.len(), 0)
-        for p in t.all[k].steps { if p.kind == EDIT { per[p.place.to_u64()] += 1 } else if p.kind == COMMIT && p.outcome != FAILED && p.outcome != UNCHANGED { commits += 1 } else if p.kind == READ { reads += 1 } }
+        for p in t.all[k].steps { if p.kind == EDIT || p.kind == REMOVED { per[p.place.to_u64()] += 1 } else if p.kind == COMMIT && p.outcome != FAILED && p.outcome != UNCHANGED { commits += 1 } else if p.kind == READ { reads += 1 } }
         for q in 0..per.len() { if per[q] > 0 { let path = t.all[k].places[q].clone(); if edits.find_index({ e => e.0 == path }) is .Some(x) { edits[x].1 += per[q] } else { edits.push((path, per[q])) } } }
     }
     // Files of projects first: what a shell writes to most is logs.
@@ -610,7 +610,7 @@ priv fn show_left(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 n
     let own: Vec<str> = []
     for f in scratch_folders(t.all) { if f.0 == s.id { own.push(f.1.clone()) } }
     // Repositories in its temporary folder are counted with that.
-    roots = roots.filter({ r => !own.any({ o => r.starts_with("$o/") }) })
+    roots.retain({ r => !own.any({ o => r.starts_with("$o/") }) })
     let next = std.sync.Atomic.new(0u64)
     let lanes = std.tasks.run_workers<Vec<Trace>>(std.num.max(1, std.num.min(4, roots.len())), { _lane =>
         let out: Vec<Trace> = []
@@ -842,7 +842,7 @@ priv fn show_spare(a: Asked, dir: str, home: str, now: i64) -> u8 needs { FileSy
     let sum: i64 = 0
     for h in heaps { sum += h.bytes; for q in h.piles { rows.push((q.bytes, path_str(t, q.id), h.kind.clone(), q.project)) } }
     // A folder can be gone since then.
-    rows = rows.filter({ r => try { std.sys.Fs.exists(r.1)? } catch { _ => false } })
+    rows.retain({ r => try { std.sys.Fs.exists(r.1)? } catch { _ => false } })
     rows.sort_by_key({ r => -r.0 })
     let most = if a.limit > 0 { a.limit } else { 20 }
     let shared: Vec<(i64, str)> = []

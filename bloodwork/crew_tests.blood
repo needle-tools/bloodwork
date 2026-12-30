@@ -231,3 +231,34 @@ test "names on the map are drawn below the panels, and the card at the pointer a
         assert layer_at(sh, 700.0 + CARD_PAD + 21.0) == .Some(2)
     }
 }
+
+test "a history that's open stays with its project when the list of projects changes" {
+    provide { DesktopSys } {
+        let s = office()
+        s.reel.what = .Past(4); s.awaited = .Past(1); s.reader.project = 5
+        s.found = [Goal { name: "Bread", about: "", icon: "", go: .Tell(.Past(3)) }, Goal { name: "Cake", about: "", icon: "", go: .Read(0, 7u32) }]
+        let fewer = s.full.clone()
+        fewer.list = s.full.list[1..6].to_vec()
+        s.new_projects(fewer.clone())
+        assert s.reel.what == .Past(3) && s.awaited == .Past(0) && s.reader.project == 4
+        // What led to one that's gone goes with it.
+        assert s.found.len() == 1 && s.found[0].go == .Tell(.Past(2))
+        fewer.list.truncate(1)
+        s.new_projects(fewer.clone())
+        assert s.reel.what == .Nothing && s.awaited == .Past(0) && s.reader.project == NOWHERE
+    }
+}
+
+test "a step about the folder of a project itself opens that project" {
+    provide { DesktopSys, LexSys, std.sys.Host } {
+        let s = office()
+        let study = Mutex.new(Study {})
+        s.read_full("/work/p2", false, study)
+        assert s.reader.open && s.reader.project == 2
+        // Outside of them the folder comes from the path, whatever is selected.
+        s.file = "a-very-long-name-of-a-file.ts"
+        s.read_full("/else/a.ts", false, study)
+        assert s.reader.root == "/else" && s.reader.path == "a.ts" && s.reader.project == NOWHERE
+        let _ = Mutex.into_inner(move study)
+    }
+}

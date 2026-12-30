@@ -69,7 +69,9 @@ pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u
                 // Ours of opencode's are written anew each time.
                 if work_[i].0.teller == .OpenCode || is_packed(work_[i].0.file) { s = Session {} }
                 let before = if work_[i].0.size < s.done { Session {} } else { s.clone() }
+                s.brief = true
                 read_one(mut s, work_[i].0)
+                if before.old { s.look_again(before, work_[i].0) }
                 let pages = s.said.pages(s.file, before.done, s.done)
                 s.said = Words {}
                 // Without them it would never be found, so it's read again next time.
@@ -86,6 +88,22 @@ pub fn read_transcripts(move known: Vec<Session>, now: Vec<Transcript>, lanes: u
 }
 
 priv fn append_in_turn(turn: Mutex<bool>, path: str, pages: std.bytes.Bytes) -> bool needs { std.sys.Fs } { turn.with { mut _on => append_words(path, pages.view_of()) } }
+
+/// Reads a session from its start again for its steps, when they were kept by a version that knew less of them. What was
+/// said is known already, and what that is about.
+priv fn Session.look_again(mut s: Session, before: Session, t: Transcript) needs { std.sys.Fs, UnpackSys } {
+    s.old = false
+    // Those were read as a whole anyway.
+    if before.done == 0 || t.size < before.done || t.teller == .OpenCode || is_packed(t.file) { return }
+    let all = Session { teller: t.teller, brief: true }
+    read_one(mut all, t)
+    if all.asks.len() != s.asks.len() { return }
+    s.steps = std.mem.take(mut all.steps)
+    s.places = std.mem.take(mut all.places)
+    // These say which of the steps still wait for an answer.
+    s.waiting = std.mem.take(mut all.waiting)
+    s.done_reading()
+}
 
 priv fn read_one(mut s: Session, t: Transcript) needs { std.sys.Fs, UnpackSys } {
     s.file = t.file.clone()
@@ -168,7 +186,7 @@ pub fn brief(all: Vec<Session>, roots: Vec<str>) -> Vec<Brief> {
         for p in s.places { owner.push(if root_of(at, p) is .Some(k) { k } else { NOWHERE }) }
         let much: Vec<(u64, u64)> = []
         for t in s.steps {
-            if t.kind == EDIT { b.edits += 1 } else if t.kind == READ { b.reads += 1 } else if t.kind == COMMIT { b.commits += 1 }
+            if t.kind == EDIT || t.kind == REMOVED { b.edits += 1 } else if t.kind == READ { b.reads += 1 } else if t.kind == COMMIT { b.commits += 1 }
             let k = owner[t.place.to_u64()]
             if k == NOWHERE { continue }
             b.did(t.at, k.to_u32(), t.kind)
@@ -218,7 +236,7 @@ pub enum Ask {
     Steps { file: str, helpers: Vec<str>, teller: Teller, wide: f32 }
 }
 
-pub struct Answer { pub to: Ask, pub wrote: Vec<Wrote_> = [], pub history: History = History {}, pub text: str = "", pub at: i64 = 0, pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [], pub texts: Vec<str> = [], pub pasts: Vec<Past_> = [], pub moves: Option<Vec<Moved>> = .None, pub took: Took = Took {}, pub steps: Vec<Done_> = [], pub kids: Vec<Kid_> = [] }
+pub struct Answer { pub to: Ask, pub finds: Vec<Session> = [], pub wrote: Vec<Wrote_> = [], pub history: History = History {}, pub text: str = "", pub at: i64 = 0, pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [], pub texts: Vec<str> = [], pub pasts: Vec<Past_> = [], pub moves: Option<Vec<Moved>> = .None, pub took: Took = Took {}, pub steps: Vec<Done_> = [], pub kids: Vec<Kid_> = [] }
 
 priv const MOST_HISTORY: u64 = 268_435_456
 priv const MOST_LINE: u64 = 8_388_608
@@ -236,7 +254,7 @@ pub fn answer_to(a: Ask, git: str) -> Answer needs { std.tasks.Tasks, UnpackSys,
         }
         .Said(_) | .Pasts { .. } => {}
         .Took { file, helpers } => { out.took = took_of(hear_session(file, helpers)) }
-        .Steps { file, helpers, teller, wide: _ } => { let r = read_log(file, helpers, teller); out.steps = std.mem.take(mut r.0); out.kids = r.1.clone() }
+        .Steps { file, helpers, teller, wide: _ } => { let r = read_log(file, helpers, teller); out.finds = std.mem.take(mut r.2); out.steps = std.mem.take(mut r.0); out.kids = r.1.clone() }
         .Ties { path: _, around: _ } => {}
         .Wrote { path, root } => { if git_in(git, root, ["log", "-4", "--no-merges", "--format=%ct%x09%an%x09%s", "--", path.clone()]) is .Some(raw) { out.text = std.text.from_utf8_lossy(raw) } }
         .Changes { root, base, head } => { if git_in(git, root, churn_args(base, head, ["--numstat", "-z"])) is .Some(raw) { out.churn = read_churn(raw) } }
@@ -483,7 +501,7 @@ priv fn news_in(known: Vec<Session>, now: Vec<Transcript>) -> u64 {
     let sum: u64 = 0
     for t in now {
         let k = at.get(t.file) ?? NOWHERE
-        if k == NOWHERE { sum += t.size + 1 } else if known[k].changed != t.changed { sum += if is_packed(t.file) { t.size } else if t.size > known[k].done { t.size - known[k].done } else { 1 } }
+        if k == NOWHERE { sum += t.size + 1 } else if known[k].old { sum += t.size + 1 } else if known[k].changed != t.changed { sum += if is_packed(t.file) { t.size } else if t.size > known[k].done { t.size - known[k].done } else { 1 } }
     }
     if now.len() < known.len() && sum == 0 { 1 } else { sum }
 }

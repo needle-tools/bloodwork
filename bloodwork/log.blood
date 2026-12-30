@@ -30,6 +30,8 @@ pub struct Log {
     pub all: Vec<Done_> = []
     at: Map<u64, u64> = Map.new<u64, u64>()
     pub version: u64 = 0
+    /// Steps are at other places now than when the list was put together.
+    pub moved: bool = false
     /// What was done before anyone looked has been asked for.
     pub asked: bool = false
     pub whole: bool = false
@@ -140,6 +142,7 @@ priv const SAID_TOP: f64 = 8.0
 priv const SAID_MOST: u64 = 3
 
 fn Log.put_in_line(mut l: Log) {
+    l.moved = true
     l.all.sort_by_key({ e => in_line(e.d) })
     l.at = Map.new<u64, u64>()
     for i in 0..l.all.len() { l.at.insert(l.all[i].d.id, i) }
@@ -206,9 +209,10 @@ priv fn in_file_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <
 priv const READ_LANES: u64 = 6
 
 /// Reads a whole transcript for all that was done in it, and those of its helpers.
-pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> (Vec<Done_>, Vec<Kid_>) needs { UnpackSys, std.sys.Fs, std.tasks.Tasks } {
+pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> (Vec<Done_>, Vec<Kid_>, Vec<Session>) needs { UnpackSys, std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<Done_> = []
     let kids: Vec<Kid_> = []
+    let finds: Vec<Session> = []
     for i in 0..(helpers.len() + 1) {
         let f = if i == 0 { file.clone() } else { helpers[i - 1].clone() }
         try {
@@ -220,6 +224,8 @@ pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> (Vec<Done_>, Ve
                 let _ = a.take(map.view_of())
                 try { map.close()? } catch { _ => {} }
             }
+            let found = a.s.finds()
+            if found.steps.len() > 0 { found.file = f.clone(); finds.push(move found) }
             let by = if i == 0 { 0 } else { mark_of(std.bytes.of_str(f)) }
             if i > 0 { let m = started_by(f); kids.push(Kid_ { key: by, call: m.0, title: if m.1 != "" { m.1.clone() } else { a.s.title.clone() } }) }
             for d in a.past { out.push(Done_ { d: d.clone(), top: i == 0, by }) }
@@ -227,7 +233,7 @@ pub fn read_log(file: str, helpers: Vec<str>, teller: Teller) -> (Vec<Done_>, Ve
             for d in a.words { out.push(Done_ { d: d.clone(), top: i == 0, by }) }
         } catch { std.sys.IoError { .. } => {} }
     }
-    (out, kids)
+    (out, kids, finds)
 }
 
 /// Keeps the steps of the session one looks at.
@@ -264,6 +270,12 @@ pub fn App.deck_on(mut s: App, ms: f64, fresh: bool, study: Mutex<Study>) needs 
     let now: [u64; 4] = [s.watch.log.version * 4096 + s.log_w().to_u64(), s.watch.line_told, s.watch.line.chapters.len() * 1000 + named, s.settings.detail.at()]
     let high = s.log_h().to_f64()
     let new = s.deck.scroll.of != now
+    // Putting it together takes a while for thousands of steps. What's new at the end waits a little then, so that this
+    // never takes more than a fifth of the time.
+    let began = std.perf.now_ns()
+    let was = s.deck.scroll.of
+    let grew = was[0] % 4096 == now[0] % 4096 && was[1] == now[1] && was[2] == now[2] && was[3] == now[3]
+    if new && grew && !inner && !fresh && !s.watch.log.moved && !s.headless && began < s.deck.made_at + 4 * s.deck.made_ns { new = false; s.easing = true }
     if new || s.deck.unbroken {
         s.deck.scroll.of = now
         // The one on the card has the same steps, which are put together already.
@@ -288,6 +300,8 @@ pub fn App.deck_on(mut s: App, ms: f64, fresh: bool, study: Mutex<Study>) needs 
         for i in made.rows { ids.push(s.watch.log.all[i].d.id) }
         s.deck.scroll.take(std.mem.take(mut made.turns), std.mem.take(mut made.rows), move ids, high, std.mem.replace(mut made.sums, Map.new<u64, Turn_>()))
     }
+    if new && !inner { s.watch.log.moved = false }
+    if new { s.deck.made_at = std.perf.now_ns(); s.deck.made_ns = s.deck.made_at - began }
     if !inner { s.land() }
     // The block of what goes on now is as high as that takes, and the steps before it make room.
     if s.deck.unbroken { s.fading = true }
@@ -320,11 +334,9 @@ pub fn App.row_span(s: App, id: u64) -> (f64, f64) { let high = s.log_h().to_f64
 pub fn App.log_h(s: App) -> f32 { s.log_h_in(s.deck) }
 fn App.log_h_in(s: App, dk: Deck) -> f32 { if dk.level > 0 { dk.high } else { s.fly_h() } }
 /// How high a card can be, which is as high as the list of the session.
-fn App.fly_h(s: App) -> f32 { std.f32.max(90.0, std.f32.min(640.0, s.h - TOP_H - s.watch_h() - 40.0 - LIST_LOW)) }
+fn App.fly_h(s: App) -> f32 { std.f32.max(90.0, std.f32.min(640.0, s.h - TOP_H - s.watch_h() - 40.0 - LOG_LOW)) }
 /// Between the list and the sessions below it.
 pub const LOG_LOW: f32 = 10.0
-/// The same with the choice of detail between them.
-pub const LIST_LOW: f32 = LOG_LOW + DETAIL_H + DETAIL_GAP
 
 /// A list of steps with its overview and the card at the pointer, and how all of that stands.
 pub struct Deck {
@@ -332,6 +344,9 @@ pub struct Deck {
     pub fly: Flyout = Flyout {}
     /// Some of what was said has no lines for this width yet.
     pub unbroken: bool = false
+    /// When the list was put together last, and how long that took.
+    pub made_at: u64 = 0
+    pub made_ns: u64 = 0
     pub dive: Dive = Dive { much: 1.0 }
     /// Of a helper: which one, and all it did. And what goes on now.
     pub about: Vec<Chapter> = []
@@ -406,7 +421,6 @@ priv fn draw_log(s: App, mut v: ui.View<Msg>) {
         for d in s.inlays { draw_fly(s, d, mut v, high); draw_fly_hold(s, d, mut v) }
         pages_here(mut v)
     }
-    draw_detail(s, mut v, side, wide)
 }
 
 priv fn draw_log_row(s: App, dk: Deck, mut v: ui.View<Msg>, side: f32, wide: f32, high: f32) {
@@ -699,7 +713,7 @@ pub fn fitting(all: Vec<(str, u32)>, room: f32) -> Vec<(str, u32)> {
         let long_: f32 = 0.0
         for f in out { long_ += f.0.char_count().to_f32() * MONO_NARROW + 10.0 }
         if long_ - 10.0 <= room { break }
-        out = out.filter({ f => !(match kind {
+        out.retain({ f => !(match kind {
             0 => f.0.ends_with(" steps") || f.0 == "1 step"
             1 => f.0.ends_with(" files") || f.0 == "1 file"
             2 => f.0.starts_with("−")

@@ -233,7 +233,7 @@ pub fn Reel.main_of(r: Reel, i: u64) -> Option<Touch> {
         let t = r.touches[q.to_u64()]
         // The first one that's on the map: it changed most.
         if is_size(t.kind) { if out is .None && (r.spots.len() != r.places.len() || r.spots[t.place.to_u64()].0 != NONE) { out = .Some(t) }; continue }
-        if t.kind == READ && r.reads && out is .None { out = .Some(t) }
+        if is_look(t.kind) && r.reads && out is .None { out = .Some(t) }
         if (t.kind == EDIT || t.kind == ADDED || t.kind == REMOVED) && r.writes { return .Some(t) }
     }
     out
@@ -276,11 +276,11 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
         let b = r.beats[i]
         for k in b.first..std.num.min(b.end, b.first + 60u32) {
             let q = r.touches[k.to_u64()]
-            if (q.kind == READ && !r.reads) || (is_write(q.kind) && !r.writes) || q.kind == PROMPT || q.kind == HANDOFF || q.kind == COMMIT || q.kind == PUSH { continue }
+            if (is_look(q.kind) && !r.reads) || (is_write(q.kind) && !r.writes) || q.kind == PROMPT || q.kind == HANDOFF || q.kind == COMMIT || q.kind == PUSH { continue }
             let p = q.place.to_u64()
             want[p] = std.f64.max(want[p], light)
             // Where a trail begins there was no hit.
-            if c.glows[p].age > 1.0e8 { c.glows[p].read = q.kind == READ && c.done[p] == 0u32 }
+            if c.glows[p].age > 1.0e8 { c.glows[p].read = is_look(q.kind) && c.done[p] == 0u32 }
         }
     }
     // What has grown stays lit, the brighter the more it is.
@@ -463,8 +463,8 @@ priv fn Chase.hit_all(mut c: Chase, r: Reel, i: u64, force: f64) {
         let q = r.touches[k.to_u64()]
         if q.kind == PROMPT || q.kind == HANDOFF { continue }
         // Ten gigabytes make a bigger wave than a hundred megabytes.
-        let size = if is_size(q.kind) { 0.35 + 0.65 * cell_level(std.num.max(q.much, -q.much)).to_f64() / 100.0 } else if q.kind == READ { 0.6 } else { 1.0 }
-        c.glows[q.place.to_u64()].hit(force * size, q.kind == READ)
+        let size = if is_size(q.kind) { 0.35 + 0.65 * cell_level(std.num.max(q.much, -q.much)).to_f64() / 100.0 } else if q.kind == FOUND { 0.4 } else if is_look(q.kind) { 0.6 } else { 1.0 }
+        c.glows[q.place.to_u64()].hit(force * size, is_look(q.kind))
         c.glows[q.place.to_u64()].sized = is_size(q.kind)
         c.glows[q.place.to_u64()].less = q.kind == FREED
         if q.kind == COMMIT || q.kind == PUSH { c.glows[q.place.to_u64()].read = false }
@@ -527,7 +527,7 @@ pub fn Chase.fan_at(c: Chase, r: Reel) -> (u64, Spot, Vec<FanEnd>) {
     for k in r.beats[i].first..std.num.min(r.beats[i].end, r.beats[i].first + 60u32) {
         let t = r.touches[k.to_u64()]
         let wrote = t.kind == EDIT || t.kind == ADDED || t.kind == REMOVED
-        if t.place == q.place || !(if wrote { r.writes } else { t.kind == READ && r.reads }) || !c.glows[t.place.to_u64()].known { continue }
+        if t.place == q.place || !(if wrote { r.writes } else { is_look(t.kind) && r.reads }) || !c.glows[t.place.to_u64()].known { continue }
         if out.find_index({ e => e.key == t.place.to_u64() }) is .Some(n) { out[n].wrote = out[n].wrote || wrote; continue }
         out.push(FanEnd { key: t.place.to_u64(), spot: c.glows[t.place.to_u64()].seat, wrote })
     }
@@ -647,8 +647,8 @@ pub fn App.reel_on(s: App, t: Tree, m: DiskMap) -> Scene_ {
         if light < 0.012 { continue }
         let part = smooth(r.cursor - i.to_f64() + 1.0)
         let way = bend(x, y)
-        let tint = if q.kind == READ { LOOKED } else { WROTE }
-        push_bend(mut ways, if part < 1.0 && r.cursor < i.to_f64() && c.wake <= r.cursor { cut_bend(way, part) } else { way }, 0.7 + 1.9 * light, light * (if q.kind == READ { 0.55 } else { 0.85 }), blend(tint, 0x0a0e11u32, 0.7, 1.0), blend(tint, 0xffffffu32, 0.08 * light, 1.0), m)
+        let tint = if is_look(q.kind) { LOOKED } else { WROTE }
+        push_bend(mut ways, if part < 1.0 && r.cursor < i.to_f64() && c.wake <= r.cursor { cut_bend(way, part) } else { way }, 0.7 + 1.9 * light, light * (if is_look(q.kind) { 0.55 } else { 0.85 }), blend(tint, 0x0a0e11u32, 0.7, 1.0), blend(tint, 0xffffffu32, 0.08 * light, 1.0), m)
     }
     for n in 0..ways.len() { out.wires.push(ways[ways.len() - 1 - n]) }
     c.fans.draw(m, much * c.calm(), WROTE, LOOKED, mut out.wires)

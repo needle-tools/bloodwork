@@ -14,6 +14,8 @@ priv const REMIND_MS: f64 = 9000.0
 /// A place a session has been: a folder of the index and perhaps a file in it, where that is on the map
 /// once that's known, and whether something was changed there.
 pub struct Stay { pub path: str, pub kind: u8, pub folder: u32 = NONE, pub file: str = "", pub spot: Spot = Spot {}, pub known: bool = false, pub kept: f64 = 0.0
+    /// How long ago the mark came there, or came again.
+    pub age: f64 = 1.0e9
     /// The other places of the same step.
     pub also: Vec<Stay> = []
 }
@@ -42,7 +44,7 @@ pub fn stops_of(hops: Vec<Hop>) -> Vec<Stay> {
         let n = out.len()
         if n == 0 || whole || h.at == 0 || h.at != last { out.push(move s); last = if whole { 0 } else { h.at }; continue }
         if out[n - 1].path == s.path { if is_write(s.kind) { out[n - 1].kind = s.kind }; continue }
-        if out[n - 1].also.find_index({ b => b.path == s.path }) is .Some(k) { if !is_write(s.kind) || is_write(out[n - 1].also[k].kind) { continue }; out[n - 1].also = out[n - 1].also.filter({ b => b.path != s.path }) }
+        if out[n - 1].also.find_index({ b => b.path == s.path }) is .Some(k) { if !is_write(s.kind) || is_write(out[n - 1].also[k].kind) { continue }; out[n - 1].also.retain({ b => b.path != s.path }) }
         if is_write(s.kind) && !is_write(out[n - 1].kind) {
             let was = std.mem.replace(mut out[n - 1], move s)
             let rest = std.mem.take(mut was.also)
@@ -90,6 +92,11 @@ pub struct Track {
     /// Lines to all files of a step, and which stop it's at.
     pub fans: Fans = Fans {}
     stop: u64 = 1
+    /// What runs, what has changed since the last commit, and how long it has been at work.
+    pub toils: Vec<Toil> = []
+    pub embers: Vec<Ember> = []
+    pub glints: Vec<Glint> = []
+    breath: f64 = 0.0
 }
 
 priv struct Tag_ { x: f32, y: f32, w: f32, icon: str, text: str, tint: u32, alpha: f32, key: u64, of: u64 = 0 }
@@ -129,6 +136,8 @@ pub struct Watch {
     pub recap: Recap = Recap {}
     /// Where to go once all of it is there: a line of the transcript, and when that was, or 0 until it's known.
     pub land: Option<(u64, i64)> = .None
+    /// Folders in which something was written since the last frame.
+    pub stirred: Vec<u32> = []
 }
 
 /// Places that are remembered, steps in the line below, and places it may be behind.
@@ -197,10 +206,13 @@ pub fn Watch.take(mut w: Watch, all: Vec<Runner>) {
         let was = w.tracks[i].r.doing
         w.tracks[i].r = Runner { key: r.key, root: r.root, call: r.call, file: r.file.clone(), title: r.title.clone(), doing: r.doing, what: r.what.clone(), since: r.since, going: r.going.clone(), words: r.words.clone() }
         w.tracks[i].take_deeds(r.deeds, new)
+        // What was changed before the next question isn't about that.
+        if !new && was == .Finished && r.doing != .Finished { for e in mut w.tracks[i].embers { e.ended = true } }
         if !new && was != r.doing && tops && (r.doing == .Asking || r.doing == .Finished) { w.tracks[i].call(r.doing == .Asking) }
-        for s in stops_of(r.hops) {
+        w.tracks[i].found(r.hops.filter({ h => h.kind == FOUND }), new)
+        for s in stops_of(r.hops.filter({ h => h.kind != FOUND })) {
             // Where it was before anyone looked is there at once.
-            if new { w.tracks[i].been.push(s.clone()) } else { w.tracks[i].next.push(s.clone()) }
+            if new { w.tracks[i].been.push(s.clone()); w.tracks[i].kindle(s) } else { w.tracks[i].next.push(s.clone()) }
         }
         if new { let n = w.tracks[i].been.len(); if n > TRAIL * 4 { w.tracks[i].been = last_stays(w.tracks[i].been, TRAIL * 4) } }
         if w.tracks.find_index({ k => k.r.key == r.root }) is .Some(up) {
@@ -247,7 +259,7 @@ pub fn Track.step(mut k: Track, ms: f64, lit: bool) -> bool {
     k.ring = glide(k.ring, ring, ms, 160.0)
     if k.there != there || k.lit != want || k.ring != ring { moving = true }
     for r in mut k.ripples { r.age += ms }
-    k.ripples = k.ripples.filter({ r => r.age < RIPPLE_MS })
+    k.ripples.retain({ r => r.age < RIPPLE_MS })
     if k.r.doing == .Asking && k.top() && k.here { k.called += ms; if k.called > REMIND_MS { k.called = 0.0; k.ripples.push(Ripple { age: 0.0, tint: NEEDS_YOU, wide: 26.0 }) } } else { k.called = 0.0 }
     if k.ripples.len() > 0 { moving = true }
     // What's committed is healed: the change calms down where it was made.
@@ -273,7 +285,7 @@ pub fn Track.step(mut k: Track, ms: f64, lit: bool) -> bool {
     k.next = last_stays(k.next, k.next.len() - 1)
     let n = k.been.len()
     // Again at the same place it doesn't go anywhere.
-    if n > 0 && k.been[n - 1].path == to.path { if is_write(to.kind) || !is_write(k.been[n - 1].kind) { k.been[n - 1].kind = to.kind }; k.been[n - 1].also = to.also.clone(); k.stop += 1; k.rest = 0.0; if is_write(to.kind) { k.arrive() }; return moving }
+    if n > 0 && k.been[n - 1].path == to.path { if is_write(to.kind) || !is_write(k.been[n - 1].kind) { k.been[n - 1].kind = to.kind }; k.been[n - 1].also = to.also.clone(); k.stop += 1; k.rest = 0.0; k.arrive(); return moving }
     k.been.push(move to)
     k.stop += 1
     if k.been.len() > TRAIL { k.been = last_stays(k.been, TRAIL) }
@@ -284,11 +296,16 @@ pub fn Track.step(mut k: Track, ms: f64, lit: bool) -> bool {
 
 priv const RIPPLE_MS: f64 = 1100.0
 
-/// A change is felt where it lands. Looking at something leaves no wave.
+/// A change is felt where it lands. Looking through a folder leaves a small wave, and looking at a file none.
 priv fn Track.arrive(mut k: Track) {
-    let kind = k.been[k.been.len() - 1].kind
+    let n = k.been.len() - 1
+    let kind = k.been[n].kind
+    let here = k.been[n].clone()
+    k.been[n].age = 0.0
+    k.kindle(here)
     if kind == COMMIT || kind == PUSH { k.ripples.push(Ripple { age: 0.0, tint: KEPT_, wide: 44.0 }); k.ripples.push(Ripple { age: -160.0, tint: KEPT_, wide: 30.0 }) }
     else if is_write(kind) { k.ripples.push(Ripple { age: 0.0, tint: k.tint(), wide: 26.0 }) }
+    else if here.file == "" { k.ripples.push(Ripple { age: 0.0, tint: LOOKED, wide: 20.0 }) }
 }
 
 /// Where it is, or how long it waits.
@@ -353,7 +370,7 @@ pub fn App.stop_watch(mut s: App, study: Mutex<Study>) {
 /// Follows a session too, or no longer. Without any left it's all of them again, or nobody if it began with one.
 pub fn App.watch_only(mut s: App, key: u64, study: Mutex<Study>) needs { EventSys } {
     if !s.watch.on { s.start_watch([key], study); return }
-    if s.watch.only.contains(key) { s.watch.only = s.watch.only.filter({ k => k != key }) } else { s.watch.only.push(key) }
+    if s.watch.only.contains(key) { s.watch.only.retain({ k => k != key }) } else { s.watch.only.push(key) }
     if s.watch.only.len() == 0 && !s.watch.whole { s.stop_watch(study); s.rearrange(); return }
     s.watch.view = true; s.watch.fresh = true; s.watch.told += 1; s.listed += 1
 }
@@ -404,6 +421,8 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
     let changed = false
     let w = std.mem.replace(mut s.watch, Watch {})
     let (only, apart, ours) = (w.only.clone(), w.apart, w.ours.clone())
+    let stirred: Vec<u32> = []
+    for id in std.mem.take(mut w.stirred) { if id.to_u64() < t.dirs.len() && !t.is_free(id) && !stirred.contains(id) { stirred.push(id) } }
     for k in mut w.tracks {
         let been = k.been.len()
         let (was, places) = (k.part, k.next.len())
@@ -415,10 +434,30 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
             let left = list.filter({ a => a.folder != NONE && !t.is_free(a.folder) })
             if q == 0 { k.been = last_stays(left, TRAIL) } else { k.next = left }
         }
+        // Everywhere it was is gone, so it isn't on its way anywhere.
+        if k.been.len() == 0 { k.part = 1.0 }
         if k.step(ms, is_followed(only, apart, ours, k.r.root)) { s.fading = true }
         if k.spark(ms) { s.fading = true }
+        for a in mut k.been { a.age += ms; if a.age < READ_MS { s.easing = true } }
+        k.take_toils()
+        // What's written where one of its commands runs.
+        let homes: Vec<u32> = []
+        for i in 0..k.toils.len() { let at = k.toils[i].at.folder; if k.toils[i].over < 0.0 && at != NONE && !t.is_free(at) { homes.push(s.home_of(t, at)) } }
+        if homes.len() > 0 && stirred.len() > 0 {
+            let there: Vec<Stay> = []
+            for id in stirred { if homes.contains(s.home_of(t, id)) { there.push(Stay { path: "", kind: EDIT, folder: id }) } }
+            k.glint(there, WROTE)
+        }
+        if k.toil_on(ms) { s.easing = true }
+        for a in mut k.toils { s.find_stay(t, mut a.at, mut roots, root, version); if a.at.folder != NONE && t.is_free(a.at.folder) { a.at.folder = NONE } }
+        for e in mut k.embers { s.find_stay(t, mut e.at, mut roots, root, version) }
+        k.embers.retain({ e => e.at.folder != NONE && !t.is_free(e.at.folder) })
+        for e in mut k.embers { s.seat_stay(t, mut e.at, ms) }
+        for g in mut k.glints { s.find_stay(t, mut g.at, mut roots, root, version) }
+        k.glints.retain({ g => g.at.folder != NONE && !t.is_free(g.at.folder) && (g.at.file == "" || s.has_leaf(g.at.folder, g.at.file)) })
+        for g in mut k.glints { s.seat_stay(t, mut g.at, ms) }
         if k.been.len() != been || k.next.len() != places || (was < 1.0) != (k.part < 1.0) { changed = true }
-        if was < 1.0 && k.part >= 1.0 && s.settings.sound > 0.0 && !s.headless && k.lit > 0.5 { if is_write(k.been[k.been.len() - 1].kind) { DesktopSys.play_pulse(0.2 + 0.6 * (k.slot % 5).to_f64() / 5.0, 0.25) } }
+        if was < 1.0 && k.part >= 1.0 && k.been.len() > 0 && s.settings.sound > 0.0 && !s.headless && k.lit > 0.5 { if is_write(k.been[k.been.len() - 1].kind) { DesktopSys.play_pulse(0.2 + 0.6 * (k.slot % 5).to_f64() / 5.0, 0.25) } }
         for a in mut k.been {
             s.seat_stay(t, mut a, ms)
             for b in mut a.also { s.seat_stay(t, mut b, ms) }
@@ -467,6 +506,9 @@ priv fn App.find_stay(mut s: App, t: Tree, mut a: Stay, mut roots: Map<str, (u32
     s.make_place(t, a.folder, version)
 }
 
+/// Whether a folder has a file, as far as that's known.
+priv fn App.has_leaf(s: App, folder: u32, file: str) -> bool { let m = s.map(); if m.leaves_of(folder) is .Some(k) { m.shelf[k].files.any({ f => f.name == file }) } else { true } }
+
 /// Where a place is on the map now. It goes along when the map is arranged anew.
 priv fn App.seat_stay(mut s: App, t: Tree, mut a: Stay, ms: f64) {
     let there = s.spot_of(t, a.folder, a.file)
@@ -509,7 +551,12 @@ priv fn App.attention(mut s: App, t: Tree) -> Vec<Spot> {
         let been: Vec<(u32, bool)> = []
         let k = s.watch.tracks[i]
         let n = k.been.len()
-        for q in (if one && k.top() && n > 3 { n - 3 } else { n - 1 })..n { been.push((k.been[q].folder, k.been[q].known)); if one && q + 1 == n { let its = s.home_of(t, k.been[q].folder); for b in k.been[q].also { if s.home_of(t, b.folder) == its { been.push((b.folder, b.known)) } } } }
+        let from = if one && k.top() && n > 3 { n - 3 } else { n - 1 }
+        // Where something runs or was changed is worth more than what was only looked at on the way.
+        let works = false
+        for q in from..n { if is_write(k.been[q].kind) { works = true } }
+        for c in k.toils { if one && c.over < 0.0 && c.at.folder != NONE && !t.is_free(c.at.folder) { been.push((c.at.folder, true)); works = true } }
+        for q in from..n { if works && q + 1 < n && !is_write(k.been[q].kind) { continue }; been.push((k.been[q].folder, k.been[q].known)); if one && q + 1 == n { let its = s.home_of(t, k.been[q].folder); for b in k.been[q].also { if s.home_of(t, b.folder) == its { been.push((b.folder, b.known)) } } } }
         for b in been {
             if !b.1 { continue }
             let home = s.home_of(t, b.0)
@@ -570,6 +617,11 @@ priv fn bend(a: Pt, b: Pt) -> [Pt; 4] {
     let (dx, dy) = (b.x - a.x, b.y - a.y)
     [a, Pt { x: a.x + dx / 3.0 - dy * 0.16, y: a.y + dy / 3.0 + dx * 0.16 }, Pt { x: a.x + dx / 1.5 - dy * 0.16, y: a.y + dy / 1.5 + dx * 0.16 }, b]
 }
+
+/// How long it's to be seen that something was looked at.
+priv const READ_MS: f64 = 12_000.0
+/// How much of that is left. It comes quickly and goes slowly.
+priv fn Stay.fresh(a: Stay) -> f64 { if a.age >= READ_MS { 0.0 } else { 0.45 * std.f64.min(1.0, a.age / 250.0) * std.f64.pow(1.0 - a.age / READ_MS, 1.5) } }
 
 /// A folder that's wide open says little about where in it that was, so it stays quieter than a file.
 pub fn hush(folder: bool, r: f64) -> f64 { if folder { std.f64.min(1.0, 70.0 / std.f64.max(1.0, r)) } else { 1.0 } }
@@ -688,6 +740,7 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
     let at: Map<u64, u64> = Map.new<u64, u64>()
     for i in 0..m.cells.len() { at.insert(m.cells[i].key(), i) }
     out.heat = Vec.filled(m.cells.len(), 0.0f64)
+    out.walls = Vec.filled(m.cells.len(), Wall {})
     let tint_ = LOOKED
     for k in w.tracks {
         let much = k.there * k.lit * w.much * (1.0 - w.recap.much)
@@ -707,7 +760,7 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
                 let b = if j == 0 { a } else { a.also[j - 1] }
                 if !b.known { continue }
                 let d = stand_of(t, m, at, b.folder, b.file)
-                let light = left * new * (if is_write(b.kind) { 1.0 - a.kept } else { -0.34 })
+                let light = left * new * (if is_write(b.kind) { 1.0 - a.kept } else { -0.2 }) - (if is_write(b.kind) { 0.0 } else { a.fresh() * new * much * calm })
                 for q in 0..d.n { let now = light * d.parts[q] * hush(m.cells[d.cells[q]].key() >> 32 == NONE.to_u64(), m.cells[d.cells[q]].r); if std.f64.abs(now) > std.f64.abs(out.heat[d.cells[q]]) { out.heat[d.cells[q]] = now } }
                 if j > 0 && i + 1 < n && is_write(b.kind) { let p = seen_at(m, b.spot); push_line(mut out.wires, p, p, 3.2, left * 0.9, tint, m) }
             }
@@ -716,8 +769,35 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
             if i == 0 || !k.been[i - 1].known || gone_again(k.been, i) { continue }
             let from = seen_at(m, k.been[i - 1].spot)
             if std.f64.hypot(here.x - from.x, here.y - from.y) < 7.0 { continue }
+            // The way it came is news for a while.
+            let left = left * (0.3 + 0.7 * std.f64.exp(-a.age / 9000.0))
             let p = bend(from, here)
             push_bend(mut out.wires, if i + 1 == n { cut_bend(p, smooth(k.part)) } else { p }, (if k.top() { 1.7 } else { 1.1 }) * (0.55 + 0.45 * left), left * 0.8, blend(tint, 0x0a0e11u32, 0.35, 1.0), tint, m)
+        }
+        for e in k.embers {
+            if !e.at.known { continue }
+            let light = e.light() * much
+            let d = stand_of(t, m, at, e.at.folder, e.at.file)
+            for q in 0..d.n { let i = d.cells[q]; out.heat[i] = warmer(out.heat[i], light * (if m.cells[i].key() >> 32 == NONE.to_u64() { 0.6 } else { 1.0 }) * d.parts[q] * hush(m.cells[i].key() >> 32 == NONE.to_u64(), m.cells[i].r)) }
+            // From far away a file has no size, so it's a point, bigger the more often it was changed.
+            let o = seen_at(m, e.at.spot)
+            let ink = if e.kept { KEPT_ } else { WROTE }
+            let size = 3.4 + 1.9 * std.f64.ln(e.times.to_f64()) + 6.0 * e.flash
+            push_line(mut out.wires, o, o, size + 6.0 + 8.0 * e.flash, light * 0.3, ink, m)
+            push_line(mut out.wires, o, o, size, light, ink, m)
+        }
+        for g in k.glints {
+            let light = g.light() * much
+            if light <= 0.0 || !g.at.known { continue }
+            let o = seen_at(m, g.at.spot)
+            push_line(mut out.wires, o, o, 11.0, light * 0.3, g.tint, m)
+            push_line(mut out.wires, o, o, 2.6 + 1.6 * light, light, blend(g.tint, 0xffffffu32, 0.45, 1.0), m)
+        }
+        for a in k.toils {
+            if a.at.folder == NONE { continue }
+            // In the wall of the project, or of the folder when that's what one looks at.
+            let d = stand_of(t, m, at, s.home_of(t, a.at.folder), "")
+            if d.n > 0 { let i = d.cells[0]; let w = out.walls[i]; w.take(a, much, k.breath); out.walls[i] = w }
         }
         k.fans.draw(m, much * calm, tint, blend(tint, 0x0a0e11u32, 0.7, 1.0), mut out.wires)
         k.draw_bursts(mut out.wires, much, m)
@@ -732,8 +812,9 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
         if !k.top() {
             // A helper is a smaller one of the same colour. Once it's done there's nothing to see of it.
             let busy = if k.r.doing == .Finished { 0.0 } else { much }
-            push_line(mut out.wires, c, c, 3.4, busy, blend(tint, 0xffffffu32, 0.4, 1.0), m)
+            push_line(mut out.wires, c, c, 3.4 * k.pulse(), busy, blend(tint, 0xffffffu32, 0.4, 1.0), m)
             push_arc(mut out.wires, c, 5.0, 0.0, 6.2832, 0.9, busy * 0.8, tint, m)
+            k.draw_run(mut out.wires, c, busy, s.now_ms, m, 0.62)
             continue
         }
         let asks = k.r.doing == .Asking
@@ -745,8 +826,8 @@ pub fn App.watch_scene(s: App, t: Tree, m: DiskMap) -> Scene_ {
         let half_ = 3.14159 * k.ring
         push_arc(mut out.wires, c, r, -half_ / 2.0, half_, if asks { 2.2 } else { 1.6 }, much * calm, tint, m)
         push_arc(mut out.wires, c, r, 3.14159 - half_ / 2.0, half_, if asks { 2.2 } else { 1.6 }, much * calm, tint, m)
-        k.draw_run(mut out.wires, c, much, s.now_ms, m)
-        if k.r.doing != .Finished { push_line(mut out.wires, c, c, if asks { 6.0 } else { 4.6 }, much, if asks { 0xffffffu32 } else { blend(tint, 0xffffffu32, 0.75, 1.0) }, m) }
+        k.draw_run(mut out.wires, c, much, s.now_ms, m, 1.0)
+        if k.r.doing != .Finished { push_line(mut out.wires, c, c, if asks { 6.0 } else { 4.6 * k.pulse() }, much, if asks { 0xffffffu32 } else { blend(tint, 0xffffffu32, 0.75, 1.0) }, m) }
     }
     s.recap_scene(t, m, at, tint_, mut out)
     out
@@ -836,6 +917,7 @@ priv fn draw_watch(s: App, mut v: ui.View<Msg>) {
                 if s.has_line() { v.row("back", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center }) { mut v =>
                     tool(mut v, "before", "before", "", false, TEXT, .GoRound(true))
                     tool(mut v, "rounds", "rounds", "", s.past_open, TEXT, .PastOpen)
+                    if s.viewed() != 0 { tool(mut v, "density", "density", "", s.density_open, TEXT, .DensityOpen) }
                     if many > 1 { tool(mut v, "all", "all", "", false, TEXT, .WatchThis(one)) }
                 } }
                 v.row("do", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center }) { mut v =>

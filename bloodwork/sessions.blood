@@ -9,6 +9,9 @@ pub const EDIT: u8 = 2
 pub const COMMIT: u8 = 3
 pub const PUSH: u8 = 4
 pub const HANDOFF: u8 = 5
+/// A file that the output of a command is about, and a folder in which one ran that names none.
+pub const FOUND: u8 = 10
+pub const RAN: u8 = 11
 
 /// How a step ended.
 pub const UNKNOWN: u8 = 0
@@ -31,7 +34,7 @@ pub struct Step {
 
 /// A tool that was started and hasn't answered yet.
 @derive(Copy)
-priv struct Awaited { id: u64, first: u64, end: u64 }
+priv struct Awaited { id: u64, first: u64, end: u64, line: u64 = 0, folder: u32 = NONE }
 
 pub struct Session {
     pub file: str = ""
@@ -62,8 +65,14 @@ pub struct Session {
     pub ended: i64 = 0
     /// What was said in the part that was just read.
     pub said: Words = Words {}
+    /// When the line was written that's being read.
+    now_at: i64 = 0
     place_at: Map<str, u32> = Map.new<str, u32>()
     waiting: Vec<Awaited> = []
+    /// It was kept by a version that knew less.
+    pub old: bool = false
+    /// It leaves out what commands found. That's most of all steps, and only matters for a session one looks at.
+    pub brief: bool = false
 }
 
 priv const LONGEST_TITLE: u64 = 400
@@ -122,6 +131,8 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
     let here = cwd.clone()
     let program: str = ""
     let into = false
+    // Whether what the program looks for is still to come.
+    let asks = false
     let i: u64 = 0
     // What the command calls by a name of its own, and whether it's still known where it is.
     let names: Map<str, str> = Map.new<str, str>()
@@ -187,10 +198,13 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
         if folds { odd = true }
         if into { into = false; if !odd && w != "/dev/null" && !(lost && !from_top(tidy_path(w))) { out.push((full_path(w, here), EDIT)) }; continue }
         if program == "" {
-            if !odd { program = w.clone(); if !lost && is_file_name(word.view_of()) { out.push((full_path(w, here), READ)) } }
+            if !odd { program = w.clone(); asks = " sed grep egrep rg ".contains(" $program "); if !lost && is_file_name(word.view_of()) { out.push((full_path(w, here), READ)) } }
             continue
         }
         if program == "cd" && odd { lost = true; continue }
+        if asks && w == "--files" { asks = false }
+        // The first word is what they look for or do, not where.
+        if asks && word[0] != '-' { asks = false; continue }
         if odd || word[0] == '-' { continue }
         if program == "cd" { if !lost || from_top(tidy_path(w)) || w.starts_with("~") { here = full_path(w, here); lost = false }; continue }
         if lost && !from_top(tidy_path(w)) { continue }
@@ -200,8 +214,13 @@ pub fn paths_in(command: str, cwd: str) -> Vec<(str, u8)> {
         let named = if dot is .Some(d) { d > 0 && word.len() - d <= 8 && word.len() - d > 1 && raw_letter(word[d + 1]) } else { false }
         if slash || named { out.push((full_path(w, here), READ)) }
     }
-    // A script that's typed in says itself what it changes.
-    if command.contains("<<") { for e in nicify.edits_by(command) { let to = full_path(e.path, here); if !out.any({ p => p.0 == to && p.1 == EDIT }) { out.push((to, EDIT)) } } }
+    // What it changes, also by moving and removing, and what a script does that's typed in.
+    for e in nicify.edits_by(command) {
+        let to = full_path(e.path, cwd)
+        let kind = if e.change == .Deleted { REMOVED } else { EDIT }
+        if out.find_index({ p => p.0 == to }) is .Some(k) { out[k].1 = kind } else { out.push((to, kind)) }
+    }
+    for p in nicify.script_paths(command) { let to = full_path(p, here); if !(lost && !from_top(tidy_path(p))) && !out.any({ q => q.0 == to }) { out.push((to, READ)) } }
     // Whatever it ran there, it was there.
     if out.len() == 0 && here != cwd && !lost { out.push((here, READ)) }
     out
@@ -334,10 +353,28 @@ pub fn Session.read_lines(mut s: Session, raw: [u8], base: u64, teller: Teller) 
     }
 }
 
+/// What commands found, on its own.
+pub fn Session.finds(s: Session) -> Session {
+    let out = Session { file: s.file.clone(), teller: s.teller }
+    for t in s.steps { if t.kind == FOUND { out.add(t.at, t.line, FOUND, s.place(t), t.outcome) } }
+    out
+}
+
+/// The same session with what its commands found, each with the command that found it.
+pub fn Session.with_finds(s: Session, finds: Session) -> Session {
+    let out = s.clone()
+    out.unsettle()
+    for t in finds.steps { out.add(t.at, t.line, FOUND, finds.place(t), t.outcome) }
+    let order = [ (out.steps[i].line, i) for i in 0..out.steps.len() ]
+    order.sort_by_key({ o => o })
+    out.steps = [ out.steps[o.1] for o in order ]
+    out
+}
+
 pub fn Session.done_reading(mut s: Session) { if s.steps.len() > 0 { s.began = s.steps[0].at; s.ended = s.steps[s.steps.len() - 1].at } }
 
 priv fn Session.start_over(mut s: Session) {
-    let fresh = Session { file: s.file.clone(), teller: s.teller }
+    let fresh = Session { file: s.file.clone(), teller: s.teller, brief: s.brief }
     s = move fresh
 }
 
@@ -481,7 +518,7 @@ priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
     let command: str = ""
     if nicify.line_field(line, i, b"command") is .Some(c) { let all = nicify.line_values(line, c); if all.len() > 0 { command = nicify.line_text(line, all[all.len() - 1], 20000) } }
     s.said.say(from, BY_SHELL, shorter(command, LONGEST_RUN))
-    for p in paths_in(command, cwd) { if p.1 == EDIT { s.add(at, from, EDIT, p.0, if bad { FAILED } else { DONE }) } }
+    for p in paths_in(command, cwd) { if is_write(p.1) { s.add(at, from, p.1, p.0, if bad { FAILED } else { DONE }) } }
     if s.git_steps(at, from, command, cwd) {
         let k = s.steps.len()
         let out: [u8] = if nicify.line_field(line, i, b"aggregated_output") is .Some(v) { line[v..nicify.line_value_end(line, v)] } else { line[0..0] }
@@ -489,14 +526,29 @@ priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
         return
     }
     // Codex says nothing about a command as soon as one part of it isn't clear.
-    let read = paths_in(command, cwd).filter({ p => p.1 != EDIT })
-    if read.len() > 0 { for p in read { s.add(at, from, READ, p.0, if bad { FAILED } else { DONE }) }; return }
+    let read = paths_in(command, cwd).filter({ p => !is_write(p.1) })
+    let folder = workplace(command, cwd)
+    let told = if s.brief { "" } else if nicify.line_field(line, i, b"aggregated_output") is .Some(v) { nicify.line_text(line, v, MOST_TOLD) } else { "" }
+    let first = s.steps.len()
+    while first > 0 && s.steps[first - 1].line == from { first -= 1 }
+    if read.len() > 0 { for p in read { s.add(at, from, READ, p.0, if bad { FAILED } else { DONE }) }; s.found(at, from, told, folder); return }
     if nicify.line_field(line, i, b"parsed_cmd") is .Some(c) { for v in nicify.line_values(line, c) {
         let .Some(t) = nicify.line_field(line, v, b"type") else { continue }
         if nicify.line_says(line, t, b"unknown") { continue }
         let path = nicify.line_text_in(line, v, b"path", 4000)
         if path != "" { s.add(at, from, READ, full_path(path, cwd), if bad { FAILED } else { DONE }) }
     } }
+    if s.steps.len() == first { s.add(at, from, RAN, folder, if bad { FAILED } else { DONE }) }
+    s.found(at, from, told, folder)
+}
+
+/// How much of an output is looked through.
+priv const MOST_TOLD: u64 = 400_000
+
+/// Adds the files that an output is about.
+priv fn Session.found(mut s: Session, at: i64, line: u64, out: str, folder: str) {
+    if out == "" { return }
+    for p in nicify.files_told(out) { s.add(at, line, FOUND, full_path(p, folder), DONE) }
 }
 
 /// Adds a step for each commit and push in a command.
@@ -564,6 +616,7 @@ pub fn Session.claude_line(mut s: Session, line: [u8], from: u64) {
     if cwd != 0 { let e = nicify.line_string_end(line, cwd); if !std.bytes.eq(line[(cwd + 1)..(e - 1)], std.bytes.of_str(s.cwd)) { s.cwd = tidy_path(nicify.line_text(line, cwd, 4000)) } }
     if s.id == "" && id != 0 { s.id = nicify.line_text(line, id, 200) }
     let at = if time != 0 { let e = nicify.line_string_end(line, time); if e > time + 1 { nicify.time_in_line(line[(time + 1)..(e - 1)]) } else { 0i64 } } else { 0i64 }
+    s.now_at = at
     let .Some(c) = nicify.line_field(line, message, b"content") else { return }
     // Nobody asked for them, and they're no answer.
     if sum { s.said.say(from, BY_SHELL, if line[c] == '"' { nicify.line_text(line, c, LONGEST_SAID) } else { "" }); return }
@@ -586,8 +639,10 @@ pub fn Session.claude_line(mut s: Session, line: [u8], from: u64) {
 /// What a shell command did. Files that were written before they were committed count too.
 pub fn Session.shell_steps(mut s: Session, at: i64, from: u64, command: str, cwd: str, outcome: u8) {
     let paths = paths_in(command, cwd)
-    for p in paths { if p.1 == EDIT { s.add(at, from, p.1, p.0, outcome) } }
-    if !s.git_steps(at, from, command, cwd) { for p in paths { if p.1 != EDIT { s.add(at, from, p.1, p.0, outcome) } } }
+    for p in paths { if is_write(p.1) { s.add(at, from, p.1, p.0, outcome) } }
+    if s.git_steps(at, from, command, cwd) { return }
+    for p in paths { if !is_write(p.1) { s.add(at, from, p.1, p.0, outcome) } }
+    if paths.len() == 0 { s.add(at, from, RAN, workplace(command, cwd), outcome) }
 }
 
 /// A tool Claude started.
@@ -595,6 +650,9 @@ priv fn Session.used(mut s: Session, line: [u8], v: u64, at: i64, from: u64) {
     let .Some(name) = nicify.line_field(line, v, b"name") else { return }
     let .Some(input) = nicify.line_field(line, v, b"input") else { return }
     let first = s.steps.len()
+    // Where the names in what it gives back begin, when those are what was looked for.
+    let folder = NONE
+    if nicify.line_says(line, name, b"Grep") || nicify.line_says(line, name, b"Glob") { let cwd = s.cwd.clone(); if !s.brief { folder = s.place_of(cwd) }; if nicify.line_field(line, input, b"path") is .None { s.add(at, from, READ, cwd, DONE) } }
     if nicify.line_says(line, name, b"Read") || nicify.line_says(line, name, b"Grep") || nicify.line_says(line, name, b"Glob") {
         let path = nicify.line_text_in(line, input, b"file_path", 4000)
         if path == "" { path = nicify.line_text_in(line, input, b"path", 4000) }
@@ -607,18 +665,22 @@ priv fn Session.used(mut s: Session, line: [u8], v: u64, at: i64, from: u64) {
         let command = nicify.line_text_in(line, input, b"command", 20000)
         let cwd = s.cwd.clone()
         s.shell_steps(at, from, command, cwd, DONE)
+        if !s.brief { folder = s.place_of(workplace(command, cwd)) }
     } else if nicify.line_says(line, name, b"Task") || nicify.line_says(line, name, b"Agent") {
         s.add(at, from, HANDOFF, nicify.line_text_in(line, input, b"description", 200), DONE)
     }
     let .Some(id) = nicify.line_field(line, v, b"id") else { return }
-    s.await_(mark_of(line[id..nicify.line_string_end(line, id)]), first)
+    s.await_in(mark_of(line[id..nicify.line_string_end(line, id)]), first, from, folder)
 }
 
 /// Remembers which steps a tool's answer will be about.
-pub fn Session.await_(mut s: Session, id: u64, first: u64) {
+pub fn Session.await_(mut s: Session, id: u64, first: u64) { s.await_in(id, first, 0, NONE) }
+
+/// The same for one that finds files, which are named from `folder`, and that began at `line`.
+pub fn Session.await_in(mut s: Session, id: u64, first: u64, line: u64, folder: u32) {
     if s.steps.len() == first { return }
-    if s.waiting.len() >= MOST_WAITING { let oldest = s.waiting[0].id; s.waiting = s.waiting.filter({ o => o.id != oldest }) }
-    s.waiting.push(Awaited { id, first, end: s.steps.len() })
+    if s.waiting.len() >= MOST_WAITING { let oldest = s.waiting[0].id; s.waiting.retain({ o => o.id != oldest }) }
+    s.waiting.push(Awaited { id, first, end: s.steps.len(), line, folder })
 }
 
 /// What a tool said when it was done.
@@ -632,12 +694,18 @@ priv fn Session.answered(mut s: Session, line: [u8], v: u64) {
 pub fn Session.ended_as(mut s: Session, mark: u64, out: [u8], bad: bool) {
     let .Some(k) = s.waiting.find_index({ w => w.id == mark }) else { return }
     let w = s.waiting[k]
-    s.waiting = s.waiting.filter({ o => o.id != mark })
+    s.waiting.retain({ o => o.id != mark })
     for i in w.first..w.end {
         let kind = s.steps[i].kind
         if kind == COMMIT || kind == PUSH { if out.len() > 0 { s.steps[i].outcome = git_outcome(out, kind, bad) } }
         else if bad { s.steps[i].outcome = FAILED }
     }
+    if w.folder == NONE || out.len() < 4 { return }
+    let told = if out[0] == '"' { nicify.line_text(out, 0, MOST_TOLD) } else { "" }
+    if out[0] == '[' { for v in nicify.line_values(out, 0) { told = "$told${nicify.line_text_in(out, v, b"text", MOST_TOLD)}\n" } }
+    let folder = s.places[w.folder.to_u64()].clone()
+    // It's seen when the answer is there.
+    s.found(std.num.max(s.now_at, if w.end > w.first { s.steps[w.end - 1].at } else { 0 }), w.line, told, folder)
 }
 
 /// What one line of a transcript says, for reading: the question, the command with what it printed, or

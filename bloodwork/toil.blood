@@ -1,0 +1,153 @@
+/// What goes on in a cell: light that goes around its wall while something runs in there, and says how it went, and
+/// changes that glow for as long as they're part of the work at hand.
+namespace bloodwork
+
+/// Something that runs, where that is, how much of its light is there, and how long it has been over, below 0 while it runs.
+pub struct Toil {
+    pub id: u64
+    pub act: Act = .Run
+    pub at: Stay
+    pub much: f64 = 0.0
+    /// How much of it is done, below 0 when nobody knows.
+    pub part: f64 = -1.0
+    pub over: f64 = -1.0
+    pub bad: bool = false
+}
+
+/// A change that hasn't been committed: how often it was made, how bright the last time still is, and how far it has
+/// cooled down once that's in a commit or something new has begun.
+pub struct Ember { pub at: Stay, pub times: u64 = 1, pub flash: f64 = 1.0, pub gone: f64 = 0.0, pub kept: bool = false, pub ended: bool = false }
+
+/// How long the light says how it went, and a change takes to cool down.
+priv const TOLD_MS: f64 = 2600.0
+priv const COOL_MS: f64 = 3000.0
+/// Once around the wall.
+priv const ROUND_MS: f64 = 6500.0
+priv const BREATH_MS: f64 = 3500.0
+
+/// Whether something else than the agent is at work with it.
+pub fn Act.toils(a: Act) -> bool { match a { .Run | .Test | .Build | .Install | .Commit | .Push | .Git | .Web | .Data => true, _ => false } }
+
+/// Takes in what runs now. What isn't among that any more is over.
+pub fn Track.take_toils(mut k: Track) {
+    let now: Vec<(u64, Act, str, f64)> = []
+    for d in k.deeds { if d.ended == 0 && d.act.toils() { now.push((d.id, d.act, d.folder.clone(), -1.0)) } }
+    for g in k.r.going {
+        let id = if g.deed != 0 { g.deed } else { (1u64 << 63) | g.pid.to_u32().to_u64() }
+        let part = g.part() ?? -1.0
+        if now.find_index({ n => n.0 == id }) is .Some(i) { now[i].3 = part } else { now.push((id, g.act, "", part)) }
+    }
+    for n in now {
+        if k.toils.find_index({ q => q.id == n.0 }) is .Some(i) { k.toils[i].part = n.3; k.toils[i].over = -1.0; continue }
+        let path = n.2.clone()
+        let b = k.been.len()
+        // Without a folder of its own it's where the agent is.
+        if path == "" { if b == 0 { continue }; path = k.been[b - 1].path.clone() }
+        // The mark goes where the work is, unless it's in there already or on its way.
+        else if k.next.len() == 0 && (b == 0 || (k.been[b - 1].path != path && !k.been[b - 1].path.starts_with("$path/"))) { k.next.push(Stay { path: path.clone(), kind: READ }) }
+        k.toils.push(Toil { id: n.0, act: n.1, at: Stay { path, kind: READ }, part: n.3 })
+    }
+    for t in mut k.toils { if t.over < 0.0 && !now.any({ n => n.0 == t.id }) {
+        t.over = 0.0
+        if k.deeds.find_index({ d => d.id == t.id }) is .Some(i) { t.bad = k.deeds[i].bad }
+    } }
+}
+
+/// Goes on by `ms`. True while something runs.
+pub fn Track.toil_on(mut k: Track, ms: f64) -> bool {
+    for t in mut k.toils { if t.over >= 0.0 { t.over += ms }; t.much = glide(t.much, if t.over < 0.0 { 1.0 } else { 0.0 }, ms, if t.over < 0.0 { 160.0 } else { 900.0 }) }
+    // One that took no time at all was never to be seen, and says nothing at the end either.
+    k.toils.retain({ t => t.over < 0.0 || (t.over < TOLD_MS && t.much > 0.01) })
+    for e in mut k.embers {
+        e.flash = glide(e.flash, 0.0, ms, 900.0)
+        if e.kept || e.ended { e.gone += ms / COOL_MS }
+    }
+    k.embers.retain({ e => e.gone < 1.0 })
+    for g in mut k.glints { g.age += ms }
+    k.glints.retain({ g => g.age < GLINT_MS })
+    let moves = k.here && k.r.doing != .Finished && k.r.doing != .Asking
+    if moves || k.toils.len() > 0 { k.breath += ms }
+    moves || k.toils.len() > 0 || k.glints.len() > 0 || k.embers.any({ e => e.flash > 0.0 || e.gone > 0.0 })
+}
+
+/// A change begins to glow, or glows more. A commit takes in all of them.
+pub fn Track.kindle(mut k: Track, s: Stay) {
+    if s.kind == COMMIT || s.kind == PUSH { for e in mut k.embers { e.kept = true }; return }
+    for p in s.places() {
+        if !is_write(p.kind) { continue }
+        let path = p.path.clone()
+        if k.embers.find_index({ e => e.at.path == path && !e.kept && !e.ended }) is .Some(i) { k.embers[i].times += 1; k.embers[i].flash = 1.0; continue }
+        let at = p.clone()
+        at.also = []
+        k.embers.push(Ember { at: move at })
+    }
+}
+
+/// How bright a change is.
+pub fn Ember.light(e: Ember) -> f64 { (0.55 + 0.45 * e.flash) * (1.0 - smooth(e.gone)) }
+
+/// How the light in a wall is: which colour, how much of it, where it is, how much of it is done, below 0 when nobody
+/// knows, and how many go around.
+@derive(Copy)
+pub struct Wall { pub tint: u32 = 0, pub much: f64 = 0.0, pub turn: f64 = 0.0, pub part: f64 = -1.0, pub many: u64 = 0 }
+
+pub fn Wall.packed(w: Wall) -> u32 { w.tint | top_byte(w.much) }
+
+/// Puts the light of one that runs, or that's just over, into the wall it's in.
+pub fn Wall.take(mut w: Wall, t: Toil, much: f64, breath: f64) {
+    let told = t.over >= 0.0
+    // How it went is worth more than that others go on.
+    if told && t.much * much < w.much * 0.5 { return }
+    let tint = if told { if t.bad { GONE } else { KEPT_ } } else if t.act == .Run { 0x9fd6e4u32 } else { t.act.tint() }
+    if told { let m = w.many; w = Wall { tint, much: t.much * much, part: 1.0, many: m }; return }
+    w.many += 1
+    if w.part == 1.0 && w.much > t.much * much { return }
+    if t.much * much >= w.much || t.part >= 0.0 { w.tint = tint; w.much = std.f64.max(w.much, t.much * much); w.part = std.f64.max(w.part, t.part) }
+    w.turn = breath / ROUND_MS * 6.2831853
+}
+
+/// How big what's inside a mark is, compared to usual: it breathes while the agent is at work.
+pub fn Track.pulse(k: Track) -> f64 { if k.r.doing == .Finished || k.r.doing == .Asking { 1.0 } else { 1.0 + 0.38 * (0.5 - 0.5 * std.f64.cos(k.breath / BREATH_MS * 6.2831853)) } }
+
+/// A file or folder that lights up for a moment: something named it, or was written there.
+pub struct Glint { pub at: Stay, pub age: f64, pub tint: u32 }
+priv const GLINT_MS: f64 = 1500.0
+/// How many light up at once. More would only be a flicker.
+priv const MOST_GLINTS: u64 = 24
+
+pub fn Glint.light(g: Glint) -> f64 { if g.age <= 0.0 || g.age >= GLINT_MS { 0.0 } else { std.f64.min(1.0, g.age / 120.0) * std.f64.pow(1.0 - g.age / GLINT_MS, 1.4) } }
+
+/// Lights up places one after the other.
+pub fn Track.glint(mut k: Track, all: Vec<Stay>, tint: u32) {
+    let step = if all.len() > MOST_GLINTS { all.len() / MOST_GLINTS + 1 } else { 1 }
+    let n: u64 = 0
+    for i in 0..all.len() { if i % step == 0 { k.glints.push(Glint { at: all[i].clone(), age: n.to_f64() * -55.0, tint }); n += 1 } }
+}
+
+/// What a command found belongs to the stop it's at, or on its way to, with a line to each. They light up one by one.
+pub fn Track.found(mut k: Track, hops: Vec<Hop>, new: bool) {
+    if hops.len() == 0 { return }
+    let all = [ Stay { path: h.path.clone(), kind: FOUND } for h in hops ]
+    if !new { k.glint(all, LOOKED) }
+    let (n, b) = (k.next.len(), k.been.len())
+    if n > 0 { k.next[n - 1].find(all) } else if b > 0 { k.been[b - 1].find(all); k.been[b - 1].age = 0.0; k.stop += 1 }
+}
+/// As many as a replay shows of one step.
+priv const MOST_ALSO: u64 = 60
+priv fn Stay.find(mut a: Stay, all: Vec<Stay>) { for s in all { if a.also.len() < MOST_ALSO && !a.has(s.path) { a.also.push(s.clone()) } } }
+
+/// The folder a command works in: where it goes first, or else where the agent is.
+pub fn workplace(command: str, cwd: str) -> str {
+    let line = std.text.trim(command)
+    if !line.starts_with("cd ") { return cwd.clone() }
+    let raw = std.bytes.of_str(line)
+    let i: u64 = 3
+    while i < raw.len() && raw[i] == 32 { i += 1 }
+    if i >= raw.len() { return cwd.clone() }
+    let mark = raw[i]
+    let to = if mark == 34 || mark == 39 { i += 1; std.bytes.find_byte(raw, i, raw.len(), mark) } else { let e = i; while e < raw.len() && raw[e] != 32 && raw[e] != ';' && raw[e] != '&' && raw[e] != 10 && raw[e] != '|' { e += 1 }; e }
+    let path = line[i..to].clone()
+    // What a name stands for isn't known here.
+    if path == "" || path == "-" || path.contains("$$") { return cwd.clone() }
+    full_path(path, cwd)
+}

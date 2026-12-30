@@ -155,6 +155,7 @@ pub enum Msg {
     Package(u64)
     ShowAll
     FiltersOpen
+    DensityOpen
     Keep(Shown)
     Days(f32)
     Files(f32)
@@ -374,6 +375,10 @@ pub struct App {
     skin_now: Vec<Part> = []
     skin_ids: Vec<u32> = []
     fading: bool = false
+    /// What the commands of the session one looks at have found, a part for each transcript.
+    pub finds: Vec<Session> = []
+    /// Something moves so slowly that half as many frames do.
+    easing: bool = false
     kept: u64 = 0
     filters: Filters = Filters {}
     filters_open: bool = false
@@ -421,6 +426,7 @@ pub struct App {
     /// The branch to show of a history, by git's full name, and the panel to choose it in.
     branch: str = ""
     past_open: bool = false
+    density_open: bool = false
     /// Shows more of what a command prints.
     terminal: bool = false
     past_sift: str = ""
@@ -834,6 +840,8 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
             x: d.x.to_f32(), y: d.y.to_f32(), r: d.r.to_f32(), open: d.open.to_f32(), alpha: if d.id == 0u32 { 0.0 } else { alpha.to_f32() }
             phase: d.look.phase, turn: d.look.turn, base, git: top_byte(1.0 - focus) | if project && me < s.signs.len() { s.signs[me].0.to_u32() | (s.signs[me].1.to_u32() << 8u32) | (s.signs[me].2.to_u32() << 16u32) } else { 0u32 }
             fill: d.look.tint, flags: flags | top_byte(sunk), port: d.look.port, ports: d.look.ports, blob: d.look.blob, blobs: d.look.blobs
+            work: if at < play.walls.len() { play.walls[at].packed() } else { 0u32 }, turned: if at < play.walls.len() { play.walls[at].turn.to_f32() } else { 0.0 }
+            part: if at < play.walls.len() { play.walls[at].part.to_f32() } else { -1.0 }, many: if at < play.walls.len() { play.walls[at].many.to_f32() } else { 0.0 }
             heat: (if at < play.heat.len() { if play.heat[at] != 0.0 { play.heat[at] * told } else { usual } } else { usual }).to_f32()
         })
         if project && d.r > 12.0 && d.open < 0.99 { mark_project(s.projects.list[me], d, alpha, sunk, mut marks) }
@@ -1396,7 +1404,7 @@ pub fn App.part_way(mut s: App, after: f64, live: Mutex<Live>, study: Mutex<Stud
 pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, std.sys.Fs, DesktopSys, EventSys, std.sys.Clock } {
     if l.projects is .Some(_) {
         let home = s.graph.at_home() || !s.framed
-        s.full = Option.unwrap_or(std.mem.replace(mut l.projects, .None), Projects {})
+        s.new_projects(Option.unwrap_or(std.mem.replace(mut l.projects, .None), Projects {}))
         s.by_id = Map.new<u32, u64>()
         // Connections go by place in the list.
         s.tied_to = ""; s.ties = []; s.strands = []; s.strand = .None; s.tied = .None
@@ -1416,7 +1424,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     // After a rest the first step is a short one, or whatever starts now would start with a jump.
     let ms = if s.headless { s.frame_ms } else if s.still { 8.0 } else { std.f64.min(42.0, (now_ - s.stepped).to_f64() / 1_000_000.0) }
     s.stepped = now_
-    s.fading = now_ < s.mix_until
+    s.fading = now_ < s.mix_until; s.easing = false
     // Everything that moves goes by this clock, so a slow frame makes nothing jump ahead.
     s.clock += (ms * 1_000_000.0).to_u64()
     s.disk.now = if s.headless { 0 } else { s.clock }
@@ -1458,7 +1466,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.lap("pages")
     s.live_on(ms)
     let far = s.aim.path.clone()
-    if s.take_aim(l.index.tree) && far != "" { s.read_full(far, study) }
+    if s.take_aim(l.index.tree) && far != "" { s.read_full(far, true, study) }
     s.light(ms)
     if s.tie_up(ms) { s.fading = true }
     s.lap("marks")
@@ -1479,7 +1487,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if s.viewed() != 0 && s.reel.what == .Nothing {
         let (left, _) = s.ruler_at()
         let high = if s.recaps() { std.f32.min(560.0, s.h - TOP_H - s.watch_h()) } else { s.log_h() }
-        let list = Quad { a: left, b: if s.recaps() { s.h - s.watch_h() - high } else { s.list_y() }, c: if s.recaps() { RECAP_W } else { s.map_w() + s.log_w() }, d: if s.recaps() { high } else { high + LIST_LOW } }
+        let list = Quad { a: left, b: if s.recaps() { s.h - s.watch_h() - high } else { s.list_y() }, c: if s.recaps() { RECAP_W } else { s.map_w() + s.log_w() }, d: if s.recaps() { high } else { high + LOG_LOW } }
         for l in mut s.labels { l.alpha *= beside_card(list, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
     }
     // Nor do they run into what's written below.
@@ -1501,7 +1509,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.glaze(ms)
     s.pile_up(l.index.tree, l.version)
     s.lap("pile")
-    s.still = !s.fading && !s.flying && s.grown >= 1.0 && s.turn >= 1.0
+    s.still = !s.fading && !s.easing && !s.flying && s.grown >= 1.0 && s.turn >= 1.0
     s.hum()
     // The words beside the map don't change while it moves.
     let now: [u64; 5] = [s.selected.to_u64() + 1, l.version, s.listed, s.now_s.to_u64() / 60, if s.reel.what == .Nothing { 0 } else { s.reel.now() + 1 }]
@@ -1533,7 +1541,7 @@ priv fn App.fetch_files(mut s: App, t: Tree, study: Mutex<Study>) needs { EventS
         let files = if s.sifter is .Some(f) { f.keep(g.0, g.1) } else { g.1 }
         s.disk.put_leaves(t, g.0, files.clone())
         s.graph.put_leaves(t, g.0, files.clone())
-        s.reading = s.reading.filter({ r => r != g.0 })
+        s.reading.retain({ r => r != g.0 })
     }
     if got.len() > 0 { s.due = std.perf.now_ns() }
 }
@@ -1632,7 +1640,7 @@ priv fn App.glaze(mut s: App, ms: f64) needs { DesktopSys } {
 }
 
 /// Where the steps of a session are about, from the top of the window.
-pub fn App.list_y(s: App) -> f32 { s.h - s.watch_h() - s.log_h() - LIST_LOW }
+pub fn App.list_y(s: App) -> f32 { s.h - s.watch_h() - s.log_h() - LOG_LOW }
 
 /// Details show for something that's selected, or when asked for.
 pub fn App.has_panel(s: App) -> bool { !s.map_only && !s.is_shut() && (s.selected != 0u32 || s.peek || s.tied is .Some(_)) }
@@ -2086,6 +2094,7 @@ pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
     if s.watch.on && y > s.h - s.watch_h() { return false }
     // A click beside it closes it, one inside is its own.
     if s.mix.open && is_inside(s.mix_box(), x, y) { return false }
+    if s.on_density(x, y) { return false }
     if s.past_open && x > (m.w - m.right).to_f32() - FILTERS_W - 24.0 && y > s.h * 0.3 { return false }
     if s.jump || s.reader.open || x.to_f64() < m.left || x.to_f64() > m.w - m.right { return false }
     if s.filters_open && x > (m.w - m.right).to_f32() - FILTERS_W - 14.0 && y < m.top.to_f32() + 450.0 { return false }
@@ -2326,7 +2335,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             // Its name can be dragged out while it's open.
             let closed = if s.on_heading(x, y) { false } else { s.live_leave() }
             s.living.left = closed
-            s.theme = false; s.filters_open = false; s.past_open = false; s.mix.open = false
+            s.theme = false; s.filters_open = false; s.past_open = false; s.mix.open = false; s.density_open = false
             s.aim = Aim {}
             s.pressed = true; s.moved = 0.0; s.px = x; s.py = y; s.flying = false; s.zoom_left = 0.0
             if s.tag_at(x.to_f64(), y.to_f64()) is .None && s.skim(x.to_f64(), y.to_f64()) { s.skimming = true; s.pressed = false; return }
@@ -2488,7 +2497,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.jump && s.reel.what != .Nothing { s.untell() }
             s.jump = false; s.reader.open = false; s.listed += 1
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.live_leave() {} else if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
+        .Out => if s.live_leave() {} else if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.density_open { s.density_open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
             // Leaving an outermost cell goes back to all of them.
             let top = s.is_top(s.selected)
@@ -2568,6 +2577,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Isolate(i) => { s.widen(); s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); if i < s.full.list.len() { s.selected = s.full.list[i].id }; s.rescope(.Around(i), true) }
         .Package(i) => { s.widen(); s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); s.selected = 0u32; s.rescope(.Package(i), true) }
         .ShowAll => { s.widen(); s.jump = false; s.turn_to(.Projects); s.stay = s.wide; s.wide = .None; s.rescope(.All, true) }
+        .DensityOpen => { s.density_open = !s.density_open; s.past_open = false; s.jump = false; s.theme = false }
         .FiltersOpen => { s.filters_open = !s.filters_open; s.jump = false; s.theme = false }
         .Keep(k) => { s.filters.state = k; s.listed += 1 }
         .Days(x) => { s.days_at = x.to_f64(); s.filters.days = age_at(s.days_at); s.listed += 1 }
@@ -2584,7 +2594,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.show_there(full, 0, live, study)
         }
         .Read(i, f) if i == NOWHERE => { if f.to_u64() < s.reader.files.len() { let path = s.reader.files.path(f.to_u64()); s.reader.read(path) } }
-        .Read(i, f) => { let path = study.with { mut t => if i < t.files.len() && f.to_u64() < t.files[i].len() { t.files[i].path(f.to_u64()) } else { "" } }; if s.reader.open { s.read_in(i, path, study) } else { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
+        .Read(i, f) => { let path = study.with { mut t => if i < t.files.len() && f.to_u64() < t.files[i].len() { t.files[i].path(f.to_u64()) } else { "" } }; if s.reader.open { s.read_in(i, path, study) } else if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
         .ReadPath(i, path) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
         .Tie(a, b) => { s.selected = 0u32; s.tied = .Some((a, b)); s.listed += 1 }
         .ReadLine(i, path, line) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", line, live, study) } }
@@ -2636,7 +2646,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .MixWith(one) => s.mix_with(one, live, study)
         .MixOpen => s.mix_open()
         .MixSift(q) => { s.mix.sift = q.clone() }
-        .PastOpen => { s.mix.open = false; s.past_open = !s.past_open; s.past_sift = ""; s.past_years = s.reel.years(); s.past_months = s.reel.months(s.reel.time.year()); s.jump = false }
+        .PastOpen => { s.mix.open = false; s.density_open = false; s.past_open = !s.past_open; s.past_sift = ""; s.past_years = s.reel.years(); s.past_months = s.reel.months(s.reel.time.year()); s.jump = false }
         .SiftPast(q) => s.past_sift = q.clone()
         .ShowWhen(w) => { if s.reel.what == .Mix || w is .Between(_, _) || !(s.reel.what is .Past(_)) { if s.reel.beats.len() > 0 { s.mix.at = s.reel.beats[s.reel.now()].at; s.mix.going = s.reel.playing }; let all = s.sources_now().clone(); s.play_mix(all, w, live, study) } else { s.show_when(w) } }
         .ShowBranch(name) => { s.branch = name.clone(); let what = s.reel.what; s.tell(what, 0, live, study) }
@@ -2680,7 +2690,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             else if s.reel.what != .Nothing { s.on(.Play, live, study, model); return }
             // What the viewer can't show, the system can.
             else if s.has_file() && sort_for(s.file) != .Text { s.on(.Glance, live, study, model); return }
-            else if s.has_file() { let full = s.panel.path.clone(); s.read_full(full, study) }
+            else if s.has_file() { let full = s.panel.path.clone(); s.read_full(full, true, study) }
             else if s.whole_of(s.selected) is .Some(i) { s.read_in(i, "", study) }
         }
         .Glance => { if from_top(s.panel.path) && s.selected != 0u32 { DesktopSys.quick_look(std.bytes.of_str(s.panel.path), false) }; return }
@@ -2711,12 +2721,13 @@ pub fn App.show_there(mut s: App, full: str, line: u64, live: Mutex<Live>, study
     s.jump = false; s.theme = false; s.filters_open = false; s.reader.open = false
     // Whoever opens something else is done with what was played.
     if s.reel.what != .Nothing { s.untell() }
-    if !live.with({ mut l => s.uncover(l.index.tree, full); s.aim_at(l.index.tree, l.version, full, line) }) { s.read_full(full, study) }
+    if !live.with({ mut l => s.uncover(l.index.tree, full); s.aim_at(l.index.tree, l.version, full, line) }) { s.read_full(full, false, study) }
 }
 
-/// Opens the viewer on a file, with the rest of its project beside it if it's in one.
-pub fn App.read_full(mut s: App, full: str, study: Mutex<Study>) needs { LexSys, std.sys.Fs } {
-    if s.project_at(full) is .Some(i) { s.read_in(i, std.text.from_utf8_lossy(std.bytes.of_str(full)[(s.full.list[i].path.len() + 1)..full.len()]), study) } else { s.read_beside(full) }
+/// Opens the viewer on a file, with the rest of its project beside it if it's in one. With `picked` it's the selected
+/// file, and gets the others of its folder.
+pub fn App.read_full(mut s: App, full: str, picked: bool, study: Mutex<Study>) needs { LexSys, std.sys.Fs } {
+    if s.project_at(full) is .Some(i) { s.read_in(i, full[std.num.min(s.full.list[i].path.len() + 1, full.len())..full.len()].clone(), study) } else { s.read_beside(full, picked) }
 }
 
 /// Opens the viewer on a file of a project, or on what introduces it.
@@ -2734,16 +2745,15 @@ pub fn App.read_in(mut s: App, i: u64, path: str, study: Mutex<Study>) needs { L
     s.reader.reveal(s.reader_h() - 40.0)
 }
 
-/// Opens the viewer on the selected file, with the other files of its folder beside it.
-priv fn App.read_beside(mut s: App, full: str) needs { LexSys, std.sys.Fs } {
-    let root = std.text.from_utf8_lossy(std.bytes.of_str(full)[0..(full.len() - s.file.len() - 1)])
+/// Opens the viewer on a file of no project.
+priv fn App.read_beside(mut s: App, full: str, picked: bool) needs { LexSys, std.sys.Fs } {
+    let root = dir_part(full)
     let names: Vec<u8> = []
     let m = s.map()
-    if m.leaves_of(s.selected) is .Some(k) { for f in m.shelf[k].files { for b in std.bytes.of_str(f.name) { names.push(b) }; names.push(0u8) } }
+    if picked { if m.leaves_of(s.selected) is .Some(k) { for f in m.shelf[k].files { for b in std.bytes.of_str(f.name) { names.push(b) }; names.push(0u8) } } }
     s.reader = Reader { open: true, project: NOWHERE, title: root.clone(), root, files: FileList.read(names) }
     s.reader.narrow_to("")
-    let name = s.file.clone()
-    s.reader.read(name)
+    s.reader.read(name_part(full))
     s.reader.reveal(s.reader_h() - 40.0)
 }
 

@@ -7,7 +7,9 @@ struct Frame { size: vec2f, scale: f32, srgb: f32, map: vec2f, zoom: f32, detail
   // How far the lamp's iris is still shut, and how much of the picture from before is left.
   shut: f32, left: f32, pad: f32 }
 struct Cell { at: vec2f, r: f32, open: f32, phase: f32, turn: f32, base: f32, alpha: f32, fill: u32, flags: u32,
-  port: u32, ports: u32, blob: u32, blobs: u32, heat: f32, git: u32 }
+  port: u32, ports: u32, blob: u32, blobs: u32, heat: f32, git: u32,
+  // Light in its wall: colour and strength, where it is, how much is done, and how many go around.
+  work: u32, turned: f32, part: f32, many: f32 }
 struct Wire { a: vec2f, b: vec2f, c: vec2f, d: vec2f, bow: vec2f, width: f32, alpha: f32, tint0: u32, tint1: u32, glow: f32, grow: f32,
   // For a piece of a longer line: where on it that starts, how much of it that is, and how long all of it is.
   begin: f32, span: f32, whole: f32, pad: f32 }
@@ -227,6 +229,24 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
       rim = mix(rim, select(select(hex(0xf4a8bau), hex(0xf7d17fu), k == 1u), hex(0x86cee5u), k == 2u) * 1.25, min(1.0, on * 1.6));
       half_ += on * 0.9;
     }
+  }
+  // Something runs in there: light that goes around in the wall, or fills it as far as it has come.
+  var toil = vec3f(0.0);
+  if (c.work > 0x00ffffffu) {
+    let ink = hex(c.work & 0xffffffu); let much = f32(c.work >> 24u) / 255.0;
+    // From the top, clockwise.
+    let way = fract((1.5707963 - angle) / 6.2831853);
+    var on = 0.0;
+    if (c.part >= 0.0) { on = 1.0 - steps(c.part - 0.004, c.part + 0.004, way); on = max(on, f32(c.part >= 1.0)); }
+    let many = clamp(c.many, 1.0, 3.0);
+    let run = fract((way - c.turned / 6.2831853) * many);
+    // Bright in front, with a tail behind it.
+    if (c.part < 1.0) { on = max(on * 0.62, pow(steps(0.45, 0.985, run) * (1.0 - steps(0.985, 1.0, run)), 1.6)); }
+    let thin = 1.0 - steps(0.0, 1.0, max(d, 0.0) / clamp(r * 0.16, 5.0, 26.0));
+    toil = ink * on * much;
+    col += toil * thin * thin * mix(0.16, 0.42, steps(14.0, 70.0, r));
+    rim = mix(rim, ink * 1.15 + 0.06, on * much * 0.92);
+    half_ += on * much * mix(0.5, 1.2, steps(14.0, 70.0, r));
   }
   let line = clamp((half_ - abs(near)) * frame.scale + 0.5, 0.0, 1.0) * mouth * steps(0.8, 4.0, r);
   let al = max(cover, line);

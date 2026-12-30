@@ -118,3 +118,70 @@ test "a file that's written and committed in one go counts as both" {
     s.shell_steps(1, 0, "echo 1 > a.txt && git add a.txt && git commit -m one", "/work", DONE)
     assert s.steps.map({ p => p.kind }) == [EDIT, COMMIT]
 }
+
+test "moving and removing are changes, and a script says which files it works on" {
+    assert paths_in("rm src/a.ts", "/w") == [("/w/src/a.ts", REMOVED)]
+    assert paths_in("cd shop && sed -i '' 's/a/b/' till.ts", "/w") == [("/w/shop/till.ts", EDIT)]
+    // What's looked for isn't a file.
+    assert paths_in("grep -rn src/old.ts lib/new.ts; sed 's/a/b/' c.ts", "/w") == [("/w/lib/new.ts", READ), ("/w/c.ts", READ)]
+    assert paths_in("rg --files src/", "/w") == [("/w/src", READ)]
+    let got = paths_in("python3 - <<'E'\nimport json\nprint(json.load(open('data/menu.json')))\nE", "/w")
+    assert got == [("/w/data/menu.json", READ)]
+}
+
+test "what a command found is a step of its own, and one without files happens in its folder" {
+    let s = Session { cwd: "/w" }
+    let raw = """
+{"type":"assistant","timestamp":"2026-05-01T10:00:00.000Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cd shop && rg -n bake"}}]}}
+{"type":"user","timestamp":"2026-05-01T10:00:02.000Z","cwd":"/w","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"src/oven.ts:12: bake()\\nsrc/till.ts:3: bake()"}]}}
+{"type":"assistant","timestamp":"2026-05-01T10:00:03.000Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"npm test"}}]}}
+"""
+    s.read_more(std.bytes.of_str("$raw\n"), .Claude)
+    let got = s.steps.map({ t => (s.place(t), t.kind) })
+    assert got == [("/w/shop", READ), ("/w/shop/src/oven.ts", FOUND), ("/w/shop/src/till.ts", FOUND), ("/w", RAN)]
+    // And it's still the same after it was kept.
+    let back = unpack_sessions(pack_sessions([s.clone()]).view_of())
+    assert back.len() == 1 && back[0].steps.map({ t => t.kind }) == s.steps.map({ t => t.kind })
+}
+
+test "a replay gets what commands found without another step" {
+    let raw = """
+{"type":"assistant","timestamp":"2026-05-01T10:00:00.000Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cd shop && rg -n bake"}}]}}
+{"type":"assistant","timestamp":"2026-05-01T10:00:01.000Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/w/a.md"}}]}}
+{"type":"user","timestamp":"2026-05-01T10:00:02.000Z","cwd":"/w","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"src/oven.ts:12: bake()"}]}}
+"""
+    let (bare, all) = (Session { brief: true }, Session {})
+    bare.read_more(std.bytes.of_str("$raw\n"), .Claude); all.read_more(std.bytes.of_str("$raw\n"), .Claude)
+    assert bare.steps.map({ t => t.kind }) == [READ, READ] && bare.places == ["/w/shop", "/w/a.md"]
+    let (r, q) = (Reel {}, Reel {})
+    let _ = r.add_session(bare, NONE, "/w"); let _ = q.add_session(bare.with_finds(all.finds()), NONE, "/w")
+    assert r.beats.len() == 2 && q.beats.len() == 2 && r.touches.len() == 2
+    assert r.take_places(move q)
+    assert r.touches.len() == 3 && r.touches[1].kind == FOUND && r.places[r.touches[1].place.to_u64()] == "/w/shop/src/oven.ts"
+    assert r.beats[0].end == 2u32 && r.beats[1].first == 2u32
+}
+
+priv fn runs_(id: u64, command: str) -> str { "{\"type\":\"assistant\",\"timestamp\":\"2026-05-01T10:00:0$id.000Z\",\"cwd\":\"/w\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t$id\",\"name\":\"Bash\",\"input\":{\"command\":\"$command\"}}]}}\n" }
+priv fn grown_to(file: str, text: str, changed: i64) -> Vec<Transcript> { [Transcript { file: file.clone(), teller: .Claude, size: text.len(), changed }] }
+
+test "a session kept by an older version is read again and then goes on" {
+    provide { UnpackSys, std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodwork-again", |given: str| {
+            let file = "${tidy_path(given)}/a.jsonl"
+            let text: str = runs_(1, "rm a.ts")
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+            let (all, _a) = read_transcripts([], grown_to(file, text, 1), 1, "")
+            // As it was kept: with more steps than are found now, and as looked at.
+            for _i in 0..5 { all[0].add(1, 0, READ, "/w/a.ts", DONE) }
+            all[0].old = true; all[0].changed = -1
+            text = "$text${runs_(2, "cat b.ts")}"
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+            let (all, _b) = read_transcripts(move all, grown_to(file, text, 2), 1, "")
+            assert !all[0].old && all[0].steps.map({ t => t.kind }) == [REMOVED, READ]
+            text = "$text{\"type\":\"user\",\"timestamp\":\"2026-05-01T10:00:05.000Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"is_error\":true,\"content\":\"b.ts: gone\"}]}}\n"
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+            let (all, _c) = read_transcripts(move all, grown_to(file, text, 3), 1, "")
+            assert all[0].steps.len() == 2 && all[0].steps[1].outcome == FAILED
+        })?
+    }
+}

@@ -249,29 +249,40 @@ pub struct TintAsk { pub of: u64, pub code: Reader, pub out: Reader }
 /// Colours what the card has, if anyone waits for that.
 pub fn tint_card(study: Mutex<Study>) needs { LexSys, DesktopSys } {
     if LexSys.lexer_ready() == 0 { return }
-    let ask = study.with { mut u => std.mem.take(mut u.to_tint) }
-    let .Some(t) = ask else { return }
+    let ask: Vec<TintAsk> = study.with { mut u => std.mem.take(mut u.to_tint) }
+    for t in ask { let t = t.clone(); tint_one(mut t); study.with { mut u => u.tinted.push(t.clone()) }; DesktopSys.send('l') }
+}
+
+priv fn tint_one(mut t: TintAsk) needs { LexSys } {
     let _ = t.code.lines.len() > 0 && t.code.colour_parts()
     if t.out.lines.len() > 0 {
         let kinds = kinds_of(t.out.whole())
         if kinds.len() > 0 { t.out.colour_as(kinds); t.out.tint_lines() }
     }
-    study.with { mut u => u.tinted = .Some(TintAsk { of: t.of, code: t.code.clone(), out: t.out.clone() }) }
-    DesktopSys.send('l')
 }
 
+/// Takes the colours of the same text. A command may have printed more since, and gets its own.
+pub fn Reader.wear(mut r: Reader, by: Reader) { if r.lines == by.lines && by.starts.len() == r.lines.len() + 1 { r.inks = by.inks.clone(); r.starts = by.starts.clone() } }
+
 /// Sends the texts of the card to be coloured, and takes them when they are.
-priv fn App.tint_fly(mut s: App, study: Mutex<Study>) needs { LexSys, EventSys } {
-    let got = study.with { mut u => std.mem.take(mut u.tinted) }
-    if got is .Some(t) { if t.of == s.deck.fly.page.of {
-        if t.code.lines.len() > 0 { s.deck.fly.page.code.inks = t.code.inks.clone(); s.deck.fly.page.code.starts = t.code.starts.clone() }
-        if t.out.lines.len() > 0 { s.deck.fly.page.out.inks = t.out.inks.clone(); s.deck.fly.page.out.starts = t.out.starts.clone() }
-    } }
+pub fn App.tint_fly(mut s: App, study: Mutex<Study>) needs { LexSys, EventSys } {
+    // Several cards can be open, one from another, and each has its own.
+    let shown = [ d.fly.page.of for d in s.inlays ]
+    let here = s.deck.fly.page.of
+    shown.push(here)
+    let got: Vec<TintAsk> = study.with { mut u =>
+        if u.tinted.len() == 0 { [] } else {
+            let mine = u.tinted.filter({ t => t.of == here })
+            u.tinted.retain({ t => t.of != here && shown.contains(t.of) })
+            mine
+        }
+    }
+    for t in got { s.deck.fly.page.code.wear(t.code); s.deck.fly.page.out.wear(t.out) }
     if !s.deck.fly.page.plain || LexSys.lexer_ready() == 0 { return }
     s.deck.fly.page.plain = false
     let none = Reader {}
     let t = TintAsk { of: s.deck.fly.page.of, code: if s.deck.fly.page.said { move none } else { s.deck.fly.page.code.clone() }, out: s.deck.fly.page.out.clone() }
-    study.with { mut u => u.to_tint = .Some(t.clone()) }
+    study.with { mut u => u.to_tint.retain({ q => q.of != here && shown.contains(q.of) }); u.to_tint.push(t.clone()) }
     EventSys.rouse()
 }
 
@@ -445,12 +456,12 @@ fn App.fly_row(s: App, of: FlyOf, from_map: bool, high: f64) -> Option<(f64, f64
 pub fn App.fly_x(s: App) -> (f32, f32) { s.fly_x_in(s.deck) }
 fn App.fly_x_in(s: App, dk: Deck) -> (f32, f32) {
     let w = s.fly_w_in(dk, dk.fly.w.to_f32())
-    if dk.flip { return (std.f32.max(0.0 - dk.at_x, 0.0 - FLY_PAD - FLY_GAP - w), w) }
+    if dk.flip { return (std.f32.max(0.0 - dk.at_x, (if dk.fly.from_map { s.fly_edge(dk) } else { 0.0 - FLY_PAD }) - FLY_GAP - w), w) }
     (std.f32.max(0.0 - dk.at_x, std.f32.min(s.fly_edge(dk) + FLY_GAP, s.ruler_at().1 - dk.at_x - w)), w)
 }
 /// As wide as it wants to be, if there's room. A list needs some in any case.
 fn App.fly_w_in(s: App, dk: Deck, want: f32) -> f32 {
-    let room = if dk.flip { dk.at_x - FLY_PAD - FLY_GAP } else { s.ruler_at().1 - dk.at_x - s.fly_edge(dk) - FLY_GAP }
+    let room = if dk.flip { dk.at_x + (if dk.fly.from_map { s.fly_edge(dk) } else { 0.0 - FLY_PAD }) - FLY_GAP } else { s.ruler_at().1 - dk.at_x - s.fly_edge(dk) - FLY_GAP }
     std.f32.min(want, std.f32.max(if dk.fly.page.deck_h > 0.0 { CARD_LIST + LEAST_LIST } else { 300.0 }, room))
 }
 /// What a card with a list has beside the list, and how narrow that can get.
@@ -742,8 +753,7 @@ priv fn draw_fly_hold(s: App, dk: Deck, mut v: ui.View<Msg>) {
     let (x, w) = s.fly_x_in(dk)
     let edge = s.fly_edge(dk)
     let from = if dk.flip { x } else { std.f32.min(x, edge) }
-    // From its overview the way goes over the list, which has its own cards.
-    let to = if dk.flip && !f.from_map { edge } else { x + w }
+    let to = if dk.flip { edge } else { x + w }
     let deep = dk.level
     set_at(mut v, 0x101 + deep * 2, dk.at_x + from, f.up + f.y, to - from, f.h) { mut v =>
         v.rect("hold", ui.Box { w: .Fixed(to - from), h: .Fixed(f.h.to_f32()) })
