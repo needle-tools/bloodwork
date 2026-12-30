@@ -1,15 +1,19 @@
 # Changelog
 
-## Unreleased
+## 1.4.1 – 2026-12-30 – A better file viewer
+
+### Added
+
+- Select and copy text in the file viewer: drag, double-click a word, triple-click a line, or press ⌘A.
+- Long lines now wrap in the file viewer. A new button in its header turns that off.
 
 ### Improved
 
 - The file viewer now shows your files in folders, with an icon for each type of file. Search results have these icons as well.
-- The file viewer now wraps long lines. A new button in its header turns that off.
-- You can now select and copy text in the file viewer: drag, double-click a word, triple-click a line, or press ⌘A.
 - The arrow keys now move through folders as well as files in the file viewer. The right arrow opens a folder, and the left arrow closes it.
 - The file viewer now follows a file that's moved or renamed.
 - When a file can't be shown or saved, Bloodwork now says why: for example because it was deleted, or because the disk is full.
+- New, moved and deleted projects now show up on the map right away, without a restart. What you have open stays open meanwhile.
 
 ### Fixed
 
@@ -17,7 +21,6 @@
 - Fixed the file viewer opening the wrong file after files were added to a project or deleted from it. Its list now shows such changes right away.
 - Fixed search results opening the wrong file for the same reason.
 - Fixed searches with very many matches sometimes showing different files each time.
-- New, moved and deleted projects now show up on the map right away, without a restart. What you have open stays open meanwhile.
 - Fixed dependencies between projects only updating after a restart.
 - Fixed the project list and search showing the size a project had at launch.
 - Fixed the file list looking empty when it got shorter.
