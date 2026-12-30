@@ -134,7 +134,7 @@ pub fn touched_by(t: Tree, at: Map<u32, u64>, roots: Vec<u32>, bare: Vec<bool>, 
     for id in ids {
         if t.stored_by_git(id) { continue }
         let (here, in_git, in_modules, found) = (id, false, false, false)
-        while here != NONE && here.to_u64() < t.dirs.len() && !t.is_free(here) {
+        while here != NONE && here.to_u64() < t.size() && !t.is_free(here) {
             let name = t.name(here)
             if std.bytes.eq(name, b".git") { in_git = true }
             if std.bytes.eq(name, b"modules") { in_modules = true }
@@ -148,7 +148,7 @@ pub fn touched_by(t: Tree, at: Map<u32, u64>, roots: Vec<u32>, bare: Vec<bool>, 
                 if !in_git && !(k < bare.len() && bare[k]) { break }
             }
             if here == 0u32 { break }
-            here = t.dirs[here.to_u64()].up
+            here = t.up(here)
         }
         if !found { outside = true }
     }
@@ -157,10 +157,10 @@ pub fn touched_by(t: Tree, at: Map<u32, u64>, roots: Vec<u32>, bare: Vec<bool>, 
 
 priv fn Tree.within(t: Tree, id: u32, top: u32) -> bool {
     let at = id
-    while at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
+    while at != NONE && at.to_u64() < t.size() && !t.is_free(at) {
         if at == top { return true }
         if at == 0u32 { return false }
-        at = t.dirs[at.to_u64()].up
+        at = t.up(at)
     }
     false
 }
@@ -169,16 +169,16 @@ priv fn Tree.within(t: Tree, id: u32, top: u32) -> bool {
 /// there even when they're only asked something, so asking because of that would never end.
 pub fn Tree.stored_by_git(t: Tree, id: u32) -> bool {
     let (at, stored) = (id, false)
-    while at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
+    while at != NONE && at.to_u64() < t.size() && !t.is_free(at) {
         let name = t.name(at)
         if std.bytes.eq(name, b".git") { return stored }
         // Branches and submodules can be called anything, so only the ones right in a git folder count.
         if at != 0u32 && (std.bytes.eq(name, b"lfs") || std.bytes.eq(name, b"objects")) {
-            let up = t.dirs[at.to_u64()].up
+            let up = t.up(at)
             if t.child(up, "objects") != NONE && t.child(up, "refs") != NONE { stored = true }
         }
         if at == 0u32 { break }
-        at = t.dirs[at.to_u64()].up
+        at = t.up(at)
     }
     false
 }

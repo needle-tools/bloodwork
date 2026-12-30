@@ -54,6 +54,27 @@ pub fn Tree.new(root: [u8]) -> Tree {
     t
 }
 
+/// How many numbers for folders there are, with the ones that aren't in use.
+pub fn Tree.size(t: Tree) -> u64 { t.dirs.len() }
+/// All that's known of a folder.
+pub fn Tree.dir(t: Tree, id: u32) -> Dir { t.dirs[id.to_u64()] }
+pub fn Tree.up(t: Tree, id: u32) -> u32 { t.dirs[id.to_u64()].up }
+pub fn Tree.first(t: Tree, id: u32) -> u32 { t.dirs[id.to_u64()].first }
+pub fn Tree.next(t: Tree, id: u32) -> u32 { t.dirs[id.to_u64()].next }
+pub fn Tree.total(t: Tree, id: u32) -> i64 { t.dirs[id.to_u64()].total }
+pub fn Tree.base(t: Tree, id: u32) -> i64 { t.dirs[id.to_u64()].base }
+/// How many files are right in a folder.
+pub fn Tree.count(t: Tree, id: u32) -> u32 { t.dirs[id.to_u64()].files }
+pub fn Tree.flags(t: Tree, id: u32) -> u8 { t.dirs[id.to_u64()].flags }
+pub fn Tree.set_first(mut t: Tree, id: u32, to: u32) { t.dirs[id.to_u64()].first = to }
+pub fn Tree.set_next(mut t: Tree, id: u32, to: u32) { t.dirs[id.to_u64()].next = to }
+pub fn Tree.set_total(mut t: Tree, id: u32, to: i64) { t.dirs[id.to_u64()].total = to }
+pub fn Tree.set_base(mut t: Tree, id: u32, to: i64) { t.dirs[id.to_u64()].base = to }
+pub fn Tree.set_count(mut t: Tree, id: u32, to: u32) { t.dirs[id.to_u64()].files = to }
+pub fn Tree.set_flags(mut t: Tree, id: u32, to: u8) { t.dirs[id.to_u64()].flags = to }
+/// Whether a rule hides anything.
+pub fn Tree.any_out(t: Tree) -> bool { t.dirs.any({ d => (d.flags & OUT) != 0u8 }) }
+
 pub fn Tree.name(t: Tree, id: u32) -> [u8] {
     let d = t.dirs[id.to_u64()]
     t.names.view_of()[d.name_at.to_u64()..(d.name_at.to_u64() + d.name_len.to_u64())]
@@ -118,7 +139,7 @@ pub fn Tree.locate(t: Tree, path: [u8]) -> (u32, bool) {
 /// Whether a folder is the one at `path`. That only looks at what's above it, which is far less than looking for the
 /// path from the top.
 pub fn Tree.is_at(t: Tree, id: u32, path: str) -> bool {
-    if id.to_u64() >= t.dirs.len() || t.is_free(id) { return false }
+    if id.to_u64() >= t.size() || t.is_free(id) { return false }
     let out = std.bytes.Bytes.new()
     t.path(id, mut out)
     std.bytes.eq(out.view_of(), std.bytes.of_str(path)) || t.locate(std.bytes.of_str(path)) == (id, true)
@@ -169,7 +190,7 @@ priv fn drop_tree(mut t: Tree, id: u32) {
 }
 
 pub fn Tree.is_free(t: Tree, id: u32) -> bool {
-    id.to_u64() >= t.dirs.len() || (t.dirs[id.to_u64()].flags & FREE) != 0u8
+    id.to_u64() >= t.size() || (t.dirs[id.to_u64()].flags & FREE) != 0u8
 }
 
 priv fn add_dir(mut t: Tree, up: u32, name: [u8]) -> u32 {
@@ -184,8 +205,8 @@ priv fn add_dir(mut t: Tree, up: u32, name: [u8]) -> u32 {
         return id
     }
     t.dirs.push(d)
-    t.shelf.called((t.dirs.len() - 1).to_u32(), t.names.len())
-    (t.dirs.len() - 1).to_u32()
+    t.shelf.called((t.size() - 1).to_u32(), t.names.len())
+    (t.size() - 1).to_u32()
 }
 
 /// Merges what a lane read. Folders still to list go to `more`: the ones the lane ran out of budget

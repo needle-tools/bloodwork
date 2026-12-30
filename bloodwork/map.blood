@@ -243,7 +243,7 @@ priv fn weight_of(d: Dir) -> i64 { if d.total > 0 { d.total } else { 0 } }
 /// How much of a folder counts: all of it, or what a filter leaves.
 priv fn counted(t: Tree, id: u32, only: Vec<i64>) -> i64 {
     if t.shut(id) { return 0 }
-    if only.len() == 0 { return weight_of(t.dirs[id.to_u64()]) }
+    if only.len() == 0 { return weight_of(t.dir(id)) }
     if id.to_u64() < only.len() { only[id.to_u64()] } else { 0 }
 }
 
@@ -258,11 +258,11 @@ pub fn share_on(most: u64, page: u64) -> (u64, u64) {
 /// Every subfolder with something in it, largest first.
 pub fn subfolders(t: Tree, id: u32, only: Vec<i64>) -> Vec<(u32, i64)> {
     let all: Vec<(u32, i64)> = []
-    let at = t.dirs[id.to_u64()].first
+    let at = t.first(id)
     while at != NONE {
         let w = counted(t, at, only)
         if w > 0 { all.push((at, w)) }
-        at = t.dirs[at.to_u64()].next
+        at = t.next(at)
     }
     all.sort_by_key({ k => -k.1 })
     all
@@ -286,9 +286,9 @@ pub fn contents(t: Tree, id: u32, only: Vec<i64>) -> (Vec<(u32, i64)>, u64) {
     let top: Vec<(u32, i64)> = []
     let count: u64 = 0
     let sum: i64 = 0
-    let at = t.dirs[id.to_u64()].first
+    let at = t.first(id)
     while at != NONE {
-        let d = t.dirs[at.to_u64()]
+        let d = t.dir(at)
         let w = counted(t, at, only)
         if w > 0 {
             count += 1
@@ -307,7 +307,7 @@ pub fn contents(t: Tree, id: u32, only: Vec<i64>) -> (Vec<(u32, i64)>, u64) {
     for k in top { shown += k.1 }
     let rest = count - top.len()
     if sum > shown { top.push((REST, sum - shown)) }
-    let own = if (t.dirs[id.to_u64()].flags & OUT) != 0u8 { 0i64 } else if only.len() == 0 { t.own(id) } else if id.to_u64() < only.len() { only[id.to_u64()] - sum } else { 0i64 }
+    let own = if (t.flags(id) & OUT) != 0u8 { 0i64 } else if only.len() == 0 { t.own(id) } else if id.to_u64() < only.len() { only[id.to_u64()] - sum } else { 0i64 }
     if own > 0 { top.push((FILES, own)) }
     top.sort_by_key({ k => -k.1 })
     (top, rest)
@@ -369,7 +369,7 @@ priv fn folder_look(t: Tree, up: u32, id: u32) -> Look {
     Look { tint: blend(own, lineage(t.name(id)), 0.78, 0.79), phase: (seed_of(t.name(id)) * TAU).to_f32() }
 }
 
-pub fn outer_look(t: Tree, id: u32) -> Look { let up = t.dirs[id.to_u64()].up; folder_look(t, if up == NONE { 0u32 } else { up }, id) }
+pub fn outer_look(t: Tree, id: u32) -> Look { let up = t.up(id); folder_look(t, if up == NONE { 0u32 } else { up }, id) }
 
 /// The outermost cell that a folder is in, given the folder and all around it: where it is, and its place in `chain`.
 /// What's in a project is there, even when a folder beside the projects has all of it, too.
@@ -453,8 +453,8 @@ pub fn DiskMap.seat(mut m: DiskMap, t: Tree, ids: Vec<u32>) {
     let now: Vec<(u32, i64)> = []
     for id in ids {
         // One that's in another of them is there already.
-        let up = t.dirs[id.to_u64()].up
-        while up != NONE && !ids.contains(up) { up = t.dirs[up.to_u64()].up }
+        let up = t.up(id)
+        while up != NONE && !ids.contains(up) { up = t.up(up) }
         let w = counted(t, id, m.only)
         if up == NONE && w > 0 { now.push((id, w)) }
     }
@@ -464,7 +464,7 @@ pub fn DiskMap.seat(mut m: DiskMap, t: Tree, ids: Vec<u32>) {
     for k in now { bytes.push(k.1) }
     let spots: Vec<Spot> = if now.len() == 1 { [Spot { x: 0.0, y: 0.0, r: 1.0 }].to_vec() } else { side_by_side(folder_radii(bytes)) }
     m.tops = []
-    for i in 0..now.len() { let up = t.dirs[now[i].0.to_u64()].up; m.tops.push(Kid { id: now[i].0, weight: now[i].1, spot: spots[i], look: folder_look(t, if up == NONE { 0u32 } else { up }, now[i].0) }) }
+    for i in 0..now.len() { let up = t.up(now[i].0); m.tops.push(Kid { id: now[i].0, weight: now[i].1, spot: spots[i], look: folder_look(t, if up == NONE { 0u32 } else { up }, now[i].0) }) }
     m.measure()
 }
 
@@ -499,7 +499,7 @@ pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
         m.cells.push(Drawn { id: k.id, up: NONE, weight: k.weight, depth: 1u32, x, y, r, open: 0.0, alpha: k.there * in_sight(r), look: k.look, top: NOWHERE })
     }
     if m.tops.len() == 0 && !m.bounded { m.cells.push(Drawn {
-        id: 0u32, up: NONE, weight: t.dirs[0].total, depth: 0u32
+        id: 0u32, up: NONE, weight: t.total(0u32), depth: 0u32
         x: m.cx() - c.x * c.zoom, y: m.cy() - c.y * c.zoom, r: c.zoom, open: 1.0, alpha: 1.0, look: Look { tint: 0x243447, phase: 1.0 }
     }) }
     // The list grows while it's walked, which puts cells in drawing order by depth.
@@ -649,7 +649,7 @@ pub fn DiskMap.around(m: DiskMap, x: f64, y: f64, w: f64, h: f64) -> Camera {
 pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
     let chain: Vec<u32> = []
     let at = id
-    while at != 0u32 && at != NONE { chain.push(at); at = t.dirs[at.to_u64()].up }
+    while at != 0u32 && at != NONE { chain.push(at); at = t.up(at) }
     let x: f64 = 0.0
     let y: f64 = 0.0
     let r: f64 = 1.0
@@ -693,7 +693,7 @@ pub fn DiskMap.prepare(mut m: DiskMap, t: Tree, id: u32, version: u64) {
         let _done = m.ensure(t, at, 0, version)
         if at == 0u32 { break }
         let kid = at
-        at = t.dirs[at.to_u64()].up
+        at = t.up(at)
         // Its parent may have it among the smaller ones.
         let page: u64 = 0
         while at != NONE {
@@ -711,7 +711,7 @@ pub fn DiskMap.prepare(mut m: DiskMap, t: Tree, id: u32, version: u64) {
 pub fn DiskMap.where_is(mut m: DiskMap, t: Tree, folder: u32, name: str) -> Option<Spot> {
     let chain: Vec<u32> = []
     let at = folder
-    while at != 0u32 && at != NONE { chain.push(at); at = t.dirs[at.to_u64()].up }
+    while at != 0u32 && at != NONE { chain.push(at); at = t.up(at) }
     let here = Spot { x: 0.0, y: 0.0, r: 1.0 }
     let (up, skip, within) = (0u32, 0u64, 1.0f64)
     if m.outer(chain) is .Some(o) { here = o.0; up = chain[o.1]; skip = chain.len() - o.1; within = 0.96 }

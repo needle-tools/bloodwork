@@ -24,15 +24,15 @@ priv fn read_all(dir: str, move s: Sieve) -> Index needs { FileSys, DiskSys, std
 
 priv fn size_at(ix: Index, path: str) -> i64 {
     let (id, whole) = ix.tree.locate(std.bytes.of_str(path))
-    if !whole { -1i64 } else { ix.tree.dirs[id.to_u64()].total }
+    if !whole { -1i64 } else { ix.tree.total(id) }
 }
 
 /// The counts are right, and what's hidden adds up in every way there is to add it up.
 priv fn sound(ix: Index, rules: u64) -> bool {
     let t = ix.tree
     let (live, files, blocked, hidden, told) = (0u64, 0u64, 0u64, 0i64, 0i64)
-    for i in 0..t.dirs.len() {
-        let d = t.dirs[i]
+    for i in 0..t.size() {
+        let d = t.dir(i.to_u32())
         if (d.flags & FREE) != 0u8 { continue }
         live += 1
         files += d.files.to_u64()
@@ -50,9 +50,9 @@ priv fn sound(ix: Index, rules: u64) -> bool {
             if k.0 == FILES { seen += k.1 } else { if t.shut(k.0) { return false }; todo.push(k.0) }
             sum += k.1
         }
-        if sum != t.dirs[id.to_u64()].total { return false }
+        if sum != t.total(id) { return false }
     }
-    live == t.live && files == t.files && blocked == t.blocked && hidden == t.hidden && told == hidden && seen + hidden == t.dirs[0].total
+    live == t.live && files == t.files && blocked == t.blocked && hidden == t.hidden && told == hidden && seen + hidden == t.total(0u32)
 }
 
 test "hidden folders count like any other, and only have no cell" {
@@ -63,7 +63,7 @@ test "hidden folders count like any other, and only have no cell" {
         let ix = read_all(dir, rules_of([("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]))
         assert sound(all, 3) && all.tree.hidden == 0
         assert sound(ix, 3)
-        assert ix.tree.dirs[0].total == all.tree.dirs[0].total && ix.tree.files == all.tree.files && ix.tree.live == all.tree.live
+        assert ix.tree.total(0u32) == all.tree.total(0u32) && ix.tree.files == all.tree.files && ix.tree.live == all.tree.live
         for p in ["shop", "shop/node_modules", "shop/node_modules/pad", "films", "films/new", "films/new/best"] { assert size_at(ix, "$dir/$p") == size_at(all, "$dir/$p") }
         let away = size_at(all, "$dir/shop/node_modules") + size_at(all, "$dir/blog/node_modules") + size_at(all, "$dir/films") - size_at(all, "$dir/films/new/best")
         assert away > 0 && ix.tree.hidden == away
@@ -77,18 +77,18 @@ test "other rules take no reading, and change no size and no growth" {
         make_files(dir)
         let ix = read_all(dir, Sieve {})
         ix.tree.rebase()
-        let whole = ix.tree.dirs[0].total
+        let whole = ix.tree.total(0u32)
         ix.listed = 0
         for rules in [[("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)], [("$dir/films", false), ("$dir/films", false), ("shop", false)]] {
             assert ix.sift(rules_of(rules))
             assert !ix.busy() && sound(ix, 3) && ix.tree.hidden > 0
-            assert ix.tree.dirs[0].total == whole && ix.tree.dirs[0].base == whole
+            assert ix.tree.total(0u32) == whole && ix.tree.base(0u32) == whole
             // The same rules once more change nothing.
             assert !ix.sift(rules_of(rules))
         }
         assert ix.sift(Sieve {})
         assert !ix.busy() && ix.listed == 0 && sound(ix, 3) && ix.tree.hidden == 0
-        assert ix.tree.dirs[0].total == whole && ix.tree.dirs[0].base == whole
+        assert ix.tree.total(0u32) == whole && ix.tree.base(0u32) == whole
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
@@ -99,7 +99,7 @@ test "a snapshot has everything, whatever is hidden" {
         let ix = read_all(dir, rules_of([("**/node_modules", false)]))
         let .Some((back, _place)) = Tree.load(ix.tree.save(Place {}).view_of()) else { assert false; return }
         let again = Index { tree: move back, dev: ix.dev }
-        assert sound(again, 1) && again.tree.hidden == 0 && again.tree.dirs[0].total == ix.tree.dirs[0].total
+        assert sound(again, 1) && again.tree.hidden == 0 && again.tree.total(0u32) == ix.tree.total(0u32)
         assert again.sift(rules_of([("**/node_modules", false)]))
         assert sound(again, 1) && again.tree.hidden == ix.tree.hidden && again.tally(1) == ix.tally(1)
     })? } catch { std.sys.IoError { .. } => assert false } }
@@ -112,7 +112,7 @@ test "a hidden folder that grows, shrinks or goes away is noticed" {
         let rules: [(str, bool)] = [("**/node_modules", false), ("$dir/films", false), ("$dir/films/new/best", true)]
         let ix = read_all(dir, rules_of(rules))
         ix.tree.rebase()
-        let (total, hidden) = (ix.tree.dirs[0].total, ix.tree.hidden)
+        let (total, hidden) = (ix.tree.total(0u32), ix.tree.hidden)
         try { std.sys.Fs.create_dir("$dir/films/other")?; std.sys.Fs.write("$dir/films/other/x", Vec.filled(60000, 1u8))?; std.sys.Fs.write("$dir/shop/node_modules/pad/y", Vec.filled(60000, 1u8))? } catch { std.sys.IoError { .. } => assert false }
         // A project made later has its packages hidden as well.
         try { std.sys.Fs.create_dir("$dir/new")?; std.sys.Fs.create_dir("$dir/new/node_modules")?; std.sys.Fs.write("$dir/new/node_modules/x", Vec.filled(60000, 1u8))? } catch { std.sys.IoError { .. } => assert false }
@@ -123,11 +123,11 @@ test "a hidden folder that grows, shrinks or goes away is noticed" {
         let _ = ix.hear(raw.view_of())
         ix.drain()
         assert sound(ix, 3)
-        let more = ix.tree.dirs[0].total - total
-        assert more >= 180000 && ix.tree.hidden - hidden == more && ix.tree.dirs[0].total - ix.tree.dirs[0].base == more
+        let more = ix.tree.total(0u32) - total
+        assert more >= 180000 && ix.tree.hidden - hidden == more && ix.tree.total(0u32) - ix.tree.base(0u32) == more
         // The same as reading it all anew.
         let anew = read_all(dir, rules_of(rules))
-        assert anew.tree.dirs[0].total == ix.tree.dirs[0].total && anew.tree.hidden == ix.tree.hidden
+        assert anew.tree.total(0u32) == ix.tree.total(0u32) && anew.tree.hidden == ix.tree.hidden
         try { std.sys.Fs.rename("$dir/films", "$dir/shop/node_modules/films")? } catch { std.sys.IoError { .. } => assert false }
         let less = std.bytes.Bytes.new()
         event(mut less, 4, 0u32, dir)
@@ -135,7 +135,7 @@ test "a hidden folder that grows, shrinks or goes away is noticed" {
         let _ = ix.hear(less.view_of())
         ix.drain()
         let left = read_all(dir, rules_of(rules))
-        assert sound(ix, 3) && ix.tree.hidden == left.tree.hidden && ix.tree.dirs[0].total == left.tree.dirs[0].total && ix.tree.hidden > 0
+        assert sound(ix, 3) && ix.tree.hidden == left.tree.hidden && ix.tree.total(0u32) == left.tree.total(0u32) && ix.tree.hidden > 0
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 

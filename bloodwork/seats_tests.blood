@@ -13,7 +13,7 @@ priv fn two_places(dir: str) needs { std.sys.Fs } {
     write_file("$dir/two/b/z", 70000)
 }
 
-priv fn total_at(t: Tree, path: str) -> i64 { let (id, whole) = t.locate(std.bytes.of_str(path)); if whole { t.dirs[id.to_u64()].total } else { -1i64 } }
+priv fn total_at(t: Tree, path: str) -> i64 { let (id, whole) = t.locate(std.bytes.of_str(path)); if whole { t.total(id) } else { -1i64 } }
 
 priv fn heard(mut out: std.bytes.Bytes, id: u64, lane: u32, flags: u32, path: str) {
     out.push_u64_le(id); out.push_u32_le(flags | (lane << 24u32)); out.push_u32_le(path.len().to_u32()); out.push_bytes(std.bytes.of_str(path))
@@ -27,7 +27,7 @@ test "several places are one index, with each folder at its own path" {
         l.index.drain()
         let t = l.index.tree
         assert total_at(t, "$dir/one/a") > 0 && total_at(t, "$dir/two/b") > 0
-        assert t.dirs[0].total == total_at(t, "$dir/one") + total_at(t, "$dir/two")
+        assert t.total(0u32) == total_at(t, "$dir/one") + total_at(t, "$dir/two")
         let (deep, whole) = t.locate(std.bytes.of_str("$dir/one/a/deep"))
         assert whole && path_str(t, deep) == "$dir/one/a/deep"
         assert t.locate(std.bytes.of_str("$dir/three")) == (NONE, false)
@@ -35,9 +35,9 @@ test "several places are one index, with each folder at its own path" {
         // Each is as big as on its own.
         let .Some(alone) = Index.open(std.bytes.of_str("$dir/one")) else { assert false; return }
         alone.drain()
-        assert alone.tree.dirs[0].total == total_at(t, "$dir/one")
+        assert alone.tree.total(0u32) == total_at(t, "$dir/one")
         l.settle_seats(100, 0)
-        assert l.phase == .Live && l.index.tree.dirs[0].base == l.index.tree.dirs[0].total
+        assert l.phase == .Live && l.index.tree.base(0u32) == l.index.tree.total(0u32)
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
@@ -52,7 +52,7 @@ test "each place keeps the snapshot it has on its own" {
         let l = Live.open_many([site("$dir/one"), site("$dir/two")], "/nowhere", { p => "$p.bin" }, 200)
         // Only the new one is to be read.
         assert l.index.deep == [l.seats[1].id] && l.seats[0].phase == .CatchingUp && l.seats[1].phase == .Scanning
-        assert total_at(l.index.tree, "$dir/one") == alone.index.tree.dirs[0].total
+        assert total_at(l.index.tree, "$dir/one") == alone.index.tree.total(0u32)
         l.index.drain()
         l.settle_seats(200, 0)
         assert l.seats[0].place.based == 100 && l.seats[1].place.based == 200
@@ -63,7 +63,7 @@ test "each place keeps the snapshot it has on its own" {
         for name in ["one", "two"] {
             let raw: Vec<u8> = try { std.sys.Fs.read("$dir/$name.bin")? } catch { std.sys.IoError { .. } => [] }
             let .Some(back) = Live.open(std.bytes.of_str("$dir/$name"), raw, 300) else { assert false; return }
-            assert back.phase == .CatchingUp && back.index.tree.dirs[0].total == total_at(l2.index.tree, "$dir/$name")
+            assert back.phase == .CatchingUp && back.index.tree.total(0u32) == total_at(l2.index.tree, "$dir/$name")
         }
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
@@ -144,7 +144,7 @@ test "one that's away from the start shows what was saved" {
         assert ix.tree.save_to(Place { event: 3, log_a: 1, log_b: 1 }, "$dir/two.bin")
         let gone = Site { path: "$dir/two", volume: "SOME-OTHER-DISK" }
         let l = Live.open_many([site("$dir/one"), gone], "/nowhere", { p => if p.ends_with("two") { "$dir/two.bin" } else { "$dir/none" } }, 100)
-        assert l.seats[1].away && total_at(l.index.tree, "$dir/two") == ix.tree.dirs[0].total
+        assert l.seats[1].away && total_at(l.index.tree, "$dir/two") == ix.tree.total(0u32)
         assert l.index.deep == [l.seats[0].id]
     })? } catch { std.sys.IoError { .. } => assert false } }
 }

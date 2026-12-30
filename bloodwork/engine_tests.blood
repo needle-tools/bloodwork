@@ -62,7 +62,7 @@ test "having caught up is saved at once when it took long, and a stop loses noth
 
 test "a log that can't be trusted starts a new scan and keeps the growth baseline" {
     let l = live_with(.Live)
-    let base = l.index.tree.dirs[0].base
+    let base = l.index.tree.base(0u32)
     let raw = std.bytes.Bytes.new()
     event(mut raw, 9, 8u32, "/r")
     l.take_events(raw.view_of(), 100)
@@ -73,25 +73,25 @@ test "a log that can't be trusted starts a new scan and keeps the growth baselin
     l.settled(1, 0)
     assert l.phase == .Live
     assert l.save_now
-    assert l.index.tree.dirs[0].base == base
+    assert l.index.tree.base(0u32) == base
 }
 
 test "growth counts from the emptiest the folder has been" {
     let l = live_with(.Live)
-    let is = l.index.tree.dirs[0].total
+    let is = l.index.tree.total(0u32)
     l.place.based = 5
     // A little less is only noise, and more is growth.
-    l.index.tree.dirs[0].base = is + 900_000_000
+    l.index.tree.set_base(0u32, is + 900_000_000)
     assert !l.renew(100) && l.place.based == 5
-    l.index.tree.dirs[0].base = is - 5_000_000_000
+    l.index.tree.set_base(0u32, is - 5_000_000_000)
     assert !l.renew(100)
-    l.index.tree.dirs[0].base = is + 40_000_000_000
+    l.index.tree.set_base(0u32, is + 40_000_000_000)
     // Half a scan always looks emptier.
     l.phase = .Scanning
     assert !l.renew(100)
     l.phase = .Live
     assert l.renew(100)
-    assert l.index.tree.dirs[0].base == is && l.place.based == 100 && l.dirty
+    assert l.index.tree.base(0u32) == is && l.place.based == 100 && l.dirty
 }
 
 test "changes macOS couldn't deliver come from its log, and until then a snapshot counts only up to there" {
@@ -140,13 +140,13 @@ test "a folder that couldn't be read is tried again at the next start" {
         let .Some(l) = Live.open(root, [], 5) else { assert false; return }
         l.index.drain()
         l.settled(5, 0)
-        assert l.index.tree.blocked == 1 && l.index.tree.dirs[0].total < 200_000
+        assert l.index.tree.blocked == 1 && l.index.tree.total(0u32) < 200_000
         let raw = l.index.tree.save(l.place).view_of().to_vec()
         set_mode("$dir/shut", "755")
         let .Some(next) = Live.open(root, raw, 6) else { assert false; return }
         assert next.phase == .CatchingUp
         next.index.drain()
-        assert next.index.tree.blocked == 0 && next.index.tree.dirs[0].total >= 200_000
+        assert next.index.tree.blocked == 0 && next.index.tree.total(0u32) >= 200_000
     })? }
 }
 

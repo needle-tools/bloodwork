@@ -141,7 +141,7 @@ pub fn Growth.unpack(raw: [u8]) -> Growth {
     g
 }
 
-priv fn grew(t: Tree, id: u32) -> i64 { t.dirs[id.to_u64()].total - t.dirs[id.to_u64()].base }
+priv fn grew(t: Tree, id: u32) -> i64 { t.total(id) - t.base(id) }
 
 /// A folder on the way from one that grew up to the root.
 pub struct Rung { pub id: u32, pub path: str, pub grew: i64, pub owns: bool }
@@ -156,7 +156,7 @@ pub fn Tree.climbs(t: Tree, most: u64, least: i64) -> Vec<Vec<Rung>> {
             let owns = t.child(at, b".git") != NONE
             way.push(Rung { id: at, path: path_str(t, at), grew: grew(t, at), owns })
             if owns { break }
-            at = t.dirs[at.to_u64()].up
+            at = t.up(at)
         }
         if way.len() > 0 { out.push(move way) }
     }
@@ -194,8 +194,8 @@ pub fn Tree.mostly(t: Tree, id: u32) -> str {
     let out = ""
     loop {
         let (best, top): (u32, i64) = (NONE, 0)
-        let kid = t.dirs[at.to_u64()].first
-        while kid != NONE { let g = grew(t, kid); if g > top { best = kid; top = g }; kid = t.dirs[kid.to_u64()].next }
+        let kid = t.first(at)
+        while kid != NONE { let g = grew(t, kid); if g > top { best = kid; top = g }; kid = t.next(kid) }
         if best == NONE || top * 10 < grew(t, id) * 6 { return out }
         let name = std.text.from_utf8_lossy(t.name(best))
         out = if out == "" { name } else { "$out/$name" }
@@ -206,7 +206,7 @@ pub fn Tree.mostly(t: Tree, id: u32) -> str {
 /// The folders that grew most since the baseline, each as deep as most of its growth goes.
 pub fn Tree.movers(t: Tree, most: u64, least: i64) -> Vec<(u32, i64)> {
     let out: Vec<(u32, i64)> = []
-    if t.dirs[0].base <= 0 { return out }
+    if t.base(0u32) <= 0 { return out }
     let front: Vec<u32> = [0u32]
     while front.len() > 0 && out.len() < most {
         let k: u64 = 0
@@ -218,12 +218,12 @@ pub fn Tree.movers(t: Tree, most: u64, least: i64) -> Vec<(u32, i64)> {
         front.truncate(n)
         if id != 0u32 && g < least { break }
         let (big, top): (Vec<u32>, i64) = ([], 0)
-        let kid = t.dirs[id.to_u64()].first
+        let kid = t.first(id)
         while kid != NONE {
             let m = grew(t, kid)
             if m >= least && (id == 0u32 || m >= g / 4) { big.push(kid) }
             top = std.num.max(top, m)
-            kid = t.dirs[kid.to_u64()].next
+            kid = t.next(kid)
         }
         if big.len() > 0 && (id == 0u32 || top >= g / 2) { for b in big { front.push(b) } } else if id != 0u32 { out.push((id, g)) }
     }

@@ -224,17 +224,17 @@ test "a place beside the map is read once, and then only where something changed
             let near = Nearby {}
             near.keep(["$dir/tmp"])
             let k = look_at(mut near, "$dir/tmp")
-            let (was, listed) = (near.places[k].ix.tree.dirs[0].total, near.places[k].ix.listed)
+            let (was, listed) = (near.places[k].ix.tree.total(0u32), near.places[k].ix.listed)
             assert was >= 100_000 && listed == 3
             std.sys.Fs.write("$dir/tmp/b/two", Vec.filled(3_000_000, 7u8))?
             // The system may take a moment to tell.
             for _i in 0..50 {
                 near.hear(true)
                 let _ = look_at(mut near, "$dir/tmp")
-                if near.places[k].ix.tree.dirs[0].total != was { break }
+                if near.places[k].ix.tree.total(0u32) != was { break }
                 std.time.sleep(std.time.millis(100))
             }
-            assert near.places[k].ix.tree.dirs[0].total >= was + 3_000_000
+            assert near.places[k].ix.tree.total(0u32) >= was + 3_000_000
             // One more place leaves the first as it is.
             near.keep(["$dir/tmp", "$dir/cache"])
             assert near.places.len() == 2 && near.places[0].path == "$dir/tmp" && !near.places[0].ix.busy() && near.places[1].ix.busy()
@@ -417,7 +417,7 @@ test "a place that takes too long is read on later" {
             let k = near.catch_up("$dir/tmp", 0, study)
             assert k == 0 && !near.places[0].whole && near.behind()
             assert near.go_on(60_000, study) && near.places[0].whole && !near.behind()
-            assert near.places[0].ix.tree.dirs[0].total >= 100_000
+            assert near.places[0].ix.tree.total(0u32) >= 100_000
             // Nothing is left to do.
             assert !near.go_on(60_000, study)
             let _ = Mutex.into_inner(move study)
@@ -491,21 +491,21 @@ test "places are kept for the next start, which reads only what changed meanwhil
             assert look_at(mut near, place) == 0 && near.known() == Reach { known: 1, all: 1 }
             near.note_done()
             near.save()
-            let was = near.places[0].ix.tree.dirs[0].total
+            let was = near.places[0].ix.tree.total(0u32)
             assert try { std.sys.Fs.list(dir)?.len() == 2 } catch { std.sys.IoError { .. } => false }
             // Nobody watches.
             near.keep([])
             std.sys.Fs.write("$place/b/two", Vec.filled(3_000_000, 7u8))?
             let next = Nearby { dir: dir.clone() }
             next.keep([place.clone()])
-            assert next.known() == Reach { known: 1, all: 1 } && next.places[0].ix.tree.dirs[0].total == was && next.behind()
+            assert next.known() == Reach { known: 1, all: 1 } && next.places[0].ix.tree.total(0u32) == was && next.behind()
             for _i in 0..100 {
                 next.hear(true)
                 let _ = look_at(mut next, place)
-                if next.told() && next.places[0].ix.tree.dirs[0].total != was { break }
+                if next.told() && next.places[0].ix.tree.total(0u32) != was { break }
                 std.time.sleep(std.time.millis(100))
             }
-            assert !next.behind() && next.places[0].ix.tree.dirs[0].total >= was + 3_000_000
+            assert !next.behind() && next.places[0].ix.tree.total(0u32) >= was + 3_000_000
             // Not all of the four folders were read again.
             assert next.places[0].ix.listed < 4
             next.keep([])
@@ -523,15 +523,15 @@ test "a place that's written another way on Windows still hears of its changes" 
             let near = Nearby {}
             near.keep([place.clone()])
             assert near.watched && look_at(mut near, place) == 0
-            let was = near.places[0].ix.tree.dirs[0].total
+            let was = near.places[0].ix.tree.total(0u32)
             std.sys.Fs.write("$dir/Some Folder/a/one", Vec.filled(3_000_000, 7u8))?
             for _i in 0..50 {
                 near.hear(true)
                 let _ = look_at(mut near, place)
-                if near.places[0].ix.tree.dirs[0].total != was { break }
+                if near.places[0].ix.tree.total(0u32) != was { break }
                 std.time.sleep(std.time.millis(100))
             }
-            assert near.places[0].ix.tree.dirs[0].total >= was + 3_000_000
+            assert near.places[0].ix.tree.total(0u32) >= was + 3_000_000
             near.keep([])
         })?
     } }
@@ -569,12 +569,12 @@ test "places beside the map hear again what macOS couldn't deliver, without read
             near.hear(true)
             near.places[0].ix.shallow.clear()
             let id = near.places[0].ix.tree.child(near.places[0].ix.tree.locate(std.bytes.of_str("$dir/tmp")).0, "b")
-            near.places[0].ix.tree.dirs[id.to_u64()].flags = 0u8
+            near.places[0].ix.tree.set_flags(id, 0u8)
             let _ = near.ledger.hear(Heard { missed: true }, 0)
             for _i in 0..100 { near.hear(true); if near.told() { break }; std.time.sleep(std.time.millis(50)) }
             assert near.told() && near.places[0].ix.again.len() == 0
             let _ = near.catch_up("$dir/tmp", 5000, study)
-            assert near.places[0].ix.tree.dirs[0].total >= 300_000 && near.places[0].ix.listed - read < 4
+            assert near.places[0].ix.tree.total(0u32) >= 300_000 && near.places[0].ix.listed - read < 4
             let _ = Mutex.into_inner(move study)
         })?
     }

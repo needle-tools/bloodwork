@@ -126,17 +126,17 @@ pub fn find_projects(t: Tree) -> Vec<Project> {
         let id = todo[next]
         next += 1
         let has_git = false
-        let at = t.dirs[id.to_u64()].first
+        let at = t.first(id)
         while at != NONE {
             let name = t.name(at)
             if std.bytes.eq(name, b".git") { has_git = true }
             if !skipped(name) && !t.shut(at) { todo.push(at) }
-            at = t.dirs[at.to_u64()].next
+            at = t.next(at)
         }
         if has_git {
             let path = path_str(t, id)
             let name = if id == 0u32 { path.clone() } else { std.text.from_utf8_lossy(t.name(id)) }
-            out.push(Project { id, path, name, bytes: t.dirs[id.to_u64()].total })
+            out.push(Project { id, path, name, bytes: t.total(id) })
         }
     }
     out
@@ -192,7 +192,7 @@ pub fn attach_modules(t: Tree, mut all: Projects, from: u64, said: Vec<Vec<Modul
             let id = all.list[user].id
             for step in m.path.split("/") { if id != NONE { id = t.cell(id, step) } }
             // Not checked out, or hidden.
-            if id == NONE || t.dirs[id.to_u64()].total == 0 { continue }
+            if id == NONE || t.total(id) == 0 { continue }
             let there = by_id.get(id) ?? NOWHERE
             let at: Option<u64> = if there == NOWHERE { .None } else { .Some(there) }
             let remote = read_remote(m.url, all.list[user].url)
@@ -200,7 +200,7 @@ pub fn attach_modules(t: Tree, mut all: Projects, from: u64, said: Vec<Vec<Modul
             if remote is .Some(r) { key = "${r.0}/${r.1}/${r.2}" }
             if at is .None && key != "" { at = held(known, key) }
             let used = if at is .Some(k) { k } else {
-                let p = Project { id, path: "$path/${m.path}", name: std.text.from_utf8_lossy(t.name(id)), bytes: t.dirs[id.to_u64()].total }
+                let p = Project { id, path: "$path/${m.path}", name: std.text.from_utf8_lossy(t.name(id)), bytes: t.total(id) }
                 if remote is .Some(r) { p.host = r.0.clone(); p.owner = r.1.clone(); p.repository = r.2.clone(); p.url = "https://$key" }
                 all.list.push(p)
                 if key != "" { known.insert(key, all.list.len() - 1) }
@@ -219,8 +219,8 @@ pub fn settle_places(t: Tree, mut all: Projects, owners: Vec<str>) {
         let git = t.child(p.id, ".git")
         if git != NONE {
             let trees = t.child(git, "worktrees")
-            let at = if trees == NONE { NONE } else { t.dirs[trees.to_u64()].first }
-            while at != NONE { p.linked += 1; at = t.dirs[at.to_u64()].next }
+            let at = if trees == NONE { NONE } else { t.first(trees) }
+            while at != NONE { p.linked += 1; at = t.next(at) }
         }
         for o in owners { if p.owner == o || "${p.host}/${p.owner}" == o { p.mine = true } }
     }
@@ -236,12 +236,12 @@ priv fn places_in(t: Tree, id: u32, taken: Map<u32, u64>) -> Vec<(u32, str)> {
         let below: Vec<u32> = []
         for at in level {
             if out.len() >= MAX_PLACES { return out }
-            if t.dirs[at.to_u64()].files > 0u32 { out.push((at, path_str(t, at))) }
-            let kid = t.dirs[at.to_u64()].first
+            if t.count(at) > 0u32 { out.push((at, path_str(t, at))) }
+            let kid = t.first(at)
             while kid != NONE {
                 // A checkout inside this one speaks for itself.
                 if !skipped(t.name(kid)) && !t.shut(kid) && (taken.get(kid) ?? 0) == 0 { below.push(kid) }
-                kid = t.dirs[kid.to_u64()].next
+                kid = t.next(kid)
             }
         }
         level = move below

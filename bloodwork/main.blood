@@ -8,7 +8,7 @@ priv fn scan_command(root: str) -> u8 needs { FileSys, DiskSys, std.tasks.Tasks,
         return 1u8
     }
     ix.drain()
-    std.sys.Stdio.eprintln("bytes=${ix.tree.dirs[0].total} folders=${ix.tree.live} files=${ix.tree.files} blocked=${ix.tree.blocked} us=${timer.elapsed_ns() / 1000}")
+    std.sys.Stdio.eprintln("bytes=${ix.tree.total(0u32)} folders=${ix.tree.live} files=${ix.tree.files} blocked=${ix.tree.blocked} us=${timer.elapsed_ns() / 1000}")
     0u8
 }
 
@@ -17,8 +17,8 @@ priv fn scan_command(root: str) -> u8 needs { FileSys, DiskSys, std.tasks.Tasks,
 priv fn compare_command(root: str) -> u8 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let .Some(ix) = Index.open(std.bytes.of_str(root)) else { std.sys.Stdio.eprintln("Can't read $root"); return 1u8 }
     ix.drain()
-    let (kept, had) = (ix.tree.owns(), ix.tree.dirs.map({ d => (d.files, d.flags) }))
-    let (blocked, total) = (ix.tree.blocked, ix.tree.dirs[0].total)
+    let (kept, had) = (ix.tree.owns(), Vec.from_fn(ix.tree.size(), { i => (ix.tree.count(i.to_u32()), ix.tree.flags(i.to_u32())) }))
+    let (blocked, total) = (ix.tree.blocked, ix.tree.total(0u32))
     let timer = std.time.Timer.start()
     for i in 0..had.len() { ix.queue(i.to_u32(), false) }
     ix.drain()
@@ -28,7 +28,7 @@ priv fn compare_command(root: str) -> u8 needs { FileSys, DiskSys, std.tasks.Tas
     let worst: Vec<(i64, str)> = []
     for i in 0..had.len() {
         if (had[i].1 & ODD) != 0u8 { odd += 1 }
-        let d = ix.tree.dirs[i]
+        let d = ix.tree.dir(i.to_u32())
         let by = now[i] - kept[i]
         if by == 0 && d.files == had[i].0 { continue }
         off += 1
@@ -36,7 +36,7 @@ priv fn compare_command(root: str) -> u8 needs { FileSys, DiskSys, std.tasks.Tas
         worst.push((if by < 0 { -by } else { by }, "$by bytes, ${d.files.to_i64() - had[i].0.to_i64()} files, flags ${had[i].1}"))
     }
     worst.sort_by({ a, b => b.0.cmp(a.0) })
-    std.sys.Stdio.eprintln("${had.len()} folders listed again in $took ms, $off differ: +$more -$less bytes of $total; $odd have odd files, ${ix.tree.blocked - blocked} refused, ${ix.tree.dirs.len() - had.len()} new")
+    std.sys.Stdio.eprintln("${had.len()} folders listed again in $took ms, $off differ: +$more -$less bytes of $total; $odd have odd files, ${ix.tree.blocked - blocked} refused, ${ix.tree.size() - had.len()} new")
     for i in 0..std.num.min(8u64, worst.len()) { std.sys.Stdio.eprintln("  ${worst[i].1}") }
     0u8
 }
@@ -51,7 +51,7 @@ priv fn watch_command(root: str, path: str, seconds: u64) -> u8
         return 1u8
     }
     opened.take_files(path)
-    std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: open, folders=${opened.index.tree.live} bytes=${opened.index.tree.dirs[0].total} nameless=${opened.index.tree.nameless()} unmarked=${opened.index.tree.unmarked()}")
+    std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: open, folders=${opened.index.tree.live} bytes=${opened.index.tree.total(0u32)} nameless=${opened.index.tree.nameless()} unmarked=${opened.index.tree.unmarked()}")
     let live = Mutex.new(move opened)
     scope {
         let engine = fork { run_engine(live, path, "", Model {}, 0) }
@@ -60,7 +60,7 @@ priv fn watch_command(root: str, path: str, seconds: u64) -> u8
             std.time.sleep(std.time.millis(20))
             let (version, line) = live.with { mut l =>
                 let phase = match l.phase { .Scanning => "scanning", .CatchingUp => "catching up", .Live => "live" }
-                let d = l.index.tree.dirs[0]
+                let d = l.index.tree.dir(0u32)
                 (l.version, "$phase, folders=${l.index.tree.live} bytes=${d.total} growth=${d.total - d.base} listed=${l.index.listed} waiting=${l.index.shallow.len()}+${l.index.deep.len()}+${l.index.again.len()} told=${l.ledger.replayed} at=${l.place.event}")
             }
             if version != seen { std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: $line"); seen = version }

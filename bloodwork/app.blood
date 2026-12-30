@@ -780,7 +780,7 @@ pub fn growth_heat(now: i64, base: i64) -> f64 {
 /// A project's colour in lists.
 priv fn list_color(p: Project) -> u32 { if p.mine { MINE } else { 0x7dd7edu32 } }
 
-priv fn growth_of(t: Tree, id: u32) -> i64 { t.dirs[id.to_u64()].total - t.dirs[id.to_u64()].base }
+priv fn growth_of(t: Tree, id: u32) -> i64 { t.total(id) - t.base(id) }
 
 pub fn App.map(s: App) -> view DiskMap { if s.mode == .Disk { s.disk } else { s.graph } }
 pub fn App.set_cam(mut s: App, to: Camera) { if s.mode == .Disk { s.disk.cam = to } else { s.graph.cam = to } }
@@ -816,7 +816,7 @@ pub fn App.has_file(s: App) -> bool { s.file != "" && s.file_of == s.selected }
 pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     let cells: Vec<Cell> = Vec.with_capacity(m.cells.len())
     // While the first scan runs there's nothing to compare sizes with.
-    let compare = t.dirs[0].base > 0 && m.only.len() == 0
+    let compare = t.base(0u32) > 0 && m.only.len() == 0
     let marks: Vec<Mark> = []
     let play = if s.watch.much > 0.0 { s.watch_scene(t, m) } else { s.reel_on(t, m) }
     let told = std.f64.max(s.reeled, s.watch.much)
@@ -837,7 +837,7 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
         if m.only.len() > 0 && project { focus *= if d.id.to_u64() < m.only.len() && m.only[d.id.to_u64()] > 0 { 1.0 } else { 0.0 } }
         if at < play.there.len() { focus *= 1.0 - (1.0 - play.there[at]) * s.reeled }
         let sunk = 1.0 - (1.0 - sunk_of(if inside { s.presence_of(me) } else { 1.0 }, focus)) * (if inside && me < s.crisp.len() { s.crisp[me] } else { 1.0 })
-        let usual = if real && compare && d.id != 0u32 { growth_heat(d.weight, t.dirs[d.id.to_u64()].base) * (1.0 - told) } else { 0.0 }
+        let usual = if real && compare && d.id != 0u32 { growth_heat(d.weight, t.base(d.id)) * (1.0 - told) } else { 0.0 }
         cells.push(Cell {
             x: d.x.to_f32(), y: d.y.to_f32(), r: d.r.to_f32(), open: d.open.to_f32(), alpha: if d.id == 0u32 { 0.0 } else { alpha.to_f32() }
             phase: d.look.phase, turn: d.look.turn, base, git: top_byte(1.0 - focus) | if project && me < s.signs.len() { s.signs[me].0.to_u32() | (s.signs[me].1.to_u32() << 8u32) | (s.signs[me].2.to_u32() << 16u32) } else { 0u32 }
@@ -1175,13 +1175,13 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         }
         return p
     }
-    let id = if s.selected.to_u64() < t.dirs.len() && !t.is_free(s.selected) { s.selected } else { 0u32 }
+    let id = if s.selected.to_u64() < t.size() && !t.is_free(s.selected) { s.selected } else { 0u32 }
     if id == 0u32 && s.mode == .Disk && s.on_disk != 0 { return s.tell_sight(t) }
-    let d = t.dirs[id.to_u64()]
+    let d = t.dir(id)
     p.path = path_str(t, id)
     p.title = if id == 0u32 { p.path.clone() } else { std.text.from_utf8_lossy(t.name(id)) }
     p.size = size_text(d.total)
-    if t.dirs[0].base > 0 {
+    if t.base(0u32) > 0 {
         let g = d.total - d.base
         p.growth = since_text(g, s.based, s.now_s)
         p.growth_color = if g > 0 { GREW } else if g < 0 { SHRANK } else { MUTED }
@@ -1229,7 +1229,7 @@ pub fn App.describe(s: App, t: Tree) -> Panel {
         left -= 1
         if k.0 == FILES { p.rows.push(Row { name: "Files", value: size_text(k.1), share: share(k.1, most), color: MUTED }); continue }
         if k.0 == REST { p.rows.push(Row { name: "${count_text(rest)} more folders", value: size_text(k.1), share: share(k.1, most), color: MUTED }); continue }
-        let g = if t.dirs[0].base > 0 { growth_of(t, k.0) } else { 0 }
+        let g = if t.base(0u32) > 0 { growth_of(t, k.0) } else { 0 }
         let value = if g > 1_000_000 || g < -1_000_000 { "${growth_text(g)}  ${size_text(k.1)}" } else { size_text(k.1) }
         let color = if g > 1_000_000 { GREW } else if g < -1_000_000 { SHRANK } else { 0x7dd7edu32 }
         p.rows.push(Row { name: std.text.from_utf8_lossy(t.name(k.0)), value, share: share(k.1, most), color, go: .Some(.GoTo(k.0)) })
@@ -1298,7 +1298,7 @@ pub fn App.sentence(mut s: App, l: Live) needs { DiskSys } {
     s.folder = if t.many() { "${l.seats.len()} places" } else { folder_text(std.text.from_utf8_lossy(t.root), s.home) }
     if l.phase == .Live { s.behind = 0 } else if s.behind == 0 { s.behind = std.perf.now_ns() }
     s.progress = 0.0
-    let total = size_text(t.dirs[0].total)
+    let total = size_text(t.total(0u32))
     match l.phase {
         .Scanning => {
             s.status = "Scanning: ${count_text(l.index.listed)} folders"
@@ -1311,8 +1311,8 @@ pub fn App.sentence(mut s: App, l: Live) needs { DiskSys } {
     // One of several is read while the others are there.
     if l.phase == .CatchingUp { for k in s.prefs.standing { if k.reading { s.status = "Scanning ${s.prefs.title_of(k.path, s.home).0}: ${count_text(l.index.listed)} folders"; break } } }
     if t.hidden > 0 { total = "$total, ${size_text(t.hidden)} hidden" }
-    let g = t.dirs[0].total - t.dirs[0].base
-    s.detail = if t.dirs[0].base > 0 && g != 0 { "$total, ${since_text(g, s.based, s.now_s)}" } else { total }
+    let g = t.total(0u32) - t.base(0u32)
+    s.detail = if t.base(0u32) > 0 && g != 0 { "$total, ${since_text(g, s.based, s.now_s)}" } else { total }
 }
 
 /// Growth, and in what time. It counts from when the folder was first looked at, or from a reset.
@@ -1584,7 +1584,7 @@ priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
     }
     if d.r > 40.0 && c.title.char_count().to_f64() * 6.5 < d.r * 1.8 { return Card {} }
     if m.leaf(d) is .Some(f) { c.icon = "file"; c.tint = blend(type_of(f.name).1, 0xffffffu32, 0.35, 1.0) } else if d.id == FILES || d.id == LEAF { c.icon = "file" }
-    let known = d.id != LEAF && d.id != FILES && d.id != REST && t.dirs[0].base > 0
+    let known = d.id != LEAF && d.id != FILES && d.id != REST && t.base(0u32) > 0
     c.signs = place_signs(d.weight, if known { growth_of(t, d.id) } else { 0 })
     s.set_down(move c)
 }
@@ -1844,10 +1844,10 @@ pub fn App.locate_at(mut s: App, t: Tree, folder: u32) -> Option<u64> {
     let steps: Vec<(u32, str)> = []
     let picked: Option<u64> = .None
     let at = folder
-    while at != 0u32 && at != NONE && at.to_u64() < t.dirs.len() && !t.is_free(at) {
+    while at != 0u32 && at != NONE && at.to_u64() < t.size() && !t.is_free(at) {
         steps.push((at, if s.seat_title(t, at) is .Some(k) { k.0 } else { std.text.from_utf8_lossy(t.name(at)) }))
         if s.mode == .Projects { if s.project_of(at) is .Some(p) { picked = .Some(p); break } } else if s.is_top(at) { break }
-        at = t.dirs[at.to_u64()].up
+        at = t.up(at)
     }
     s.crumbs.clear()
     for i in 0..steps.len() { let k = steps.len() - 1 - i; s.crumbs.push((steps[k].0, steps[k].1.clone())) }
@@ -2498,7 +2498,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             s.jump = false; s.reader.open = false; s.listed += 1
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
         .Out => if s.live_leave() {} else if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.density_open { s.density_open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
-            let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.dirs[s.selected.to_u64()].up }
+            let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.up(s.selected) }
             // Leaving an outermost cell goes back to all of them.
             let top = s.is_top(s.selected)
             s.go(l.index.tree, if top || up == NONE { 0u32 } else { up }, l.version)
@@ -2785,7 +2785,7 @@ priv fn App.last_project(s: App, t: Tree) -> u32 {
         let at = s.reel.spots[s.reel.touches[b.first.to_u64()].place.to_u64()].0
         while at != NONE && !t.is_free(at) {
             if s.whole_of(at) is .Some(_) { return at }
-            at = t.dirs[at.to_u64()].up
+            at = t.up(at)
         }
     }
     NONE

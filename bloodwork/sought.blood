@@ -50,15 +50,15 @@ pub fn filter_chips(query: str) -> Vec<(str, bool, Msg)> {
 
 /// Adds what's in the folders below to each.
 pub fn Tree.sums_up(t: Tree, mut sums: Vec<i64>) {
-    if sums.len() != t.dirs.len() { return }
+    if sums.len() != t.size() { return }
     // From the last to the first. A folder almost always comes after the one it's in, and when it doesn't, what it
     // has goes further up right away, to the first one that's still to come.
     let i = sums.len()
     while i > 0 {
         i -= 1
         let much = sums[i]
-        let at = t.dirs[i].up
-        while much != 0 && at != NONE { sums[at.to_u64()] += much; if at.to_u64() < i { break }; at = t.dirs[at.to_u64()].up }
+        let at = t.up(i.to_u32())
+        while much != 0 && at != NONE { sums[at.to_u64()] += much; if at.to_u64() < i { break }; at = t.up(at) }
     }
 }
 
@@ -83,7 +83,7 @@ pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: 
         let (id, path) = (h.dirs[i], path_str(t, h.dirs[i]))
         let used = l.used[id.to_u64()]
         let when = if used > NEVER { ", ${ago_text(used.to_i64(), now)}" } else { "" }
-        out.dirs.push(Goal { name: name_part(path), about: about_it(path, home, "${size_text(t.dirs[id.to_u64()].total)}$when"), icon: "folder", go: .GoThere(id) })
+        out.dirs.push(Goal { name: name_part(path), about: about_it(path, home, "${size_text(t.total(id))}$when"), icon: "folder", go: .GoThere(id) })
     }
     if light && h.sifter is .Some(f) { let g = f.clone(); g.by = query.clone(); t.sums_up(mut g.sums); out.sifter = .Some(move g) }
     out.took = (std.perf.now_ns() - began) / 1000
@@ -131,7 +131,7 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
             let today = std.time.wall_ns() / 1_000_000_000
             // Which folders are full of other people's files, and which projects are in use, hardly changes.
             if stale { known = uses.clone() }
-            if lay.calm.len() != l.index.tree.dirs.len() || stale { lay = l.index.tree.lay(known, today); calm_at = now }
+            if lay.calm.len() != l.index.tree.size() || stale { lay = l.index.tree.lay(known, today); calm_at = now }
             lay.within = within.clone()
             // Only the map waits for what it shows itself, whatever someone types next.
             lay.turn = if light { .None } else { .Some(turn) }
@@ -381,7 +381,7 @@ pub fn App.refit_view(mut s: App, t: Tree, version: u64) {
     if s.mode == .Disk && s.disk.is_whole() { s.disk.prepare(t, 0u32, version) }
     let only = s.map().only
     let id = s.selected
-    let there = id != 0u32 && id.to_u64() < t.dirs.len() && (only.len() == 0 || (id.to_u64() < only.len() && only[id.to_u64()] > 0))
+    let there = id != 0u32 && id.to_u64() < t.size() && (only.len() == 0 || (id.to_u64() < only.len() && only[id.to_u64()] > 0))
     if s.map().at_home() { if !there { s.selected = 0u32 }; return }
     if there { let to = s.view_on(t, id, version); s.fly_to(to) }
     else { s.selected = 0u32; let to = s.map().home(); s.fly_to(to) }

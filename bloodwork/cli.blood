@@ -536,7 +536,7 @@ priv fn scratch_folders(all: Vec<Session>) -> Vec<(str, str)> needs { std.sys.Fs
 priv fn weigh_now(path: str) -> i64 needs { FileSys, DiskSys, std.tasks.Tasks } {
     let .Some(ix) = Index.open(std.bytes.of_str(path)) else { return 0 }
     ix.drain()
-    ix.tree.dirs[0].total
+    ix.tree.total(0u32)
 }
 
 /// The files git lists, and the folders they're in.
@@ -760,7 +760,7 @@ priv fn show_disk(a: Asked, dir: str, home: str, now: i64) -> u8 needs { FileSys
 priv fn was_then(before: Option<(Tree, i64, str)>, path: str) -> i64 {
     let .Some(b) = before else { return -1 }
     let (id, whole) = b.0.locate(std.bytes.of_str(path))
-    if whole && b.0.dirs[id.to_u64()].base > 0 { b.0.dirs[id.to_u64()].base } else { -1 }
+    if whole && b.0.base(id) > 0 { b.0.base(id) } else { -1 }
 }
 
 priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { FileSys, DiskSys, EventSys, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
@@ -777,13 +777,13 @@ priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { FileSys
     let most = if a.limit > 0 { a.limit } else { 12 }
     // Down to where it splits up, so one long chain of folders isn't the whole answer.
     let rows: Vec<(u32, i64)> = []
-    let kid = t.dirs[0].first
-    while kid != NONE { rows.push((kid, t.dirs[kid.to_u64()].total)); kid = t.dirs[kid.to_u64()].next }
+    let kid = t.first(0u32)
+    while kid != NONE { rows.push((kid, t.total(kid))); kid = t.next(kid) }
     for r in mut rows {
         loop {
             let (best, top): (u32, i64) = (NONE, 0)
-            let k = t.dirs[r.0.to_u64()].first
-            while k != NONE { if t.dirs[k.to_u64()].total > top { best = k; top = t.dirs[k.to_u64()].total }; k = t.dirs[k.to_u64()].next }
+            let k = t.first(r.0)
+            while k != NONE { if t.total(k) > top { best = k; top = t.total(k) }; k = t.next(k) }
             if best == NONE || top * 10 < r.1 * 9 { break }
             r = (best, r.1)
         }
@@ -795,20 +795,20 @@ priv fn show_size(a: Asked, dir: str, home: str, now: i64) -> u8 needs { FileSys
     let frees = EventSys.frees(std.bytes.of_str(path))
     if a.json {
         let (out, fs): (Vec<str>, Vec<str>) = ([], [])
-        for k in 0..std.num.min(most, rows.len()) { let p = path_str(t, rows[k].0); let o = was_then(before, p); out.push(object([("path", jtext(p)), ("bytes", "${rows[k].1}"), ("grew", if o < 0 { "null" } else { "${t.dirs[rows[k].0.to_u64()].total - o}" })])) }
+        for k in 0..std.num.min(most, rows.len()) { let p = path_str(t, rows[k].0); let o = was_then(before, p); out.push(object([("path", jtext(p)), ("bytes", "${rows[k].1}"), ("grew", if o < 0 { "null" } else { "${t.total(rows[k].0) - o}" })])) }
         for k in 0..std.num.min(most, files.len()) { fs.push(object([("path", jtext("$path/${files[k].name}")), ("bytes", "${files[k].bytes}")])) }
-        put(object([("path", jtext(path)), ("bytes", "${t.dirs[0].total}"), ("frees", "$frees"), ("folders", "${t.live}"), ("files", "${t.files}"), ("unreadable", "${t.blocked}"), ("grew", if old < 0 { "null" } else { "${t.dirs[0].total - old}" }), ("inside", array(out)), ("own_files", array(fs))]))
+        put(object([("path", jtext(path)), ("bytes", "${t.total(0u32)}"), ("frees", "$frees"), ("folders", "${t.live}"), ("files", "${t.files}"), ("unreadable", "${t.blocked}"), ("grew", if old < 0 { "null" } else { "${t.total(0u32) - old}" }), ("inside", array(out)), ("own_files", array(fs))]))
         return 0u8
     }
-    put("${size_text(t.dirs[0].total)}  $path\n${t.files} files in ${t.live} folders${if old >= 0 && t.dirs[0].total != old { ", ${growth_text(t.dirs[0].total - old)} since Bloodwork started counting" } else { "" }}${if t.blocked > 0 { ", ${t.blocked} can't be read" } else { "" }}\n")
+    put("${size_text(t.total(0u32))}  $path\n${t.files} files in ${t.live} folders${if old >= 0 && t.total(0u32) != old { ", ${growth_text(t.total(0u32) - old)} since Bloodwork started counting" } else { "" }}${if t.blocked > 0 { ", ${t.blocked} can't be read" } else { "" }}\n")
     for k in 0..std.num.min(most, rows.len()) {
         if rows[k].1 == 0 { break }
         let p = path_str(t, rows[k].0)
         let o = was_then(before, p)
-        let more = t.dirs[rows[k].0.to_u64()].total - o
+        let more = t.total(rows[k].0) - o
         put(sized(rows[k].1, "$p/${if o >= 0 && (more > 1_000_000 || more < -1_000_000) { "  ${growth_text(more)}" } else { "" }}"))
     }
-    if frees * 10 < t.dirs[0].total * 9 { put("  Deleting it frees at least ${size_text(frees)}. The rest is shared with copies.") }
+    if frees * 10 < t.total(0u32) * 9 { put("  Deleting it frees at least ${size_text(frees)}. The rest is shared with copies.") }
     if rows.len() > most { put("             and ${rows.len() - most} more folders") }
     for k in 0u64..std.num.min(5u64, files.len()) { if files[k].bytes > 1_000_000 { put(sized(files[k].bytes, "$path/${files[k].name}")) } }
     let _ = now
@@ -849,8 +849,8 @@ priv fn show_spare(a: Asked, dir: str, home: str, now: i64) -> u8 needs { FileSy
     for place in ["$home/.cache", "$home/Library/Caches"] {
         let (id, whole) = t.locate(std.bytes.of_str(place))
         if !whole { continue }
-        let k = t.dirs[id.to_u64()].first
-        while k != NONE { if t.dirs[k.to_u64()].total > 100_000_000 { shared.push((t.dirs[k.to_u64()].total, path_str(t, k))) }; k = t.dirs[k.to_u64()].next }
+        let k = t.first(id)
+        while k != NONE { if t.total(k) > 100_000_000 { shared.push((t.total(k), path_str(t, k))) }; k = t.next(k) }
     }
     shared.sort_by_key({ c => -c.0 })
     if a.json {
@@ -960,13 +960,13 @@ priv fn show_files(a: Asked, dir: str, home: str, now: i64) -> u8 needs { FileSy
     if a.json {
         let (fs, ds): (Vec<str>, Vec<str>) = ([], [])
         for c in h.hits { let e = t.shelf.entry(c.run, c.file.to_u64()); fs.push(object([("path", jtext(t.catch_path(c))), ("bytes", "${e.size}"), ("changed", "${e.time}")])) }
-        for i in 0..dirs { ds.push(object([("path", jtext(path_str(t, h.dirs[i]))), ("bytes", "${t.dirs[h.dirs[i].to_u64()].total}")])) }
+        for i in 0..dirs { ds.push(object([("path", jtext(path_str(t, h.dirs[i]))), ("bytes", "${t.total(h.dirs[i])}")])) }
         put(object([("found", "${h.count}"), ("similar_names", "${h.nearly}"), ("bytes", "${h.bytes}"), ("files", array(fs)), ("folders_found", "${h.dir_count}"), ("folders", array(ds))]))
         return if h.count + h.dir_count > 0 { 0u8 } else { 1u8 }
     }
     if h.count + h.dir_count == 0 { put("Nothing found."); return 1u8 }
     if h.nearly { put("Nothing has that name. Similar ones:") }
-    if dirs > 0 { put("${h.dir_count} ${if h.dir_count == 1 { "folder" } else { "folders" }}"); for i in 0..dirs { put(sized(t.dirs[h.dirs[i].to_u64()].total, "${path_str(t, h.dirs[i])}/")) } }
+    if dirs > 0 { put("${h.dir_count} ${if h.dir_count == 1 { "folder" } else { "folders" }}"); for i in 0..dirs { put(sized(t.total(h.dirs[i]), "${path_str(t, h.dirs[i])}/")) } }
     if h.count > 0 { put("${if dirs > 0 { "\n" } else { "" }}${h.count} ${if h.count == 1 { "file" } else { "files" }}, ${size_text(h.bytes)}") }
     for c in h.hits { let e = t.shelf.entry(c.run, c.file.to_u64()); put(sized(e.size, "${t.catch_path(c)}${if w.rank == .Newest || w.rank == .Oldest || w.since > 0 { ", ${ago_text(e.time, now)}" } else { "" }}")) }
     if h.count > h.hits.len() { put("             and ${h.count - h.hits.len()} more") }

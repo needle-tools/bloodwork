@@ -26,12 +26,12 @@ pub fn Tree.many(t: Tree) -> bool { t.root.len() == 0 }
 /// The deepest indexed folder on `path`, when each place has its own.
 pub fn Tree.locate_in(t: Tree, path: [u8]) -> (u32, bool) {
     let (best, most) = (NONE, 0u64)
-    let kid = t.dirs[0].first
+    let kid = t.first(0u32)
     while kid != NONE {
         let name = t.name(kid)
         let n = name.len()
         if n > most && path.len() >= n && std.bytes.eq(path[0..n], name) && (path.len() == n || name[n - 1] == '/' || path[n] == '/') { best = kid; most = n }
-        kid = t.dirs[kid.to_u64()].next
+        kid = t.next(kid)
     }
     if best == NONE { return if path.len() == 0 { (0u32, true) } else { (NONE, false) } }
     t.locate_from(best, path, most)
@@ -40,7 +40,7 @@ pub fn Tree.locate_in(t: Tree, path: [u8]) -> (u32, bool) {
 /// The place a folder is in.
 pub fn Tree.top_of(t: Tree, id: u32) -> u32 {
     let at = id
-    while at != 0u32 && at != NONE && t.dirs[at.to_u64()].up != 0u32 { at = t.dirs[at.to_u64()].up }
+    while at != 0u32 && at != NONE && t.up(at) != 0u32 { at = t.up(at) }
     at
 }
 
@@ -58,23 +58,23 @@ priv fn moved_id(l: u32, top: u32, by: u32) -> u32 { if l == NONE { NONE } else 
 pub fn Tree.graft(mut t: Tree, path: str, more: Option<Tree>) -> u32 {
     let id = add_dir(mut t, 0u32, std.bytes.of_str(path))
     // Places keep the order they were chosen in.
-    if t.dirs[0].first == NONE { t.dirs[0].first = id } else {
-        let last = t.dirs[0].first
-        while t.dirs[last.to_u64()].next != NONE { last = t.dirs[last.to_u64()].next }
+    if t.first(0u32) == NONE { t.dirs[0].first = id } else {
+        let last = t.first(0u32)
+        while t.next(last) != NONE { last = t.next(last) }
         t.dirs[last.to_u64()].next = id
     }
     let .Some(m) = more else { return id }
-    let (by, names) = (t.dirs.len().to_u32() - 1u32, t.names.len().to_u32())
+    let (by, names) = (t.size().to_u32() - 1u32, t.names.len().to_u32())
     for b in m.names { t.names.push(b) }
-    let top = m.dirs[0]
+    let top = m.dir(0u32)
     let at = id.to_u64()
     t.dirs[at].total = top.total; t.dirs[at].base = top.base; t.dirs[at].files = top.files; t.dirs[at].flags = top.flags; t.dirs[at].first = moved_id(top.first, id, by)
     for i in 1..m.dirs.len() {
-        let d = m.dirs[i]
+        let d = m.dir(i.to_u32())
         d.up = moved_id(d.up, id, by); d.first = moved_id(d.first, id, by); d.next = moved_id(d.next, id, by); d.name_at = d.name_at + names
         t.dirs.push(d)
         let mark = m.mark(i.to_u32())
-        if mark != 0u32 { t.set_mark((t.dirs.len() - 1).to_u32(), mark) }
+        if mark != 0u32 { t.set_mark((t.size() - 1).to_u32(), mark) }
     }
     for f in m.free { t.free.push(f + by) }
     t.live += m.live - 1
@@ -88,7 +88,7 @@ pub fn Tree.graft(mut t: Tree, path: str, more: Option<Tree>) -> u32 {
 /// One place as an index of its own, as it's saved.
 pub fn Tree.part(t: Tree, id: u32) -> Tree {
     let out = Tree { root: std.slice.to_vec(t.name(id)) }
-    let top = t.dirs[id.to_u64()]
+    let top = t.dir(id)
     out.dirs.push(Dir { total: top.total, base: top.base, files: top.files, flags: top.flags })
     out.live = 1
     out.files = top.files.to_u64()
@@ -98,10 +98,10 @@ pub fn Tree.part(t: Tree, id: u32) -> Tree {
     while next < todo.len() {
         let (from, to) = todo[next]
         next += 1
-        let kid = t.dirs[from.to_u64()].first
+        let kid = t.first(from)
         let last: u32 = NONE
         while kid != NONE {
-            let d = t.dirs[kid.to_u64()]
+            let d = t.dir(kid)
             let made = out.dirs.len().to_u32()
             out.dirs.push(Dir { total: d.total, base: d.base, up: to, name_at: out.names.len().to_u32(), files: d.files, name_len: d.name_len, flags: d.flags })
             for b in t.name(kid) { out.names.push(b) }
@@ -283,7 +283,7 @@ pub fn Live.settle_seats(mut l: Live, now_s: i64, now: u64) {
         let (id, phase) = (l.seats[k].id, l.seats[k].phase)
         if phase == .Scanning {
             // The first complete scan is what growth is measured from.
-            if l.index.tree.dirs[id.to_u64()].base == 0 { l.index.tree.rebase_at(id); l.seats[k].place.based = now_s }
+            if l.index.tree.base(id) == 0 { l.index.tree.rebase_at(id); l.seats[k].place.based = now_s }
             l.seats[k].phase = .Live
             l.seats[k].dirty = true
             l.save_now = true

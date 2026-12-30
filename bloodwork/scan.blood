@@ -47,17 +47,16 @@ pub fn Index.open(root: [u8]) -> Option<Index> needs { DiskSys } {
 
 /// Marks a folder for listing. Queuing it again before it has been listed does nothing.
 pub fn Index.queue(mut ix: Index, id: u32, deep: bool) {
-    let at = id.to_u64()
     if deep { ix.ask_again(id); return }
-    if (ix.tree.dirs[at].flags & QUEUED) != 0u8 { return }
-    ix.tree.dirs[at].flags = ix.tree.dirs[at].flags | QUEUED
+    if (ix.tree.flags(id) & QUEUED) != 0u8 { return }
+    ix.tree.set_flags(id, ix.tree.flags(id) | QUEUED)
     ix.shallow.push(id)
 }
 
 /// Tries folders again that couldn't be read. They may be allowed since, and nothing tells of that.
 pub fn Index.knock(mut ix: Index) {
     if ix.tree.blocked == 0 { return }
-    for i in 0..ix.tree.dirs.len() { if (ix.tree.dirs[i].flags & BLOCKED) != 0u8 && ix.can_read(i.to_u32()) { ix.queue(i.to_u32(), false) } }
+    for i in 0..ix.tree.size() { if (ix.tree.flags(i.to_u32()) & BLOCKED) != 0u8 && ix.can_read(i.to_u32()) { ix.queue(i.to_u32(), false) } }
 }
 
 /// Asks for a folder to be read with all that's in it. One that's inside another needs no asking.
@@ -71,7 +70,7 @@ pub fn Index.ask_again(mut ix: Index, id: u32) {
 
 priv fn inside(t: Tree, id: u32, of: u32) -> bool {
     let at = id
-    while at != NONE { if at == of { return true }; at = t.dirs[at.to_u64()].up }
+    while at != NONE { if at == of { return true }; at = t.up(at) }
     false
 }
 
@@ -98,7 +97,7 @@ pub fn Index.busy(ix: Index) -> bool { ix.deep.len() > 0 || ix.shallow.len() > 0
 priv fn take_job(ix: Index, id: u32, deep: bool) -> Job {
     let path = std.bytes.Bytes.with_capacity(256)
     ix.tree.path(id, mut path)
-    Job { id, path: std.bytes.Bytes.into_vec(move path), deep, dev: ix.dev_of(id), out: ix.tree.said(id), shy: ix.shy, close: if deep { !ix.hasty } else { (ix.tree.dirs[id.to_u64()].flags & ODD) != 0u8 } }
+    Job { id, path: std.bytes.Bytes.into_vec(move path), deep, dev: ix.dev_of(id), out: ix.tree.said(id), shy: ix.shy, close: if deep { !ix.hasty } else { (ix.tree.flags(id) & ODD) != 0u8 } }
 }
 
 /// Takes the next round of work off the queues.
@@ -109,7 +108,7 @@ pub fn Index.deal(mut ix: Index) -> Vec<Job> {
         let id = ix.shallow[ix.shallow.len() - 1]
         ix.shallow.truncate(ix.shallow.len() - 1)
         if ix.tree.is_free(id) { continue }
-        ix.tree.dirs[id.to_u64()].flags = ix.tree.dirs[id.to_u64()].flags & ~QUEUED
+        ix.tree.set_flags(id, ix.tree.flags(id) & ~QUEUED)
         if ix.can_read(id) { jobs.push(take_job(ix, id, false)) }
     }
     let deep: u64 = 0
