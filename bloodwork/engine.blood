@@ -31,6 +31,8 @@ pub fn Orders.waiting(o: Orders) -> bool { o.rescan || o.rebase || o.stop || o.p
 pub struct Live {
     pub index: Index
     pub place: Place
+    /// What was written down since the last whole snapshot.
+    pub diary: Diary = Diary {}
     pub phase: Phase = .Scanning
     pub orders: Orders = Orders {}
     /// Goes up with every change, so the window knows when to draw again.
@@ -94,7 +96,9 @@ priv const LULL_TIMES: u64 = 50
 pub fn lull_ms(gaze: Gaze, spent: u64) -> u64 {
     match gaze { .Away => LULL_AWAY_MS, .Beside => LULL_BESIDE_MS, .Here => std.num.min(spent * LULL_TIMES / 1000, LULL_BESIDE_MS) }
 }
-priv const SAVE_EVERY_MS: u64 = 14_400_000
+/// What's new is written down this often. An index of several places is always written as a whole, so that's done less often.
+priv const SAVE_EVERY_MS: u64 = 180_000
+priv const SAVE_WHOLE_MS: u64 = 1_800_000
 /// What took longer than this to find out is saved right away, instead of being found out again after a crash.
 const CATCH_UP_MS: u64 = 60_000
 priv const RETRY_MS: u64 = 300_000
@@ -261,7 +265,10 @@ pub fn Live.renew(mut l: Live, now_s: i64) -> bool {
 fn save_whole(live: Mutex<Live>, path: str) -> bool needs { std.sys.Fs } {
     let (tree, place) = copy_tree(live)
     let fine = tree.save_to(place, path)
-    live.with { mut l => l.index.tree.adopt(move tree) }
+    // Names have other numbers now, so a diary for the last one wouldn't make sense.
+    let diary = if fine { Diary.anew(tree, path) } else { Diary {} }
+    if fine { drop_diary(path) }
+    live.with { mut l => l.index.tree.adopt(move tree); l.diary = diary }
     fine
 }
 
@@ -365,16 +372,20 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         }
         let due = live.with { mut l =>
             if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(std.time.wall_ns() / 1_000_000_000, now_ms()) }
-            let due = l.dirty && l.may_save(orders.stop) && (orders.stop || orders.rebase || l.save_now || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else { SAVE_EVERY_MS }))
+            let due = l.dirty && l.may_save(orders.stop) && (orders.stop || orders.rebase || l.save_now || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else if many { SAVE_WHOLE_MS } else { SAVE_EVERY_MS }))
             if due { l.dirty = false; l.save_now = false }
             due
         }
         if due {
-            // The files come first, so nothing of the last index is gone before the new one is there.
-            let files = save_files(live, path)
-            // Writing takes a while, and the window needs the index meanwhile.
-            let fine = if many { save_seats(live) } else { save_whole(live, path) }
-            if fine { files_saved(files) }
+            let brief = !many && live.with { mut l => l.diary.fits && (orders.stop || !(l.diary.is_long() || l.index.tree.shelf.untidy())) }
+            let fine = brief && write_entry(live, path)
+            if !fine {
+                // The files come first, so nothing of the last index is gone before the new one is there.
+                let files = save_files(live, path)
+                // Writing takes a while, and the window needs the index meanwhile.
+                fine = if many { save_seats(live) } else { save_whole(live, path) }
+                if fine { files_saved(files) }
+            }
             // Losing a snapshot costs a rescan at the next start, nothing more, so carry on.
             if !fine { std.sys.Stdio.eprintln("Couldn't save the index to $path") }
             // It's tried again after a while, and the window says so until then.

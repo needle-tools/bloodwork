@@ -1,0 +1,132 @@
+namespace bloodwork
+
+/// Changes the index the way readings do: folders come, go and grow, files change, and now and then growth starts over.
+priv fn live_on(mut l: Live, mut d: Dice, times: u64) needs { FileSys } {
+    for _i in 0..times {
+        let id = d.next(l.index.tree.size()).to_u32()
+        if l.index.tree.is_free(id) { continue }
+        if d.next(60) == 0 { l.index.tree.rebase(); l.place.based = d.next(1000).to_i64() }
+        let n = d.next(6)
+        let names: Vec<str> = [ "f${d.next(40)}-$k" for k in 0..d.next(4) ]
+        let kids: Vec<str> = []
+        for k in 0..n { if d.next(5) != 0 { kids.push("k$k${if d.next(9) == 0 { "x" } else { "" }}") } }
+        let p = listing(id, false, d.next(100_000).to_i64(), names.len().to_u32(), kids)
+        for k in names { for x in [p.names.len().to_u32(), k.len().to_u32(), d.next(9000).to_u32(), 5u32, 0u32] { p.found.push(x) }; for b in std.bytes.of_str(k) { p.names.push(b) } }
+        p.rows[0].from = 0u32; p.rows[0].to = names.len().to_u32()
+        hash_names(mut p.found, p.names)
+        let more: Vec<u32> = []
+        let _ = l.index.tree.merge(p, mut more)
+        l.index.tree.settle_files(p)
+        l.place.event += 1
+    }
+}
+priv fn all_files(t: Tree) -> Vec<str> needs { FileSys } {
+    let out: Vec<str> = []
+    for i in 0..t.size() { for f in t.files_in(i.to_u32()) { out.push("$i ${f.name} ${f.bytes} ${f.time}") } }
+    out
+}
+priv fn come_back(index: str) -> (Tree, Place, Diary) needs { FileSys, std.sys.Fs } {
+    let m = map_file(index)
+    let got = Tree.load(m.view_of())
+    unmap(move m)
+    let .Some((t, place)) = got else { assert false; return (Tree.new("/"), Place {}, Diary {}) }
+    let _ = t.take_note(0u32, index, t.stamp(place))
+    let d = t.read_diary(index, mut place)
+    (t, place, d)
+}
+
+test "an index from a snapshot and its diary is the one that was saved last" {
+    provide { FileSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-diary", |dir: str| {
+        let index = "$dir/index-1.bin"
+        for seed in [1u64, 2, 3, 4] {
+            let d = Dice { at: seed }
+            let l = Live { index: Index { tree: Tree.new("/r"), dev: 0u32 }, place: Place { event: 1 }, phase: .Live }
+            l.index.tree.keep_files()
+            live_on(mut l, mut d, 80)
+            let live = Mutex.new(move l)
+            // There's nothing it could go on from yet.
+            assert !write_entry(live, index)
+            for round in 0..14 {
+                if round % 5 == 0 {
+                    // Once with all files in one mapped file, so folders have theirs there, and leave it when they change.
+                    if round == 5 { let c = live.with { mut l => l.index.tree.chore(0u32) }; let h = c.write(index, seed); live.with { mut l => let _ = l.index.tree.tidied(0u32, c, h) }; assert live.with({ mut l => l.index.tree.shelf.bases.len() }) == 1 }
+                    let files = save_files(live, index); assert save_whole(live, index); files_saved(files)
+                } else { assert write_entry(live, index) }
+                let l = Mutex.into_inner(move live)
+                let (t, place, diary) = come_back(index)
+                assert diary.fits && place == l.place && same_folders(t, l.index.tree)
+                assert all_files(t) == all_files(l.index.tree) && t.total(0u32) == l.index.tree.total(0u32)
+                let (a, b) = (t.free.clone(), l.index.tree.free.clone())
+                a.sort_unstable(); b.sort_unstable()
+                assert a == b
+                // Every third time it goes on with what was loaded.
+                if round % 3 == 2 { l.index.tree = t.clone(); l.diary = diary }
+                live_on(mut l, mut d, 25)
+                live = Mutex.new(move l)
+            }
+            let _ = Mutex.into_inner(move live)
+        }
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "a diary that's cut off or damaged ends at the last entry that's whole" {
+    provide { FileSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-diary", |dir: str| {
+        let index = "$dir/index-1.bin"
+        let d = Dice { at: 11 }
+        let l = Live { index: Index { tree: Tree.new("/r"), dev: 0u32 }, place: Place { event: 1 }, phase: .Live }
+        l.index.tree.keep_files()
+        live_on(mut l, mut d, 60)
+        // Where each entry ends, and the index as it was then.
+        let ends: Vec<(u64, Tree, Place)> = []
+        let live = Mutex.new(move l)
+        let files = save_files(live, index)
+        assert save_whole(live, index)
+        files_saved(files)
+        for _i in 0..4 {
+            live.with { mut l => ends.push((l.diary.bytes, l.index.tree.clone(), l.place)); live_on(mut l, mut d, 6) }
+            assert write_entry(live, index)
+        }
+        let l = Mutex.into_inner(move live)
+        ends.push((l.diary.bytes, l.index.tree.clone(), l.place))
+        let good = std.sys.Fs.read(diary_path(index))?
+        assert good.len() == l.diary.bytes
+        for i in 0..160 {
+            let at = i * 7919 % good.len()
+            let bad = good.clone()
+            if i % 2 == 0 { bad.truncate(at) } else { bad[at] = bad[at] ^ 0x21u8 }
+            std.sys.Fs.write_atomic(diary_path(index), bad)?
+            let (t, place, diary) = come_back(index)
+            let k = ends.len() - 1
+            while ends[k].0 > at { k -= 1 }
+            assert place == ends[k].2 && same_folders(t, ends[k].1)
+            // Nothing is written behind something that can't be read.
+            assert !diary.fits || (i % 2 == 0 && (at == ends[k].0 || at < 16))
+        }
+        // One that belongs to another snapshot says nothing.
+        std.sys.Fs.write_atomic(diary_path(index), good)?
+        assert ends[1].1.save_to(ends[1].2, index)
+        let (t, place, _d) = come_back(index)
+        assert place == ends[1].2 && same_folders(t, ends[1].1)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "an index with a diary can be taken on as one of several places" {
+    provide { FileSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-diary", |dir: str| {
+        let index = "$dir/index-1.bin"
+        let d = Dice { at: 21 }
+        let l = Live { index: Index { tree: Tree.new("/r"), dev: 0u32 }, place: Place { event: 1 }, phase: .Live }
+        l.index.tree.keep_files()
+        live_on(mut l, mut d, 60)
+        let live = Mutex.new(move l)
+        let files = save_files(live, index)
+        assert save_whole(live, index)
+        files_saved(files)
+        live.with { mut l => live_on(mut l, mut d, 30) }
+        assert write_entry(live, index)
+        let l = Mutex.into_inner(move live)
+        settle_diary(index)
+        let there = try { std.sys.Fs.exists(diary_path(index))? } catch { std.sys.IoError { .. } => true }
+        let (t, place, _d) = come_back(index)
+        assert !there && place == l.place && same_folders(t, l.index.tree) && all_files(t) == all_files(l.index.tree)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

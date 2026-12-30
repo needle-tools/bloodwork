@@ -1,0 +1,201 @@
+/// What changed since the index was saved as a whole. It's written behind what's there every few minutes, so little is
+/// written and little is lost when the app stops in the middle of something. Each entry is all that's new: the folders that
+/// changed, their files, and up to where the log of the system was read. Its sum goes on from the one before, so whatever
+/// isn't complete ends it, and what comes before that is an index as it once was.
+namespace bloodwork
+
+priv const DIARY_MAGIC: u64 = 0x3130_5952_4149_4442u64
+/// Folders that are looked at while nobody else has the index.
+priv const ENTRY_PORTION: u64 = 2048
+
+/// How far the file is, and what it belongs to.
+@derive(Copy)
+pub struct Diary {
+    /// It goes with the snapshot that's on the disk, and with what's in memory. Without that, only a whole snapshot helps.
+    pub fits: bool = false
+    /// The sum of the snapshot, and of the last entry.
+    of: u64 = 0
+    sum: u64 = 0
+    /// How big it is, and how many names of folders were there.
+    pub bytes: u64 = 0
+    names: u64 = 0
+    /// How big what it belongs to is.
+    pub whole: u64 = 0
+}
+
+pub fn diary_path(index: str) -> str { if index.contains("/index-") { index.replace("/index-", "/changes-") } else { "$index.changes" } }
+
+/// It's better to write everything again: reading the diary takes a while too.
+pub fn Diary.is_long(d: Diary) -> bool { d.bytes > d.whole / 4 }
+
+/// The one for a snapshot that was just written.
+pub fn Diary.anew(t: Tree, index: str) -> Diary needs { std.sys.Fs } {
+    let (of, whole) = seal_of(index)
+    Diary { fits: of != 0 && t.dense.len() == 1, of, sum: of, names: t.names.many(), whole }
+}
+priv fn seal_of(index: str) -> (u64, u64) needs { std.sys.Fs } {
+    let m = map_file(index)
+    let n = m.view_of().len()
+    let of = if n > 8 { std.bytes.load_u64_le(m.view_of(), n - 8) } else { 0 }
+    unmap(move m)
+    (of, n)
+}
+
+/// All that's new in an index, with nothing in between that others would have to wait for. Only for the thread that changes it.
+priv fn entry_of(live: Mutex<Live>, names: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let ids: Vec<u32> = live.with { mut l =>
+        let t = l.index.tree
+        for x in [l.place.event, l.place.log_a, l.place.log_b, l.place.based.to_u64(), t.size(), t.live, t.files, t.blocked, if t.leveled { 1u64 } else { 0u64 }] { b.push_u64_le(x) }
+        t.news.clone()
+    }
+    ids.sort_unstable()
+    let (at, lens, text): (u64, Slim, Vec<u8>) = (names, Slim {}, [])
+    loop {
+        let more = live.with { mut l =>
+            let called = l.index.tree.names
+            let to = std.num.min(called.many(), at + ENTRY_PORTION)
+            for k in at..to { let n = called.at(k.to_u32()); lens.push(n.len().to_u32()); for c in n { text.push(c) } }
+            at = to
+            at < called.many()
+        }
+        if !more { break }
+    }
+    lens.close()
+    for x in [lens.n, text.len(), ids.len()] { b.push_u64_le(x) }
+    lens.put(mut b)
+    b.push_bytes(text)
+    // The columns: which folder, its links, name, files, mark, flags with where its files are, size, and how far the baseline is from that.
+    let cols: Vec<Slim> = Vec.from_fn(COLUMNS, { _i => Slim {} })
+    let bunch = FileBunch {}
+    let from: u64 = 0
+    while from < ids.len() {
+        let to = std.num.min(ids.len(), from + ENTRY_PORTION)
+        live.with { mut l => for k in from..to {
+            let id = ids[k]
+            let d = l.index.tree.dir(id)
+            let how = if !l.index.tree.new_files(id) { SAME_FILES } else if d.run == NONE { NO_FILES } else if (d.run & LATE) != 0u32 { bunch.add(id, l.index.tree.shelf, d.run); THESE_FILES } else { SAME_FILES }
+            let far = d.total.wrapping_sub(d.base).to_u64()
+            let row = [if k == 0 { id } else { id - ids[k - 1] }, d.up, d.first, d.next, d.name, d.files, d.mark, (d.flags & ~(QUEUED | OUT | WAY)).to_u32() | (how << 8u32), (d.total.to_u64() & 0xFFFF_FFFF).to_u32(), (d.total.to_u64() >> 32u32).to_u32(), (far & 0xFFFF_FFFF).to_u32(), (far >> 32u32).to_u32()]
+            for c in 0..COLUMNS { cols[c].push(row[c]) }
+        } }
+        from = to
+    }
+    for c in 0..COLUMNS { cols[c].close(); cols[c].put(mut b) }
+    bunch.put(mut b)
+    b
+}
+priv const COLUMNS: u64 = 12
+priv const SAME_FILES: u32 = 0u32
+priv const NO_FILES: u32 = 1u32
+priv const THESE_FILES: u32 = 2u32
+
+/// Writes down what's new. False when that didn't work, and then only a whole snapshot helps.
+pub fn write_entry(live: Mutex<Live>, index: str) -> bool needs { std.sys.Fs } {
+    let d = live.with { mut l => l.diary }
+    if !d.fits { return false }
+    let entry = entry_of(live, d.names)
+    let out = std.bytes.Bytes.with_capacity(entry.len() + 40)
+    if d.bytes == 0 { out.push_u64_le(DIARY_MAGIC); out.push_u64_le(d.of) }
+    let from = out.len()
+    out.push_u64_le(entry.len())
+    out.push_bytes(entry)
+    d.sum = sum_on(d.sum, out.view_of()[from..out.len()])
+    out.push_u64_le(d.sum)
+    let fine = try {
+        let f = std.sys.Fs.open(diary_path(index), if d.bytes == 0 { .Truncate } else { .Append })?
+        let all = try { std.sys.Fs.write_all(f, out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move f)?
+        all
+    } catch { std.sys.IoError { .. } => false }
+    d.bytes += out.len()
+    d.fits = fine
+    live.with { mut l =>
+        if fine { d.names = l.index.tree.names.many(); l.index.tree.kept() }
+        l.diary = d
+    }
+    fine
+}
+
+/// Goes on from a snapshot that was just loaded, with its files taken up if they're needed, to where the diary ends. `place` moves along.
+pub fn Tree.read_diary(mut t: Tree, index: str, mut place: Place) -> Diary needs { std.sys.Fs } {
+    let d = Diary.anew(t, index)
+    // Loading isn't news.
+    t.kept()
+    let m = map_file(diary_path(index))
+    let raw = m.view_of()
+    if raw.len() >= 16 && std.bytes.load_u64_le(raw, 0) == DIARY_MAGIC && std.bytes.load_u64_le(raw, 8) == d.of && d.fits {
+        let at: u64 = 16
+        while at + 16 <= raw.len() {
+            let n = std.bytes.load_u64_le(raw, at)
+            if n > raw.len() - at - 16 { break }
+            let sum = sum_on(d.sum, raw[at..(at + 8 + n)])
+            if sum != std.bytes.load_u64_le(raw, at + 8 + n) || !t.take_entry(raw[(at + 8)..(at + 8 + n)], mut place) { break }
+            d.sum = sum
+            at += n + 16
+        }
+        // What's behind a torn one would never be read.
+        d.fits = at == raw.len()
+        d.bytes = at
+        d.names = t.names.many()
+        t.kept()
+        // One that was used in between can be there twice.
+        t.free.sort_unstable()
+        let free: Vec<u32> = []
+        for id in t.free { if (t.flags(id) & FREE) != 0u8 && (free.len() == 0 || free[free.len() - 1] != id) { free.push(id) } }
+        t.free = move free
+    }
+    unmap(move m)
+    d
+}
+
+/// Makes a whole snapshot of an index with a diary, for whoever can't go on with that.
+pub fn settle_diary(index: str) needs { FileSys, std.sys.Fs, std.sys.Clock } {
+    let m = map_file(diary_path(index))
+    let there = m.view_of().len() > 16
+    unmap(move m)
+    if !there { return }
+    let raw = map_file(index)
+    let got = Tree.load(raw.view_of())
+    unmap(move raw)
+    if got is .Some((t, saved)) {
+        let place = saved
+        let known = t.take_note(0u32, index, t.stamp(place))
+        let _ = t.read_diary(index, mut place)
+        if (!known || t.save_note(0u32, index, t.stamp(place))) && t.save_to(place, index) { if known { let _ = use_note(index) }; drop_diary(index) }
+        for b in t.shelf.bases { FileSys.close_shelf(b.handle) }
+    }
+}
+pub fn drop_diary(index: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(diary_path(index))? } catch { std.sys.IoError { .. } => {} } }
+
+priv fn Tree.take_entry(mut t: Tree, raw: [u8], mut place: Place) -> bool {
+    let e = Eye {}
+    let now = Place { event: e.whole(raw), log_a: e.whole(raw), log_b: e.whole(raw), based: e.whole(raw).to_i64() }
+    let (size, live, files, blocked, leveled) = (e.whole(raw), e.whole(raw), e.whole(raw), e.whole(raw), e.whole(raw))
+    let (names, letters, rows) = (e.whole(raw), e.whole(raw), e.whole(raw))
+    let lens = e.slim(raw, names)
+    let (a, _z) = e.span(raw, letters)
+    let cols: Vec<Slim> = Vec.from_fn(COLUMNS, { _i => e.slim(raw, rows) })
+    let bunch = e.files(raw)
+    if !e.ok || e.at != raw.len() || size < t.size() { return false }
+    let from = a
+    for k in 0..names { let n = lens.at(k).to_u64(); if from + n > a + letters { return false }; let _ = t.names.add(raw[from..(from + n)]); from += n }
+    if leveled == 1 { t.rebase() }
+    while t.size() < size { let _ = t.push_dir(Dir {}) }
+    let id: u32 = 0u32
+    for k in 0..rows {
+        id = if k == 0 { cols[0].at(k) } else { id + cols[0].at(k) }
+        if id.to_u64() >= size || cols[4].at(k).to_u64() >= t.names.many() { return false }
+        let (was, had) = (t.run(id), t.flags(id))
+        let how = cols[7].at(k) >> 8u32
+        let total = (cols[8].at(k).to_u64() | (cols[9].at(k).to_u64() << 32u32)).to_i64()
+        let far = (cols[10].at(k).to_u64() | (cols[11].at(k).to_u64() << 32u32)).to_i64()
+        if how == NO_FILES { t.forget_files(id) }
+        t.put_dir(id, Dir { total, base: total.wrapping_sub(far), up: cols[1].at(k), first: cols[2].at(k), next: cols[3].at(k), name: cols[4].at(k), files: cols[5].at(k), mark: cols[6].at(k), run: if how == NO_FILES { NONE } else { was }, flags: (cols[7].at(k) & 0xFFu32).to_u8() })
+        if (t.flags(id) & FREE) != 0u8 && (had & FREE) == 0u8 { t.free.push(id) }
+    }
+    if t.shelf.on { t.put_bunch(bunch, 0u32) }
+    t.live = live; t.files = files; t.blocked = blocked
+    place = now
+    true
+}

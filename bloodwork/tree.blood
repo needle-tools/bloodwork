@@ -144,6 +144,27 @@ pub fn Tree.each_block(t: Tree, with_: |u64, [Dir]| -> ()) {
         from += n
     }
 }
+/// The same with only the parents of each.
+pub fn Tree.each_up(t: Tree, with_: |u64, [u32]| -> ()) {
+    let some: Vec<u32> = Vec.filled(4096, 0u32)
+    let from: u64 = 0
+    while from < t.size() {
+        let n = std.num.min(some.len(), t.size() - from)
+        t.fill_ups(from, mut some[0..n])
+        with_(from, some.view_of()[0..n])
+        from += n
+    }
+}
+/// Folders that rules hide, and numbers that aren't in use.
+pub fn Tree.unseen(t: Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for d in t.dense { for id in d.unused() { if t.is_free(id) { out.push(id) } } }
+    for r in 0..t.rows.len() { if (t.rows[r].flags & FREE) != 0u8 { out.push(if t.packed() { t.ids[r] } else { r.to_u32() }) } }
+    for k in 0..t.veil.len() { if (t.veil[k] & HIDDEN_BITS) != 0 { for i in (k * 16)..std.num.min(t.count, k * 16 + 16) { if (t.veil_of(i.to_u32()) & OUT) != 0u8 { out.push(i.to_u32()) } } } }
+    out
+}
+priv const HIDDEN_BITS: u64 = 0x2222_2222_2222_2222
+
 /// The ones from `from` to `to` that aren't as they were packed.
 priv fn Tree.each_row(t: Tree, from: u64, to: u64, with_: |u64, Dir| -> ()) {
     let i = from
@@ -229,7 +250,7 @@ pub fn Tree.veil_of(t: Tree, id: u32) -> u8 {
     (((v & 1u32) << 3u32) | ((v & 6u32) << 4u32)).to_u8()
 }
 /// Whether a rule hides anything.
-pub fn Tree.any_out(t: Tree) -> bool { t.veil.any({ v => (v & 0x2222_2222_2222_2222u64) != 0 }) }
+pub fn Tree.any_out(t: Tree) -> bool { t.veil.any({ v => (v & HIDDEN_BITS) != 0 }) }
 
 /// Another folder behind all others.
 pub fn Tree.push_dir(mut t: Tree, d: Dir) -> u32 {
@@ -474,6 +495,8 @@ pub fn Tree.adopt(mut t: Tree, move new: Tree) {
     t.rows = []; t.ids = []; t.fresh = []; t.slots = []; t.moved = []; t.news = []; t.leveled = false
     for r in 0..rows.len() { let _ = t.add_row(ids[r], rows[r]) }
 }
+/// Its files are among what's new.
+pub fn Tree.new_files(t: Tree, id: u32) -> bool { let r = t.row(id); r < t.fresh.len() && (t.fresh[r] & NEW_FILES) != 0u8 }
 /// All that's new has been saved.
 pub fn Tree.kept(mut t: Tree) { t.news = []; t.leveled = false; for f in mut t.fresh { f = 0u8 } }
 

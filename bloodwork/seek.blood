@@ -191,28 +191,29 @@ priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16
     for s in slashed { t.path_marks(mut m, s.0, s.1) }
     let there = if from_top(w.inside) { t.locate(std.bytes.of_str(w.inside)) } else { (NONE, false) }
     if there.1 { m.own[there.0.to_u64()] = m.own[there.0.to_u64()] | IN_BIT }
+    // Hidden folders aren't looked into.
+    for id in t.unseen() { m.own[id.to_u64()] = m.own[id.to_u64()] | DEAD_BIT }
     // Parents first. Almost always they have the smaller number, so there's rarely anything to climb.
     let done: Vec<bool> = Vec.filled(n, false)
-    let climb: Vec<(u64, u32, u8)> = []
-    t.each_block({ from, some => for q in 0..some.len {
-        let (at, up, flags) = (from + q, some[q].up, some[q].flags)
+    let climb: Vec<(u64, u32)> = []
+    t.each_up({ from, ups => for q in 0..ups.len {
+        let (at, up) = (from + q, ups[q])
         while !done[at] {
-            if up != NONE && !done[up.to_u64()] { climb.push((at, up, flags)); at = up.to_u64(); let d = t.dir(up); up = d.up; flags = d.flags; continue }
+            if up != NONE && !done[up.to_u64()] { climb.push((at, up)); at = up.to_u64(); up = t.up(up); continue }
             let (above, near_) = if up == NONE { (0u16, 100u8) } else { (m.dirs[up.to_u64()], calm[at]) }
-            // Hidden folders aren't looked into.
-            m.dirs[at] = m.own[at] | above | (if ((flags | t.veil_of(at.to_u32())) & (OUT | FREE)) != 0u8 { DEAD_BIT } else { 0u16 })
+            m.dirs[at] = m.own[at] | above
             // A file gets something for a folder that fits, less than for its own name.
             m.near[at] = std.num.min(255u64, near_.to_u64() + m.near[at].to_u64() * 2 / 5).to_u8()
             done[at] = true
-            if climb.len() > 0 { let (a, u, f) = climb.pop() ?? (at, up, flags); at = a; up = u; flags = f }
+            if climb.len() > 0 { let (a, u) = climb.pop() ?? (at, up); at = a; up = u }
         }
     } })
     if w.within.len() > 0 {
         // What's outside counts as hidden.
         let seen: Vec<bool> = Vec.filled(n, false)
         for f in w.within { let (id, whole) = t.locate(std.bytes.of_str(f)); if whole && id != NONE { seen[id.to_u64()] = true } }
-        t.each_block({ from, some => for q in 0..some.len {
-            let (i, at) = (from + q, some[q].up)
+        t.each_up({ from, ups => for q in 0..ups.len {
+            let (i, at) = (from + q, ups[q])
             // The first one above that's in it or not already says so.
             while !seen[i] && at != NONE { if seen[at.to_u64()] { seen[i] = true }; if at.to_u64() < i { break }; at = t.up(at) }
             if !seen[i] { m.dirs[i] = m.dirs[i] | DEAD_BIT }
@@ -331,8 +332,8 @@ pub fn Tree.lay(t: Tree, uses: Vec<(str, i64)>, now: i64) -> Lay {
     for u in uses { let (id, there) = t.locate(std.bytes.of_str(u.0)); if there && id.to_u64() < n { out.used[id.to_u64()] = std.num.max(NEVER, small_time(u.1)) } }
     let done: Vec<bool> = Vec.filled(n, false)
     let climb: Vec<(u64, u32)> = []
-    t.each_block({ from, some => for q in 0..some.len {
-        let (at, up) = (from + q, some[q].up)
+    t.each_up({ from, ups => for q in 0..ups.len {
+        let (at, up) = (from + q, ups[q])
         while !done[at] {
             if up != NONE && !done[up.to_u64()] { climb.push((at, up)); at = up.to_u64(); up = t.up(at.to_u32()); continue }
             // A module is used with the project it's in.
