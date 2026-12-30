@@ -10,6 +10,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <dlfcn.h>
+#include <libproc.h>
+#include <mach/vm_statistics.h>
+#include <malloc/malloc.h>
+#include <sys/resource.h>
+#endif
 
 typedef struct { void *at; uint64_t len; } Shelf;
 
@@ -66,16 +73,30 @@ uint64_t bloodwork_shelf_copy(uint64_t handle, uint64_t at, uint8_t *out, size_t
     return n;
 }
 
-// The memory of these numbers is needed no more, and nobody reads them again. macOS keeps large pieces for a long time after they
-// were freed and counts them for the app. Windows gives them back by itself.
-static void let_go(void *at, size_t bytes) {
+// macOS keeps large pieces of memory for minutes after they were freed, and counts them for the app. So whatever this app frees goes
+// through here, and large pieces are given back at once. Windows does that by itself.
 #ifdef __APPLE__
-    const uintptr_t page = (uintptr_t)getpagesize(), from = ((uintptr_t)at + page - 1) / page * page, to = ((uintptr_t)at + bytes) / page * page;
-    if (at && from < to) madvise((void *)from, to - from, MADV_FREE_REUSABLE);
+#define PAGE ((size_t)0x4000)
+static void (*free_it)(void *);
+__attribute__((constructor)) static void find_free(void) { free_it = (void (*)(void *))dlsym(RTLD_NEXT, "free"); }
+void free(void *at) {
+    // Large pieces begin with a page, and hardly anything else does. Putting new memory in the same place counts right from then on.
+    // Saying that the old one may be reused doesn't: what's written there later isn't counted at all.
+    if (((uintptr_t)at & (PAGE - 1)) == 0 && at) {
+        const size_t bytes = malloc_size(at);
+        if (bytes >= 1 << 20) mmap(at, bytes / PAGE * PAGE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, VM_MAKE_TAG(VM_MEMORY_MALLOC_LARGE), 0);
+    }
+    if (!free_it) find_free();
+    free_it(at);
+}
+#endif
+
+// What the system counts for the app, in bytes. 0 where nobody asks.
+uint64_t bloodwork_held(void) {
+#ifdef __APPLE__
+    struct rusage_info_v4 r;
+    return proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r) == 0 ? r.ri_phys_footprint : 0;
 #else
-    (void)at; (void)bytes;
+    return 0;
 #endif
 }
-void bloodwork_let_go_1(uint8_t *at, size_t n) { let_go(at, n); }
-void bloodwork_let_go_4(uint32_t *at, size_t n) { let_go(at, n * 4); }
-void bloodwork_let_go_8(uint64_t *at, size_t n) { let_go(at, n * 8); }

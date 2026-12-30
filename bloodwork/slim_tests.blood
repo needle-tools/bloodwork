@@ -87,3 +87,18 @@ test "numbers put together from pieces are the same as all at once" {
     assert s.n == 3000
     for i in 0..3000 { assert s.at(i) == all[i] }
 }
+
+test "large pieces of memory go back to the system once they're freed" {
+    provide { FileSys } {
+        // Others who take memory meanwhile take less than this.
+        let was = FileSys.held()
+        for turn in 0..3u64 {
+            let big: Vec<u8> = Vec.filled(400_000_000, (turn + 1).to_u8())
+            // Handing it to C makes sure that it's really there.
+            assert FileSys.copy_shelf(0, 0, mut big) == 0
+            let now = FileSys.held()
+            assert FileSys.copy_shelf(0, 0, mut big) == 0 && (was == 0 || now > was + 300_000_000)
+        }
+        assert was == 0 || FileSys.held() < was + 200_000_000
+    }
+}
