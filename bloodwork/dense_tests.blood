@@ -1,0 +1,87 @@
+namespace bloodwork
+
+/// A tree with random folders, sizes, names and marks, as a scan leaves it, and then as changes do.
+priv fn shake(mut t: Tree, mut plain: Vec<Dir>, mut d: Dice, times: u64) {
+    for _i in 0..times {
+        let id = d.next(t.size()).to_u32()
+        let at = id.to_u64()
+        match d.next(12) {
+            0u64 => { let x = d.next(1u64 << 40).to_i64() - 1000; t.set_total(id, x); plain[at].total = x }
+            1u64 => { let x = d.next(5000).to_i64(); t.set_base(id, x); plain[at].base = x }
+            2u64 => { let x = d.next(t.size()).to_u32(); t.set_first(id, x); plain[at].first = x }
+            3u64 => { let x = if d.next(3) == 0 { NONE } else { d.next(t.size()).to_u32() }; t.set_next(id, x); plain[at].next = x }
+            4u64 => { let x = d.next(300).to_u32(); t.set_count(id, x); plain[at].files = x }
+            5u64 => { let x = d.next(0x1_0000_0000).to_u32(); t.set_mark(id, x); plain[at].mark = x }
+            6u64 => { let x = d.next(128).to_u8() & ~FREE; t.set_flags(id, x); plain[at].flags = x }
+            7u64 => { if id != 0u32 { let x = d.next(t.size()).to_u32(); t.set_up(id, x); plain[at].up = x } }
+            8u64 => { let x = if d.next(3) == 0 { NONE } else { d.next(1_000_000).to_u32() }; t.set_run(id, x); plain[at].run = x }
+            _ => { let n = t.names.add(std.bytes.of_str("n${d.next(400)}")); let x = Dir { name: n, up: id, total: d.next(3).to_i64(), run: if d.next(2) == 0 { t.size().to_u32() - 1u32 } else { NONE } }; x.base = x.total; let _ = t.push_dir(x); plain.push(x) }
+        }
+    }
+}
+
+/// Every way of asking says the same as the plain list. Names go by their letters.
+priv fn assert_is(t: Tree, plain: Vec<Dir>, called: Called) {
+    assert t.size() == plain.len()
+    let (all, ups, names, runs): (Vec<Dir>, Vec<u32>, Vec<u32>, Vec<u32>) = (Vec.filled(plain.len(), Dir {}), Vec.filled(plain.len(), 0u32), Vec.filled(plain.len(), 0u32), Vec.filled(plain.len(), 0u32))
+    t.fill_dirs(0, mut all); t.fill_ups(0, mut ups); t.fill_names(0, mut names); t.fill_runs(0, mut runs)
+    for i in 0..plain.len() {
+        let (id, p) = (i.to_u32(), plain[i])
+        let d = t.dir(id)
+        assert std.bytes.eq(t.name(id), called.at(p.name)) && t.name_id(id) == d.name
+        p.name = d.name
+        assert d == p
+        assert [t.up(id), t.first(id), t.next(id), t.count(id), t.mark(id), t.run(id)] == [p.up, p.first, p.next, p.files, p.mark, p.run]
+        assert t.total(id) == p.total && t.base(id) == p.base && t.flags(id) == p.flags
+        p.flags = p.flags & ~(QUEUED | OUT | WAY)
+        assert all[i] == p && ups[i] == p.up && names[i] == p.name && runs[i] == p.run
+    }
+}
+
+test "a packed index is the same as a plain one, whatever changes" {
+    for seed in [1u64, 2, 3] {
+        let d = Dice { at: seed }
+        let t = Tree.new("/r")
+        let plain: Vec<Dir> = [t.dir(0u32)]
+        shake(mut t, mut plain, mut d, 1500)
+        assert_is(t, plain, t.names)
+        for _round in 0..4 {
+            let called = t.names.clone()
+            let packed = t.tight()
+            assert packed.is_tight()
+            t.adopt(move packed)
+            assert t.rows.len() == 0
+            for p in mut plain { p.name = t.names.find(called.at(p.name)) }
+            // Names nobody has are gone.
+            assert t.names.many() <= called.many()
+            assert_is(t, plain, t.names)
+            shake(mut t, mut plain, mut d, 400)
+            assert t.rows.len() > 0 && t.rows.len() < 401
+            assert_is(t, plain, t.names)
+        }
+    }
+}
+
+test "where files are survives packing, right beside their folder as well as far from it" {
+    // One less than the number of the folder is as good as any other.
+    for by in [0u32, 1u32, 2u32, 500u32] {
+        let t = Tree.new("/r")
+        for i in 1..600 { let _ = t.push_dir(Dir { up: 0u32, run: if i % 7 == 0 { NONE } else if i.to_u32() >= by { i.to_u32() - by } else { i.to_u32() } }) }
+        let runs = Vec.from_fn(600, { i => t.run(i.to_u32()) })
+        let p = t.tight()
+        for i in 0..600 { assert p.run(i.to_u32()) == runs[i] }
+        assert p.dense[0].runs.bytes() < 600 * 3
+    }
+}
+
+test "names are there once and are found by their letters" {
+    let c = Called {}
+    let d = Dice { at: 9 }
+    let all: Vec<str> = []
+    for _i in 0..3000 { let s = "x${d.next(1500)}"; let k = c.add(std.bytes.of_str(s)).to_u64(); if k == all.len() { all.push(s) } else { assert all[k] == s } }
+    assert c.many() == all.len()
+    for k in 0..all.len() { assert c.find(std.bytes.of_str(all[k])) == k.to_u32() }
+    assert c.find("y") == NONE
+    // The same name twice, or lengths that don't fit, are noticed.
+    assert Called.of([1u32, 1u32], "ab") is .Some && Called.of([1u32, 1u32], "aa") is .None && Called.of([1u32, 1u32], "abc") is .None && Called.of([3u32], "ab") is .None
+}

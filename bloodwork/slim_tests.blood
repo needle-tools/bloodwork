@@ -1,0 +1,67 @@
+namespace bloodwork
+
+/// Numbers that look random and are the same every time.
+pub struct Dice { at: u64 }
+pub fn Dice.next(mut d: Dice, below: u64) -> u64 {
+    d.at = d.at.wrapping_mul(0x5851_F42D_4C95_7F2Du64).wrapping_add(0x1405_7B7E_F767_814Fu64)
+    let x = d.at ^ (d.at >> 29u32)
+    (x >> 8u32) % below
+}
+
+priv fn assert_same(all: Vec<u32>) {
+    let s = Slim.of(all)
+    assert s.n == all.len()
+    for i in 0..all.len() { assert s.at(i) == all[i] }
+    let out: Vec<u32> = Vec.filled(all.len(), 0u32)
+    s.fill(0, mut out)
+    assert out == all
+    if all.len() > 300 { let some: Vec<u32> = Vec.filled(77, 0u32); s.fill(256, mut some); for i in 0..some.len() { assert some[i] == all[256 + i] } }
+    let b = std.bytes.Bytes.new()
+    s.put(mut b)
+    let e = Eye {}
+    let back = e.slim(b.view_of(), all.len())
+    assert e.ok
+    for i in 0..all.len() { assert back.at(i) == all[i] }
+}
+
+test "packed numbers are the same ones, whatever they are" {
+    let d = Dice { at: 7 }
+    assert_same([])
+    assert_same([5u32])
+    assert_same(Vec.filled(1000, 0xFFFF_FFFFu32))
+    assert_same(Vec.from_fn(500, { i => i.to_u32() }))
+    assert_same(Vec.from_fn(500, { i => if i % 2 == 0 { 0u32 } else { 0xFFFF_FFFFu32 } }))
+    for bits in [1u32, 2, 3, 7, 8, 13, 21, 31, 32] {
+        let all: Vec<u32> = []
+        // Mostly small, with a few that are as big as they get.
+        for _i in 0..700 { let top = if d.next(30) == 0 { 0x1_0000_0000u64 } else { 1u64 << bits }; all.push(d.next(top).to_u32()) }
+        assert_same(all)
+    }
+}
+
+test "numbers that are close together take few bits, and a far one doesn't widen the others" {
+    let near = Slim.of(Vec.from_fn(12_800, { i => 4_000_000u32 + (i % 7).to_u32() }))
+    assert near.bytes() < 12_800 * 5 / 8
+    let far = Slim.of(Vec.from_fn(12_800, { i => if i % 100 == 0 { NONE } else { 4_000_000u32 + (i % 7).to_u32() } }))
+    assert far.bytes() < 12_800
+    let same = Slim.of(Vec.filled(12_800, 9u32))
+    assert same.bytes() == 1200
+}
+
+test "the few of many that have something are found" {
+    let d = Dice { at: 3 }
+    let (f, all): (Few, Vec<Option<u32>>) = (Few {}, [])
+    for _i in 0..1000 { if d.next(9) == 0 { let x = d.next(5000).to_u32(); f.push(x); all.push(.Some(x)) } else { f.skip(); all.push(.None) } }
+    f.close()
+    for i in 0..1000 { assert f.get(i) == all[i] }
+    assert f.get(1000) is .None
+    assert f.each() == Vec.from_fn(1000, { i => i.to_u32() }).filter({ i => all[i.to_u64()] is .Some(_) })
+    let b = std.bytes.Bytes.new()
+    f.put(mut b)
+    let e = Eye {}
+    let back = e.few(b.view_of(), 1000)
+    assert e.ok
+    for i in 0..1000 { assert back.get(i) == all[i] }
+    // Cut off anywhere, it says so.
+    for n in 0..b.len() { let c = Eye {}; let _ = c.few(b.view_of()[0..n], 1000); assert !c.ok }
+}

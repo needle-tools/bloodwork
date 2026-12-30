@@ -14,11 +14,11 @@ pub shareable extern service FileSys {
     fn address(p: [u32]) -> u64 = "bloodwork_address";
     fn address_text(p: [u8]) -> u64 = "bloodwork_address_text";
     fn shelf_names(shelf: u64, from: u64, to: u64, ask: [u8], table: [u64], want: u64, mut out: [u32], go: std.ffi.CFn<fn([u32], [u8], u64, u64, [u8], [u64], u64, mut [u32]) -> ()>) = "bloodwork_shelf_names";
-    fn shelf_files(shelf: u64, from: u64, to: u64, shift: u64, dir_of: [u32], at: [u32], folders: [u32], ready: [u16], marks: [u32], want: [u32], mut out: [u64], mut sums: [u64], go: std.ffi.CFn<fn([u32], [u32], [u32], [u32], u64, u64, u64, [u32], [u32], [u32], [u16], [u32], [u32], mut [u64], mut [u64]) -> ()>) = "bloodwork_shelf_files";
+    fn shelf_files(shelf: u64, from: u64, to: u64, shift: u64, folders: [u32], ready: [u16], marks: [u32], want: [u32], mut out: [u64], mut sums: [u64], go: std.ffi.CFn<fn([u32], [u32], [u32], [u32], u64, u64, u64, [u32], [u16], [u32], [u32], mut [u64], mut [u64]) -> ()>) = "bloodwork_shelf_files";
     fn asked() -> u64 = "bloodwork_asked";
     /// The loops of `hunt.blood`, as C can call them.
     @c_symbol("bloodwork_name_marks") fn marker() -> std.ffi.CFn<fn([u32], [u8], u64, u64, [u8], [u64], u64, mut [u32]) -> ()>;
-    @c_symbol("bloodwork_fit_files") fn fitter() -> std.ffi.CFn<fn([u32], [u32], [u32], [u32], u64, u64, u64, [u32], [u32], [u32], [u16], [u32], [u32], mut [u64], mut [u64]) -> ()>;
+    @c_symbol("bloodwork_fit_files") fn fitter() -> std.ffi.CFn<fn([u32], [u32], [u32], [u32], u64, u64, u64, [u32], [u16], [u32], [u32], mut [u64], mut [u64]) -> ()>;
 }
 
 /// Marks what's in memory, among runs.
@@ -31,14 +31,15 @@ pub const LINE_WIDE: u64 = 4
 @derive(Copy)
 pub struct Base { pub handle: u64 = 0, pub id: u64 = 0, pub names: u64 = 0, pub files: u64 = 0, pub runs: u64 = 0, pub runs_from: u64 = 0, pub names_from: u64 = 0, pub top: u32 = 0u32 }
 
+@derive(std.Default)
 pub struct Shelf {
     /// Files are kept at all.
     pub on: bool = false
     pub bases: Vec<Base> = []
-    /// By folder: the run with its files, `LATE` and a line, or `NONE` when they aren't known.
-    pub at: Vec<u32> = []
-    /// By run of a base: its folder.
-    pub dir_of: Vec<u32> = []
+    /// For each base, whose files each run has, as how far the folder is from the run. NONE for nobody's.
+    owners: Vec<Slim> = []
+    /// For each base, one bit for each run that isn't its folder's any more.
+    left: Vec<Vec<u64>> = []
     /// Names of files in memory: letters, starts, hashes, and where to find each by its hash.
     pub text: Vec<u8> = []
     pub starts: Vec<u32> = [0u32]
@@ -52,11 +53,6 @@ pub struct Shelf {
     pub lines: Vec<u32> = []
     /// Files in memory that aren't used any more.
     pub waste: u64 = 0
-    /// The names of folders as they lie in the index: whose each was, where it starts, and where the last one ends.
-    pub labels: Vec<u32> = []
-    pub label_starts: Vec<u32> = []
-    /// What a listing said, until it's put away: folder, and its first and last file there.
-    pub heard: Vec<(u32, u32, u32)> = []
 }
 
 /// Bytes in 32 bits: exact up to 2 GB, then in steps of 4 KB.
@@ -67,31 +63,56 @@ pub fn full_size(s: u32) -> i64 { if (s & LATE) != 0u32 { (s & ~LATE).to_i64() *
 /// Seconds since 1970 in 32 bits.
 pub fn small_time(at: i64) -> u32 { if at <= 0 { 0u32 } else if at > 0xFFFF_FFFE { 0xFFFF_FFFEu32 } else { at.to_u32() } }
 
-priv fn Shelf.reach(mut s: Shelf, id: u64) { while s.at.len() <= id { s.at.push(NONE) } }
-
-/// Forgets a folder that's gone.
-pub fn Shelf.forget(mut s: Shelf, id: u32) {
-    let at = id.to_u64()
-    if at < s.at.len() {
-        let r = s.at[at]
-        if r != NONE && (r & LATE) != 0u32 { s.empty_line((r & ~LATE).to_u64()) }
-        s.at[at] = NONE
-    }
-    for i in 0..s.heard.len() { if s.heard[i].0 == id { s.heard[i].0 = NONE } }
+/// Forgets the files of a folder that's gone.
+pub fn Tree.forget_files(mut t: Tree, id: u32) {
+    if !t.shelf.on { return }
+    let r = t.run(id)
+    if r != NONE { if (r & LATE) != 0u32 { t.shelf.empty_line((r & ~LATE).to_u64()) }; t.set_run(id, NONE) }
+    for h in mut t.heard { if h.0 == id { h.0 = NONE } }
 }
+/// A folder doesn't have its files here any more.
+pub fn Shelf.leave(mut s: Shelf, run: u32) {
+    if run == NONE || (run & LATE) != 0u32 { return }
+    for k in 0..s.bases.len() {
+        let r = run.to_u64() - s.bases[k].runs_from
+        if run.to_u64() >= s.bases[k].runs_from && r < s.bases[k].runs { s.left[k][r / 64] = s.left[k][r / 64] | (1u64 << (r % 64).to_u32()); return }
+    }
+}
+/// Whose files are in run `r` of a base, or NONE when that isn't so any more.
+pub fn Shelf.owner(s: Shelf, base: u64, r: u64) -> u32 {
+    if (s.left[base][r / 64] >> (r % 64).to_u32()) & 1 == 1 { NONE } else { span_back(s.owners[base].at(r), r) }
+}
+/// The same for the runs `from` and on, as many as fit. `from` begins a block.
+pub fn Shelf.fill_owners(s: Shelf, base: u64, from: u64, mut out: [u32]) {
+    s.owners[base].fill(from, mut out)
+    for i in 0..out.len {
+        let r = from + i
+        out[i] = if (s.left[base][r / 64] >> (r % 64).to_u32()) & 1 == 1 { NONE } else { span_back(out[i], r) }
+    }
+}
+/// Takes up a mapped file whose runs belong to these folders. It gets the first numbers for runs that are free.
+priv fn Shelf.add_base(mut s: Shelf, move b: Base, owners: Slim) -> u32 {
+    b.runs_from = 0
+    let again = true
+    while again { again = false; for o in s.bases { if b.runs_from < o.runs_from + o.runs && o.runs_from < b.runs_from + b.runs { b.runs_from = o.runs_from + o.runs; again = true } } }
+    s.left.push(Vec.filled(b.runs / 64 + 1, 0u64))
+    s.owners.push(owners.clone())
+    s.bases.push(b)
+    s.number_names()
+    b.runs_from.to_u32()
+}
+priv fn Shelf.number_names(mut s: Shelf) { let n: u64 = 0; for b in mut s.bases { b.names_from = n; n += b.names } }
+
 priv fn Shelf.empty_line(mut s: Shelf, k: u64) {
     s.waste += s.lines[k * LINE_WIDE + 2].to_u64()
     for i in 0..LINE_WIDE { s.lines[k * LINE_WIDE + i] = 0u32 }
     s.lines[k * LINE_WIDE + 3] = NONE
 }
 
-/// A folder got its name, which is the last thing among all names.
-pub fn Shelf.called(mut s: Shelf, id: u32, end: u64) { if s.on { s.labels.push(id); s.label_starts.push(end.to_u32()) } }
-
 /// The number of a name in memory.
 priv fn Shelf.intern(mut s: Shelf, raw: [u8], hash: u32) -> u32 {
     if (s.hashes.len() + 1) * 2 > s.slots.len() {
-        let n = std.num.max(1024u64, s.slots.len() * 4)
+        let n = std.num.max(1024u64, s.slots.len() * 2)
         s.slots = Vec.filled(n, 0u32)
         for i in 0..s.hashes.len() {
             let q = s.hashes[i].to_u64() & (n - 1)
@@ -119,49 +140,68 @@ priv fn Shelf.base_of(s: Shelf, run: u32) -> Option<Base> {
 }
 
 /// Puts away what a listing found in a folder. Nothing changes when that's what's there already.
-pub fn Shelf.put(mut s: Shelf, id: u32, rows: [u32], text: [u8]) needs { FileSys } {
-    let at = id.to_u64()
-    s.reach(at)
-    let n = rows.len() / FOUND_WIDE
-    let was = s.at[at]
-    let line = NOWHERE
+pub fn Tree.put_files(mut t: Tree, id: u32, rows: [u32], text: [u8]) needs { FileSys } {
+    let was = t.run(id)
     if was != NONE && (was & LATE) == 0u32 {
-        if s.base_of(was) is .Some(b) { if FileSys.shelf_same(b.handle, was.to_u64() - b.runs_from, rows, text) != 0 { return } }
-    } else if was != NONE {
-        let k = (was & ~LATE).to_u64()
-        if s.lines[k * LINE_WIDE + 2].to_u64() >= n { line = k } else { s.empty_line(k) }
+        if t.shelf.base_of(was) is .Some(b) { if FileSys.shelf_same(b.handle, was.to_u64() - b.runs_from, rows, text) != 0 { return } }
     }
-    let start = s.name.len()
+    t.put_late(id, rows, text)
+}
+/// The same for what certainly isn't in a mapped file.
+pub fn Tree.put_late(mut t: Tree, id: u32, rows: [u32], text: [u8]) {
+    let n = rows.len() / FOUND_WIDE
+    let was = t.run(id)
+    let line = NOWHERE
+    if was != NONE && (was & LATE) != 0u32 {
+        let k = (was & ~LATE).to_u64()
+        if t.shelf.same_late(k, rows, text) { return }
+        if t.shelf.lines[k * LINE_WIDE + 2].to_u64() >= n { line = k } else { t.shelf.empty_line(k) }
+    }
+    let start = t.shelf.name.len()
     if line == NOWHERE {
         // Room to grow, except where nothing was known: a first reading has millions of these.
         let room = if was == NONE { n } else { n + n / 4 + 2 }
-        line = s.lines.len() / LINE_WIDE
-        for x in [start.to_u32(), 0u32, room.to_u32(), id] { s.lines.push(x) }
-        for _i in 0..room { s.name.push(0u32); s.size.push(0u32); s.time.push(0u32) }
-        s.at[at] = LATE | line.to_u32()
-    } else { start = s.lines[line * LINE_WIDE].to_u64() }
-    s.lines[line * LINE_WIDE + 1] = n.to_u32()
+        line = t.shelf.lines.len() / LINE_WIDE
+        for x in [start.to_u32(), 0u32, room.to_u32(), id] { t.shelf.lines.push(x) }
+        for _i in 0..room { t.shelf.name.push(0u32); t.shelf.size.push(0u32); t.shelf.time.push(0u32) }
+    } else { start = t.shelf.lines[line * LINE_WIDE].to_u64() }
+    t.set_run(id, LATE | line.to_u32())
+    t.shelf.lines[line * LINE_WIDE + 1] = n.to_u32()
     for i in 0..n {
         let r = i * FOUND_WIDE
-        s.name[start + i] = s.intern(text[rows[r].to_u64()..(rows[r].to_u64() + rows[r + 1].to_u64())], rows[r + 4])
-        s.size[start + i] = rows[r + 2]
-        s.time[start + i] = rows[r + 3]
+        t.shelf.name[start + i] = t.shelf.intern(text[rows[r].to_u64()..(rows[r].to_u64() + rows[r + 1].to_u64())], rows[r + 4])
+        t.shelf.size[start + i] = rows[r + 2]
+        t.shelf.time[start + i] = rows[r + 3]
     }
+}
+/// Whether these files are what's in a line already.
+priv fn Shelf.same_late(s: Shelf, line: u64, rows: [u32], text: [u8]) -> bool {
+    let n = rows.len() / FOUND_WIDE
+    let start = s.lines[line * LINE_WIDE].to_u64()
+    if s.lines[line * LINE_WIDE + 1].to_u64() != n { return false }
+    for i in 0..n {
+        let (r, m) = (i * FOUND_WIDE, s.name[start + i].to_u64())
+        if s.size[start + i] != rows[r + 2] || s.time[start + i] != rows[r + 3] || !std.bytes.eq(s.text.view_of()[s.starts[m].to_u64()..s.starts[m + 1].to_u64()], text[rows[r].to_u64()..(rows[r].to_u64() + rows[r + 1].to_u64())]) { return false }
+    }
+    true
 }
 
 /// Puts away all that was heard.
-pub fn Shelf.settle(mut s: Shelf, p: Piece) needs { FileSys } {
-    for h in std.mem.take(mut s.heard) { if h.0 != NONE { s.put(h.0, p.found.view_of()[(h.1.to_u64() * FOUND_WIDE)..(h.2.to_u64() * FOUND_WIDE)], p.names) } }
-    if s.waste > 100_000 && s.waste * 2 > s.name.len() { s.squeeze() }
+pub fn Tree.settle_files(mut t: Tree, p: Piece) needs { FileSys } {
+    for h in std.mem.take(mut t.heard) { if h.0 != NONE { t.put_files(h.0, p.found.view_of()[(h.1.to_u64() * FOUND_WIDE)..(h.2.to_u64() * FOUND_WIDE)], p.names) } }
+    if t.shelf.waste > 100_000 && t.shelf.waste * 2 > t.shelf.name.len() { t.squeeze() }
 }
 
 /// Leaves out what isn't used any more.
-priv fn Shelf.squeeze(mut s: Shelf) {
+priv fn Tree.squeeze(mut t: Tree) {
     let new = Shelf {}
+    let s = std.mem.take(mut t.shelf)
     for k in 0..(s.lines.len() / LINE_WIDE) {
         let (start, n, id) = (s.lines[k * LINE_WIDE].to_u64(), s.lines[k * LINE_WIDE + 1].to_u64(), s.lines[k * LINE_WIDE + 3])
         if id == NONE { continue }
-        s.at[id.to_u64()] = LATE | (new.lines.len() / LINE_WIDE).to_u32()
+        // Nothing is new about the folder, so it doesn't need saving.
+        let r = t.row(id)
+        t.rows[r].run = LATE | (new.lines.len() / LINE_WIDE).to_u32()
         for x in [new.name.len().to_u32(), n.to_u32(), n.to_u32(), id] { new.lines.push(x) }
         for i in start..(start + n) {
             let m = s.name[i].to_u64()
@@ -170,6 +210,7 @@ priv fn Shelf.squeeze(mut s: Shelf) {
         }
     }
     s.take_late(move new)
+    t.shelf = move s
 }
 priv fn Shelf.take_late(mut s: Shelf, move new: Shelf) {
     std.mem.swap(mut s.text, mut new.text); std.mem.swap(mut s.starts, mut new.starts); std.mem.swap(mut s.hashes, mut new.hashes); std.mem.swap(mut s.slots, mut new.slots)
@@ -183,13 +224,12 @@ pub fn Shelf.names(s: Shelf) -> u64 { let n = s.starts.len() - 1; for b in s.bas
 pub fn Shelf.names_late(s: Shelf) -> u64 { let n: u64 = 0; for b in s.bases { n += b.names }; n }
 
 /// Folders with files whose names aren't known, which is so before the first reading that keeps them.
-pub fn Tree.nameless(t: Tree) -> u64 {
-    let n: u64 = 0
-    for i in 0..t.size() { if t.has_no_names(i) { n += 1 } }
-    n
+pub fn Tree.nameless(t: Tree) -> u64 { t.nameless_ones().len() }
+pub fn Tree.nameless_ones(t: Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    t.each_block({ from, some => for i in 0..some.len { if some[i].files > 0u32 && some[i].run == NONE { out.push((from + i).to_u32()) } } })
+    out
 }
-pub fn Tree.nameless_ones(t: Tree) -> Vec<u32> { [ i.to_u32() for i in 0..t.size() if t.has_no_names(i) ] }
-priv fn Tree.has_no_names(t: Tree, i: u64) -> bool { t.count(i.to_u32()) > 0u32 && (i >= t.shelf.at.len() || t.shelf.at[i] == NONE) }
 
 @derive(Copy)
 pub struct Entry { pub name: u32, pub size: i64, pub time: i64 }
@@ -208,14 +248,13 @@ pub fn Shelf.name_of(s: Shelf, run: u32, name: u32) -> str needs { FileSys } {
     std.text.from_utf8_lossy(raw[0..n])
 }
 /// The folder of a run.
-pub fn Shelf.folder_of(s: Shelf, run: u32) -> u32 { if (run & LATE) != 0u32 { s.lines[(run & ~LATE).to_u64() * LINE_WIDE + 3] } else { s.dir_of[run.to_u64()] } }
+pub fn Shelf.folder_of(s: Shelf, run: u32) -> u32 { if (run & LATE) != 0u32 { s.lines[(run & ~LATE).to_u64() * LINE_WIDE + 3] } else { let k = s.bases.find_index({ b => run.to_u64() >= b.runs_from && run.to_u64() < b.runs_from + b.runs }) ?? { return NONE }; s.owner(k, run.to_u64() - s.bases[k].runs_from) } }
 
 /// The files of a folder: how many of them are known, or nothing when they aren't.
-pub fn Shelf.files_in(s: Shelf, id: u32) -> Vec<Leaf> needs { FileSys } {
-    let out: Vec<Leaf> = []
-    if id.to_u64() >= s.at.len() { return out }
-    let run = s.at[id.to_u64()]
+pub fn Tree.files_in(t: Tree, id: u32) -> Vec<Leaf> needs { FileSys } {
+    let (out, run): (Vec<Leaf>, u32) = ([], if id.to_u64() < t.size() { t.run(id) } else { NONE })
     if run == NONE { return out }
+    let s = t.shelf
     let span: [u32; 2] = [0u32; 2]
     if (run & LATE) != 0u32 { let k = (run & ~LATE).to_u64() * LINE_WIDE; span[0] = s.lines[k]; span[1] = s.lines[k] + s.lines[k + 1] }
     else if s.base_of(run) is .Some(b) { FileSys.shelf_run(b.handle, run.to_u64() - b.runs_from, mut span) }
@@ -226,8 +265,11 @@ pub fn Shelf.files_in(s: Shelf, id: u32) -> Vec<Leaf> needs { FileSys } {
 // ---- On disk ----
 
 priv const OLD_NOTE: u64 = 0x3230_4554_4F4E_4246u64
-/// This one ends with a sum of it all.
-priv const NOTE_MAGIC: u64 = 0x3330_4554_4F4E_4246u64
+/// This one and those after it end with a sum of it all.
+priv const SUMMED_NOTE: u64 = 0x3330_4554_4F4E_4246u64
+/// This one goes by the numbers of folders, and is packed.
+priv const NOTE_MAGIC: u64 = 0x3430_4554_4F4E_4246u64
+priv fn is_note(kind: u64) -> bool { kind == OLD_NOTE || kind == SUMMED_NOTE || kind == NOTE_MAGIC }
 
 /// Where the files of an index are, beside it: the mapped ones with a number, and a note about what changed since.
 pub fn shelf_path(index: str, id: u64) -> str { "${index.replace("/index-", "/files-")}.$id" }
@@ -236,7 +278,7 @@ pub fn note_path(index: str) -> str { index.replace("/index-", "/files-") }
 pub fn next_note(index: str) -> str { "${note_path(index)}.next" }
 
 /// The number of the mapped files that a note is about, 0 when there are none.
-pub fn shelf_of(note: [u8]) -> u64 { if note.len() < 32 || (std.bytes.load_u64_le(note, 0) != NOTE_MAGIC && std.bytes.load_u64_le(note, 0) != OLD_NOTE) { 0 } else { std.bytes.load_u64_le(note, 16) } }
+pub fn shelf_of(note: [u8]) -> u64 { if note.len() < 32 || !is_note(std.bytes.load_u64_le(note, 0)) { 0 } else { std.bytes.load_u64_le(note, 16) } }
 
 /// Says which state of an index a note belongs to.
 pub fn Tree.stamp(t: Tree, place: Place) -> u64 {
@@ -248,7 +290,7 @@ pub fn Tree.stamp(t: Tree, place: Place) -> u64 {
 /// The stamp that one place of several has once it's saved on its own.
 pub fn Tree.stamp_at(t: Tree, top: u32, place: Place) -> u64 {
     let order = t.in_order(top)
-    let some = Tree { root: [], live: order.len(), files: order.fold(0u64, { n, id => n + t.count(id).to_u64() }), dirs: [Dir { total: t.total(top) }] }
+    let some = Tree { root: [], live: order.len(), files: order.fold(0u64, { n, id => n + t.count(id).to_u64() }), rows: [Dir { total: t.total(top) }], count: 1 }
     some.stamp(place)
 }
 
@@ -256,13 +298,6 @@ pub fn Tree.stamp_at(t: Tree, top: u32, place: Place) -> u64 {
 pub fn Tree.keep_files(mut t: Tree) {
     if t.shelf.on { return }
     t.shelf.on = true
-    // The names of folders lie in the order they came, which after loading is that of the folders.
-    let last: u32 = 0u32
-    let sorted = true
-    for i in 0..t.size() { let d = t.dir(i.to_u32()); if d.name_at < last { sorted = false }; last = d.name_at; t.shelf.labels.push(i.to_u32()) }
-    if !sorted { let all = std.mem.take(mut t.shelf.labels); all.sort_by_key({ i => t.dir(i).name_at }); t.shelf.labels = move all }
-    for k in 0..t.shelf.labels.len() { let i = t.shelf.labels[k].to_u64(); t.shelf.label_starts.push(t.dir(i.to_u32()).name_at) }
-    t.shelf.label_starts.push(t.names.len().to_u32())
 }
 
 /// A folder and all below it, with what's in each right behind it. It's the same after saving and loading, when the
@@ -282,38 +317,89 @@ priv fn Tree.in_order(t: Tree, top: u32) -> Vec<u32> {
 /// Which base has the files of a place, by the folder of the place.
 priv fn Shelf.seat_base(s: Shelf, top: u32) -> Option<u64> { s.bases.find_index({ b => b.top == top }) }
 
+/// The folders of a place by the numbers they have once it's saved on its own: all of them, or in the order of `Tree.part`.
+priv fn Tree.numbers(t: Tree, top: u32) -> Vec<u32> { if top == 0u32 { Vec.from_fn(t.size(), { i => i.to_u32() }) } else { t.level_order(top) } }
+
 /// Writes what's in memory of a place, before its index is saved with this `stamp`. `use_note` comes after that.
 pub fn Tree.save_note(t: Tree, top: u32, index: str, stamp: u64) -> bool needs { std.sys.Fs } {
     if !t.shelf.on { return true }
     let .Some(f) = Saver.open(next_note(index)) else { return false }
-    let order = t.in_order(top)
-    let base = if t.shelf.seat_base(top) is .Some(k) { Option<Base>.Some(t.shelf.bases[k]) } else { Option<Base>.None }
-    let late = Shelf {}
-    let counts: Vec<u32> = []
-    for x in [NOTE_MAGIC, stamp, if base is .Some(b) { b.id } else { 0u64 }, order.len()] { f.b.push_u64_le(x) }
-    for i in 0..order.len() {
-        let id = order[i].to_u64()
-        let r = if id < t.shelf.at.len() { t.shelf.at[id] } else { NONE }
-        if r == NONE { f.b.push_u32_le(NONE) }
-        else if (r & LATE) == 0u32 { f.b.push_u32_le(if base is .Some(b) { r - b.runs_from.to_u32() } else { NONE }) }
-        else {
-            f.b.push_u32_le(LATE)
-            let q = (r & ~LATE).to_u64() * LINE_WIDE
-            counts.push(t.shelf.lines[q + 1])
-            for k in t.shelf.lines[q].to_u64()..(t.shelf.lines[q].to_u64() + t.shelf.lines[q + 1].to_u64()) {
-                let m = t.shelf.name[k].to_u64()
-                late.name.push(late.intern(t.shelf.text.view_of()[t.shelf.starts[m].to_u64()..t.shelf.starts[m + 1].to_u64()], t.shelf.hashes[m]))
-                late.size.push(t.shelf.size[k]); late.time.push(t.shelf.time[k])
-            }
-        }
-        if i % 16_384 == 0 { f.pass() }
-    }
-    for x in [counts.len(), late.name.len(), late.starts.len(), late.text.len()] { f.b.push_u64_le(x) }
-    for all in [counts.view_of(), late.name.view_of(), late.size.view_of(), late.time.view_of(), late.starts.view_of()] { for i in 0..all.len() { f.b.push_u32_le(all[i]); if i % 16_384 == 0 { f.pass() } } }
-    f.b.push_bytes(late.text)
+    t.put_note(top, stamp, mut f.b)
     f.seal()
     f.finish()
 }
+priv fn Tree.put_note(t: Tree, top: u32, stamp: u64, mut b: std.bytes.Bytes) {
+    let base = if t.shelf.seat_base(top) is .Some(k) { t.shelf.bases[k] } else { Base {} }
+    let order: Vec<u32> = if top == 0u32 { [] } else { t.numbers(top) }
+    let runs = Slim {}
+    let late: Vec<(u32, u32)> = []
+    let n = if top == 0u32 { t.size() } else { order.len() }
+    let some: Vec<u32> = Vec.filled(1024, 0u32)
+    for i in 0..n {
+        let k = i % 1024
+        if top == 0u32 { if k == 0 { t.fill_runs(i, mut some[0..std.num.min(1024u64, n - i)]) } } else { some[k] = t.run(order[i]) }
+        let r = some[k]
+        if r != NONE && (r & LATE) != 0u32 { late.push((i.to_u32(), r)) }
+        runs.push(if r == NONE || (r & LATE) != 0u32 || base.handle == 0 { NONE } else { span_to(r - base.runs_from.to_u32(), i) })
+    }
+    runs.close()
+    for x in [NOTE_MAGIC, stamp, base.id, runs.n] { b.push_u64_le(x) }
+    runs.put(mut b)
+    let known = FileBunch {}
+    for (i, r) in late { known.add(i, t.shelf, r) }
+    known.put(mut b)
+}
+
+/// Files of some folders with their names, packed.
+pub struct FileBunch { ids: Slim = Slim {}, counts: Slim = Slim {}, name: Slim = Slim {}, size: Slim = Slim {}, time: Slim = Slim {}, own: Shelf = Shelf {} }
+/// Adds the files of a line in memory, as those of folder `id`.
+pub fn FileBunch.add(mut f: FileBunch, id: u32, s: Shelf, run: u32) {
+    let q = (run & ~LATE).to_u64() * LINE_WIDE
+    f.ids.push(id); f.counts.push(s.lines[q + 1])
+    for k in s.lines[q].to_u64()..(s.lines[q].to_u64() + s.lines[q + 1].to_u64()) {
+        let m = s.name[k].to_u64()
+        f.name.push(f.own.intern(s.text.view_of()[s.starts[m].to_u64()..s.starts[m + 1].to_u64()], s.hashes[m]))
+        f.size.push(s.size[k]); f.time.push(s.time[k])
+    }
+}
+pub fn FileBunch.put(mut f: FileBunch, mut b: std.bytes.Bytes) {
+    let lens = Slim {}
+    for m in 1..f.own.starts.len() { lens.push(f.own.starts[m] - f.own.starts[m - 1]) }
+    f.ids.close(); f.counts.close(); f.name.close(); f.size.close(); f.time.close(); lens.close()
+    for x in [f.ids.n, f.name.n, lens.n, f.own.text.len()] { b.push_u64_le(x) }
+    f.ids.put(mut b); f.counts.put(mut b); f.name.put(mut b); f.size.put(mut b); f.time.put(mut b); lens.put(mut b)
+    b.push_bytes(f.own.text)
+}
+/// The same, read back: for each folder its number and its files as a listing has them, and their letters. `ok` is off when they don't fit together.
+pub struct FileRows { pub ids: Vec<u32> = [], pub ends: Vec<u64> = [], pub rows: Vec<u32> = [], pub text: Vec<u8> = [] }
+pub fn Eye.files(mut e: Eye, raw: [u8]) -> FileRows {
+    let (folders, files, names, letters) = (e.whole(raw), e.whole(raw), e.whole(raw), e.whole(raw))
+    let (ids, counts, name, size, time, lens) = (e.slim(raw, folders), e.slim(raw, folders), e.slim(raw, files), e.slim(raw, files), e.slim(raw, files), e.slim(raw, names))
+    let (a, z) = e.span(raw, letters)
+    let out = FileRows {}
+    if !e.ok { return out }
+    out.text = std.slice.to_vec(raw[a..z])
+    let starts: Vec<u32> = [0u32]
+    let end: u64 = 0
+    for m in 0..names { end += lens.at(m).to_u64(); if end > letters { break }; starts.push(end.to_u32()) }
+    let at: u64 = 0
+    if end != letters { e.ok = false; return FileRows {} }
+    for k in 0..folders {
+        out.ids.push(ids.at(k))
+        for _i in 0..counts.at(k) {
+            if at >= files || name.at(at).to_u64() >= names { e.ok = false; return FileRows {} }
+            let m = name.at(at).to_u64()
+            for x in [starts[m], starts[m + 1] - starts[m], size.at(at), time.at(at), 0u32] { out.rows.push(x) }
+            at += 1
+        }
+        out.ends.push(out.rows.len())
+    }
+    if at != files { e.ok = false; return FileRows {} }
+    hash_names(mut out.rows, out.text)
+    out
+}
+/// Puts them away as the files of folders from `from` on.
+pub fn Tree.put_bunch(mut t: Tree, f: FileRows, from: u32) { let a: u64 = 0; for k in 0..f.ids.len() { t.put_late(f.ids[k] + from, f.rows.view_of()[a..f.ends[k]], f.text); a = f.ends[k] } }
 
 /// The index is saved, so its note takes the place of the old one.
 pub fn use_note(index: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.rename(next_note(index), note_path(index))?; true } catch { std.sys.IoError { .. } => false } }
@@ -322,7 +408,7 @@ pub fn use_note(index: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.rena
 pub fn late_note(index: str, stamp: u64) needs { std.sys.Fs } {
     let m = map_file(next_note(index))
     let raw = m.view_of()
-    let fits = raw.len() >= 32 && std.bytes.load_u64_le(raw, 0) == NOTE_MAGIC && std.bytes.load_u64_le(raw, 8) == stamp && unsealed(raw) is .Some(_)
+    let fits = raw.len() >= 32 && is_note(std.bytes.load_u64_le(raw, 0)) && std.bytes.load_u64_le(raw, 8) == stamp && unsealed(raw) is .Some(_)
     unmap(move m)
     if fits { let _ = use_note(index) }
 }
@@ -342,7 +428,8 @@ pub fn Tree.take_note(mut t: Tree, top: u32, index: str, stamp: u64) -> bool nee
 priv fn Tree.read_note(mut t: Tree, top: u32, index: str, stamp: u64, file: [u8]) -> bool needs { FileSys } {
     let e = Eye {}
     let kind = e.whole(file)
-    if (kind != NOTE_MAGIC && kind != OLD_NOTE) || e.whole(file) != stamp { return false }
+    if !is_note(kind) || e.whole(file) != stamp { return false }
+    if kind == NOTE_MAGIC { return t.read_packed(top, index, mut e, unsealed(file) ?? { return false }) }
     let raw = if kind == OLD_NOTE { file } else { unsealed(file) ?? { return false } }
     let (id, dirs) = (e.whole(raw), e.whole(raw))
     let order = t.in_order(top)
@@ -360,26 +447,21 @@ priv fn Tree.read_note(mut t: Tree, top: u32, index: str, stamp: u64, file: [u8]
     if sum != files || std.bytes.load_u32_le(raw, starts) != 0u32 || std.bytes.load_u32_le(raw, starts + (names - 1) * 4).to_u64() != letters { return false }
     for i in 1..names { if std.bytes.load_u32_le(raw, starts + i * 4) < std.bytes.load_u32_le(raw, starts + i * 4 - 4) { return false } }
     for i in 0..files { if std.bytes.load_u32_le(raw, name + i * 4).to_u64() + 1 >= names { return false } }
-    let b = Base { top }
-    if id != 0 {
-        b.handle = FileSys.open_shelf(std.bytes.of_str(shelf_path(index, id)))
-        if b.handle == 0 { return false }
-        let about: [u64; 5] = [0u64; 5]
-        FileSys.about_shelf(b.handle, mut about)
-        b.id = about[0]; b.names = about[1]; b.files = about[3]; b.runs = about[4]
-    }
+    let .Some(b) = open_base(top, index, id) else { return false }
     for i in 0..dirs { let r = std.bytes.load_u32_le(raw, runs_at + i * 4); if r == LATE { late += 1 } else if r != NONE && r.to_u64() >= b.runs { late = NOWHERE; break } }
-    if late != lines || b.id != id { FileSys.close_shelf(b.handle); return false }
-    b.runs_from = t.shelf.dir_of.len()
-    b.names_from = t.shelf.names_late()
-    for _i in 0..b.runs { t.shelf.dir_of.push(NONE) }
-    t.shelf.reach(t.size() - 1)
+    if late != lines { FileSys.close_shelf(b.handle); return false }
+    if id != 0 {
+        let dir_of: Vec<u32> = Vec.filled(b.runs, NONE)
+        for i in 0..dirs { let r = std.bytes.load_u32_le(raw, runs_at + i * 4); if r != NONE && r != LATE { dir_of[r.to_u64()] = order[i] } }
+        for r in 0..dir_of.len() { dir_of[r] = span_to(dir_of[r], r) }
+        b.runs_from = t.shelf.add_base(b, Slim.of(dir_of)).to_u64()
+    }
     let (line, file) = (0u64, 0u64)
     let rows: Vec<u32> = []
     for i in 0..dirs {
         let r = std.bytes.load_u32_le(raw, runs_at + i * 4)
         if r == NONE { continue }
-        if r != LATE { t.shelf.at[order[i].to_u64()] = r + b.runs_from.to_u32(); t.shelf.dir_of[b.runs_from + r.to_u64()] = order[i]; continue }
+        if r != LATE { t.set_run(order[i], r + b.runs_from.to_u32()); continue }
         rows.clear()
         for _k in 0..std.bytes.load_u32_le(raw, counts + line * 4) {
             let m = std.bytes.load_u32_le(raw, name + file * 4).to_u64()
@@ -389,10 +471,57 @@ priv fn Tree.read_note(mut t: Tree, top: u32, index: str, stamp: u64, file: [u8]
         }
         line += 1
         hash_names(mut rows, text)
-        t.shelf.put(order[i], rows, text)
+        t.put_late(order[i], rows, text)
     }
-    if id != 0 { t.shelf.bases.push(b) }
     true
+}
+/// The mapped files with this number, or an empty base when there are none. Nothing when they should be there and aren't.
+priv fn open_base(top: u32, index: str, id: u64) -> Option<Base> needs { FileSys } {
+    let b = Base { top }
+    if id == 0 { return .Some(b) }
+    b.handle = FileSys.open_shelf(std.bytes.of_str(shelf_path(index, id)))
+    if b.handle == 0 { return .None }
+    let about: [u64; 5] = [0u64; 5]
+    FileSys.about_shelf(b.handle, mut about)
+    b.id = about[0]; b.names = about[1]; b.files = about[3]; b.runs = about[4]
+    if b.id == id { .Some(b) } else { FileSys.close_shelf(b.handle); .None }
+}
+
+/// The rest of a packed note. Its folders are `top` and the ones behind it.
+priv fn Tree.read_packed(mut t: Tree, top: u32, index: str, mut e: Eye, raw: [u8]) -> bool needs { FileSys } {
+    let (id, n) = (e.whole(raw), e.whole(raw))
+    let runs = e.slim(raw, n)
+    let late = e.files(raw)
+    if !e.ok || e.at != raw.len() || n == 0 || top.to_u64() + n > t.size() || (top == 0u32 && n != t.size()) || late.ids.any({ i => i.to_u64() >= n }) { return false }
+    let .Some(b) = open_base(top, index, id) else { return false }
+    let dir_of: Vec<u32> = Vec.filled(b.runs, NONE)
+    let part: Vec<u32> = Vec.filled(1024, 0u32)
+    let from: u64 = 0
+    while from < n {
+        let m = std.num.min(part.len(), n - from)
+        runs.fill(from, mut part[0..m])
+        for i in 0..m {
+            let r = span_back(part[i], from + i)
+            if r == NONE { continue }
+            if r.to_u64() >= b.runs || dir_of[r.to_u64()] != NONE { FileSys.close_shelf(b.handle); return false }
+            dir_of[r.to_u64()] = span_to(top + (from + i).to_u32(), r.to_u64())
+        }
+        from += m
+    }
+    if id != 0 { b.runs_from = t.shelf.add_base(b, Slim.of(dir_of)).to_u64() }
+    t.set_runs(top, runs, b.runs_from.to_u32())
+    t.put_bunch(late, top)
+    true
+}
+priv fn run_at(runs: Slim, i: u64, from: u32) -> u32 { let x = span_back(runs.at(i), i); if x == NONE { NONE } else { x + from } }
+/// Says where the files of `top` and the folders behind it are, all at once. `runs` has how far each is from its folder.
+priv fn Tree.set_runs(mut t: Tree, top: u32, runs: Slim, runs_from: u32) {
+    let n = runs.n
+    let whole = NOWHERE
+    for k in 0..t.dense.len() { if t.dense[k].from == top && t.dense[k].n == n { whole = k } }
+    if whole != NOWHERE { t.dense[whole].runs = runs.clone(); t.dense[whole].runs_from = runs_from }
+    if whole != NOWHERE || !t.packed() { t.each_row_there(top.to_u64(), top.to_u64() + n, { i, mut d => d.run = run_at(runs, i - top.to_u64(), runs_from) }) }
+    else { for i in 0..n { t.set_run(top + i.to_u32(), run_at(runs, i, runs_from)) } }
 }
 
 /// So much is in memory that it's worth writing the mapped files again.
@@ -407,7 +536,9 @@ pub struct Chore { runs: Vec<u32>, dirs: Vec<u32>, parts: Vec<u64>, handle: u64,
 
 pub fn Tree.chore(t: Tree, top: u32) -> Chore needs { FileSys } {
     let c = Chore { runs: [], dirs: [], parts: [], handle: 0, runs_from: 0 }
-    for id in t.in_order(top) { if id.to_u64() < t.shelf.at.len() { let r = t.shelf.at[id.to_u64()]; if r != NONE { c.runs.push(r); c.dirs.push(id) } } }
+    // In the order of the folders, so that few numbers say which run each has.
+    if top == 0u32 { t.each_block({ from, some => for i in 0..some.len { if some[i].run != NONE { c.runs.push(some[i].run); c.dirs.push((from + i).to_u32()) } } }) }
+    else { let all = t.in_order(top); all.sort_unstable(); for id in all { let r = t.run(id); if r != NONE { c.runs.push(r); c.dirs.push(id) } } }
     if t.shelf.seat_base(top) is .Some(k) { c.handle = t.shelf.bases[k].handle; c.runs_from = t.shelf.bases[k].runs_from }
     let s = t.shelf
     for x in [FileSys.address(s.starts), s.starts.len(), FileSys.address_text(s.text), s.text.len(), FileSys.address(s.name), FileSys.address(s.size), FileSys.address(s.time), s.name.len(), FileSys.address(s.lines), s.lines.len()] { c.parts.push(x) }
@@ -421,34 +552,44 @@ pub fn Chore.write(c: Chore, index: str, id: u64) -> u64 needs { FileSys } {
     FileSys.open_shelf(std.bytes.of_str(path))
 }
 
+priv fn Shelf.drop_base(mut s: Shelf, k: u64) {
+    let last = s.bases.len() - 1
+    s.bases.swap(k, last); s.owners.swap(k, last); s.left.swap(k, last)
+    s.bases.truncate(last); s.owners.truncate(last); s.left.truncate(last)
+    s.number_names()
+}
+
 /// Goes over to the new file. Returns the number of the one it replaces.
 pub fn Tree.tidied(mut t: Tree, top: u32, c: Chore, handle: u64) -> u64 needs { FileSys } {
     let about: [u64; 5] = [0u64; 5]
     FileSys.about_shelf(handle, mut about)
     let new = Base { handle, id: about[0], names: about[1], files: about[3], runs: about[4], top }
-    for d in c.dirs { let r = t.shelf.at[d.to_u64()]; if (r & LATE) != 0u32 { t.shelf.empty_line((r & ~LATE).to_u64()) }; t.shelf.at[d.to_u64()] = NONE }
     let old: u64 = 0
-    let left: Vec<Base> = []
-    for b in t.shelf.bases { if b.top == top { old = b.id; FileSys.close_shelf(b.handle) } else { left.push(b) } }
-    left.push(new)
-    let dir_of: Vec<u32> = []
-    let names: u64 = 0
-    for b in mut left {
-        let from = dir_of.len()
-        if b.top == top { for i in 0..c.dirs.len() { dir_of.push(c.dirs[i]); t.shelf.at[c.dirs[i].to_u64()] = (from + i).to_u32() } }
-        else { for r in 0..b.runs {
-            let d = t.shelf.dir_of[b.runs_from + r]
-            let mine = d != NONE && d.to_u64() < t.shelf.at.len() && t.shelf.at[d.to_u64()] == (b.runs_from + r).to_u32()
-            dir_of.push(if mine { d } else { NONE })
-        } }
-        // The others move only now, so what's asked above stays true until all of a base has been looked at.
-        if b.top != top { for r in 0..b.runs { let d = dir_of[from + r]; if d != NONE { t.shelf.at[d.to_u64()] = (from + r).to_u32() } } }
-        b.runs_from = from
-        b.names_from = names
-        names += b.names
+    if t.shelf.seat_base(top) is .Some(k) { old = t.shelf.bases[k].id; FileSys.close_shelf(t.shelf.bases[k].handle); t.shelf.drop_base(k) }
+    let owners = Slim {}
+    for r in 0..c.dirs.len() { owners.push(span_to(c.dirs[r], r)) }
+    owners.close()
+    let from = t.shelf.add_base(new, owners)
+    for k in 0..t.dense.len() {
+        let (first, n) = (t.dense[k].from, t.dense[k].n)
+        let at = c.dirs.find_index({ d => d >= first }) ?? c.dirs.len()
+        if at >= c.dirs.len() || (c.dirs[at] - first).to_u64() >= n { continue }
+        let runs = Slim {}
+        for i in 0..n {
+            let id = first + i.to_u32()
+            let r = if at < c.dirs.len() && c.dirs[at] == id { at += 1; from + (at - 1).to_u32() } else { t.dense[k].run(i) }
+            runs.push(span_to(r, i))
+        }
+        runs.close()
+        t.dense[k].runs = move runs
+        t.dense[k].runs_from = 0u32
     }
-    t.shelf.bases = move left
-    t.shelf.dir_of = move dir_of
-    t.shelf.squeeze()
+    for i in 0..c.dirs.len() {
+        let r = t.row(c.dirs[i])
+        if r == NOWHERE { continue }
+        if t.rows[r].run != NONE && (t.rows[r].run & LATE) != 0u32 { t.shelf.empty_line((t.rows[r].run & ~LATE).to_u64()) }
+        t.rows[r].run = from + i.to_u32()
+    }
+    t.squeeze()
     old
 }

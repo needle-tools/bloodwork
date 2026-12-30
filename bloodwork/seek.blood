@@ -86,13 +86,12 @@ priv fn ask_for(mut out: Vec<u8>, bit: u8, mode: u8, word: [u8]) {
 /// The parts of a path in a word such as `src/map`, and whether it's one.
 priv fn steps_of(word: str) -> Vec<str> { if word.contains("/") { word.split("/") } else { [] } }
 
-/// What's asked, for each name of a folder.
+/// What's asked, for each name that folders have.
 priv fn look_at_folders(t: Tree, ask: Vec<u8>) -> Vec<u32> needs { std.tasks.Tasks } {
-    let n = t.shelf.labels.len()
-    let out: Vec<u32> = Vec.filled(n, 0u32)
+    let out: Vec<u32> = Vec.filled(t.names.many(), 0u32)
     if ask.len() == 0 { return out }
     let none: Vec<u64> = []
-    std.tasks.par_for_chunks_mut(mut out, NAMES_AT_ONCE, { i, mut part => mark_names(t.shelf.label_starts, t.names, i * NAMES_AT_ONCE, i * NAMES_AT_ONCE + part.len, ask, none, 0, mut part) })
+    std.tasks.par_for_chunks_mut(mut out, NAMES_AT_ONCE, { i, mut part => mark_names(t.names.starts, t.names.text, i * NAMES_AT_ONCE, i * NAMES_AT_ONCE + part.len, ask, none, 0, mut part) })
     out
 }
 
@@ -125,16 +124,24 @@ priv fn Tree.path_marks(t: Tree, mut m: Marks, word: str, bit: u16) needs { std.
     let k = steps.len() - 1
     let last = std.slice.to_vec(std.bytes.of_str(steps[k]))
     let above = std.slice.to_vec(std.bytes.of_str(steps[k - 1]))
+    // Most names already say that a folder can't be one of them. 1: it can end with the rest, 2: it can start with the last part.
+    let may: Vec<u8> = Vec.from_fn(t.names.many(), { k =>
+        let name = t.names.at(k.to_u32())
+        let ends = above.len() == 0 || (name.len() >= above.len() && same_low(name[(name.len() - above.len())..name.len()], above))
+        (if ends { 1u8 } else { 0u8 }) | (if last.len() > 0 && name.len() >= last.len() && same_low(name[0..last.len()], last) { 2u8 } else { 0u8 })
+    })
     let said: Vec<u8> = Vec.filled(t.size(), 0u8)
-    std.tasks.par_for_chunks_mut(mut said, NAMES_AT_ONCE, { c, mut part => for q in 0..part.len {
-        let i = c * NAMES_AT_ONCE + q
-        let name = t.name(i.to_u32())
-        // Most names already differ in their last letter.
-        let near = above.len() == 0 || (name.len() >= above.len() && low_of(name[name.len() - 1]) == above[above.len() - 1])
-        if near && t.ends_with(i.to_u32(), steps, k) { part[q] = 1u8 }
-        if last.len() == 0 || name.len() < last.len() || low_of(name[0]) != last[0] { continue }
-        if t.up(i.to_u32()) != NONE && same_low(name[0..last.len()], last) && t.ends_with(t.up(i.to_u32()), steps, k) { part[q] = part[q] | 2u8 }
-    } })
+    std.tasks.par_for_chunks_mut(mut said, NAMES_AT_ONCE, { c, mut part =>
+        let names: Vec<u32> = Vec.filled(part.len, 0u32)
+        t.fill_names(c * NAMES_AT_ONCE, mut names)
+        for q in 0..part.len {
+            let how = may[names[q].to_u64()]
+            if how == 0u8 { continue }
+            let i = (c * NAMES_AT_ONCE + q).to_u32()
+            if (how & 1u8) != 0u8 && t.ends_with(i, steps, k) { part[q] = 1u8 }
+            if (how & 2u8) != 0u8 && t.up(i) != NONE && t.ends_with(t.up(i), steps, k) { part[q] = part[q] | 2u8 }
+        }
+    })
     m.ready = Vec.filled(t.size(), 0u16)
     for i in 0..said.len() {
         if said[i] == 0u8 { continue }
@@ -168,45 +175,48 @@ priv fn Tree.ends_with(t: Tree, id: u32, steps: Vec<str>, n: u64) -> bool {
 priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16)>, calm: Vec<u8>) -> Marks needs { std.tasks.Tasks } {
     let n = t.size()
     let m = Marks { dirs: Vec.filled(n, 0u16), near: Vec.filled(n, 0u8), own: Vec.filled(n, 0u16), ready: [] }
-    for k in 0..t.shelf.labels.len() {
-        let mark = look[k]
-        if mark == 0u32 { continue }
-        let id = t.shelf.labels[k].to_u64()
-        // A name that was used again for another folder says nothing.
-        if t.dir(id.to_u32()).name_at != t.shelf.label_starts[k] { continue }
-        m.own[id] = (mark & 0xFFFFu32).to_u16()
-        m.near[id] = ((mark >> 16u32) & 0xFFu32).to_u8()
+    if look.any({ x => x != 0u32 }) {
+        let names: Vec<u32> = Vec.filled(4096, 0u32)
+        let from: u64 = 0
+        while from < n {
+            let some = std.num.min(names.len(), n - from)
+            t.fill_names(from, mut names[0..some])
+            for k in 0..some {
+                let mark = look[names[k].to_u64()]
+                if mark != 0u32 { m.own[from + k] = (mark & 0xFFFFu32).to_u16(); m.near[from + k] = ((mark >> 16u32) & 0xFFu32).to_u8() }
+            }
+            from += some
+        }
     }
     for s in slashed { t.path_marks(mut m, s.0, s.1) }
     let there = if from_top(w.inside) { t.locate(std.bytes.of_str(w.inside)) } else { (NONE, false) }
     if there.1 { m.own[there.0.to_u64()] = m.own[there.0.to_u64()] | IN_BIT }
     // Parents first. Almost always they have the smaller number, so there's rarely anything to climb.
     let done: Vec<bool> = Vec.filled(n, false)
-    let climb: Vec<u64> = []
-    for i in 0..n {
-        let at = i
+    let climb: Vec<(u64, u32, u8)> = []
+    t.each_block({ from, some => for q in 0..some.len {
+        let (at, up, flags) = (from + q, some[q].up, some[q].flags)
         while !done[at] {
-            let up = t.up(at.to_u32())
-            if up != NONE && !done[up.to_u64()] { climb.push(at); at = up.to_u64(); continue }
+            if up != NONE && !done[up.to_u64()] { climb.push((at, up, flags)); at = up.to_u64(); let d = t.dir(up); up = d.up; flags = d.flags; continue }
             let (above, near_) = if up == NONE { (0u16, 100u8) } else { (m.dirs[up.to_u64()], calm[at]) }
             // Hidden folders aren't looked into.
-            m.dirs[at] = m.own[at] | above | (if (t.flags(at.to_u32()) & (OUT | FREE)) != 0u8 { DEAD_BIT } else { 0u16 })
+            m.dirs[at] = m.own[at] | above | (if ((flags | t.veil_of(at.to_u32())) & (OUT | FREE)) != 0u8 { DEAD_BIT } else { 0u16 })
             // A file gets something for a folder that fits, less than for its own name.
             m.near[at] = std.num.min(255u64, near_.to_u64() + m.near[at].to_u64() * 2 / 5).to_u8()
             done[at] = true
-            if climb.len() > 0 { at = climb.pop() ?? i }
+            if climb.len() > 0 { let (a, u, f) = climb.pop() ?? (at, up, flags); at = a; up = u; flags = f }
         }
-    }
+    } })
     if w.within.len() > 0 {
         // What's outside counts as hidden.
         let seen: Vec<bool> = Vec.filled(n, false)
         for f in w.within { let (id, whole) = t.locate(std.bytes.of_str(f)); if whole && id != NONE { seen[id.to_u64()] = true } }
-        for i in 0..n {
-            let at = t.up(i.to_u32())
+        t.each_block({ from, some => for q in 0..some.len {
+            let (i, at) = (from + q, some[q].up)
             // The first one above that's in it or not already says so.
             while !seen[i] && at != NONE { if seen[at.to_u64()] { seen[i] = true }; if at.to_u64() < i { break }; at = t.up(at) }
             if !seen[i] { m.dirs[i] = m.dirs[i] | DEAD_BIT }
-        }
+        } })
     }
     m
 }
@@ -215,21 +225,19 @@ priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16
 pub fn Tree.calmness(t: Tree) -> Vec<u8> {
     let n = t.size()
     let out: Vec<u8> = Vec.filled(n, 0u8)
-    let noisy: Map<str, bool> = Map.new<str, bool>()
-    for x in NOISY { noisy.insert(x.clone(), true) }
-    let climb: Vec<u64> = []
-    for i in 0..n {
-        let at = i
+    let noisy: Vec<bool> = Vec.filled(t.names.many(), false)
+    for x in NOISY { let k = t.names.find(std.bytes.of_str(x)); if k != NONE { noisy[k.to_u64()] = true } }
+    let climb: Vec<(u64, u32, u32)> = []
+    t.each_block({ from, some => for q in 0..some.len {
+        let (at, up, name) = (from + q, some[q].up, some[q].name)
         while out[at] == 0u8 {
-            let up = t.up(at.to_u32())
-            if up != NONE && out[up.to_u64()] == 0u8 { climb.push(at); at = up.to_u64(); continue }
+            if up != NONE && out[up.to_u64()] == 0u8 { climb.push((at, up, name)); at = up.to_u64(); up = t.up(at.to_u32()); name = t.name_id(at.to_u32()); continue }
             let above = if up == NONE { 100u64 } else { out[up.to_u64()].to_u64() }
-            let name = t.name(at.to_u32())
-            let loud = up != NONE && name.len() < 16 && name.len() > 2 && above > 40 && noisy.contains(std.text.from_utf8_lossy(name))
+            let loud = up != NONE && above > 40 && noisy[name.to_u64()]
             out[at] = std.num.max(1u64, if loud { above / 2 - 10 } else if above > 2 { above - 2 } else { 1 }).to_u8()
-            if climb.len() > 0 { at = climb.pop() ?? i }
+            if climb.len() > 0 { let (a, u, k) = climb.pop() ?? (at, up, name); at = a; up = u; name = k }
         }
-    }
+    } })
     out
 }
 
@@ -322,18 +330,17 @@ pub fn Tree.lay(t: Tree, uses: Vec<(str, i64)>, now: i64) -> Lay {
     out.used = Vec.filled(n, 0u32)
     for u in uses { let (id, there) = t.locate(std.bytes.of_str(u.0)); if there && id.to_u64() < n { out.used[id.to_u64()] = std.num.max(NEVER, small_time(u.1)) } }
     let done: Vec<bool> = Vec.filled(n, false)
-    let climb: Vec<u64> = []
-    for i in 0..n {
-        let at = i
+    let climb: Vec<(u64, u32)> = []
+    t.each_block({ from, some => for q in 0..some.len {
+        let (at, up) = (from + q, some[q].up)
         while !done[at] {
-            let up = t.up(at.to_u32())
-            if up != NONE && !done[up.to_u64()] { climb.push(at); at = up.to_u64(); continue }
+            if up != NONE && !done[up.to_u64()] { climb.push((at, up)); at = up.to_u64(); up = t.up(at.to_u32()); continue }
             // A module is used with the project it's in.
             if up != NONE { out.used[at] = std.num.max(out.used[at], out.used[up.to_u64()]) }
             done[at] = true
-            if climb.len() > 0 { at = climb.pop() ?? i }
+            if climb.len() > 0 { let (a, u) = climb.pop() ?? (at, up); at = a; up = u }
         }
-    }
+    } })
     out.near = Vec.with_capacity(n)
     for i in 0..n {
         let c = out.calm[i]
@@ -403,10 +410,10 @@ priv fn Tree.folders_like(t: Tree, w: Wish, m: Marks, full: u16, most: u64, mut 
     let least = -0x7FFF_FFFF_FFFF_FFFFi64
     for i in 1..t.size() {
         if (m.dirs[i] & (full | DEAD_BIT)) != full || (words != 0u16 && (m.own[i] & words) == 0u16) { continue }
-        let d = t.dir(i.to_u32())
-        if d.total < w.least || (w.most >= 0 && d.total > w.most) { continue }
+        let total = t.total(i.to_u32())
+        if total < w.least || (w.most >= 0 && total > w.most) { continue }
         out.dir_count += 1
-        let key = match w.rank { .Smallest => -d.total, .Best => m.near[i].to_i64() * 1_000_000_000 + std.num.min(d.total / 1000, 999_999_999), _ => d.total }
+        let key = match w.rank { .Smallest => -total, .Best => m.near[i].to_i64() * 1_000_000_000 + std.num.min(total / 1000, 999_999_999), _ => total }
         if top.len() >= keep * 2 { top.sort_by_key({ x => -x.0 }); top.truncate(keep); least = top[keep - 1].0 }
         if top.len() >= keep && key <= least { continue }
         top.push((key, i.to_u32()))
@@ -428,8 +435,6 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
     let from: u64 = 0
     while from < late { jobs.push((NOWHERE, from)); from += RUNS_AT_ONCE }
     let room = HITS_AT + most * 3
-    let folders: Vec<u32> = Vec.with_capacity(t.size())
-    for i in 0..t.size() { folders.push(m.dirs[i].to_u32() | (m.near[i].to_u32() << 16u32)) }
     let go = FileSys.fitter()
     let next = std.sync.Atomic.new(0u64)
     let first_late = t.shelf.names_late()
@@ -437,14 +442,24 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
         let got: Vec<u64> = Vec.filled(room, 0u64)
         let each: Vec<(u32, u64)> = []
         let runs: Vec<u64> = Vec.filled(if sums { RUNS_AT_ONCE } else { 0u64 }, 0u64)
+        // For each run: its folder, what's known of that, and which words can go on in a file's name there.
+        let (whose, folders): (Vec<u32>, Vec<u32>) = (Vec.filled(RUNS_AT_ONCE, NONE), Vec.filled(RUNS_AT_ONCE, 0u32))
+        let ready: Vec<u16> = Vec.filled(if m.ready.len() > 0 { RUNS_AT_ONCE } else { 0u64 }, 0u16)
         loop {
             let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
             if i >= jobs.len() || is_late(turn) { break }
             let (b, a) = jobs[i]
             for r in mut runs { r = 0 }
-            if b == NOWHERE { fit_late(t.shelf.name, t.shelf.size, t.shelf.time, t.shelf.lines, a, std.num.min(late, a + RUNS_AT_ONCE), t.shelf.at, folders, m.ready, look[first_late..look.len()], want, mut got, mut runs) }
-            else { let s = t.shelf.bases[b]; FileSys.shelf_files(s.handle, a, std.num.min(s.runs, a + RUNS_AT_ONCE), s.runs_from, t.shelf.dir_of, t.shelf.at, folders, m.ready, look[s.names_from..(s.names_from + s.names)], want, mut got, mut runs, go) }
-            for k in 0..runs.len() { if runs[k] > 0 { each.push((if b == NOWHERE { t.shelf.lines[(a + k) * LINE_WIDE + 3] } else { t.shelf.dir_of[t.shelf.bases[b].runs_from + a + k] }, runs[k])) } }
+            let n = std.num.min((if b == NOWHERE { late } else { t.shelf.bases[b].runs }) - a, RUNS_AT_ONCE)
+            if b == NOWHERE { for k in 0..n { whose[k] = t.shelf.lines[(a + k) * LINE_WIDE + 3] } } else { t.shelf.fill_owners(b, a, mut whose[0..n]) }
+            for k in 0..n {
+                let d = whose[k].to_u64()
+                folders[k] = if whose[k] == NONE { DEAD_BIT.to_u32() } else { m.dirs[d].to_u32() | (m.near[d].to_u32() << 16u32) }
+                if ready.len() > 0 { ready[k] = if whose[k] == NONE { 0u16 } else { m.ready[d] } }
+            }
+            if b == NOWHERE { fit_late(t.shelf.name, t.shelf.size, t.shelf.time, t.shelf.lines, a, a + n, folders, ready, look[first_late..look.len()], want, mut got, mut runs) }
+            else { let s = t.shelf.bases[b]; FileSys.shelf_files(s.handle, a, a + n, s.runs_from, folders, ready, look[s.names_from..(s.names_from + s.names)], want, mut got, mut runs, go) }
+            for k in 0..runs.len() { if runs[k] > 0 { each.push((whose[k], runs[k])) } }
         }
         (got, each)
     })

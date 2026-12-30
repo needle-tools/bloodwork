@@ -70,7 +70,7 @@ priv fn tree_of(raw: Vec<u8>, cut: u64) -> Tree {
     assert more.len() == 0
     t
 }
-priv fn at(t: Tree, path: str) -> Dir { let (id, exact) = t.locate(std.bytes.of_str(path)); assert exact; t.dirs[id.to_u64()] }
+priv fn at(t: Tree, path: str) -> Dir { let (id, exact) = t.locate(std.bytes.of_str(path)); assert exact; t.dir(id) }
 
 test "a drive's table becomes folders with what their files take" {
     let rows: Vec<(u64, Vec<u8>)> = [
@@ -86,7 +86,7 @@ test "a drive's table becomes folders with what their files take" {
     ]
     for cut in [1u64, 21, 24] {
         let t = tree_of(table(rows, 32), cut)
-        assert t.live == 3 && t.files == 2 && t.dirs[0].total == 12288
+        assert t.live == 3 && t.files == 2 && t.total(0u32) == 12288
         assert at(t, "C:/Bäckerei 🍞").total == 12288 && at(t, "C:/Bäckerei 🍞").files == 1u32
         assert at(t, "C:/Bäckerei 🍞/Ofen").total == 8192
         assert Tree.load(t.save(Place {}).view_of()) is .Some
@@ -104,7 +104,7 @@ test "names of one file share it, and sparse ones count what's there" {
     ]
     let t = tree_of(table(rows, 24), 18)
     assert at(t, "C:/a").total == 4000 + 4096 + 512 && at(t, "C:/a").files == 2u32 && at(t, "C:/b").total == 4000
-    assert t.dirs[0].total == 12608 && (at(t, "C:/a").flags & ODD) != 0u8 && (t.dirs[0].flags & ODD) == 0u8
+    assert t.total(0u32) == 12608 && (at(t, "C:/a").flags & ODD) != 0u8 && (t.flags(0u32) & ODD) == 0u8
 }
 
 test "a file described by several records is one file" {
@@ -119,7 +119,7 @@ test "a file described by several records is one file" {
     ]
     for cut in [2u64, 17, 21] {
         let t = tree_of(table(rows, 24), cut)
-        assert t.live == 2 && t.files == 2 && at(t, "C:/far").total == 2_500_000 && t.dirs[0].total == 5_000_000
+        assert t.live == 2 && t.files == 2 && at(t, "C:/far").total == 2_500_000 && t.total(0u32) == 5_000_000
     }
 }
 
@@ -135,7 +135,7 @@ test "folders that hang nowhere are let go" {
         (22, record(3, 0).name(5, "kept", 3).done())
     ]
     let t = tree_of(table(rows, 31), 16)
-    assert t.live == 2 && t.files == 0 && t.dirs[0].total == 0
+    assert t.live == 2 && t.files == 0 && t.total(0u32) == 0
     assert Tree.load(t.save(Place {}).view_of()) is .Some
 }
 
@@ -168,7 +168,7 @@ test "reading a drive again keeps where growth is counted from" {
     p.read(mut raw, 1024, 0u32)
     let more: Vec<u32> = []
     assert t.merge(join_table([move p], 24, 0u32), mut more) == 8192
-    assert t.locate(std.bytes.of_str("C:/a/b")) == (id, true) && t.dirs[id.to_u64()].base == 4096 && t.live == 4
+    assert t.locate(std.bytes.of_str("C:/a/b")) == (id, true) && t.base(id) == 4096 && t.live == 4
 }
 
 test "what NTFS keeps for itself is in one folder" {
@@ -179,7 +179,7 @@ test "what NTFS keeps for itself is in one folder" {
         (17, record(1, 0).name(5, "mine", 3).data(4096, 0, .None, false).done())
     ]
     let t = tree_of(table(rows, 24), 17)
-    assert at(t, "C:/$$Extend").total == 1 << 20 && t.dirs[0].files == 1u32
+    assert at(t, "C:/$$Extend").total == 1 << 20 && t.count(0u32) == 1u32
 }
 
 test "files of a drive's table keep their names, sizes and dates" {
@@ -206,9 +206,9 @@ test "files of a drive's table keep their names, sizes and dates" {
             hash_names(mut p.found, p.names)
             let more: Vec<u32> = []
             let _ = t.merge(p, mut more)
-            t.shelf.settle(p)
+            t.settle_files(p)
             let there: Vec<str> = []
-            for d in ["C:", "C:/Laden", "C:/Laden/Ofen"] { for f in t.shelf.files_in(t.locate(std.bytes.of_str(d)).0) { there.push("$d/${f.name} ${f.bytes}") } }
+            for d in ["C:", "C:/Laden", "C:/Laden/Ofen"] { for f in t.files_in(t.locate(std.bytes.of_str(d)).0) { there.push("$d/${f.name} ${f.bytes}") } }
             there.sort_by({ x, y => x.cmp(y) })
             assert there == ["C:/Laden/Ofen/Kopie 2048", "C:/Laden/Ofen/brot.glb 8192", "C:/Laden/Teig 2048", "C:/Laden/lang.mp4 40960"]
             let h = t.look_for(Wish.read("changed:2017 .mp4", 1_700_000_000, ""), 5, false, t.calmness())

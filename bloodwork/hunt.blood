@@ -207,28 +207,25 @@ priv fn keep_hit(mut out: [u64], most: u64, key: u64, file: u64, run: u64) {
     sum
 }
 
-/// Goes through runs `from..to` of a file, `shift` being where its runs start among all. A run that isn't its folder's any
-/// more is left out. `sums` gets the bytes of each run, or is empty.
+/// Goes through runs `from..to` of a file, `shift` being where its runs start among all. `folders` and `ready` say what's
+/// known of the folder of each of these runs. `sums` gets the bytes of each run, or is empty.
 @c_fn("bloodwork_fit_files")
-pub fn fit_files(name: [u32], size: [u32], time: [u32], runs: [u32], from: u64, to: u64, shift: u64, dir_of: [u32], at: [u32], folders: [u32], ready: [u16], marks: [u32], want: [u32], mut out: [u64], mut sums: [u64]) {
-    if want.len < 8 || to >= runs.len || shift + to > dir_of.len || size.len < name.len || time.len < name.len || out.len < HITS_AT + want[7].to_u64() * 3 { return }
+pub fn fit_files(name: [u32], size: [u32], time: [u32], runs: [u32], from: u64, to: u64, shift: u64, folders: [u32], ready: [u16], marks: [u32], want: [u32], mut out: [u64], mut sums: [u64]) {
+    if want.len < 8 || to >= runs.len || to < from || folders.len < to - from || size.len < name.len || time.len < name.len || out.len < HITS_AT + want[7].to_u64() * 3 { return }
     for r in from..to {
-        let d = dir_of[shift + r].to_u64()
-        if d >= at.len || d >= folders.len || at[d].to_u64() != shift + r { continue }
-        let (a, b) = (runs[r].to_u64(), runs[r + 1].to_u64())
+        let (a, b, k) = (runs[r].to_u64(), runs[r + 1].to_u64(), r - from)
         if a >= b || b > name.len { continue }
-        let sum = fit_run(name, size, time, marks, a, b, shift + r, folders[d], if d < ready.len { ready[d] } else { 0u16 }, want, mut out)
-        if r - from < sums.len { sums[r - from] = sum }
+        let sum = fit_run(name, size, time, marks, a, b, shift + r, folders[k], if k < ready.len { ready[k] } else { 0u16 }, want, mut out)
+        if k < sums.len { sums[k] = sum }
     }
 }
 
 /// The same for files in memory, where a run is a start, a count, its room and the folder.
-pub fn fit_late(name: [u32], size: [u32], time: [u32], lines: [u32], from: u64, to: u64, at: [u32], folders: [u32], ready: [u16], marks: [u32], want: [u32], mut out: [u64], mut sums: [u64]) {
+pub fn fit_late(name: [u32], size: [u32], time: [u32], lines: [u32], from: u64, to: u64, folders: [u32], ready: [u16], marks: [u32], want: [u32], mut out: [u64], mut sums: [u64]) {
     for r in from..to {
-        let (a, n, d) = (lines[r * LINE_WIDE].to_u64(), lines[r * LINE_WIDE + 1].to_u64(), lines[r * LINE_WIDE + 3].to_u64())
-        if d >= at.len || d >= folders.len || at[d] != (LATE | r.to_u32()) { continue }
-        let sum = fit_run(name, size, time, marks, a, a + n, (LATE | r.to_u32()).to_u64(), folders[d], if d < ready.len { ready[d] } else { 0u16 }, want, mut out)
-        if r - from < sums.len { sums[r - from] = sum }
+        let (a, n, k) = (lines[r * LINE_WIDE].to_u64(), lines[r * LINE_WIDE + 1].to_u64(), r - from)
+        let sum = fit_run(name, size, time, marks, a, a + n, (LATE | r.to_u32()).to_u64(), folders[k], if k < ready.len { ready[k] } else { 0u16 }, want, mut out)
+        if k < sums.len { sums[k] = sum }
     }
 }
 

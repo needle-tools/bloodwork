@@ -1,0 +1,184 @@
+/// Numbers in as few bits as they need, and each can still be read on its own. They're cut into blocks of 128. A block has
+/// its smallest number and what each one is above that, all in the same width. The few that don't fit are behind them.
+namespace bloodwork
+
+pub const BLOCK: u64 = 128
+
+pub struct Slim {
+    pub n: u64 = 0
+    /// For each block: where it starts in `bits`, how wide its numbers are from bit 32 on, and how many didn't fit from bit 40 on.
+    heads: Vec<u64> = []
+    least: Vec<u32> = []
+    bits: Vec<u64> = []
+    /// What isn't in a block yet.
+    open: Vec<u32> = []
+}
+
+@inline(always) priv fn bits_in(x: u64) -> u64 { 64 - x.leading_zeros() }
+
+pub fn Slim.of(all: Vec<u32>) -> Slim { let s = Slim {}; for x in all { s.push(x) }; s.close(); s }
+
+pub fn Slim.push(mut s: Slim, x: u32) {
+    s.open.push(x)
+    s.n += 1
+    if s.open.len() == BLOCK { s.shut() }
+}
+
+/// After the last number, and before the first is read.
+pub fn Slim.close(mut s: Slim) {
+    if s.open.len() > 0 { s.shut() }
+    s.open = []
+    s.heads = snug_wide(s.heads); s.least = snug_all(s.least); s.bits = snug_wide(s.bits)
+}
+priv fn snug_wide(v: Vec<u64>) -> Vec<u64> { let out: Vec<u64> = Vec.with_capacity(v.len()); for x in v { out.push(x) }; out }
+
+priv fn Slim.shut(mut s: Slim) {
+    let low = u32.MAX
+    for x in s.open { if x < low { low = x } }
+    // All ones say that the number is behind the others, so what's in a block has to be less than that.
+    let widths: [u64; 34] = [0; 34]
+    for x in s.open { widths[if x == low { 0 } else { bits_in((x - low).to_u64() + 1) }] += 1 }
+    let (best, least, over) = (0u64, u64.MAX, 0u64)
+    let w: u64 = 33
+    loop {
+        // A width of 0 is for blocks that have the same number all along.
+        if w > 0 || over == 0 { let cost = w * 2 + over; if cost <= least { least = cost; best = w } }
+        if w == 0 { break }
+        over += widths[w]
+        w -= 1
+    }
+    let at = s.bits.len()
+    let (word, used, none) = (0u64, 0u64, (1u64 << best.to_u32()) - 1)
+    let odd: Vec<u64> = []
+    if best > 0 {
+        for i in 0..BLOCK {
+            let v = if i < s.open.len() { (s.open[i] - low).to_u64() } else { 0u64 }
+            if v >= none { odd.push((i << 32) | v); v = none }
+            word = word | (v << used.to_u32())
+            used += best
+            if used >= 64 { s.bits.push(word); used -= 64; word = if used > 0 { v >> (best - used).to_u32() } else { 0u64 } }
+        }
+    }
+    s.heads.push(at | (best << 32u32) | (odd.len() << 40u32))
+    for o in odd { s.bits.push(o) }
+    s.least.push(low)
+    s.open.clear()
+}
+
+/// Number `i`.
+pub fn Slim.at(s: Slim, i: u64) -> u32 {
+    let head = s.heads[i / BLOCK]
+    let low = s.least[i / BLOCK]
+    let w = (head >> 32u32) & 0xFF
+    if w == 0 { return low }
+    let from = head & 0xFFFF_FFFF
+    let bit = (i % BLOCK) * w
+    let shift = bit % 64
+    let v = s.bits[from + bit / 64] >> shift.to_u32()
+    if shift + w > 64 { v = v | (s.bits[from + bit / 64 + 1] << (64 - shift).to_u32()) }
+    let none = (1u64 << w.to_u32()) - 1
+    v = v & none
+    if v == none { v = s.behind(from + w * 2, head >> 40u32, i % BLOCK) }
+    low + (v & 0xFFFF_FFFF).to_u32()
+}
+priv fn Slim.behind(s: Slim, from: u64, n: u64, k: u64) -> u64 {
+    for j in from..(from + n) { if (s.bits[j] >> 32u32) == k { return s.bits[j] & 0xFFFF_FFFF } }
+    0
+}
+
+/// Numbers `from` and on, as many as fit in `out`. `from` begins a block.
+pub fn Slim.fill(s: Slim, from: u64, mut out: [u32]) {
+    let k: u64 = 0
+    while k < out.len {
+        let b = (from + k) / BLOCK
+        let n = std.num.min(BLOCK, out.len - k)
+        let (head, low) = (s.heads[b], s.least[b])
+        let w = (head >> 32u32) & 0xFF
+        let at = head & 0xFFFF_FFFF
+        if w == 0 { for i in 0..n { out[k + i] = low } } else {
+            let none = (1u64 << w.to_u32()) - 1
+            let bits = s.bits.view_of()[at..(at + w * 2)]
+            let (word, have, next) = (0u64, 0u64, 0u64)
+            for i in 0..n {
+                let v = word
+                if have < w {
+                    let more = bits[next]
+                    next += 1
+                    v = v | (more << have.to_u32())
+                    word = if w - have < 64 { more >> (w - have).to_u32() } else { 0u64 }
+                    have += 64 - w
+                } else { word = word >> w.to_u32(); have -= w }
+                out[k + i] = low.wrapping_add((v & none & 0xFFFF_FFFF).to_u32())
+            }
+            let odd = head >> 40u32
+            for j in (at + w * 2)..(at + w * 2 + odd) { let i = s.bits[j] >> 32u32; if i < n { out[k + i] = low + (s.bits[j] & 0xFFFF_FFFF).to_u32() } }
+        }
+        k += n
+    }
+}
+
+pub fn Slim.bytes(s: Slim) -> u64 { s.heads.len() * 12 + s.bits.len() * 8 }
+
+/// For a few of many: which ones have something, and what.
+pub struct Few {
+    pub n: u64 = 0
+    marks: Vec<u64> = []
+    /// How many are marked before each word of `marks`.
+    ranks: Vec<u32> = []
+    pub list: Slim = Slim {}
+}
+
+pub fn Few.skip(mut f: Few) { if f.n % 64 == 0 { f.marks.push(0u64); f.ranks.push(f.list.n.to_u32()) }; f.n += 1 }
+pub fn Few.push(mut f: Few, x: u32) {
+    let i = f.n
+    f.skip()
+    f.marks[i / 64] = f.marks[i / 64] | (1u64 << (i % 64).to_u32())
+    f.list.push(x)
+}
+pub fn Few.close(mut f: Few) { f.list.close(); f.marks = snug_wide(f.marks); f.ranks = snug_all(f.ranks) }
+
+/// How many up to and with `i` are marked.
+@inline(always) pub fn Few.upto(f: Few, i: u64) -> u64 { f.ranks[i / 64].to_u64() + (f.marks[i / 64] << (63 - i % 64).to_u32()).popcount() }
+@inline(always) pub fn Few.has(f: Few, i: u64) -> bool { (f.marks[i / 64] >> (i % 64).to_u32()) & 1 == 1 }
+pub fn Few.get(f: Few, i: u64) -> Option<u32> { if i < f.n && f.has(i) { .Some(f.list.at(f.upto(i) - 1)) } else { .None } }
+/// All that are marked.
+pub fn Few.each(f: Few) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(f.list.n)
+    for w in 0..f.marks.len() { let m = f.marks[w]; while m != 0 { out.push((w * 64 + m.trailing_zeros()).to_u32()); m = m & (m - 1) } }
+    out
+}
+pub fn Few.bytes(f: Few) -> u64 { f.marks.len() * 8 + f.ranks.len() * 4 + f.list.bytes() }
+
+// ---- On disk ----
+
+priv fn put_wide(mut b: std.bytes.Bytes, v: Vec<u64>) { b.push_u64_le(v.len()); for x in v { b.push_u64_le(x) } }
+pub fn put_all(mut b: std.bytes.Bytes, v: Vec<u32>) { b.push_u64_le(v.len()); for x in v { b.push_u32_le(x) } }
+priv fn Eye.wide(mut e: Eye, raw: [u8]) -> Vec<u64> {
+    let n = e.count(raw)
+    let (a, z) = e.span(raw, n * 8)
+    Vec.from_fn((z - a) / 8, { i => std.bytes.load_u64_le(raw, a + i * 8) })
+}
+pub fn Eye.all(mut e: Eye, raw: [u8]) -> Vec<u32> {
+    let n = e.count(raw)
+    let (a, z) = e.span(raw, n * 4)
+    Vec.from_fn((z - a) / 4, { i => std.bytes.load_u32_le(raw, a + i * 4) })
+}
+pub fn Slim.put(s: Slim, mut b: std.bytes.Bytes) { b.push_u64_le(s.n); put_wide(mut b, s.heads); put_all(mut b, s.least); put_wide(mut b, s.bits) }
+pub fn Few.put(f: Few, mut b: std.bytes.Bytes) { b.push_u64_le(f.n); put_wide(mut b, f.marks); put_all(mut b, f.ranks); f.list.put(mut b) }
+
+/// Reads back `n` numbers. `ok` is off when they can't be all there, so whoever asks for one of them later always finds it.
+pub fn Eye.slim(mut e: Eye, raw: [u8], n: u64) -> Slim {
+    let s = Slim { n: e.whole(raw), heads: e.wide(raw), least: e.all(raw), bits: e.wide(raw) }
+    if s.n != n || s.heads.len() != (n + BLOCK - 1) / BLOCK || s.least.len() != s.heads.len() { e.ok = false }
+    for h in s.heads { let w = (h >> 32u32) & 0xFF; if w > 33 || (h & 0xFFFF_FFFF) + w * 2 + (h >> 40u32) > s.bits.len() { e.ok = false } }
+    s
+}
+pub fn Eye.few(mut e: Eye, raw: [u8], n: u64) -> Few {
+    let f = Few { n: e.whole(raw), marks: e.wide(raw), ranks: e.all(raw) }
+    let all: u64 = 0
+    if f.n != n || f.marks.len() != (n + 63) / 64 || f.ranks.len() != f.marks.len() { e.ok = false } else {
+        for i in 0..f.marks.len() { if f.ranks[i].to_u64() != all { e.ok = false }; all += f.marks[i].popcount() }
+    }
+    f.list = e.slim(raw, all)
+    f
+}

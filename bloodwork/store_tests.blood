@@ -28,10 +28,10 @@ test "a snapshot comes back with the same folders, sizes, growth and place" {
 
 test "a slot freed before saving is used again after loading" {
     let .Some((back, _at)) = Tree.load(sample().save(Place {}).view_of()) else { assert false }
-    let slots = back.dirs.len()
+    let slots = back.size()
     let more: Vec<u32> = []
     let _ = back.merge(listing(0u32, false, 10, 1u32, ["a", "b", "new"]), mut more)
-    assert back.dirs.len() == slots
+    assert back.size() == slots
 }
 
 test "a cut or damaged snapshot is refused" {
@@ -40,7 +40,8 @@ test "a cut or damaged snapshot is refused" {
     assert Tree.load(raw[0..(raw.len() - 1)]) is .None
     assert Tree.load(raw[0..10]) is .None
     // Point the root's first child at itself.
-    let bad = sample().save(Place {})
+    let bad = wide_snapshot(sample(), Place {}, false)
+    assert Tree.load(bad.view_of()) is .Some
     bad.put_u32_le(72 + 2 + 20, 0u32)
     assert Tree.load(bad.view_of()) is .None
 }
@@ -87,10 +88,49 @@ test "the data volume's own mount point means the same folders" {
 test "a snapshot with any wrong byte is refused, and one from before there were sums is still read" {
     let good = sample().save(Place { event: 3 }).view_of().to_vec()
     for i in 0..good.len() { let bad = good.clone(); bad[i] = bad[i] ^ 0x10u8; assert Tree.load(bad) is .None }
-    let old = std.slice.to_vec(good[0..(good.len() - 8)])
-    old[0] = 0x4Cu8; old[7] = 0x31u8
-    old[6] = 0x30u8
-    assert Tree.load(old) is .Some
+    let older = wide_snapshot(sample(), Place { event: 3 }, true).view_of().to_vec()
+    for i in 0..older.len() { let bad = older.clone(); bad[i] = bad[i] ^ 0x10u8; assert Tree.load(bad) is .None }
+    for n in 0..good.len() { assert Tree.load(good.view_of()[0..n]) is .None }
+    let t = sample()
+    for summed in [true, false] {
+        let .Some((back, at)) = Tree.load(wide_snapshot(t, Place { event: 3, based: 5 }, summed).view_of()) else { assert false }
+        assert at == Place { event: 3, based: 5 } && same_folders(back, t) && back.free == t.free
+        // And from then on it's packed.
+        let .Some((again, _at)) = Tree.load(back.save(at).view_of()) else { assert false }
+        assert again.is_tight() && same_folders(again, t) && again.free == t.free
+    }
+}
+
+/// How snapshots were written before folders were packed.
+priv fn wide_snapshot(t: Tree, place: Place, summed: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let names: u64 = 0
+    for i in 0..t.size() { names += t.name(i.to_u32()).len() }
+    for x in [if summed { 0x3230_5358_534E_454Cu64 } else { 0x3130_5358_534E_454Cu64 }, place.event, place.log_a, place.log_b, place.based.to_u64(), t.root.len(), t.size(), names, t.live] { b.push_u64_le(x) }
+    b.push_bytes(t.root)
+    for i in 0..t.size() {
+        let d = t.dir(i.to_u32())
+        b.push_u64_le(t.own(i.to_u32()).to_u64())
+        b.push_u64_le(d.base.to_u64())
+        for x in [d.up, d.first, d.next, d.files, t.name(i.to_u32()).len().to_u32() | (d.mark << 16u32), (d.flags & ~(QUEUED | OUT | WAY)).to_u32() | (d.mark & 0xFFFF_0000u32)] { b.push_u32_le(x) }
+    }
+    for i in 0..t.size() { b.push_bytes(t.name(i.to_u32())) }
+    if summed { let sum = sum_on(0, b.view_of()); b.push_u64_le(sum) }
+    b
+}
+
+/// Everything about every folder is the same, by whichever numbers the names go.
+pub fn same_folders(a: Tree, b: Tree) -> bool {
+    if a.size() != b.size() || a.live != b.live || a.files != b.files || a.blocked != b.blocked { return false }
+    for i in 0..a.size() {
+        let id = i.to_u32()
+        let (x, y) = (a.dir(id), b.dir(id))
+        if !std.bytes.eq(a.name(id), b.name(id)) { return false }
+        y.name = x.name
+        x.run = NONE; y.run = NONE
+        if x != y { return false }
+    }
+    true
 }
 
 test "the sum is the same however a file is cut into pieces" {

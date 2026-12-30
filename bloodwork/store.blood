@@ -1,12 +1,13 @@
 /// The snapshot: the whole index in one file, so the app opens with last time's sizes at once.
-/// Layout: a 72-byte header, the root path, the folder records, their names, and a sum of all that.
+/// Layout: a head, the root path, the names of folders, all folders packed, and a sum of all that.
 namespace bloodwork
 
-/// The one from before there was a sum is still read.
+/// These had a record of 40 bytes for each folder, the first one without a sum. They're still read.
 priv const OLD_MAGIC: u64 = 0x3130_5358_534E_454Cu64
-priv const MAGIC: u64 = 0x3230_5358_534E_454Cu64
+priv const WIDE_MAGIC: u64 = 0x3230_5358_534E_454Cu64
 priv const HEADER: u64 = 72
 priv const RECORD: u64 = 40
+priv const MAGIC: u64 = 0x3330_5358_534E_454Cu64
 
 /// Where in the event log a snapshot stands.
 @derive(Copy, Eq)
@@ -19,93 +20,89 @@ pub struct Place {
 }
 
 pub fn Tree.save(t: Tree, place: Place) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(HEADER + t.root.len() + t.size() * RECORD + t.names.len())
-    t.put_head(place, mut b)
-    t.put_dirs(0, t.size(), mut b)
-    t.put_names(0, t.size(), mut b)
+    let b = std.bytes.Bytes.new()
+    if t.is_tight() { t.put_packed(place, mut b) } else { t.tight().put_packed(place, mut b) }
     let sum = sum_on(0, b.view_of())
     b.push_u64_le(sum)
     b
 }
-
-pub fn Tree.put_head(t: Tree, place: Place, mut b: std.bytes.Bytes) {
-    let names: u64 = 0
-    for d in t.dirs { names += d.name_len.to_u64() }
-    b.push_u64_le(MAGIC)
-    b.push_u64_le(place.event)
-    b.push_u64_le(place.log_a)
-    b.push_u64_le(place.log_b)
-    b.push_u64_le(place.based.to_u64())
-    b.push_u64_le(t.root.len())
-    b.push_u64_le(t.size())
-    b.push_u64_le(names)
-    b.push_u64_le(t.live)
+priv fn Tree.put_packed(t: Tree, place: Place, mut b: std.bytes.Bytes) {
+    for x in [MAGIC, place.event, place.log_a, place.log_b, place.based.to_u64(), t.root.len(), t.live, t.files, t.blocked, t.names.many(), t.names.text.len()] { b.push_u64_le(x) }
     b.push_bytes(t.root)
+    let lens = Slim {}
+    for k in 0..t.names.many() { lens.push(t.names.starts[k + 1] - t.names.starts[k]) }
+    lens.close()
+    lens.put(mut b)
+    b.push_bytes(t.names.text)
+    t.dense[0].put(mut b)
 }
 
-/// The records of folders `from..to`, and their names, which come after all records.
-pub fn Tree.put_dirs(t: Tree, from: u64, to: u64, mut b: std.bytes.Bytes) {
-    for i in from..to {
-        let d = t.dirs[i]
-        // Free records have no size, and no children to take off either.
-        b.push_u64_le(t.own(i.to_u32()).to_u64())
-        b.push_u64_le(d.base.to_u64())
-        b.push_u32_le(d.up)
-        b.push_u32_le(d.first)
-        b.push_u32_le(d.next)
-        b.push_u32_le(d.files)
-        let mark = t.mark(i.to_u32())
-        // Its mark is in the upper halves of these two.
-        b.push_u32_le(d.name_len.to_u32() | (mark << 16u32))
-        // What's queued isn't saved: events after `place` queue it again. What's hidden is up to the settings.
-        b.push_u32_le((d.flags & ~(QUEUED | OUT | WAY)).to_u32() | (mark & 0xFFFF_0000u32))
-    }
-}
-pub fn Tree.put_names(t: Tree, from: u64, to: u64, mut b: std.bytes.Bytes) {
-    let all = t.names.view_of()
-    for i in from..to { let d = t.dirs[i]; b.push_bytes(all[d.name_at.to_u64()..(d.name_at.to_u64() + d.name_len.to_u64())]) }
-}
-
-/// A copy for saving, without the files. It's made in portions, so whoever waits for the index gets it in between.
+/// A packed copy for saving, without the files. It's made in portions, so whoever waits for the index gets it in between.
 /// Only for the thread that changes the index: nothing else may do that before the copy is done.
 pub fn copy_tree(live: Mutex<Live>) -> (Tree, Place) {
-    let (t, place) = live.with { mut l => let t = l.index.tree; (Tree { root: t.root.clone(), live: t.live, files: t.files, blocked: t.blocked }, l.place) }
-    let (dirs, names, marks) = live.with { mut l => (l.index.tree.size(), l.index.tree.names.len(), l.index.tree.marks.len()) }
-    t.dirs.reserve(dirs)
-    t.names.reserve(names)
-    t.marks.reserve(marks)
-    while t.size() < dirs { let (from, to) = portion(t.size(), dirs, 32_768); let some = live.with { mut l => l.index.tree.dirs[from..to].to_vec() }; t.dirs.append_move(move some) }
-    while t.names.len() < names { let (from, to) = portion(t.names.len(), names, 2_097_152); let some = live.with { mut l => l.index.tree.names[from..to].to_vec() }; t.names.append_move(move some) }
-    while t.marks.len() < marks { let (from, to) = portion(t.marks.len(), marks, 524_288); let some = live.with { mut l => l.index.tree.marks[from..to].to_vec() }; t.marks.append_move(move some) }
-    (t, place)
-}
-priv fn portion(from: u64, all: u64, most: u64) -> (u64, u64) { (from, std.num.min(all, from + most)) }
-
-/// Saves it to `path` in pieces.
-pub fn Tree.save_to(t: Tree, place: Place, path: str) -> bool needs { std.sys.Fs } {
-    let .Some(f) = Saver.open(path) else { return false }
-    t.put_head(place, mut f.b)
-    let n = t.size()
-    let step: u64 = 16_384
-    for part in 0..2 {
-        let i: u64 = 0
-        while i < n {
-            let to = if i + step < n { i + step } else { n }
-            if part == 0 { t.put_dirs(i, to, mut f.b) } else { t.put_names(i, to, mut f.b) }
-            f.pass()
-            i = to
+    let n = live.with { mut l => l.index.tree.size() }
+    let some: Vec<Dir> = Vec.filled(PORTION, Dir {})
+    let p = Packer {}
+    for turn in 0..2 {
+        let from: u64 = 0
+        while from < n {
+            let k = std.num.min(PORTION, n - from)
+            live.with { mut l => l.index.tree.fill_dirs(from, mut some[0..k]) }
+            for i in 0..k { if turn == 0 { p.count(some[i]) } else { p.add(some[i]) } }
+            from += k
         }
+        if turn == 0 { p.ready() }
     }
+    let d = p.done()
+    let (out, place) = live.with { mut l => let t = l.index.tree; (Tree { root: t.root.clone(), count: d.n, live: t.live, files: t.files, blocked: t.blocked }, l.place) }
+    let k: u64 = 0
+    while k < d.called.len() { let to = std.num.min(d.called.len(), k + PORTION); live.with { mut l => for j in k..to { let _ = out.names.add(l.index.tree.names.at(d.called[j])) } }; k = to }
+    out.take_packed(move d)
+    (out, place)
+}
+/// Folders that are looked at while nobody else has the index. That's less than a millisecond.
+priv const PORTION: u64 = 8192
+
+/// Saves it to `path`.
+pub fn Tree.save_to(t: Tree, place: Place, path: str) -> bool needs { std.sys.Fs } {
+    if !t.is_tight() { return t.tight().save_to(place, path) }
+    let .Some(f) = Saver.open(path) else { return false }
+    t.put_packed(place, mut f.b)
     f.seal()
     f.finish()
 }
 
 /// Reads a snapshot back. `.None` when it isn't one, or was cut short or damaged.
-/// Totals aren't stored: they're summed again here, so they always agree with the folders.
 pub fn Tree.load(file: [u8]) -> Option<(Tree, Place)> {
+    let e = Eye {}
+    if e.whole(file) != MAGIC { return Tree.load_wide(file) }
+    let raw = unsealed(file) ?? { return .None }
+    let place = Place { event: e.whole(raw), log_a: e.whole(raw), log_b: e.whole(raw), based: e.whole(raw).to_i64() }
+    let root = e.whole(raw)
+    let t = Tree { root: [], live: e.whole(raw), files: e.whole(raw), blocked: e.whole(raw) }
+    let (names, letters) = (e.whole(raw), e.whole(raw))
+    let (a, z) = e.span(raw, root)
+    t.root = std.slice.to_vec(raw[a..z])
+    let lens = e.slim(raw, names)
+    let (from, to) = e.span(raw, letters)
+    if !e.ok || root == 0 || names == 0 { return .None }
+    let .Some(called) = Called.of(Vec.from_fn(names, { k => lens.at(k) }), raw[from..to]) else { return .None }
+    let d = e.dense(raw)
+    if !e.ok || e.at != raw.len() { return .None }
+    d.called = Vec.from_fn(names, { k => k.to_u32() })
+    t.names = move called
+    t.count = d.n
+    t.free = d.unused()
+    t.dense.push(move d)
+    .Some((t, place))
+}
+
+/// One from before folders were packed.
+/// Totals weren't stored: they're summed again here, so they always agree with the folders.
+priv fn Tree.load_wide(file: [u8]) -> Option<(Tree, Place)> {
     if file.len() < HEADER { return .None }
     let kind = std.bytes.load_u64_le(file, 0)
-    let raw = if kind == MAGIC { unsealed(file) ?? { return .None } } else if kind == OLD_MAGIC { file } else { return .None }
+    let raw = if kind == WIDE_MAGIC { unsealed(file) ?? { return .None } } else if kind == OLD_MAGIC { file } else { return .None }
     let place = Place {
         event: std.bytes.load_u64_le(raw, 8)
         log_a: std.bytes.load_u64_le(raw, 16)
@@ -119,7 +116,7 @@ pub fn Tree.load(file: [u8]) -> Option<(Tree, Place)> {
     let dirs_at = HEADER + root_len
     let names_at = dirs_at + count * RECORD
     if raw.len() != names_at + names { return .None }
-    let t = Tree { root: std.slice.to_vec(raw[HEADER..dirs_at]), dirs: Vec.with_capacity(count + count / 32 + 1024), names: std.slice.to_vec(raw[names_at..raw.len()]) }
+    let t = Tree { root: std.slice.to_vec(raw[HEADER..dirs_at]), rows: Vec.with_capacity(count), count }
     let name_at: u64 = 0
     for i in 0..count {
         let at = dirs_at + i * RECORD
@@ -131,20 +128,21 @@ pub fn Tree.load(file: [u8]) -> Option<(Tree, Place)> {
             first: std.bytes.load_u32_le(raw, at + 20)
             next: std.bytes.load_u32_le(raw, at + 24)
             files: std.bytes.load_u32_le(raw, at + 28)
-            name_len: (std.bytes.load_u32_le(raw, at + 32) & 0xFFFFu32).to_u16()
+            mark: (std.bytes.load_u32_le(raw, at + 32) >> 16u32) | (std.bytes.load_u32_le(raw, at + 36) & 0xFFFF_0000u32)
             flags: (std.bytes.load_u32_le(raw, at + 36) & 0xFFu32).to_u8()
-            name_at: name_at.to_u32()
         }
-        name_at += d.name_len.to_u64()
+        let end = name_at + (std.bytes.load_u32_le(raw, at + 32) & 0xFFFFu32).to_u64()
+        if names_at + end > raw.len() { return .None }
+        d.name = t.names.add(raw[(names_at + name_at)..(names_at + end)])
+        name_at = end
         for link in [d.up, d.first, d.next] { if link != NONE && link.to_u64() >= count { return .None } }
-        t.dirs.push(d)
-        t.marks.push((std.bytes.load_u32_le(raw, at + 32) >> 16u32) | (std.bytes.load_u32_le(raw, at + 36) & 0xFFFF_0000u32))
+        t.rows.push(d)
         if (d.flags & FREE) != 0u8 { t.free.push(i.to_u32()); continue }
         t.live += 1
         t.files += d.files.to_u64()
         if (d.flags & BLOCKED) != 0u8 { t.blocked += 1 }
     }
-    if name_at != names || t.dirs[0].up != NONE { return .None }
+    if name_at != names || t.rows[0].up != NONE { return .None }
     if !t.sum_up() { return .None }
     .Some((t, place))
 }
@@ -156,19 +154,19 @@ priv fn Tree.sum_up(mut t: Tree) -> bool {
     let i: u64 = 0
     while i < order.len() {
         let id = order[i].to_u64()
-        let kid = t.dirs[id].first
+        let kid = t.rows[id].first
         while kid != NONE {
-            if order.len() >= t.live || t.dirs[kid.to_u64()].up.to_u64() != id { return false }
+            if order.len() >= t.live || t.rows[kid.to_u64()].up.to_u64() != id { return false }
             order.push(kid)
-            kid = t.dirs[kid.to_u64()].next
+            kid = t.rows[kid.to_u64()].next
         }
         i += 1
     }
     if order.len() != t.live { return false }
     while i > 1 {
         i -= 1
-        let d = t.dirs[order[i].to_u64()]
-        t.dirs[d.up.to_u64()].total += d.total
+        let d = t.rows[order[i].to_u64()]
+        t.rows[d.up.to_u64()].total += d.total
     }
     true
 }

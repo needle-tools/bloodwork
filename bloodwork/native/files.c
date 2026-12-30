@@ -162,17 +162,17 @@ static uint32_t hash(const uint8_t *p, size_t n) {
 // The loops are in `hunt.blood`. This only passes on what's mapped.
 typedef void Marker(const uint32_t *starts, size_t n, const uint8_t *text, size_t letters, uint64_t from, uint64_t to, const uint8_t *ask, size_t len, const uint64_t *table, size_t slots, uint64_t want, uint32_t *out, size_t room);
 typedef void Fitter(const uint32_t *name, size_t files, const uint32_t *size, size_t n_size, const uint32_t *time, size_t n_time, const uint32_t *runs, size_t n_runs, uint64_t from, uint64_t to, uint64_t shift,
-                         const uint32_t *dir_of, size_t n_of, const uint32_t *at, size_t n_at, const uint32_t *folders, size_t n_folders, const uint16_t *ready, size_t n_ready, const uint32_t *marks, size_t n_marks,
+                         const uint32_t *folders, size_t n_folders, const uint16_t *ready, size_t n_ready, const uint32_t *marks, size_t n_marks,
                          const uint32_t *want, size_t n_want, uint64_t *out, size_t room, uint64_t *sums, size_t n_sums);
 
 void bloodwork_shelf_names(uint64_t handle, uint64_t from, uint64_t to, const uint8_t *ask, size_t len, const uint64_t *table, size_t slots, uint64_t want, uint32_t *out, size_t room, Marker *go) {
     const Shelf *s = (const Shelf *)(uintptr_t)handle;
     go(s->starts, s->h.names + 1, s->text, s->h.letters, from, to, ask, len, table, slots, want, out, room);
 }
-void bloodwork_shelf_files(uint64_t handle, uint64_t from, uint64_t to, uint64_t shift, const uint32_t *dir_of, size_t n_of, const uint32_t *at, size_t n_at, const uint32_t *folders, size_t n_folders,
+void bloodwork_shelf_files(uint64_t handle, uint64_t from, uint64_t to, uint64_t shift, const uint32_t *folders, size_t n_folders,
                            const uint16_t *ready, size_t n_ready, const uint32_t *marks, size_t n_marks, const uint32_t *want, size_t n_want, uint64_t *out, size_t room, uint64_t *sums, size_t n_sums, Fitter *go) {
     const Shelf *s = (const Shelf *)(uintptr_t)handle;
-    go(s->name, s->h.files, s->size, s->h.files, s->time, s->h.files, s->run, s->h.runs + 1, from, to, shift, dir_of, n_of, at, n_at, folders, n_folders, ready, n_ready, marks, n_marks, want, n_want, out, room, sums, n_sums);
+    go(s->name, s->h.files, s->size, s->h.files, s->time, s->h.files, s->run, s->h.runs + 1, from, to, shift, folders, n_folders, ready, n_ready, marks, n_marks, want, n_want, out, room, sums, n_sums);
 }
 
 // ---- Writing a new one ----

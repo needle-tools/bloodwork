@@ -1,10 +1,8 @@
-/// The folder index: one fixed-size record per folder, linked by row number. Files aren't stored,
-/// only counted and summed, so two million folders fit in about 100 MB.
+/// The folder index: a record for each folder, linked by their numbers. The ones that don't change are packed.
 namespace bloodwork
 
 pub const NONE: u32 = 0xFFFF_FFFFu32
 pub const BLOCKED: u8 = 1u8
-priv const SEEN: u8 = 2u8
 pub const FREE: u8 = 4u8
 /// Already waiting to be listed.
 pub const QUEUED: u8 = 8u8
@@ -15,8 +13,7 @@ pub const OUT: u8 = 32u8
 /// It still has a cell, because something below it isn't hidden.
 pub const WAY: u8 = 64u8
 
-@derive(Copy)
-@repr(C)
+@derive(Copy, Eq)
 pub struct Dir {
     pub total: i64 = 0
     /// `total` when the growth baseline was taken.
@@ -24,89 +21,255 @@ pub struct Dir {
     pub up: u32 = NONE
     pub first: u32 = NONE
     pub next: u32 = NONE
-    pub name_at: u32 = 0u32
+    /// Its name among all names.
+    pub name: u32 = 0u32
     pub files: u32 = 0u32
-    pub name_len: u16 = 0u16
+    /// Which folder it is, so that another one of the same name is noticed. 0 where that isn't known.
+    pub mark: u32 = 0u32
+    /// Where its files are: a run of a mapped file, `LATE` and a line, or `NONE` when they aren't known.
+    pub run: u32 = NONE
     pub flags: u8 = 0u8
-    pad: u8 = 0u8
 }
 
+/// Most folders don't change for weeks, so those are packed. One that changed is among `rows` from then on, until all are
+/// packed again. A tree that was never packed has all of them there, by their numbers.
 pub struct Tree {
     pub root: Vec<u8>
-    pub dirs: Vec<Dir> = []
-    pub names: Vec<u8> = []
+    pub dense: Vec<Dense> = []
+    pub rows: Vec<Dir> = []
+    /// For each row: its folder, and what isn't saved yet.
+    pub ids: Vec<u32> = []
+    fresh: Vec<u8> = []
+    /// Where the row of a folder is, by its number.
+    slots: Vec<u32> = []
+    /// One bit for each folder that has a row.
+    moved: Vec<u64> = []
+    /// How many numbers for folders there are.
+    count: u64 = 0
+    /// Flags that aren't saved, four bits for each folder. Empty until there's one.
+    veil: Vec<u64> = []
+    pub names: Called = Called {}
     pub live: u64 = 0
     pub files: u64 = 0
     pub blocked: u64 = 0
     /// How much of it all isn't on the map.
     pub hidden: i64 = 0
     pub free: Vec<u32> = []
-    /// Which folder each one is, so that another one of the same name is noticed. 0 where that isn't known.
-    pub marks: Vec<u32> = []
     /// The files in all of them.
     pub shelf: Shelf = Shelf {}
+    /// What a listing said, until it's put away: folder, and its first and last file there.
+    heard: Vec<(u32, u32, u32)> = []
+    /// Folders that changed since the last saving, when only those are to be saved.
+    pub news: Vec<u32> = []
+    /// All baselines are new since then.
+    pub leveled: bool = false
 }
+/// What's new about a row: itself, and its files.
+pub const NEW_ROW: u8 = 1u8
+pub const NEW_FILES: u8 = 2u8
 
 pub fn Tree.new(root: [u8]) -> Tree {
     let t = Tree { root: std.slice.to_vec(root) }
-    t.dirs.push(Dir {})
+    let none = t.names.add([])
+    t.push_dir(Dir { name: none })
     t.live = 1
     t
 }
 
 /// How many numbers for folders there are, with the ones that aren't in use.
-pub fn Tree.size(t: Tree) -> u64 { t.dirs.len() }
-/// All that's known of a folder.
-pub fn Tree.dir(t: Tree, id: u32) -> Dir { t.dirs[id.to_u64()] }
-pub fn Tree.up(t: Tree, id: u32) -> u32 { t.dirs[id.to_u64()].up }
-pub fn Tree.first(t: Tree, id: u32) -> u32 { t.dirs[id.to_u64()].first }
-pub fn Tree.next(t: Tree, id: u32) -> u32 { t.dirs[id.to_u64()].next }
-pub fn Tree.total(t: Tree, id: u32) -> i64 { t.dirs[id.to_u64()].total }
-pub fn Tree.base(t: Tree, id: u32) -> i64 { t.dirs[id.to_u64()].base }
-/// How many files are right in a folder.
-pub fn Tree.count(t: Tree, id: u32) -> u32 { t.dirs[id.to_u64()].files }
-pub fn Tree.flags(t: Tree, id: u32) -> u8 { t.dirs[id.to_u64()].flags }
-pub fn Tree.set_first(mut t: Tree, id: u32, to: u32) { t.dirs[id.to_u64()].first = to }
-pub fn Tree.set_next(mut t: Tree, id: u32, to: u32) { t.dirs[id.to_u64()].next = to }
-pub fn Tree.set_total(mut t: Tree, id: u32, to: i64) { t.dirs[id.to_u64()].total = to }
-pub fn Tree.set_base(mut t: Tree, id: u32, to: i64) { t.dirs[id.to_u64()].base = to }
-pub fn Tree.set_count(mut t: Tree, id: u32, to: u32) { t.dirs[id.to_u64()].files = to }
-pub fn Tree.set_flags(mut t: Tree, id: u32, to: u8) { t.dirs[id.to_u64()].flags = to }
-/// Whether a rule hides anything.
-pub fn Tree.any_out(t: Tree) -> bool { t.dirs.any({ d => (d.flags & OUT) != 0u8 }) }
+pub fn Tree.size(t: Tree) -> u64 { t.count }
+pub fn Tree.packed(t: Tree) -> bool { t.dense.len() > 0 }
 
-pub fn Tree.name(t: Tree, id: u32) -> [u8] {
-    let d = t.dirs[id.to_u64()]
-    t.names.view_of()[d.name_at.to_u64()..(d.name_at.to_u64() + d.name_len.to_u64())]
+/// The row of a folder, or NOWHERE when it's as it was packed.
+@inline(always) pub fn Tree.row(t: Tree, id: u32) -> u64 {
+    let i = id.to_u64()
+    if !t.packed() { return i }
+    if i / 64 >= t.moved.len() || (t.moved[i / 64] >> (i % 64).to_u32()) & 1 == 0 { return NOWHERE }
+    t.row_far(id)
 }
+priv fn slot_of(id: u32, room: u64) -> u64 { (id.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64) >> 32u32) & (room - 1) }
+priv fn Tree.row_far(t: Tree, id: u32) -> u64 {
+    let q = slot_of(id, t.slots.len())
+    loop {
+        let r = t.slots[q]
+        if r == 0u32 { return NOWHERE }
+        if t.ids[(r - 1u32).to_u64()] == id { return (r - 1u32).to_u64() }
+        q = (q + 1) & (t.slots.len() - 1)
+    }
+}
+/// Which packed part has it, and where in that.
+@inline(always) priv fn Tree.part_at(t: Tree, id: u32) -> (u64, u64) {
+    let k = t.dense.len() - 1
+    while k > 0 && t.dense[k].from > id { k -= 1 }
+    (k, (id - t.dense[k].from).to_u64())
+}
+
+/// All that's known of a folder.
+pub fn Tree.dir(t: Tree, id: u32) -> Dir {
+    let r = t.row(id)
+    let d = if r != NOWHERE { t.rows[r] } else { let (k, i) = t.part_at(id); t.dense[k].dir(i) }
+    d.flags = d.flags | t.veil_of(id)
+    d
+}
+pub fn Tree.up(t: Tree, id: u32) -> u32 { let r = t.row(id); if r != NOWHERE { t.rows[r].up } else { let (k, i) = t.part_at(id); t.dense[k].up(i) } }
+pub fn Tree.first(t: Tree, id: u32) -> u32 { let r = t.row(id); if r != NOWHERE { t.rows[r].first } else { let (k, i) = t.part_at(id); t.dense[k].first(i) } }
+pub fn Tree.next(t: Tree, id: u32) -> u32 { let r = t.row(id); if r != NOWHERE { t.rows[r].next } else { let (k, i) = t.part_at(id); t.dense[k].next(i) } }
+pub fn Tree.total(t: Tree, id: u32) -> i64 { let r = t.row(id); if r != NOWHERE { t.rows[r].total } else { let (k, i) = t.part_at(id); t.dense[k].total(i) } }
+pub fn Tree.base(t: Tree, id: u32) -> i64 { let r = t.row(id); if r != NOWHERE { t.rows[r].base } else { let (k, i) = t.part_at(id); t.dense[k].base(i) } }
+/// How many files are right in a folder.
+pub fn Tree.count(t: Tree, id: u32) -> u32 { let r = t.row(id); if r != NOWHERE { t.rows[r].files } else { let (k, i) = t.part_at(id); t.dense[k].count(i) } }
+pub fn Tree.mark(t: Tree, id: u32) -> u32 { let r = t.row(id); if r != NOWHERE { t.rows[r].mark } else { let (k, i) = t.part_at(id); t.dense[k].mark(i) } }
+pub fn Tree.run(t: Tree, id: u32) -> u32 { let r = t.row(id); if r != NOWHERE { t.rows[r].run } else { let (k, i) = t.part_at(id); t.dense[k].run(i) } }
+/// The number of its name. Two folders with the same name have the same one.
+pub fn Tree.name_id(t: Tree, id: u32) -> u32 { let r = t.row(id); if r != NOWHERE { t.rows[r].name } else { let (k, i) = t.part_at(id); t.dense[k].name(i) } }
+pub fn Tree.flags(t: Tree, id: u32) -> u8 { t.kept_flags(id) | t.veil_of(id) }
+priv fn Tree.kept_flags(t: Tree, id: u32) -> u8 { let r = t.row(id); if r != NOWHERE { t.rows[r].flags } else { let (k, i) = t.part_at(id); t.dense[k].flag(i) } }
+pub fn Tree.name(t: Tree, id: u32) -> [u8] { t.names.at(t.name_id(id)) }
+
+/// All that's known of the folders `from` and on, as many as fit, without the flags that aren't saved. `from` begins a block.
+pub fn Tree.fill_dirs(t: Tree, from: u64, mut out: [Dir]) {
+    if !t.packed() { for i in 0..out.len { out[i] = t.rows[from + i] }; return }
+    if t.dense.len() == 1 && t.dense[0].from == 0u32 { let d = t.dense[0]; if from < d.n { let n = std.num.min(out.len, d.n - from); d.fill(from, mut out[0..n]) } }
+    else { for i in 0..out.len { let id = (from + i).to_u32(); if t.row(id) == NOWHERE { let (k, j) = t.part_at(id); out[i] = t.dense[k].dir(j) } } }
+    t.each_row(from, from + out.len, { i, d => out[i - from] = d })
+}
+/// Goes through folders in blocks: `with` gets the number of the first one, and what's known of each.
+pub fn Tree.each_block(t: Tree, with_: |u64, [Dir]| -> ()) {
+    let some: Vec<Dir> = Vec.filled(1024, Dir {})
+    let from: u64 = 0
+    while from < t.size() {
+        let n = std.num.min(some.len(), t.size() - from)
+        t.fill_dirs(from, mut some[0..n])
+        with_(from, some.view_of()[0..n])
+        from += n
+    }
+}
+/// The ones from `from` to `to` that aren't as they were packed.
+priv fn Tree.each_row(t: Tree, from: u64, to: u64, with_: |u64, Dir| -> ()) {
+    let i = from
+    while i < to {
+        let rest = if i / 64 < t.moved.len() { t.moved[i / 64] >> (i % 64).to_u32() } else { 0u64 }
+        if rest == 0 { i = (i / 64 + 1) * 64; continue }
+        i += rest.trailing_zeros()
+        if i < to { with_(i, t.rows[t.row_far(i.to_u32())]) }
+        i += 1
+    }
+}
+
+/// The same, to change them.
+pub fn Tree.each_row_there(mut t: Tree, from: u64, to: u64, with_: |u64, mut Dir| -> ()) {
+    for r in 0..t.rows.len() { let i = if t.packed() { t.ids[r].to_u64() } else { r }; if i >= from && i < to { with_(i, mut t.rows[r]) } }
+}
+
+/// Parents of the folders `from` and on, as many as fit. It's much faster than one by one.
+pub fn Tree.fill_ups(t: Tree, from: u64, mut out: [u32]) { t.fill(from, mut out, { d, i, mut some => d.fill_ups(i, mut some) }, { d => d.up }) }
+pub fn Tree.fill_runs(t: Tree, from: u64, mut out: [u32]) { t.fill(from, mut out, { d, i, mut some => d.fill_runs(i, mut some) }, { d => d.run }) }
+pub fn Tree.fill_names(t: Tree, from: u64, mut out: [u32]) { t.fill(from, mut out, { d, i, mut some => d.fill_names(i, mut some) }, { d => d.name }) }
+priv fn Tree.fill(t: Tree, from: u64, mut out: [u32], packed: |Dense, u64, mut [u32]| -> (), row: |Dir| -> u32) {
+    if !t.packed() { for i in 0..out.len { out[i] = row(t.rows[from + i]) }; return }
+    for d in t.dense {
+        let (a, z) = (std.num.max(from, d.from.to_u64()), std.num.min(from + out.len, d.from.to_u64() + d.n))
+        if a < z { packed(d, a - d.from.to_u64(), mut out[(a - from)..(z - from)]) }
+    }
+    t.each_row(from, from + out.len, { i, d => out[i - from] = row(d) })
+}
+
+/// The row of a folder that's about to change.
+priv fn Tree.edit(mut t: Tree, id: u32, what: u8) -> u64 {
+    if !t.packed() { return id.to_u64() }
+    let r = t.row(id)
+    if r == NOWHERE { let (k, i) = t.part_at(id); let d = t.dense[k].dir(i); r = t.add_row(id, d) }
+    if t.fresh[r] == 0u8 { t.news.push(id) }
+    t.fresh[r] = t.fresh[r] | what
+    r
+}
+priv fn Tree.add_row(mut t: Tree, id: u32, d: Dir) -> u64 {
+    if (t.rows.len() + 1) * 2 > t.slots.len() {
+        t.slots = Vec.filled(std.num.max(1024u64, t.slots.len() * 2), 0u32)
+        for r in 0..t.ids.len() { t.put_slot(t.ids[r], r) }
+    }
+    let r = t.rows.len()
+    t.rows.push(d); t.ids.push(id); t.fresh.push(0u8)
+    t.put_slot(id, r)
+    let i = id.to_u64()
+    while t.moved.len() * 64 <= i { t.moved.push(0u64) }
+    t.moved[i / 64] = t.moved[i / 64] | (1u64 << (i % 64).to_u32())
+    r
+}
+priv fn Tree.put_slot(mut t: Tree, id: u32, r: u64) {
+    let q = slot_of(id, t.slots.len())
+    while t.slots[q] != 0u32 { q = (q + 1) & (t.slots.len() - 1) }
+    t.slots[q] = (r + 1).to_u32()
+}
+pub fn Tree.set_up(mut t: Tree, id: u32, to: u32) { if t.up(id) != to { let r = t.edit(id, NEW_ROW); t.rows[r].up = to } }
+pub fn Tree.set_first(mut t: Tree, id: u32, to: u32) { if t.first(id) != to { let r = t.edit(id, NEW_ROW); t.rows[r].first = to } }
+pub fn Tree.set_next(mut t: Tree, id: u32, to: u32) { if t.next(id) != to { let r = t.edit(id, NEW_ROW); t.rows[r].next = to } }
+pub fn Tree.set_total(mut t: Tree, id: u32, to: i64) { if t.total(id) != to { let r = t.edit(id, NEW_ROW); t.rows[r].total = to } }
+pub fn Tree.set_base(mut t: Tree, id: u32, to: i64) { if t.base(id) != to { let r = t.edit(id, NEW_ROW); t.rows[r].base = to } }
+pub fn Tree.set_count(mut t: Tree, id: u32, to: u32) { if t.count(id) != to { let r = t.edit(id, NEW_ROW); t.rows[r].files = to } }
+pub fn Tree.set_mark(mut t: Tree, id: u32, to: u32) { if t.mark(id) != to { let r = t.edit(id, NEW_ROW); t.rows[r].mark = to } }
+/// Its files are elsewhere now, or have changed there.
+pub fn Tree.set_run(mut t: Tree, id: u32, to: u32) {
+    let r = t.edit(id, NEW_ROW | NEW_FILES)
+    if t.rows[r].run != to { t.shelf.leave(t.rows[r].run); t.rows[r].run = to }
+}
+pub fn Tree.set_flags(mut t: Tree, id: u32, to: u8) {
+    let kept = to & ~(QUEUED | OUT | WAY)
+    if t.kept_flags(id) != kept { let r = t.edit(id, NEW_ROW); t.rows[r].flags = kept }
+    let now = (to.to_u32() >> 3u32) & 1u32 | (to.to_u32() >> 4u32) & 6u32
+    let (at, by) = (id.to_u64() / 16, (id % 16u32) * 4u32)
+    if t.veil.len() == 0 && now == 0u32 { return }
+    while t.veil.len() * 16 < std.num.max(t.count, id.to_u64() + 1) { t.veil.push(0u64) }
+    t.veil[at] = (t.veil[at] & ~(0xFu64 << by)) | (now.to_u64() << by)
+}
+pub fn Tree.veil_of(t: Tree, id: u32) -> u8 {
+    let at = id.to_u64() / 16
+    if at >= t.veil.len() { return 0u8 }
+    let v = ((t.veil[at] >> ((id % 16u32) * 4u32)) & 0xF).to_u32()
+    (((v & 1u32) << 3u32) | ((v & 6u32) << 4u32)).to_u8()
+}
+/// Whether a rule hides anything.
+pub fn Tree.any_out(t: Tree) -> bool { t.veil.any({ v => (v & 0x2222_2222_2222_2222u64) != 0 }) }
+
+/// Another folder behind all others.
+pub fn Tree.push_dir(mut t: Tree, d: Dir) -> u32 {
+    let id = t.count.to_u32()
+    t.count += 1
+    if t.packed() { let _ = t.add_row(id, d); let _ = t.edit(id, NEW_ROW | NEW_FILES) } else { t.rows.push(d) }
+    id
+}
+/// Puts all that's known of a folder in its place. What isn't saved of its flags stays away.
+pub fn Tree.put_dir(mut t: Tree, id: u32, d: Dir) { let r = t.edit(id, NEW_ROW | NEW_FILES); t.rows[r] = d }
 
 /// What the folder's own files take: whatever isn't in its subfolders.
 pub fn Tree.own(t: Tree, id: u32) -> i64 {
-    let sum = t.dirs[id.to_u64()].total
-    let kid = t.dirs[id.to_u64()].first
-    while kid != NONE { sum -= t.dirs[kid.to_u64()].total; kid = t.dirs[kid.to_u64()].next }
+    let sum = t.total(id)
+    let kid = t.first(id)
+    while kid != NONE { sum -= t.total(kid); kid = t.next(kid) }
     sum
 }
 
 /// What the files right in each folder take.
 pub fn Tree.owns(t: Tree) -> Vec<i64> {
-    let out = t.dirs.map { d => d.total }
-    for d in t.dirs { if d.up != NONE { out[d.up.to_u64()] -= d.total } }
+    let out: Vec<i64> = Vec.filled(t.size(), 0i64)
+    t.each_block({ from, some => for i in 0..some.len { out[from + i] += some[i].total; if some[i].up != NONE { out[some[i].up.to_u64()] -= some[i].total } } })
     out
 }
 
 /// What tells one folder from another, from its number on the disk.
 pub fn folder_mark(number: u64) -> u32 { let m = ((number ^ (number >> 32)) & 0xFFFF_FFFF).to_u32(); if m == 0u32 && number != 0 { 1u32 } else { m } }
-pub fn Tree.mark(t: Tree, id: u32) -> u32 { if id.to_u64() < t.marks.len() { t.marks[id.to_u64()] } else { 0u32 } }
-pub fn Tree.set_mark(mut t: Tree, id: u32, m: u32) { while t.marks.len() <= id.to_u64() { t.marks.push(0u32) }; t.marks[id.to_u64()] = m }
 /// It's from before folders were told apart.
-pub fn Tree.unmarked(t: Tree) -> bool { t.live > 1 && !t.marks.any({ m => m != 0u32 }) }
+pub fn Tree.unmarked(t: Tree) -> bool {
+    if t.live <= 1 { return false }
+    for i in 0..t.size() { if t.mark(i.to_u32()) != 0u32 { return false } }
+    true
+}
 
 /// Appends the folder's absolute path.
 pub fn Tree.path(t: Tree, id: u32, mut out: std.bytes.Bytes) {
     let chain: Vec<u32> = []
     let at = id
-    while at != 0u32 && at != NONE { chain.push(at); at = t.dirs[at.to_u64()].up }
+    while at != 0u32 && at != NONE { chain.push(at); at = t.up(at) }
     out.push_bytes(t.root)
     for k in 0..chain.len() {
         if out.len() > 0 && out.byte(out.len() - 1) != '/' { out.push_byte('/') }
@@ -115,12 +278,11 @@ pub fn Tree.path(t: Tree, id: u32, mut out: std.bytes.Bytes) {
 }
 
 pub fn Tree.child(t: Tree, up: u32, name: [u8]) -> u32 {
-    let at = t.dirs[up.to_u64()].first
-    while at != NONE {
-        if std.bytes.eq(t.name(at), name) { return at }
-        at = t.dirs[at.to_u64()].next
-    }
-    NONE
+    let want = t.names.find(name)
+    if want == NONE { return NONE }
+    let at = t.first(up)
+    while at != NONE && t.name_id(at) != want { at = t.next(at) }
+    at
 }
 
 /// The deepest indexed folder on `path`, and whether that is the whole path.
@@ -163,8 +325,8 @@ priv fn add_up(mut t: Tree, from: u32, delta: i64) {
     if delta == 0 { return }
     let at = from
     while at != NONE {
-        t.dirs[at.to_u64()].total += delta
-        at = t.dirs[at.to_u64()].up
+        t.set_total(at, t.total(at) + delta)
+        at = t.up(at)
     }
 }
 
@@ -174,122 +336,195 @@ priv fn drop_tree(mut t: Tree, id: u32) {
     while stack.len() > 0 {
         let at = stack[stack.len() - 1]
         stack.truncate(stack.len() - 1)
-        let d = t.dirs[at.to_u64()]
+        let d = t.dir(at)
         let kid = d.first
-        while kid != NONE { stack.push(kid); kid = t.dirs[kid.to_u64()].next }
+        while kid != NONE { stack.push(kid); kid = t.next(kid) }
         t.files -= d.files.to_u64()
         // Its subfolders have their turn later, so they're all still there.
         if (d.flags & OUT) != 0u8 { t.hidden -= t.own(at) }
         if (d.flags & BLOCKED) != 0u8 { t.blocked -= 1 }
         t.live -= 1
-        t.shelf.forget(at)
-        t.set_mark(at, 0u32)
-        t.dirs[at.to_u64()] = Dir { flags: FREE }
+        t.forget_files(at)
+        t.put_dir(at, Dir { flags: FREE })
+        t.set_flags(at, FREE)
         t.free.push(at)
     }
 }
 
-pub fn Tree.is_free(t: Tree, id: u32) -> bool {
-    id.to_u64() >= t.size() || (t.dirs[id.to_u64()].flags & FREE) != 0u8
-}
+pub fn Tree.is_free(t: Tree, id: u32) -> bool { id.to_u64() >= t.size() || (t.kept_flags(id) & FREE) != 0u8 }
 
-priv fn add_dir(mut t: Tree, up: u32, name: [u8]) -> u32 {
-    let d = Dir { up, name_at: t.names.len().to_u32(), name_len: name.len().to_u16() }
-    for b in name { t.names.push(b) }
+pub fn add_dir(mut t: Tree, up: u32, name: [u8]) -> u32 {
+    let d = Dir { up, name: t.names.add(name) }
     t.live += 1
-    if t.free.len() > 0 {
-        let id = t.free[t.free.len() - 1]
-        t.free.truncate(t.free.len() - 1)
-        t.dirs[id.to_u64()] = d
-        t.shelf.called(id, t.names.len())
-        return id
-    }
-    t.dirs.push(d)
-    t.shelf.called((t.size() - 1).to_u32(), t.names.len())
-    (t.size() - 1).to_u32()
+    if t.free.len() > 0 { let id = t.free.pop() ?? NONE; t.put_dir(id, d); return id }
+    t.push_dir(d)
 }
 
 /// Merges what a lane read. Folders still to list go to `more`: the ones the lane ran out of budget
 /// for, and subfolders a shallow job found that the index didn't have.
 /// Returns how much the total changed.
 pub fn Tree.merge(mut t: Tree, p: Piece, mut more: Vec<u32>) -> i64 {
-    let was = t.dirs[0].total
+    let was = t.total(0u32)
     let ids: Vec<u32> = Vec.with_capacity(p.rows.len())
     for id in p.ids { ids.push(id) }
     while ids.len() < p.rows.len() { ids.push(NONE) }
-    let names = p.names.view_of()
     for r in 0..p.rows.len() {
-        let row = p.rows[r]
         let id = ids[r]
         if id == NONE || t.is_free(id) { continue }
-        if !row.listed { more.push(id); continue }
-        let at = id.to_u64()
-        let had = (t.dirs[at].flags & BLOCKED) != 0u8
-        if row.blocked != had {
-            t.dirs[at].flags = t.dirs[at].flags ^ BLOCKED
-            if row.blocked { t.blocked += 1 } else { t.blocked -= 1 }
-        }
-        // An unreadable folder isn't an empty one. Keep what was known.
-        if row.blocked { continue }
-        t.dirs[at].flags = if row.odd { t.dirs[at].flags | ODD } else { t.dirs[at].flags & ~ODD }
-        let shallow = r < p.deep.len() && !p.deep[r]
-        t.files = t.files + row.files.to_u64() - t.dirs[at].files.to_u64()
-        t.dirs[at].files = row.files
-        // Files are put away by whoever asked for this. A listing without them says so by having fewer.
-        if t.shelf.on && row.to - row.from == row.files { t.shelf.heard.push((id, row.from, row.to)) }
-        let delta = row.own - t.own(id)
-        if (t.dirs[at].flags & OUT) != 0u8 { t.hidden += delta }
-        // Relink the children in listing order. An unchanged folder lists in the same order as last
-        // time, so the next old child is almost always the match.
-        let hint = t.dirs[at].first
-        let old_first = hint
-        let last: u32 = NONE
-        let fresh_first: u32 = NONE
-        let kept: Vec<u32> = []
-        for k in row.kids_from.to_u64()..row.kids_to.to_u64() {
-            let kid = p.rows[k]
-            let name = names[kid.name_at.to_u64()..(kid.name_at + kid.name_len).to_u64()]
-            let found: u32 = NONE
-            if hint != NONE && std.bytes.eq(t.name(hint), name) { found = hint }
-            else if old_first != NONE { found = t.child(id, name) }
-            if found != NONE {
-                hint = t.dirs[found.to_u64()].next
-                t.dirs[found.to_u64()].flags = t.dirs[found.to_u64()].flags | SEEN
-                kept.push(found)
-                // A shallow job leaves known subfolders alone, unless it's another folder that has the name now.
-                let had_mark = t.mark(found)
-                if !shallow || (kid.mark != 0u32 && had_mark != 0u32 && kid.mark != had_mark) { ids[k] = found }
-            } else {
-                let made = add_dir(mut t, id, name)
-                t.dirs[made.to_u64()].flags = SEEN | flags_for(kid.out)
-                ids[k] = made
-                kept.push(made)
-                found = made
-            }
-            if kid.mark != 0u32 && t.mark(found) != kid.mark { t.set_mark(found, kid.mark) }
-        }
-        let gone = old_first
-        while gone != NONE {
-            let after = t.dirs[gone.to_u64()].next
-            if (t.dirs[gone.to_u64()].flags & SEEN) == 0u8 {
-                delta -= t.dirs[gone.to_u64()].total
-                drop_tree(mut t, gone)
-            }
-            gone = after
-        }
-        for kid in kept {
-            t.dirs[kid.to_u64()].flags = t.dirs[kid.to_u64()].flags & ~SEEN
-            t.dirs[kid.to_u64()].next = NONE
-            if last == NONE { fresh_first = kid } else { t.dirs[last.to_u64()].next = kid }
-            last = kid
-        }
-        t.dirs[at].first = fresh_first
-        add_up(mut t, id, delta)
+        if !p.rows[r].listed { more.push(id); continue }
+        t.merge_row(p, r, id, mut ids)
     }
-    t.dirs[0].total - was
+    t.total(0u32) - was
+}
+
+/// Takes in what's in one folder.
+priv fn Tree.merge_row(mut t: Tree, p: Piece, r: u64, id: u32, mut ids: Vec<u32>) {
+    let row = p.rows[r]
+    let names = p.names.view_of()
+    let had = t.flags(id)
+    if row.blocked != ((had & BLOCKED) != 0u8) {
+        had = had ^ BLOCKED
+        if row.blocked { t.blocked += 1 } else { t.blocked -= 1 }
+    }
+    // An unreadable folder isn't an empty one. Keep what was known.
+    if row.blocked { t.set_flags(id, had); return }
+    t.set_flags(id, if row.odd { had | ODD } else { had & ~ODD })
+    let shallow = r < p.deep.len() && !p.deep[r]
+    t.files = t.files + row.files.to_u64() - t.count(id).to_u64()
+    t.set_count(id, row.files)
+    // Files are put away by whoever asked for this. A listing without them says so by having fewer.
+    if t.shelf.on && row.to - row.from == row.files { t.heard.push((id, row.from, row.to)) }
+    // The folders there were, what they're called, and which are still there.
+    let (old, called): (Vec<u32>, Vec<u32>) = ([], [])
+    let kid = t.first(id)
+    let below: i64 = 0
+    while kid != NONE { old.push(kid); called.push(t.name_id(kid)); below += t.total(kid); kid = t.next(kid) }
+    let delta = row.own - (t.total(id) - below)
+    if (had & OUT) != 0u8 { t.hidden += delta }
+    let seen: Vec<bool> = Vec.filled(old.len(), false)
+    // An unchanged folder lists in the same order as last time, so the next old child is almost always the match.
+    let hint: u64 = 0
+    let where_: Option<Map<u32, u64>> = .None
+    let kept: Vec<u32> = Vec.with_capacity((row.kids_to - row.kids_from).to_u64())
+    for k in row.kids_from.to_u64()..row.kids_to.to_u64() {
+        let new = p.rows[k]
+        let name = names[new.name_at.to_u64()..(new.name_at + new.name_len).to_u64()]
+        let at = NOWHERE
+        if hint < old.len() && std.bytes.eq(t.names.at(called[hint]), name) { at = hint }
+        else if old.len() > 0 {
+            let want = t.names.find(name)
+            if want != NONE {
+                if where_ is .None { let all: Map<u32, u64> = Map.new<u32, u64>(); for i in 0..called.len() { all.insert(called[i], i) }; where_ = .Some(move all) }
+                if where_ is .Some(all) { at = all.get(want) ?? NOWHERE }
+            }
+        }
+        let found: u32 = NONE
+        if at != NOWHERE {
+            hint = at + 1
+            seen[at] = true
+            found = old[at]
+            // A shallow job leaves known subfolders alone, unless it's another folder that has the name now.
+            let had_mark = if new.mark != 0u32 { t.mark(found) } else { 0u32 }
+            if !shallow || (new.mark != 0u32 && had_mark != 0u32 && new.mark != had_mark) { ids[k] = found }
+        } else {
+            found = add_dir(mut t, id, name)
+            let how = flags_for(new.out)
+            if how != 0u8 { t.set_flags(found, how) }
+            ids[k] = found
+        }
+        kept.push(found)
+        if new.mark != 0u32 { t.set_mark(found, new.mark) }
+    }
+    for i in 0..old.len() { if !seen[i] { delta -= t.total(old[i]); drop_tree(mut t, old[i]) } }
+    for i in 0..kept.len() { t.set_next(kept[i], if i + 1 < kept.len() { kept[i + 1] } else { NONE }) }
+    t.set_first(id, if kept.len() > 0 { kept[0] } else { NONE })
+    add_up(mut t, id, delta)
+}
+
+/// The same tree with every folder packed, and no names that nobody has.
+/// Files that aren't mapped stay behind.
+pub fn Tree.tight(t: Tree) -> Tree {
+    let p = Packer {}
+    t.each_block({ _from, some => for d in some { p.count(d) } })
+    p.ready()
+    t.each_block({ _from, some => for d in some { p.add(d) } })
+    t.with_packed(p.done())
+}
+/// A tree of these packed folders, whose names are in this one's list.
+pub fn Tree.with_packed(t: Tree, move d: Dense) -> Tree {
+    let out = Tree { root: t.root.clone(), count: d.n, live: t.live, files: t.files, blocked: t.blocked }
+    for k in d.called { let _ = out.names.add(t.names.at(k)) }
+    out.take_packed(move d)
+    out
+}
+/// The names are in the order these folders have them.
+pub fn Tree.take_packed(mut t: Tree, move d: Dense) { d.called = Vec.from_fn(d.called.len(), { i => i.to_u32() }); t.dense.push(move d) }
+pub fn Tree.is_tight(t: Tree) -> bool { t.dense.len() == 1 && t.dense[0].from == 0u32 && t.dense[0].n == t.count && t.rows.len() == 0 }
+
+/// Goes over to a packed copy of itself. Only folders with files that aren't mapped keep a row.
+pub fn Tree.adopt(mut t: Tree, move new: Tree) {
+    let (rows, ids): (Vec<Dir>, Vec<u32>) = ([], [])
+    for r in 0..t.rows.len() {
+        let d = t.rows[r]
+        if d.run == NONE || (d.run & LATE) == 0u32 { continue }
+        d.name = new.names.find(t.names.at(d.name))
+        rows.push(d); ids.push(if t.packed() { t.ids[r] } else { r.to_u32() })
+    }
+    std.mem.swap(mut t.dense, mut new.dense); std.mem.swap(mut t.names, mut new.names)
+    t.rows = []; t.ids = []; t.fresh = []; t.slots = []; t.moved = []; t.news = []; t.leveled = false
+    for r in 0..rows.len() { let _ = t.add_row(ids[r], rows[r]) }
+}
+/// All that's new has been saved.
+pub fn Tree.kept(mut t: Tree) { t.news = []; t.leveled = false; for f in mut t.fresh { f = 0u8 } }
+
+/// Rows get numbers of their own, because packed folders join them.
+pub fn Tree.loosen(mut t: Tree) {
+    if t.packed() { return }
+    let rows = std.mem.take(mut t.rows)
+    for r in 0..rows.len() { let _ = t.add_row(r.to_u32(), rows[r]) }
 }
 
 /// Makes the current sizes the baseline that growth is measured from.
 pub fn Tree.rebase(mut t: Tree) {
-    for d in mut t.dirs { d.base = d.total }
+    for d in mut t.rows { d.base = d.total }
+    for d in mut t.dense { d.level() }
+    t.leveled = true
+}
+
+/// Names, each of them once.
+pub struct Called { pub text: Vec<u8> = [], pub starts: Vec<u32> = [0u32], slots: Vec<u32> = [] }
+
+pub fn Called.many(c: Called) -> u64 { c.starts.len() - 1 }
+pub fn Called.at(c: Called, k: u32) -> [u8] { c.text.view_of()[c.starts[k.to_u64()].to_u64()..c.starts[k.to_u64() + 1].to_u64()] }
+priv fn Called.slot(c: Called, raw: [u8]) -> u64 {
+    let q = hash_of(raw, 0, raw.len()).to_u64() & (c.slots.len() - 1)
+    while c.slots[q] != 0u32 && !std.bytes.eq(c.at(c.slots[q] - 1u32), raw) { q = (q + 1) & (c.slots.len() - 1) }
+    q
+}
+/// The number of a name, or NONE when nothing is called that.
+pub fn Called.find(c: Called, raw: [u8]) -> u32 { if c.slots.len() == 0 { NONE } else { let k = c.slots[c.slot(raw)]; if k == 0u32 { NONE } else { k - 1u32 } } }
+pub fn Called.add(mut c: Called, raw: [u8]) -> u32 {
+    if (c.many() + 1) * 2 > c.slots.len() { c.sort_in(std.num.max(1024u64, c.slots.len() * 2)) }
+    let q = c.slot(raw)
+    if c.slots[q] != 0u32 { return c.slots[q] - 1u32 }
+    for b in raw { c.text.push(b) }
+    c.starts.push(c.text.len().to_u32())
+    c.slots[q] = c.many().to_u32()
+    c.slots[q] - 1u32
+}
+priv fn Called.sort_in(mut c: Called, room: u64) {
+    c.slots = Vec.filled(room, 0u32)
+    for k in 0..c.many() { let q = c.slot(c.at(k.to_u32())); c.slots[q] = (k + 1).to_u32() }
+}
+/// Names that were saved: how long each is, and all of them. Nothing when that doesn't fit together, or when one is there twice.
+pub fn Called.of(lens: Vec<u32>, text: [u8]) -> Option<Called> {
+    let c = Called { text: std.slice.to_vec(text) }
+    let end: u64 = 0
+    for n in lens { end += n.to_u64(); if end > text.len() { return .None }; c.starts.push(end.to_u32()) }
+    if end != text.len() { return .None }
+    let room: u64 = 1024
+    while room < (lens.len() + 1) * 2 { room *= 2 }
+    c.sort_in(room)
+    for k in 0..c.many() { if c.find(c.at(k.to_u32())) != k.to_u32() { return .None } }
+    .Some(move c)
 }

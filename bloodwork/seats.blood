@@ -52,69 +52,84 @@ pub fn Index.dev_of(ix: Index, id: u32) -> u32 {
     0u32
 }
 
-priv fn moved_id(l: u32, top: u32, by: u32) -> u32 { if l == NONE { NONE } else if l == 0u32 { top } else { l + by } }
-
 /// Adds a whole tree as a place, or an empty one.
 pub fn Tree.graft(mut t: Tree, path: str, more: Option<Tree>) -> u32 {
-    let id = add_dir(mut t, 0u32, std.bytes.of_str(path))
+    // Behind all others, so the folders of a tree that comes with it keep their order.
+    let id = t.push_dir(Dir { up: 0u32, name: t.names.add(std.bytes.of_str(path)) })
+    t.live += 1
     // Places keep the order they were chosen in.
-    if t.first(0u32) == NONE { t.dirs[0].first = id } else {
+    if t.first(0u32) == NONE { t.set_first(0u32, id) } else {
         let last = t.first(0u32)
         while t.next(last) != NONE { last = t.next(last) }
-        t.dirs[last.to_u64()].next = id
+        t.set_next(last, id)
     }
-    let .Some(m) = more else { return id }
-    let (by, names) = (t.size().to_u32() - 1u32, t.names.len().to_u32())
-    for b in m.names { t.names.push(b) }
-    let top = m.dir(0u32)
-    let at = id.to_u64()
-    t.dirs[at].total = top.total; t.dirs[at].base = top.base; t.dirs[at].files = top.files; t.dirs[at].flags = top.flags; t.dirs[at].first = moved_id(top.first, id, by)
-    for i in 1..m.dirs.len() {
-        let d = m.dir(i.to_u32())
-        d.up = moved_id(d.up, id, by); d.first = moved_id(d.first, id, by); d.next = moved_id(d.next, id, by); d.name_at = d.name_at + names
-        t.dirs.push(d)
-        let mark = m.mark(i.to_u32())
-        if mark != 0u32 { t.set_mark((t.size() - 1).to_u32(), mark) }
-    }
-    for f in m.free { t.free.push(f + by) }
+    let .Some(given) = more else { return id }
+    let top = given.dir(0u32)
+    let m = if given.is_tight() { given.clone() } else { given.tight() }
+    let d = std.mem.replace(mut m.dense[0], Dense {})
+    let names = Vec.from_fn(m.names.many(), { k => t.names.add(m.names.at(k.to_u32())) })
+    d.rename(names)
+    d.from = id
+    // The new place is the first of them, and only its row says where it belongs.
+    t.loosen()
+    t.count = id.to_u64() + d.n
+    t.dense.push(move d)
+    top.up = 0u32; top.name = t.name_id(id)
+    top.first = if top.first == NONE { NONE } else { top.first + id }
+    top.run = NONE
+    t.put_dir(id, top)
+    for f in m.free { t.free.push(f + id) }
     t.live += m.live - 1
     t.files += m.files
     t.blocked += m.blocked
-    t.dirs[0].total += top.total
-    t.dirs[0].base += top.base
+    t.set_total(0u32, t.total(0u32) + top.total)
+    t.set_base(0u32, t.base(0u32) + top.base)
     id
+}
+
+/// A folder and all below it, those of the same parent one after the other.
+pub fn Tree.level_order(t: Tree, top: u32) -> Vec<u32> {
+    let out: Vec<u32> = [top]
+    let i: u64 = 0
+    while i < out.len() { let kid = t.first(out[i]); while kid != NONE { out.push(kid); kid = t.next(kid) }; i += 1 }
+    out
 }
 
 /// One place as an index of its own, as it's saved.
 pub fn Tree.part(t: Tree, id: u32) -> Tree {
-    let out = Tree { root: std.slice.to_vec(t.name(id)) }
-    let top = t.dir(id)
-    out.dirs.push(Dir { total: top.total, base: top.base, files: top.files, flags: top.flags })
-    out.live = 1
-    out.files = top.files.to_u64()
-    if (top.flags & BLOCKED) != 0u8 { out.blocked = 1 }
-    let todo: Vec<(u32, u32)> = [(id, 0u32)]
-    let next: u64 = 0
-    while next < todo.len() {
-        let (from, to) = todo[next]
-        next += 1
-        let kid = t.first(from)
-        let last: u32 = NONE
-        while kid != NONE {
-            let d = t.dir(kid)
-            let made = out.dirs.len().to_u32()
-            out.dirs.push(Dir { total: d.total, base: d.base, up: to, name_at: out.names.len().to_u32(), files: d.files, name_len: d.name_len, flags: d.flags })
-            for b in t.name(kid) { out.names.push(b) }
-            if t.mark(kid) != 0u32 { out.set_mark(made, t.mark(kid)) }
-            if last == NONE { out.dirs[to.to_u64()].first = made } else { out.dirs[last.to_u64()].next = made }
-            last = made
-            out.live += 1
-            out.files += d.files.to_u64()
-            if (d.flags & BLOCKED) != 0u8 { out.blocked += 1 }
-            if d.first != NONE { todo.push((kid, made)) }
-            kid = d.next
+    let order = t.level_order(id)
+    let none = t.names.find([])
+    let (p, files, blocked) = (Packer {}, 0u64, 0u64)
+    let ups: Vec<u32> = []
+    for turn in 0..2 {
+        // Where the next folder's own ones are: right behind all that came before.
+        let below: u64 = 1
+        for i in 0..order.len() {
+            let d = t.dir(order[i])
+            d.flags = d.flags & ~(QUEUED | OUT | WAY)
+            d.run = NONE
+            if turn == 0 {
+                files += d.files.to_u64()
+                if (d.flags & BLOCKED) != 0u8 { blocked += 1 }
+                if i == 0 { d.name = none }
+                p.count(d)
+                continue
+            }
+            let many: u64 = 0
+            let kid = d.first
+            while kid != NONE { ups.push(i.to_u32()); many += 1; kid = t.next(kid) }
+            d.first = if many > 0 { below.to_u32() } else { NONE }
+            below += many
+            d.up = if i == 0 { NONE } else { ups[i - 1] }
+            d.next = if i == 0 || d.next == NONE { NONE } else { i.to_u32() + 1u32 }
+            if i == 0 { d.name = none }
+            p.add(d)
         }
+        if turn == 0 { p.ready() }
     }
+    let out = t.with_packed(p.done())
+    out.root = std.slice.to_vec(if id == 0u32 { t.root.view_of() } else { t.name(id) })
+    out.live = order.len(); out.files = files; out.blocked = blocked
     out
 }
 
@@ -335,6 +350,7 @@ pub fn save_seats(live: Mutex<Live>) -> bool needs { std.sys.Fs } {
         if !saved { fine = false }
         live.with { mut l => l.seats[k].stamp = stamp; l.seats[k].dirty = !saved }
     }
+    live.with { mut l => l.index.tree.adopt(move all) }
     fine
 }
 

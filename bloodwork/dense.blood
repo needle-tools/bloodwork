@@ -1,0 +1,240 @@
+/// Folders packed tight, about 6 bytes for each. Only reading: whoever changes one keeps it apart, see `tree.blood`.
+/// It relies on what's usual. Folders of the same parent mostly come one after the other, few have folders in them,
+/// and many have the same names and sizes.
+namespace bloodwork
+
+pub struct Dense {
+    pub n: u64 = 0
+    /// Its folders have the numbers from here on. Inside, they count from 0.
+    pub from: u32 = 0u32
+    /// Their files come after those of other places, see `Dir.run`.
+    pub runs_from: u32 = 0u32
+    /// Where the parent isn't the one of the folder before, and which it is.
+    ups: Few = Few {}
+    firsts: Few = Few {}
+    /// Where the next one in the same parent isn't simply the next one: 0 for none, or 1 more than which.
+    nexts: Few = Few {}
+    /// Sizes and names by how many have them, so the usual ones have small numbers.
+    sizes: Vec<i64> = []
+    totals: Slim = Slim {}
+    called: Vec<u32> = []
+    names: Slim = Slim {}
+    /// Where the baseline isn't the size.
+    bases: Few = Few {}
+    files: Slim = Slim {}
+    /// How far each mark is from the one before, and the first of each block.
+    marks: Slim = Slim {}
+    marks_at: Vec<u32> = []
+    flags: Few = Few {}
+    /// How far its run is from its own number. Without any, no files are known.
+    pub runs: Slim = Slim {}
+}
+
+@inline(always) priv fn shifted(x: u32, by: u32) -> u32 { if x == NONE { NONE } else { x + by } }
+
+pub fn Dense.up(d: Dense, i: u64) -> u32 { shifted(d.ups.list.at(d.ups.upto(i) - 1), d.from) }
+pub fn Dense.first(d: Dense, i: u64) -> u32 { if d.firsts.has(i) { d.firsts.list.at(d.firsts.upto(i) - 1) + d.from } else { NONE } }
+pub fn Dense.next(d: Dense, i: u64) -> u32 {
+    if !d.nexts.has(i) { return i.to_u32() + 1u32 + d.from }
+    let x = d.nexts.list.at(d.nexts.upto(i) - 1)
+    if x == 0u32 { NONE } else { x - 1u32 + d.from }
+}
+pub fn Dense.total(d: Dense, i: u64) -> i64 { d.sizes[d.totals.at(i).to_u64()] }
+pub fn Dense.base(d: Dense, i: u64) -> i64 { if d.bases.has(i) { d.sizes[d.bases.list.at(d.bases.upto(i) - 1).to_u64()] } else { d.total(i) } }
+pub fn Dense.name(d: Dense, i: u64) -> u32 { d.called[d.names.at(i).to_u64()] }
+pub fn Dense.count(d: Dense, i: u64) -> u32 { d.files.at(i) }
+pub fn Dense.flag(d: Dense, i: u64) -> u8 { if d.flags.has(i) { d.flags.list.at(d.flags.upto(i) - 1).to_u8() } else { 0u8 } }
+pub fn Dense.run(d: Dense, i: u64) -> u32 { if d.runs.n == 0 { return NONE }; shifted(span_back(d.runs.at(i), i), d.runs_from) }
+pub fn Dense.mark(d: Dense, i: u64) -> u32 {
+    let near: [u32; 128] = [0u32; 128]
+    let k = i % BLOCK
+    d.marks.fill(i - k, mut near[0..(k + 1)])
+    let m = d.marks_at[i / BLOCK]
+    for j in 0..(k + 1) { m = m.wrapping_add(unfold(near[j])) }
+    m
+}
+/// Steps up and down as numbers that are small when the step is.
+@inline(always) priv fn folded(x: u32) -> u32 { if x < 0x8000_0000u32 { x << 1u32 } else { (~x << 1u32) | 1u32 } }
+@inline(always) priv fn unfold(x: u32) -> u32 { if (x & 1u32) == 0u32 { x >> 1u32 } else { ~(x >> 1u32) } }
+
+/// How far number `x` is from its place `i`, which is about the same for many in a row, or NONE for none. And back.
+@inline(always) pub fn span_to(x: u32, i: u64) -> u32 { if x == NONE { NONE } else { folded(x.wrapping_sub(i.to_u32())) } }
+@inline(always) pub fn span_back(far: u32, i: u64) -> u32 { if far == NONE { NONE } else { unfold(far).wrapping_add(i.to_u32()) } }
+
+pub fn Dense.dir(d: Dense, i: u64) -> Dir {
+    Dir { total: d.total(i), base: d.base(i), up: d.up(i), first: d.first(i), next: d.next(i), name: d.name(i), files: d.count(i), mark: d.mark(i), run: d.run(i), flags: d.flag(i) }
+}
+
+/// Goes through the ones that have something, one after the other.
+priv struct Steps { at: u64, have: u64 = 0xFFFF_FFFF_FFFF_FFFF, some: [u32; 128] }
+priv fn Few.steps(f: Few, from: u64) -> Steps { Steps { at: if from < f.n { f.upto(from) - (if f.has(from) { 1 } else { 0 }) } else { 0 }, some: [0u32; 128] } }
+@inline(always) priv fn Steps.next(mut s: Steps, f: Few) -> u32 {
+    if s.have != s.at / BLOCK { s.have = s.at / BLOCK; let n = std.num.min(BLOCK, f.list.n - s.have * BLOCK); f.list.fill(s.have * BLOCK, mut s.some[0..n]) }
+    s.at += 1
+    s.some[(s.at - 1) % BLOCK]
+}
+
+/// All that's known of the folders `from` and on, as many as fit. `from` begins a block. It's much faster than one by one.
+pub fn Dense.fill(d: Dense, from: u64, mut out: [Dir]) {
+    if out.len == 0 { return }
+    let (total, name, files, mark, run): ([u32; 128], [u32; 128], [u32; 128], [u32; 128], [u32; 128]) = ([0u32; 128], [0u32; 128], [0u32; 128], [0u32; 128], [0u32; 128])
+    let (ups, firsts, nexts, bases, flags) = (d.ups.steps(from), d.firsts.steps(from), d.nexts.steps(from), d.bases.steps(from), d.flags.steps(from))
+    let up = d.up(from)
+    let k: u64 = 0
+    while k < out.len {
+        let n = std.num.min(BLOCK, out.len - k)
+        d.totals.fill(from + k, mut total[0..n]); d.names.fill(from + k, mut name[0..n]); d.files.fill(from + k, mut files[0..n]); d.marks.fill(from + k, mut mark[0..n])
+        if d.runs.n > 0 { d.runs.fill(from + k, mut run[0..n]) } else { for j in 0..n { run[j] = NONE } }
+        let m = d.marks_at[(from + k) / BLOCK]
+        for j in 0..n {
+            let i = from + k + j
+            if d.ups.has(i) { up = shifted(ups.next(d.ups), d.from) }
+            m = m.wrapping_add(unfold(mark[j]))
+            let size = d.sizes[total[j].to_u64()]
+            let r = run[j]
+            out[k + j] = Dir {
+                total: size
+                base: if d.bases.has(i) { d.sizes[bases.next(d.bases).to_u64()] } else { size }
+                up
+                first: if d.firsts.has(i) { firsts.next(d.firsts) + d.from } else { NONE }
+                next: if d.nexts.has(i) { let x = nexts.next(d.nexts); if x == 0u32 { NONE } else { x - 1u32 + d.from } } else { i.to_u32() + 1u32 + d.from }
+                name: d.called[name[j].to_u64()]
+                files: files[j]
+                mark: m
+                run: shifted(span_back(r, i), d.runs_from)
+                flags: if d.flags.has(i) { flags.next(d.flags).to_u8() } else { 0u8 }
+            }
+        }
+        k += n
+    }
+}
+
+/// Parents of the folders `from` and on, as many as fit. It's much faster than one by one.
+pub fn Dense.fill_ups(d: Dense, from: u64, mut out: [u32]) {
+    if out.len == 0 { return }
+    let (steps, up) = (d.ups.steps(from), d.up(from))
+    for i in 0..out.len { if d.ups.has(from + i) { up = shifted(steps.next(d.ups), d.from) }; out[i] = up }
+}
+/// The same for their names. `from` begins a block.
+pub fn Dense.fill_names(d: Dense, from: u64, mut out: [u32]) { d.names.fill(from, mut out); for i in 0..out.len { out[i] = d.called[out[i].to_u64()] } }
+
+/// And where their files are.
+pub fn Dense.fill_runs(d: Dense, from: u64, mut out: [u32]) {
+    if d.runs.n == 0 { for i in 0..out.len { out[i] = NONE }; return }
+    d.runs.fill(from, mut out)
+    for i in 0..out.len { out[i] = shifted(span_back(out[i], from + i), d.runs_from) }
+}
+
+/// All sizes are the baseline from now on.
+pub fn Dense.level(mut d: Dense) { let f = Few {}; for _i in 0..d.n { f.skip() }; f.close(); d.bases = move f }
+/// The names are in another list now: `to` has the new number of each.
+pub fn Dense.rename(mut d: Dense, to: Vec<u32>) { for x in mut d.called { x = to[x.to_u64()] } }
+/// The ones that aren't in use.
+pub fn Dense.unused(d: Dense) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let all = d.flags.each()
+    for k in 0..all.len() { if (d.flags.list.at(k).to_u8() & FREE) != 0u8 { out.push(all[k] + d.from) } }
+    out
+}
+pub fn Dense.bytes(d: Dense) -> u64 {
+    let n = d.sizes.len() * 8 + (d.marks_at.len() + d.called.len()) * 4
+    for s in [d.totals.bytes(), d.names.bytes(), d.files.bytes(), d.marks.bytes(), d.runs.bytes(), d.ups.bytes(), d.firsts.bytes(), d.nexts.bytes(), d.bases.bytes(), d.flags.bytes()] { n += s }
+    n
+}
+
+// ---- Packing ----
+
+/// Counts how often each number is there.
+priv struct Census { keys: Vec<i64> = [], often: Vec<u32> = [], slots: Vec<u32> = [], codes: Vec<u32> = [] }
+priv fn place_of(x: i64, room: u64) -> u64 { let h = x.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64); (h ^ (h >> 32u32)) & (room - 1) }
+priv fn Census.find(c: Census, x: i64) -> u64 {
+    let q = place_of(x, c.slots.len())
+    while c.slots[q] != 0u32 && c.keys[(c.slots[q] - 1u32).to_u64()] != x { q = (q + 1) & (c.slots.len() - 1) }
+    q
+}
+priv fn Census.add(mut c: Census, x: i64) {
+    if (c.keys.len() + 1) * 2 > c.slots.len() {
+        c.slots = Vec.filled(std.num.max(1024u64, c.slots.len() * 4), 0u32)
+        for k in 0..c.keys.len() { let q = c.find(c.keys[k]); c.slots[q] = (k + 1).to_u32() }
+    }
+    let q = c.find(x)
+    if c.slots[q] == 0u32 { c.keys.push(x); c.often.push(1u32); c.slots[q] = c.keys.len().to_u32() } else { let k = (c.slots[q] - 1u32).to_u64(); c.often[k] += 1u32 }
+}
+/// Gives small codes to the ones that are there often, and returns who has which.
+priv fn Census.rank(mut c: Census) -> Vec<i64> {
+    let (order, codes) = by_often(c.often)
+    c.codes = move codes
+    order.map({ k => c.keys[k.to_u64()] })
+}
+priv fn Census.code(c: Census, x: i64) -> u32 { c.codes[(c.slots[c.find(x)] - 1u32).to_u64()] }
+priv fn by_often(often: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    let order: Vec<u32> = []
+    for k in 0..often.len() { if often[k] > 0u32 { order.push(k.to_u32()) } }
+    order.sort_by_key({ k => -often[k.to_u64()].to_i64() })
+    let codes: Vec<u32> = Vec.filled(often.len(), 0u32)
+    for i in 0..order.len() { codes[order[i].to_u64()] = i.to_u32() }
+    (order, codes)
+}
+
+/// Packs folders. Where files that aren't mapped are isn't packed, that's in `rows`. All of them are shown to it twice, in the same order: first `count`, then `ready`, then `add`, and then `done`.
+pub struct Packer { d: Dense = Dense {}, sizes: Census = Census {}, names: Vec<u32> = [], name_codes: Vec<u32> = [], up: u32 = NONE, mark: u32 = 0u32 }
+
+pub fn Packer.count(mut p: Packer, d: Dir) {
+    p.sizes.add(d.total)
+    if d.base != d.total { p.sizes.add(d.base) }
+    while p.names.len() <= d.name.to_u64() { p.names.push(0u32) }
+    p.names[d.name.to_u64()] += 1u32
+}
+pub fn Packer.ready(mut p: Packer) {
+    p.d.sizes = p.sizes.rank()
+    let (order, codes) = by_often(std.mem.take(mut p.names))
+    p.d.called = move order
+    p.name_codes = move codes
+}
+pub fn Packer.add(mut p: Packer, d: Dir) {
+    let i = p.d.n
+    if i == 0 || d.up != p.up { p.d.ups.push(d.up); p.up = d.up } else { p.d.ups.skip() }
+    if d.first == NONE { p.d.firsts.skip() } else { p.d.firsts.push(d.first) }
+    if d.next == NONE { p.d.nexts.push(0u32) } else if d.next.to_u64() == i + 1 { p.d.nexts.skip() } else { p.d.nexts.push(d.next + 1u32) }
+    p.d.totals.push(p.sizes.code(d.total))
+    if d.base == d.total { p.d.bases.skip() } else { p.d.bases.push(p.sizes.code(d.base)) }
+    p.d.names.push(p.name_codes[d.name.to_u64()])
+    p.d.files.push(d.files)
+    if i % BLOCK == 0 { p.d.marks_at.push(d.mark); p.mark = d.mark }
+    p.d.marks.push(folded(d.mark.wrapping_sub(p.mark)))
+    p.mark = d.mark
+    if d.flags == 0u8 { p.d.flags.skip() } else { p.d.flags.push(d.flags.to_u32()) }
+    p.d.runs.push(if d.run == NONE || (d.run & LATE) != 0u32 { NONE } else { span_to(d.run, i) })
+    p.d.n += 1
+}
+pub fn Packer.done(mut p: Packer) -> Dense {
+    let d = std.mem.replace(mut p.d, Dense {})
+    d.ups.close(); d.firsts.close(); d.nexts.close(); d.bases.close(); d.flags.close()
+    d.totals.close(); d.names.close(); d.files.close(); d.marks.close(); d.runs.close()
+    // Files aren't kept, or none are mapped.
+    if d.runs.bytes() == (d.runs.n + BLOCK - 1) / BLOCK * 12 && d.n > 0 && d.runs.at(0) == NONE { d.runs = Slim {} }
+    d
+}
+
+// ---- On disk ----
+
+/// Where files are isn't in it: that's in the note about files, see `shelf.blood`.
+pub fn Dense.put(d: Dense, mut b: std.bytes.Bytes) {
+    b.push_u64_le(d.n)
+    b.push_u64_le(d.sizes.len())
+    for x in d.sizes { b.push_u64_le(x.to_u64()) }
+    put_all(mut b, d.marks_at)
+    d.ups.put(mut b); d.firsts.put(mut b); d.nexts.put(mut b); d.bases.put(mut b); d.flags.put(mut b)
+    d.totals.put(mut b); d.names.put(mut b); d.files.put(mut b); d.marks.put(mut b)
+}
+pub fn Eye.dense(mut e: Eye, raw: [u8]) -> Dense {
+    let n = e.whole(raw)
+    if n == 0 || n >= NONE.to_u64() { e.ok = false; return Dense {} }
+    let sizes = e.count(raw)
+    let (a, z) = e.span(raw, sizes * 8)
+    let d = Dense { n, sizes: Vec.from_fn((z - a) / 8, { i => std.bytes.load_u64_le(raw, a + i * 8).to_i64() }), marks_at: e.all(raw) }
+    d.ups = e.few(raw, n); d.firsts = e.few(raw, n); d.nexts = e.few(raw, n); d.bases = e.few(raw, n); d.flags = e.few(raw, n)
+    d.totals = e.slim(raw, n); d.names = e.slim(raw, n); d.files = e.slim(raw, n); d.marks = e.slim(raw, n)
+    if d.marks_at.len() != (n + BLOCK - 1) / BLOCK || (e.ok && !d.ups.has(0)) { e.ok = false }
+    d
+}
