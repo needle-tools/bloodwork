@@ -63,9 +63,9 @@ pub fn Tree.sums_up(t: Tree, mut sums: Vec<i64>) {
 }
 
 /// Looks for the words in everything there is.
-pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool, most: u64 = LISTED) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool, most: u64 = LISTED, naming: bool = true) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let began = std.perf.now_ns()
-    let out = Sought { query: query.clone(), early: !t.shelf.on || t.nameless() * 20 > t.live }
+    let out = Sought { query: query.clone(), early: !t.shelf.on || (naming && t.nameless() * 20 > t.live) }
     let w = Wish.read(query, now, home)
     if !w.any() { return out }
     w.within = l.within.clone()
@@ -126,15 +126,16 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
         let now = std.perf.now_ns()
         let stale = now - calm_at > 60_000_000_000
         let uses = if stale { study.with { mut s => s.uses() } } else { [] }
+        let today = std.time.wall_ns() / 1_000_000_000
+        // Which folders are full of other people's files, and which projects are in use, hardly changes.
+        if stale { known = uses.clone() }
+        if stale || lay.calm.len() == 0 { lay = lay_by_turns(live, known, today); calm_at = now }
         let found: Option<Sought> = live.with { mut l =>
-            let today = std.time.wall_ns() / 1_000_000_000
-            // Which folders are full of other people's files, and which projects are in use, hardly changes.
-            if stale { known = uses.clone() }
-            if lay.calm.len() != l.index.tree.size() || stale { lay = l.index.tree.lay(known, today); calm_at = now }
+            lay.add_new(l.index.tree)
             lay.within = within.clone()
             // Only the map waits for what it shows itself, whatever someone types next.
             lay.turn = if light { .None } else { .Some(turn) }
-            if words == "" { .None } else { .Some(l.index.tree.seek_files(words, lay, today, home, light, most)) }
+            if words == "" { .None } else { .Some(l.index.tree.seek_files(words, lay, today, home, light, most, l.naming)) }
         }
         if found is .None || is_late(lay.turn) { continue }
         study.with { mut s => s.sought = move found }

@@ -118,28 +118,31 @@ pub fn path_str(t: Tree, id: u32) -> str {
 
 /// Checkouts are the folders with a `.git` folder in them. Linked worktrees have a `.git` file
 /// instead, so each repository shows up once.
-pub fn find_projects(t: Tree) -> Vec<Project> {
-    let out: Vec<Project> = []
-    let todo: Vec<u32> = [0u32]
-    let next: u64 = 0
-    while next < todo.len() {
-        let id = todo[next]
-        next += 1
+pub fn find_projects(t: Tree) -> Vec<Project> { let w = Walk {}; while t.walk_on(mut w) {}; std.mem.take(mut w.found) }
+/// The way through all folders that can have some, and what was found so far.
+pub struct Walk { pub found: Vec<Project> = [], todo: Vec<u32> = [0u32], next: u64 = 0 }
+/// Looks into some more folders. Says whether any are left.
+pub fn Tree.walk_on(t: Tree, mut w: Walk) -> bool {
+    let (to, seen) = (std.num.min(w.todo.len(), w.next + 2048), 0u64)
+    while w.next < to && seen < 16_384 {
+        let id = w.todo[w.next]
+        w.next += 1
         let has_git = false
         let at = t.first(id)
         while at != NONE {
             let name = t.name(at)
             if std.bytes.eq(name, b".git") { has_git = true }
-            if !skipped(name) && !t.shut(at) { todo.push(at) }
+            if !skipped(name) && !t.shut(at) { w.todo.push(at) }
             at = t.next(at)
+            seen += 1
         }
         if has_git {
             let path = path_str(t, id)
             let name = if id == 0u32 { path.clone() } else { std.text.from_utf8_lossy(t.name(id)) }
-            out.push(Project { id, path, name, bytes: t.total(id) })
+            w.found.push(Project { id, path, name, bytes: t.total(id) })
         }
     }
-    out
+    w.next < w.todo.len()
 }
 
 /// Finds submodules, and reads whose each checkout is. A submodule that's a copy of a checkout seen

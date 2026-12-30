@@ -225,25 +225,47 @@ priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16
     m
 }
 
-/// How much a folder is somebody's own, from 100 at the top down to 1, whatever is looked for.
-pub fn Tree.calmness(t: Tree) -> Vec<u8> {
+/// What it takes to say what folders are worth: the parent and the name of each, which names are other people's, and when each was used last.
+pub struct Grounds { ups: Vec<u32> = [], names: Vec<u32> = [], noisy: Vec<bool> = [], used: Vec<u32> = [] }
+/// `uses` has the folder of each project, and when someone last worked in it, or 0.
+priv fn Tree.grounds(t: Tree, uses: Vec<(str, i64)>) -> Grounds {
     let n = t.size()
-    let out: Vec<u8> = Vec.filled(n, 0u8)
-    let noisy: Vec<bool> = Vec.filled(t.names.many(), false)
-    for x in NOISY { let k = t.names.find(std.bytes.of_str(x)); if k != NONE { noisy[k.to_u64()] = true } }
-    let climb: Vec<(u64, u32, u32)> = []
-    t.each_block({ from, some => for q in 0..some.len {
-        let (at, up, name) = (from + q, some[q].up, some[q].name)
-        while out[at] == 0u8 {
-            if up != NONE && out[up.to_u64()] == 0u8 { climb.push((at, up, name)); at = up.to_u64(); up = t.up(at.to_u32()); name = t.name_id(at.to_u32()); continue }
-            let above = if up == NONE { 100u64 } else { out[up.to_u64()].to_u64() }
-            let loud = up != NONE && above > 40 && noisy[name.to_u64()]
-            out[at] = std.num.max(1u64, if loud { above / 2 - 10 } else if above > 2 { above - 2 } else { 1 }).to_u8()
-            if climb.len() > 0 { let (a, u, k) = climb.pop() ?? (at, up, name); at = a; up = u; name = k }
-        }
-    } })
-    out
+    let g = Grounds { noisy: Vec.filled(t.names.many(), false), used: Vec.filled(n, 0u32) }
+    for x in NOISY { let k = t.names.find(std.bytes.of_str(x)); if k != NONE { g.noisy[k.to_u64()] = true } }
+    for u in uses { let (id, there) = t.locate(std.bytes.of_str(u.0)); if there && id.to_u64() < n { g.used[id.to_u64()] = std.num.max(NEVER, small_time(u.1)) } }
+    g
 }
+/// Looks at some more folders. Says whether any are left.
+priv fn Tree.fill_grounds(t: Tree, mut g: Grounds) -> bool {
+    let from = g.ups.len()
+    // More can have come since.
+    let n = std.num.min(8192u64, std.num.min(g.used.len(), t.size()) - from)
+    for _i in 0..n { g.ups.push(NONE); g.names.push(0u32) }
+    t.fill_ups(from, mut g.ups[from..(from + n)])
+    t.fill_names(from, mut g.names[from..(from + n)])
+    g.ups.len() < g.used.len()
+}
+/// Goes through all of them, each after the one it's in. Almost always that has the smaller number, so there's rarely anything to climb.
+priv fn Grounds.go_down(g: Grounds, with_: |u64, u32| -> ()) {
+    let n = g.ups.len()
+    let done: Vec<bool> = Vec.filled(n, false)
+    let climb: Vec<u64> = []
+    for i in 0..n {
+        let at = i
+        while !done[at] {
+            let up = g.ups[at]
+            // If folders moved while this was put together, one could be inside itself.
+            let odd = up != NONE && (up.to_u64() >= n || climb.len() > n)
+            if !odd && up != NONE && !done[up.to_u64()] { climb.push(at); at = up.to_u64(); continue }
+            with_(at, if odd { NONE } else { up })
+            done[at] = true
+            if climb.len() > 0 { at = climb.pop() ?? at }
+        }
+    }
+}
+
+/// How much a folder is somebody's own, from 100 at the top down to 1, whatever is looked for.
+pub fn Tree.calmness(t: Tree) -> Vec<u8> { t.lay([], 0).calm }
 
 /// Finds what's asked for. `most` is how many files to name, and `sums` whether each folder should say how much of it was found.
 pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { t.look_in_turn(w, most, sums, calm, .None) }
@@ -327,24 +349,24 @@ pub const NEVER: u32 = 1u32
 /// A project that was only ever downloaded has new files, but nobody touched them. So they count as that much older.
 priv const ONLY_THERE: i64 = 90 * DAY
 
-/// `uses` has the folder of each project, and when someone last worked in it, or 0.
-pub fn Tree.lay(t: Tree, uses: Vec<(str, i64)>, now: i64) -> Lay {
-    let out = Lay { calm: t.calmness() }
-    let n = t.size()
-    out.used = Vec.filled(n, 0u32)
-    for u in uses { let (id, there) = t.locate(std.bytes.of_str(u.0)); if there && id.to_u64() < n { out.used[id.to_u64()] = std.num.max(NEVER, small_time(u.1)) } }
-    let done: Vec<bool> = Vec.filled(n, false)
-    let climb: Vec<(u64, u32)> = []
-    t.each_up({ from, ups => for q in 0..ups.len {
-        let (at, up) = (from + q, ups[q])
-        while !done[at] {
-            if up != NONE && !done[up.to_u64()] { climb.push((at, up)); at = up.to_u64(); up = t.up(at.to_u32()); continue }
-            // A module is used with the project it's in.
-            if up != NONE { out.used[at] = std.num.max(out.used[at], out.used[up.to_u64()]) }
-            done[at] = true
-            if climb.len() > 0 { let (a, u) = climb.pop() ?? (at, up); at = a; up = u }
-        }
-    } })
+pub fn Tree.lay(t: Tree, uses: Vec<(str, i64)>, now: i64) -> Lay { let g = t.grounds(uses); while t.fill_grounds(mut g) {}; g.lay(now) }
+/// The same, while others can use the index in between.
+pub fn lay_by_turns(live: Mutex<Live>, uses: Vec<(str, i64)>, now: i64) -> Lay needs { std.sys.Clock } {
+    let g = live.with { mut l => l.index.tree.grounds(uses) }
+    by_turns(live, { mut l => l.index.tree.fill_grounds(mut g) })
+    g.lay(now)
+}
+priv fn Grounds.lay(mut g: Grounds, now: i64) -> Lay {
+    let n = g.ups.len()
+    let out = Lay { calm: Vec.filled(n, 0u8), used: std.mem.take(mut g.used) }
+    g.go_down({ at, up =>
+        let above = if up == NONE { 100u64 } else { out.calm[up.to_u64()].to_u64() }
+        let name = g.names[at].to_u64()
+        let loud = up != NONE && above > 40 && name < g.noisy.len() && g.noisy[name]
+        out.calm[at] = std.num.max(1u64, if loud { above / 2 - 10 } else if above > 2 { above - 2 } else { 1 }).to_u8()
+        // A module is used with the project it's in.
+        if up != NONE { out.used[at] = std.num.max(out.used[at], out.used[up.to_u64()]) }
+    })
     out.near = Vec.with_capacity(n)
     for i in 0..n {
         let c = out.calm[i]
@@ -354,6 +376,15 @@ pub fn Tree.lay(t: Tree, uses: Vec<(str, i64)>, now: i64) -> Lay {
         out.near.push(if out.used[i] == 0u32 { 48u8 } else if out.used[i] == NEVER { 41u8 } else if days < 2 { 60u8 } else if days < 8 { 57u8 } else if days < 31 { 54u8 } else if days < 91 { 51u8 } else if days < 366 { 47u8 } else { 43u8 })
     }
     out
+}
+
+/// Folders that came since are worth about as much as the one they're in.
+pub fn Lay.add_new(mut l: Lay, t: Tree) {
+    while l.calm.len() < t.size() {
+        let up = t.up(l.calm.len().to_u32())
+        let at = if up != NONE && up.to_u64() < l.calm.len() { up.to_u64() } else { 0 }
+        l.calm.push(std.num.max(3u8, l.calm[at]) - 2u8); l.near.push(l.near[at]); l.used.push(l.used[at])
+    }
 }
 
 /// When a file was last touched: when it changed, or someone worked in its project after that.

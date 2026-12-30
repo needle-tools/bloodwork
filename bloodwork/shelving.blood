@@ -9,27 +9,35 @@ pub fn Live.take_files(mut l: Live, path: str) needs { FileSys, std.sys.Fs } {
     l.index.tree.keep_files()
     if l.seats.len() == 0 { if l.phase != .Scanning { let stamp = l.index.tree.stamp(l.place); late_note(path, stamp); let _ = l.index.tree.take_note(0u32, path, stamp); l.diary = l.index.tree.read_diary(path, mut l.place) } }
     else { for s in l.seats { if s.stamp != 0 { late_note(s.file, s.stamp); let _ = l.index.tree.take_note(s.id, s.file, s.stamp) } } }
-    l.awaited = l.index.tree.nameless() > 0
-    l.naming = l.awaited || (l.phase != .Scanning && l.index.tree.unmarked())
+    let u = l.index.tree.unnamed()
+    l.awaited = u.ids.len() > 0
+    l.naming = l.awaited || (l.phase != .Scanning && !u.marked && l.index.tree.live > 1)
 }
 
 /// Has folders read again whose files have no names. It's everything if that's most of them, or if folders can't be told apart.
-pub fn Live.name_all(mut l: Live) {
-    if !l.naming || l.phase != .Live || l.index.busy() || l.index.again.len() > 0 { return }
-    if l.asked_names {
-        l.naming = false
-        // Reading everything took a while, so it's saved right away.
-        if l.named_all { l.save_now = true }
-        l.dirty = true
-        for s in mut l.seats { s.dirty = true }
-        l.version += 1
-        return
-    }
+pub fn name_all(live: Mutex<Live>) needs { std.sys.Clock } {
+    if !live.with({ mut l => l.naming_due() }) { return }
+    let u = Unnamed {}
+    by_turns(live, { mut l => l.index.tree.look_unnamed(mut u) })
+    live.with { mut l => l.ask_names(u) }
+}
+/// Whether it has to be found out which ones those are. Once they were read, it's done.
+pub fn Live.naming_due(mut l: Live) -> bool {
+    if !l.naming || l.phase != .Live || l.index.busy() || l.index.again.len() > 0 { return false }
+    if !l.asked_names { return true }
+    l.naming = false
+    // Reading everything took a while, so it's saved right away.
+    if l.named_all { l.save_now = true }
+    l.dirty = true
+    for s in mut l.seats { s.dirty = true }
+    l.version += 1
+    false
+}
+pub fn Live.ask_names(mut l: Live, u: Unnamed) {
     l.asked_names = true
     // Some can't be read, so they never get names. That's no reason to read the whole disk at every start.
-    let some = l.index.tree.nameless()
-    if some > 0 && some < l.index.tree.live / 4 && !l.index.tree.unmarked() {
-        for i in l.index.tree.nameless_ones() { if l.index.can_read(i) { l.index.queue(i, false) } }
+    if u.ids.len() > 0 && u.ids.len() < l.index.tree.live / 4 && (u.marked || l.index.tree.live <= 1) {
+        for i in u.ids { if l.index.can_read(i) { l.index.queue(i, false) } }
         return
     }
     l.named_all = true
@@ -39,15 +47,18 @@ pub fn Live.name_all(mut l: Live) {
 
 /// Writes the mapped files of a place again when much has changed. Returns the number of the ones that aren't needed
 /// once the note is written, or 0.
-priv fn tidy_up(live: Mutex<Live>, top: u32, file: str) -> u64 needs { FileSys, std.sys.Fs, std.sys.Clock } {
-    let chore: Option<Chore> = live.with { mut l => if l.index.tree.shelf.untidy() { .Some(l.index.tree.chore(top)) } else { .None } }
+priv fn tidy_up(live: Mutex<Live>, top: u32, order: Vec<u32>, file: str) -> u64 needs { FileSys, std.sys.Fs, std.sys.Clock } {
+    let chore: Option<Chore> = live.with { mut l => if l.index.tree.shelf.untidy() { .Some(l.index.tree.chore(top, order)) } else { .None } }
     let .Some(c) = chore else { return 0 }
+    by_turns(live, { mut l => l.index.tree.fill_names_of(mut c) })
     let id = std.time.wall_ns().to_u64()
     // Only this thread changes the index, so searches go on in between.
     let written = write_stock(shelf_path(file, id), id, c.old, c.text, c.starts, { mut h => live.with { mut l => l.index.tree.fill_haul(c, mut h) } })
     // Without room on the disk, everything stays in memory.
     let .Some(w) = written else { return 0 }
-    live.with { mut l => l.index.tree.tidied(top, w) }
+    let s = live.with { mut l => l.index.tree.switch_to(top, w) }
+    by_turns(live, { mut l => l.index.tree.switch_on(mut s) })
+    live.with { mut l => l.index.tree.tidied(top, w, mut s) }
 }
 
 /// Writes what's new about files beside the index, which is saved right after this. Not having it costs a reading at the
@@ -56,22 +67,33 @@ pub fn save_files(live: Mutex<Live>, path: str) -> Vec<(str, u64)> needs { FileS
     let out: Vec<(str, u64)> = []
     let all = live.with { mut l => l.shelves(path) }
     for (top, file) in all {
-        let stamp = live.with { mut l => l.stamp_now(top) }
+        let order = if top == 0u32 { [] } else { order_by_turns(live, top) }
+        let stamp = stamp_now(live, top, order)
         if stamp == 0 { continue }
-        let old = tidy_up(live, top, file)
-        let fine = live.with { mut l => l.index.tree.save_note(top, file, stamp) }
+        let old = tidy_up(live, top, order, file)
+        let fine = save_note_by_turns(live, top, order, file, stamp)
         if fine { out.push((file.clone(), old)) } else { std.sys.Stdio.eprintln("Couldn't save the names of files beside $file") }
     }
     out
 }
 
 /// The state that a place will be saved in, or 0 when it won't be.
-priv fn Live.stamp_now(l: Live, top: u32) -> u64 {
-    if l.seats.len() == 0 { return l.index.tree.stamp(l.place) }
-    let .Some(k) = l.seats.find_index({ s => s.id == top }) else { return 0 }
-    if l.seats[k].phase == .Scanning { return 0 }
-    // One that didn't change stays as it was saved.
-    if l.seats[k].dirty { l.index.tree.stamp_at(top, l.seats[k].place) } else { l.seats[k].stamp }
+priv fn stamp_now(live: Mutex<Live>, top: u32, order: Vec<u32>) -> u64 needs { std.sys.Clock } {
+    let known: Option<u64> = live.with { mut l =>
+        if l.seats.len() == 0 { return .Some(l.index.tree.stamp(l.place)) }
+        let .Some(k) = l.seats.find_index({ s => s.id == top }) else { return .Some(0) }
+        if l.seats[k].phase == .Scanning { return .Some(0) }
+        // One that didn't change stays as it was saved.
+        if l.seats[k].dirty { .None } else { .Some(l.seats[k].stamp) }
+    }
+    if known is .Some(n) { return n }
+    let (at, files): (u64, u64) = (0, 0)
+    by_turns(live, { mut l =>
+        let to = std.num.min(order.len(), at + 8192)
+        while at < to { files += l.index.tree.count(order[at]).to_u64(); at += 1 }
+        at < order.len()
+    })
+    live.with { mut l => let .Some(k) = l.seats.find_index({ s => s.id == top }) else { return 0 }; l.index.tree.stamp_at(order, files, l.seats[k].place) }
 }
 
 /// The indexes are saved. What only the last ones needed can go.

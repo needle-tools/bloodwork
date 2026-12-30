@@ -89,9 +89,19 @@ pub fn Tree.graft(mut t: Tree, path: str, more: Option<Tree>) -> u32 {
 
 /// A folder and all below it, those of the same parent one after the other.
 pub fn Tree.level_order(t: Tree, top: u32) -> Vec<u32> {
-    let out: Vec<u32> = [top]
-    let i: u64 = 0
-    while i < out.len() { let kid = t.first(out[i]); while kid != NONE { out.push(kid); kid = t.next(kid) }; i += 1 }
+    let (out, at): (Vec<u32>, u64) = ([top], 0)
+    while t.more_below(mut out, mut at) {}
+    out
+}
+/// The same, a bit at a time: adds what's in the folders from `at` on. Says whether there's more.
+priv fn Tree.more_below(t: Tree, mut out: Vec<u32>, mut at: u64) -> bool {
+    let to = std.num.min(out.len(), at + 4096)
+    while at < to { let kid = t.first(out[at]); while kid != NONE { out.push(kid); kid = t.next(kid) }; at += 1 }
+    at < out.len()
+}
+pub fn order_by_turns(live: Mutex<Live>, top: u32) -> Vec<u32> needs { std.sys.Clock } {
+    let (out, at): (Vec<u32>, u64) = ([top], 0)
+    by_turns(live, { mut l => l.index.tree.more_below(mut out, mut at) })
     out
 }
 
@@ -351,7 +361,7 @@ pub fn save_seats(live: Mutex<Live>) -> bool needs { std.sys.Fs } {
         if !saved { fine = false }
         live.with { mut l => l.seats[k].stamp = stamp; l.seats[k].dirty = !saved }
     }
-    live.with { mut l => l.index.tree.adopt(move all) }
+    live.with { mut l => l.index.tree.adopt(mut all) }
     fine
 }
 

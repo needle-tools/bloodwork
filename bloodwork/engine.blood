@@ -201,10 +201,19 @@ fn take_in(live: Mutex<Live>, pieces: Vec<Vec<Piece>>) needs { FileSys, std.sys.
 }
 priv const HOLD_NS: u64 = 3_000_000
 
+/// Does something with the whole index a bit at a time, so nobody waits long for it. `step` says whether there's more. Only for the
+/// thread that changes it, or for what doesn't mind that it changes in between.
+pub fn by_turns(live: Mutex<Live>, step: |mut Live| -> bool) needs { std.sys.Clock } {
+    // Without a break, whoever waits would never get it.
+    while live.with({ mut l => step(mut l) }) { std.time.sleep(std.time.nanos(50_000)) }
+}
+
 /// Finds the projects and how they use each other. Finding them reads the index, so that part needs
 /// the lock. Reading their files doesn't, and the window can go on.
-priv fn look_for_projects(live: Mutex<Live>, model: Model) -> Projects needs { std.tasks.Tasks, std.sys.Fs } {
-    let all = live.with { mut l => Projects { list: find_projects(l.index.tree) } }
+priv fn look_for_projects(live: Mutex<Live>, model: Model) -> Projects needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let walk = Walk {}
+    by_turns(live, { mut l => l.index.tree.walk_on(mut walk) })
+    let all = Projects { list: std.mem.take(mut walk.found) }
     let owners: Vec<str> = []
     let from: u64 = 0
     while from < all.list.len() {
@@ -268,7 +277,7 @@ fn save_whole(live: Mutex<Live>, path: str) -> bool needs { std.sys.Fs } {
     // Names have other numbers now, so a diary for the last one wouldn't make sense.
     let diary = if fine { Diary.anew(tree, path) } else { Diary {} }
     if fine { drop_diary(path) }
-    live.with { mut l => l.index.tree.adopt(move tree); l.diary = diary }
+    live.with { mut l => l.index.tree.adopt(mut tree); l.diary = diary }
     fine
 }
 
@@ -340,8 +349,8 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             live.with { mut l => l.index.take_drive(move read); l.version += 1; l.changed.clear(); l.all_changed = true }
         }
 
+        name_all(live)
         let (jobs, lanes, sieve) = live.with { mut l =>
-            l.name_all()
             l.index.start_again(std.perf.now_ns() / 1_000_000)
             let lanes: u64 = if l.index.rereading() && l.phase == .Live && !(l.naming && l.awaited) { 1 } else { list_lanes() }
             let out: Vec<Job> = if l.index.busy() { l.index.deal() } else { [] }
