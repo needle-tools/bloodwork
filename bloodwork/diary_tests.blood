@@ -159,3 +159,20 @@ test "when most of the index changed, it's packed again and takes as little as b
         let _ = Mutex.into_inner(move live)
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
+
+test "a saved index is read with what was written down after it" {
+    provide { std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-diary", |dir: str| {
+        let t = Tree.new("/r")
+        let id = add_dir(mut t, 0u32, "ovens")
+        t.set_total(id, 5)
+        let live = Mutex.new(Live { index: Index { tree: move t, dev: 0u32 }, place: Place { event: 4 }, phase: .Live })
+        let index = "$dir/index-1.bin"
+        assert save_whole(live, index)
+        live.with { mut x => x.index.tree.set_total(id, 60); x.place.event = 9 }
+        assert write_entry(live, index)
+        let .Some((got, place)) = open_kept(index) else { assert false; return }
+        assert got.total(id) == 60 && place.event == 9
+        assert open_kept("$dir/nothing.bin") is .None
+        let _ = Mutex.into_inner(move live)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

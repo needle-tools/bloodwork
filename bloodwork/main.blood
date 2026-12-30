@@ -85,8 +85,7 @@ priv fn watch_command(root: str, path: str, seconds: u64) -> u8
 /// the packages they have in different versions.
 priv fn projects_command(root: str, model: str) -> u8 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     // A saved index saves reading the disk.
-    let saved: Vec<u8> = if root.ends_with(".bin") { try { std.sys.Fs.read(root)? } catch { std.sys.IoError { .. } => [] } } else { [] }
-    if Tree.load(saved) is .Some((tree, _place)) { list_projects(tree, model); return 0u8 }
+    if root.ends_with(".bin") { if open_kept(root) is .Some((tree, _place)) { list_projects(tree, model); return 0u8 } }
     let .Some(ix) = Index.open(std.bytes.of_str(root)) else {
         std.sys.Stdio.eprintln("Can't read $root")
         return 1u8
@@ -148,8 +147,7 @@ priv fn embed_command(model: str, texts: str) -> u8 needs { std.sys.Fs, std.sys.
 /// says how long each part takes.
 priv fn study_command(saved: str, model: str, seconds: u64, keep: str) -> u8 needs { EventSys, DesktopSys, LexSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let home = home_path()
-    let raw: Vec<u8> = try { std.sys.Fs.read(saved)? } catch { std.sys.IoError { .. } => [] }
-    let .Some((tree, _place)) = Tree.load(raw) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
+    let .Some((tree, _place)) = open_kept(saved) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
     let all = Projects { list: find_projects(tree) }
     let m = read_model(model)
     let study = Mutex.new(Study {})
@@ -203,8 +201,8 @@ priv fn menu_command(out: str, used: i64, daily: i64, days: i64, saved: str, loo
     }
     DesktopSys.set_growth(g.points().view_of(), g.size, g.alarm(), g.shortage(), std.bytes.of_str(g.text()))
     if saved != "" {
-        let (raw, seen): (Vec<u8>, Vec<u8>) = try { (std.sys.Fs.read(saved)?, std.sys.Fs.read(looked)?) } catch { std.sys.IoError { .. } => return 1u8 }
-        let .Some((t, place)) = Tree.load(raw) else { return 1u8 }
+        let seen: Vec<u8> = try { std.sys.Fs.read(looked)? } catch { std.sys.IoError { .. } => return 1u8 }
+        let .Some((t, place)) = open_kept(saved) else { return 1u8 }
         // What was really on the disk, when that's beside it.
         let was: Vec<u8> = try { std.sys.Fs.read("$looked.growth")? } catch { std.sys.IoError { .. } => [] }
         let real = Growth.unpack(was)
@@ -225,8 +223,7 @@ priv fn menu_command(out: str, used: i64, daily: i64, days: i64, saved: str, loo
 /// `bloodwork places INDEX [all] [DIR]` looks at the places outside of a saved index that tend to grow, and says how
 /// long that takes and how big they are. With DIR they're kept there, for the next time.
 priv fn places_command(saved: str, slow: bool, dir: str) -> u8 needs { DesktopSys, FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    let raw: Vec<u8> = try { std.sys.Fs.read(saved)? } catch { std.sys.IoError { .. } => [] }
-    let .Some((tree, place)) = Tree.load(raw) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
+    let .Some((tree, place)) = open_kept(saved) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
     let live = Mutex.new(Live { index: Index { tree, dev: 0u32 }, place, phase: .Live })
     let study = Mutex.new(Study {})
     let timer = std.time.Timer.start()
