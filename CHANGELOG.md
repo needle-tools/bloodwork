@@ -45,6 +45,9 @@
 - Fixed crashes when pointing at steps, when projects come or go while a session is open, and with emoji or other special characters in messages.
 - Fixed the card of a subagent's overview opening in the wrong place.
 - Fixed missing colours in the code on cards, mostly those of subagents.
+- Fixed words in agent messages overlapping the code after them, or getting cut off at the end of a line (macOS).
+- Fixed subagents at work showing up twice, in the list of steps and below it.
+- Fixed long Codex commands showing up as two steps, and Codex sessions still saying "Reading" while a command runs.
 - Fixed files that a command moved, removed or changed in place showing up as only read.
 - Fixed search patterns with a slash showing up as files.
 - Fixed short freezes while files change outside of projects, and while following a session with thousands of steps.
