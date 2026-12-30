@@ -64,6 +64,8 @@ pub struct Live {
     pub unsaved: bool = false
     /// A scan just finished, and that's too much work to risk losing.
     pub save_now: bool = false
+    /// When it began to catch up, in milliseconds.
+    pub opened: u64 = 0
     ledger: Ledger = Ledger {}
     /// The chosen places when there are several, in the order of their lanes.
     pub seats: Vec<Seat> = []
@@ -75,6 +77,8 @@ pub struct Live {
     /// Files can be looked for only after that, so it goes quickly.
     pub awaited: bool = false
     asked_names: bool = false
+    /// That was everything.
+    named_all: bool = false
 }
 
 /// How long macOS may hold events back to deliver them together.
@@ -90,7 +94,9 @@ priv const LULL_TIMES: u64 = 50
 pub fn lull_ms(gaze: Gaze, spent: u64) -> u64 {
     match gaze { .Away => LULL_AWAY_MS, .Beside => LULL_BESIDE_MS, .Here => std.num.min(spent * LULL_TIMES / 1000, LULL_BESIDE_MS) }
 }
-priv const SAVE_EVERY_MS: u64 = 3_600_000
+priv const SAVE_EVERY_MS: u64 = 14_400_000
+/// What took longer than this to find out is saved right away, instead of being found out again after a crash.
+const CATCH_UP_MS: u64 = 60_000
 priv const RETRY_MS: u64 = 300_000
 priv const EVENT_BYTES: u64 = 4_194_304
 
@@ -154,7 +160,7 @@ pub fn Live.settled(mut l: Live, now_s: i64, now: u64) {
         l.expect = 0
         l.version += 1
     }
-    if l.phase == .CatchingUp && l.ledger.replayed { l.phase = .Live; l.save_now = true; l.version += 1 }
+    if l.phase == .CatchingUp && l.ledger.replayed { l.phase = .Live; if now >= l.opened + CATCH_UP_MS { l.save_now = true }; l.version += 1 }
     // What's read is saved, even if the next start hears of some of it once more.
     if l.ledger.settle(mut l.place.event, now) || l.ledger.heard > l.place.event { l.dirty = true }
 }
@@ -260,6 +266,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         let heard = EventSys.start(root, since, LATENCY_MS) != 0
         live.with { mut l => if since < l.place.event { l.ledger.need = since }; if !heard { l.ledger.deaf(now_ms()) } }
     }
+    live.with { mut l => l.opened = now_ms() }
     let mounted = EventSys.mounts()
     defer { EventSys.stop() }
     let raw = std.bytes.Bytes.zeroed(EVENT_BYTES)

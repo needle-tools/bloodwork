@@ -22,7 +22,8 @@
 ### Improved
 
 - Commands that name no file now show up in the folder they ran in, and files that a script works on show up as well.
-- Bloodwork now writes much less to the disk while agents are at work.
+- Bloodwork now writes far less to the disk, both right after the start and while agents are at work.
+- Bloodwork now needs less memory when you have many agent sessions, and gives it back after reading new ones.
 - The buttons above the map now share one row with the buttons of the window, so lists and panels have more room.
 - The folders of the disk now lie side by side and use the whole window. Before, one big cell was around all of them.
 - The buttons above the map are now evenly spaced, with icons of the same size, and Sessions has a label.

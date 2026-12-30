@@ -35,14 +35,19 @@ test "losing something new while macOS reads its log doesn't keep it from being 
     assert l.ledger.ask(l.place.event, u64.MAX) == 7
 }
 
-test "having caught up is saved at once, and a stop loses nothing while only changed folders wait" {
+test "having caught up is saved at once when it took long, and a stop loses nothing while only changed folders wait" {
     let l = live_with(.CatchingUp)
     let raw = std.bytes.Bytes.new()
     event(mut raw, 5, 0u32, "/r/a/")
     event(mut raw, 5, 0x10u32, "/r")
     l.take_events(raw.view_of(), 100)
     let _ = l.index.deal()
-    l.settled(0, 1000)
+    let quick = live_with(.CatchingUp)
+    quick.opened = 500
+    quick.ledger.replayed = true
+    quick.settled(0, 1000)
+    assert quick.phase == .Live && !quick.save_now
+    l.settled(0, CATCH_UP_MS)
     assert l.phase == .Live && l.dirty && l.save_now && l.may_save(false)
     // This one waits for its reading. The next start hears about it again, since the position is from before it.
     let more = std.bytes.Bytes.new()

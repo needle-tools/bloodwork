@@ -38,3 +38,23 @@ test "only transcripts that are new or changed are looked at again" {
     let f = changed_files(known, now)
     assert !f.contains("/a") && f.contains("/b") && f.contains("/c")
 }
+
+priv fn oven_session(file: str, id: str, parent: str, ended: i64) -> Session { Session { file: file.clone(), id: id.clone(), parent: parent.clone(), ended, title: "$id at $ended", places: ["/w/app/$id.ts"], steps: [Step { at: ended, line: 0, place: 0u32, kind: EDIT }] } }
+
+test "sessions that were read again take the place of the old ones, and all others stay as they are" {
+    let roots: Vec<str> = ["/w/app"]
+    let all: Vec<Session> = [oven_session("/t/d", "d", "", 40), oven_session("/t/c", "c", "", 30), oven_session("/t/b", "b", "c", 20), oven_session("/t/a", "a", "", 10)]
+    let briefs = brief(all, roots)
+    // The oldest goes on, one is gone, and a new one was started by the oldest.
+    let news: Vec<Session> = [oven_session("/t/a", "a", "", 60), oven_session("/t/e", "e", "a", 50)]
+    let its = brief(news, roots)
+    let there: Map<str, bool> = Map.new<str, bool>()
+    for f in ["/t/a", "/t/b", "/t/c", "/t/e"] { there.insert(f.clone(), true) }
+    let _gone = join_sessions(mut all, mut briefs, move news, move its, there)
+    assert all.map({ s => s.id.clone() }) == ["a", "e", "c", "b"]
+    // It's the same as looking at all of them again.
+    let again = brief(all, roots)
+    assert briefs.map({ b => b.title.clone() }) == again.map({ b => b.title.clone() })
+    assert briefs.map({ b => b.kids.clone() }) == again.map({ b => b.kids.clone() }) && briefs[0].kids == [1u64] && briefs[2].kids == [3u64]
+    assert briefs.map({ b => b.inner }) == [false, true, false, true] && briefs.map({ b => b.edits }) == [1u64, 1, 1, 1]
+}

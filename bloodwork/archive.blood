@@ -175,34 +175,68 @@ priv fn named(s: Session) -> str {
 }
 
 pub fn brief(all: Vec<Session>, roots: Vec<str>) -> Vec<Brief> {
+    let at = places_of(roots)
+    let out: Vec<Brief> = []
+    for s in all { out.push(brief_one(s, at, roots)) }
+    relate(all, mut out)
+    out
+}
+
+priv fn places_of(roots: Vec<str>) -> Map<str, u64> {
     let at: Map<str, u64> = Map.new<str, u64>()
     for i in 0..roots.len() { at.insert(roots[i].clone(), i) }
-    let by_id: Map<str, u64> = Map.new<str, u64>()
-    for i in 0..all.len() { if all[i].id != "" { by_id.insert(all[i].id.clone(), i) } }
-    let out: Vec<Brief> = []
-    for s in all {
-        let b = Brief { title: named(s), bare: std.text.trim(s.title) == "", teller: s.teller, began: s.began, ended: s.ended, asks: s.asks.len(), key: mark_of(std.bytes.of_str(s.file)) }
-        let owner: Vec<u64> = []
-        for p in s.places { owner.push(if root_of(at, p) is .Some(k) { k } else { NOWHERE }) }
-        let much: Vec<(u64, u64)> = []
-        for t in s.steps {
-            if t.kind == EDIT || t.kind == REMOVED { b.edits += 1 } else if t.kind == READ { b.reads += 1 } else if t.kind == COMMIT { b.commits += 1 }
-            let k = owner[t.place.to_u64()]
-            if k == NOWHERE { continue }
-            b.did(t.at, k.to_u32(), t.kind)
-            if much.find_index({ m => m.0 == k }) is .Some(i) { much[i].1 += 1 } else { much.push((k, 1)) }
-        }
-        much.sort_by_key({ m => -m.1.to_i64() })
-        for m in much { b.at.push((roots[m.0].clone(), m.1)) }
-        for q in mut b.spells { let k = q.at.to_u64(); q.at = (much.find_index({ m => m.0 == k }) ?? 0).to_u32() }
-        out.push(move b)
+    at
+}
+
+priv fn brief_one(s: Session, at: Map<str, u64>, roots: Vec<str>) -> Brief {
+    let b = Brief { title: named(s), bare: std.text.trim(s.title) == "", teller: s.teller, began: s.began, ended: s.ended, asks: s.asks.len(), key: mark_of(std.bytes.of_str(s.file)) }
+    let owner: Vec<u64> = []
+    for p in s.places { owner.push(if root_of(at, p) is .Some(k) { k } else { NOWHERE }) }
+    let much: Vec<(u64, u64)> = []
+    for t in s.steps {
+        if t.kind == EDIT || t.kind == REMOVED { b.edits += 1 } else if t.kind == READ { b.reads += 1 } else if t.kind == COMMIT { b.commits += 1 }
+        let k = owner[t.place.to_u64()]
+        if k == NOWHERE { continue }
+        b.did(t.at, k.to_u32(), t.kind)
+        if much.find_index({ m => m.0 == k }) is .Some(i) { much[i].1 += 1 } else { much.push((k, 1)) }
     }
+    much.sort_by_key({ m => -m.1.to_i64() })
+    for m in much { b.at.push((roots[m.0].clone(), m.1)) }
+    for q in mut b.spells { let k = q.at.to_u64(); q.at = (much.find_index({ m => m.0 == k }) ?? 0).to_u32() }
+    b
+}
+
+/// Which sessions were started by which others, by their places in the list.
+priv fn relate(all: Vec<Session>, mut out: Vec<Brief>) {
+    let by_id: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..all.len() { out[i].inner = false; out[i].kids.clear(); if all[i].id != "" { by_id.insert(all[i].id.clone(), i) } }
     for i in 0..all.len() {
         if all[i].parent == "" { continue }
         let k = by_id.get(all[i].parent) ?? NOWHERE
         if k != NOWHERE && k != i { out[i].inner = true; out[k].kids.push(i) }
     }
-    out
+}
+
+/// Puts sessions that were read again to the others, with what there's to say about each, the latest first. `there` are
+/// all the files that still exist. Gives back what isn't needed any more, so that nobody waits while it's freed.
+pub fn join_sessions(mut all: Vec<Session>, mut briefs: Vec<Brief>, move news: Vec<Session>, move its: Vec<Brief>, there: Map<str, bool>) -> (Vec<Session>, Vec<Brief>) {
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..all.len() { at.insert(all[i].file.clone(), i) }
+    for i in 0..news.len() {
+        let k = at.get(news[i].file) ?? NOWHERE
+        if k == NOWHERE { all.push(std.mem.replace(mut news[i], Session {})); briefs.push(std.mem.replace(mut its[i], Brief {})) }
+        else { std.mem.swap(mut all[k], mut news[i]); std.mem.swap(mut briefs[k], mut its[i]) }
+    }
+    let order: Vec<u64> = []
+    for i in 0..all.len() { if there.contains(all[i].file) { order.push(i) } }
+    order.sort_by_key({ i => -all[i].ended })
+    let (now, said): (Vec<Session>, Vec<Brief>) = (Vec.with_capacity(order.len()), Vec.with_capacity(order.len()))
+    for i in order { now.push(std.mem.replace(mut all[i], Session {})); said.push(std.mem.replace(mut briefs[i], Brief {})) }
+    relate(now, mut said)
+    // What's left are the ones that are gone.
+    for s in mut all { if s.file != "" { news.push(std.mem.replace(mut s, Session {})) } }
+    std.mem.swap(mut all, mut now); std.mem.swap(mut briefs, mut said)
+    (move news, move its)
 }
 
 /// Something the window wants to read.
@@ -364,6 +398,7 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
     let stale = false
     let heard: u64 = 0
     let keyed: u64 = 0
+    let many = false
     // There may be some that nobody has looked through.
     let look_for_keys = true
     let checkouts: Map<str, str> = Map.new<str, str>()
@@ -379,14 +414,14 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
         if stop || (unsaved && std.perf.now_ns() - saved > SAVE_NS) {
             if unsaved { save_sessions(study, keep); unsaved = false }
             saved = std.perf.now_ns()
-            if stop { return }
+            if stop { save_checked(checked, secrets); return }
         }
         // Which project a path belongs to needs the projects.
         if now_round != round || stale {
             stale = false
             roots = study.with { mut s => s.roots.clone() }
             round = now_round
-            let briefs = brief(sessions_of(study), roots)
+            let briefs = briefs_of(study, roots)
             let its_checked = study.with { mut s => s.checked.clone() }
             flag(mut briefs, its_checked)
             study.with { mut s => if s.round == round { std.mem.swap(mut s.briefs, mut briefs); s.told_of += 1; s.version += 1 } }
@@ -403,25 +438,9 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
             let fresh = study.with { mut s => news_in(s.sessions, now) }
             if fresh > 0 {
                 if fresh > 2_000_000_000 { note(study, "Reading sessions") }
-                let old = sessions_of(study)
-                let news = changed_files(old, now)
-                let (all, _read) = read_transcripts(move old, now, 6, words)
-                // Everyone else's places have been through this.
-                for s in mut all { if news.contains(s.file) { for p in mut s.places { p = main_checkout(p, mut checkouts) } } }
-                // Tens of thousands of folders, and next time there are only a few.
-                checkouts = Map.new<str, str>()
-                for s in mut all { s.understand(model) }
-                let names = try { codex_names(std.sys.Fs.read("${homes.codex}/session_index.jsonl")?) } catch { std.sys.IoError { .. } => Map.new<str, str>() }
-                for s in mut all { if s.teller == .Codex { let n = names.get(s.id) ?? ""; if n != "" { s.title = n.clone() } } }
-                // The window waits for whoever has the study, so only what's finished goes in.
-                let (at_round, its_roots, its_checked) = study.with { mut s => (s.round, s.roots.clone(), s.checked.clone()) }
-                let briefs = brief(all, its_roots)
-                flag(mut briefs, its_checked)
-                // The ones from before come out of there, so that nobody waits while they're freed.
-                study.with { mut s => std.mem.swap(mut s.briefs, mut briefs); std.mem.swap(mut s.sessions, mut all); s.told_of += 1; s.version += 1; if s.round != at_round { round = at_round; stale = true } }
+                if take_news(study, model, homes, now, words, mut checkouts) { stale = true }
                 if fresh > 2_000_000_000 { note(study, "") }
                 tell_menu(study)
-                DesktopSys.trim()
                 DesktopSys.send('c')
                 unsaved = true; look_for_keys = true
                 // Nobody wants to read all of it twice, so a big reading is saved at once.
@@ -446,7 +465,9 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
                 checked = move next
                 study.with { mut s => s.checked = checked.clone(); flag(mut s.briefs, s.checked); s.told_of += 1; s.version += 1 }
                 DesktopSys.send('c')
-                if left == 0 || std.perf.now_ns() - keyed > SAVE_NS { save_checked(checked, secrets); keyed = std.perf.now_ns() }
+                // A big round is saved when it's done, and what an agent wrote since then with everything else.
+                if left > 0 { many = true }
+                if (left == 0 && (many || keyed == 0)) || std.perf.now_ns() - keyed > SAVE_NS { save_checked(checked, secrets); keyed = std.perf.now_ns(); if left == 0 { many = false } }
                 if left > 0 { look_for_keys = true; continue }
             }
         }
@@ -461,12 +482,48 @@ pub fn save_checked(all: Vec<Checked>, file: str) needs { std.sys.Fs } {
     let _ = f.finish()
 }
 
-/// A copy of all sessions, one at a time, or the window would wait for all of them. Only the one who asks changes the
-/// list.
-priv fn sessions_of(study: Mutex<Study>) -> Vec<Session> {
-    let all: Vec<Session> = []
-    for i in 0..study.with({ mut s => s.sessions.len() }) { all.push(study.with { mut s => s.sessions[i].clone() }) }
-    all
+/// Reads what's new in the transcripts. The sessions that didn't change stay where they are: a copy of all of them would
+/// leave holes everywhere that nothing else fits into. Returns whether the projects changed meanwhile.
+priv fn take_news(study: Mutex<Study>, model: Model, homes: Homes, now: Vec<Transcript>, words: str, mut checkouts: Map<str, str>) -> bool needs { UnpackSys, std.tasks.Tasks, std.sys.Fs } {
+    // Only the one who asks changes the list.
+    let old = study.with { mut s => let news = changed_files(s.sessions, now); let out: Vec<Session> = []; for q in s.sessions { if q.old || news.contains(q.file) { out.push(q.clone()) } }; out }
+    let known: Map<str, bool> = Map.new<str, bool>()
+    study.with { mut s => for q in s.sessions { if !q.old { known.insert(q.file.clone(), true) } } }
+    for q in old { known.remove(q.file) }
+    let there: Map<str, bool> = Map.new<str, bool>()
+    let due: Vec<Transcript> = []
+    for t in now { there.insert(t.file.clone(), true); if !known.contains(t.file) { due.push(Transcript { file: t.file.clone(), teller: t.teller, size: t.size, changed: t.changed }) } }
+    let (news, _read) = read_transcripts(move old, due, 6, words)
+    for s in mut news { for p in mut s.places { p = main_checkout(p, mut checkouts) }; s.understand(model) }
+    // Tens of thousands of folders, and next time there are only a few.
+    checkouts = Map.new<str, str>()
+    let names = try { codex_names(std.sys.Fs.read("${homes.codex}/session_index.jsonl")?) } catch { std.sys.IoError { .. } => Map.new<str, str>() }
+    let (at_round, roots, checked) = study.with { mut s => (s.round, s.roots.clone(), s.checked.clone()) }
+    let at = places_of(roots)
+    let its: Vec<Brief> = []
+    for s in news { its.push(brief_one(s, at, roots)) }
+    // The window waits for whoever has the study, so only what's finished goes in, and what's old comes out.
+    let (changed, _gone) = study.with { mut s =>
+        let gone = join_sessions(mut s.sessions, mut s.briefs, move news, move its, there)
+        for i in 0..s.sessions.len() {
+            if s.sessions[i].teller != .Codex { continue }
+            let n = names.get(s.sessions[i].id) ?? ""
+            if n != "" && n != s.sessions[i].title { s.sessions[i].title = n.clone(); s.briefs[i].title = named(s.sessions[i]); s.briefs[i].bare = std.text.trim(n) == "" }
+        }
+        flag(mut s.briefs, checked)
+        s.told_of += 1; s.version += 1
+        (s.round != at_round, gone)
+    }
+    changed
+}
+
+/// What there's to say about each session, one at a time, or the window would wait for all of them.
+priv fn briefs_of(study: Mutex<Study>, roots: Vec<str>) -> Vec<Brief> {
+    let at = places_of(roots)
+    let out: Vec<Brief> = []
+    for i in 0..study.with({ mut s => s.sessions.len() }) { out.push(study.with { mut s => brief_one(s.sessions[i], at, roots) }) }
+    study.with { mut s => relate(s.sessions, mut out) }
+    out
 }
 
 priv fn save_sessions(study: Mutex<Study>, keep: str) needs { std.sys.Fs } {
