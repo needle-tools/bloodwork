@@ -229,6 +229,9 @@ priv fn look_for_projects(live: Mutex<Live>, model: Model) -> Projects needs { s
 }
 
 /// Not having them next time only makes that start slower.
+priv fn read_kept(path: str) -> Vec<u8> needs { std.sys.Fs } { try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] } }
+/// In a function of its own, so the room it was packed in is free again right after.
+priv fn Projects.packed(p: Projects) -> Vec<u8> { p.pack().view_of().to_vec() }
 priv fn write_kept(path: str, raw: Vec<u8>) needs { std.sys.Fs } {
     if path != "" { try { std.sys.Fs.write_atomic(path, raw)? } catch { std.sys.IoError { .. } => {} } }
 }
@@ -299,7 +302,8 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
     // Projects on other disks go by their whole path.
     let root_ = std.text.from_utf8_lossy(root)
     let size: f64 = 0.5
-    let kept: Vec<u8> = try { std.sys.Fs.read(keep)? } catch { std.sys.IoError { .. } => [] }
+    // What's in the file of the projects. They take megabytes, and only whether they're the same matters.
+    let mark = mark_of([])
     let (check, checked) = (false, false)
     let dir = std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(std.bytes.rfind_byte(std.bytes.of_str(path), '/') ?? 0)])
     let growth_at: str = ""
@@ -317,14 +321,16 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             if o.rescan { l.scan_again() }
             o
         }
-        if orders.rescan && kept.len() > 0 { check = true }
+        if orders.rescan && mark != mark_of([]) { check = true }
         if orders.projects {
             size = orders.size
             // Last time's are right almost always. They show at once, and a check follows.
+            let kept = read_kept(keep)
+            mark = mark_of(kept)
             let old: Option<Projects> = if kept.len() > 0 { live.with { mut l => Projects.unpack(kept, l.index.tree) } } else { .None }
             check = old is .Some(_) && !checked
             let all = if old is .Some(p) { p.clone() } else { look_for_projects(live, model) }
-            if old is .None { kept = all.pack().view_of().to_vec(); checked = true; write_kept(keep, kept) }
+            if old is .None { let now = all.packed(); mark = mark_of(now); checked = true; write_kept(keep, now) }
             show_projects(live, move all, root_, size)
         }
         let n = EventSys.take(mut raw.slice_mut(0, EVENT_BYTES))
@@ -376,8 +382,8 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             check = false
             checked = true
             let all = look_for_projects(live, model)
-            let now = all.pack().view_of().to_vec()
-            if !std.bytes.eq(now, kept) { kept = move now; write_kept(keep, kept); show_projects(live, move all, root_, size); continue }
+            let now = all.packed()
+            if mark_of(now) != mark { mark = mark_of(now); write_kept(keep, now); show_projects(live, move all, root_, size); continue }
         }
         let due = live.with { mut l =>
             if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(std.time.wall_ns() / 1_000_000_000, now_ms()) }
