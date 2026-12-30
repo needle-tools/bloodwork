@@ -23,6 +23,9 @@
 
 - Commands that name no file now show up in the folder they ran in, and files that a script works on show up as well.
 - Bloodwork now writes far less to the disk, both right after the start and while agents are at work.
+- Bloodwork now needs about half the memory while it runs.
+- The index now takes a fifth of the space on your disk. The first start converts it, without scanning again.
+- Changes on the disk are now saved every few minutes, so Bloodwork has less to catch up on at the next start.
 - Bloodwork now needs less memory when you have many agent sessions, and gives it back after reading new ones.
 - The buttons above the map now share one row with the buttons of the window, so lists and panels have more room.
 - The folders of the disk now lie side by side and use the whole window. Before, one big cell was around all of them.
