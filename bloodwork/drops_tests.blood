@@ -1,0 +1,48 @@
+namespace bloodwork
+
+/// Plays steps that change between `places`, each lasting `each` milliseconds, and says the most drops there were, how
+/// far any went in a frame, and how many are left a while later.
+priv fn played(places: Vec<Pt>, each: f64, steps: u64) -> (u64, f64, u64) {
+    let d = Drops {}
+    let (most, far) = (0u64, 0.0f64)
+    for i in 0..steps {
+        let at = places[i % places.len()]
+        for _k in 0..(each / 8.0).to_u64() {
+            let was = d.head()
+            let now = d.now
+            let _ = d.step_on(i, at, [], 1.0, 8.0)
+            most = std.num.max(most, d.all.len())
+            if d.now == now { far = std.f64.max(far, std.f64.hypot(d.head().x - was.x, d.head().y - was.y)) }
+        }
+    }
+    for _k in 0..600 { let _ = d.step_on(steps - 1, places[(steps - 1) % places.len()], [], 1.0, 8.0) }
+    (most, far, d.all.len())
+}
+
+test "steps that change sides quickly have a drop at each side, which stays there" {
+    let (most, far, left) = played([Pt { x: 0.0, y: 0.0 }, Pt { x: 600.0, y: 0.0 }].to_vec(), 160.0, 30)
+    assert most == 2 && far < 1.0 && left == 1
+    let three = played([Pt { x: 0.0, y: 0.0 }, Pt { x: 600.0, y: 0.0 }, Pt { x: 300.0, y: 500.0 }].to_vec(), 160.0, 30)
+    assert three.0 == 3 && three.1 < 1.0 && three.2 == 1
+}
+
+test "one drop is enough when there's time to get there, or when it's close" {
+    assert played([Pt { x: 0.0, y: 0.0 }, Pt { x: 600.0, y: 0.0 }].to_vec(), 1200.0, 8).0 == 1
+    assert played([Pt { x: 0.0, y: 0.0 }, Pt { x: 60.0, y: 0.0 }].to_vec(), 100.0, 30).0 == 1
+}
+
+test "a drop that's needed again soon waits for that" {
+    let d = Drops {}
+    let (a, b) = (Pt { x: 0.0, y: 0.0 }, Pt { x: 600.0, y: 0.0 })
+    let _ = d.step_on(0, a, [], 1.0, 8.0)
+    for _k in 0..400 { let _ = d.step_on(1, b, [a], 1.0, 8.0) }
+    assert d.all.len() == 2
+    for _k in 0..400 { let _ = d.step_on(1, b, [], 1.0, 8.0) }
+    assert d.all.len() == 1 && d.head().x == 600.0
+}
+
+test "drops that touch are drawn as one" {
+    let at: Vec<(Pt, f64)> = [(Pt { x: 0.0, y: 0.0 }, 8.0), (Pt { x: 200.0, y: 0.0 }, 8.0), (Pt { x: 60.0, y: 0.0 }, 8.0), (Pt { x: 30.0, y: 0.0 }, 8.0)]
+    let all = pools(at)
+    assert all.len() == 2 && all[0].len() == 3 && all[1] == [1u64].to_vec()
+}

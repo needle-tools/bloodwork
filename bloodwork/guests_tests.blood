@@ -1,0 +1,127 @@
+namespace bloodwork
+
+/// /git/shop is a project. Beside it: /git/wiki/skills, /tmp/run/one, /tmp/run/two and /tmp/other/deep.
+priv fn with_guests() -> (Tree, Map<str, u32>) {
+    let t = Tree.new(b"/")
+    let more: Vec<u32> = []
+    let ids: Map<str, u32> = Map.new<str, u32>()
+    let all: Vec<(str, Vec<str>)> = [("", ["git", "tmp"].to_vec()), ("git", ["shop", "wiki"].to_vec()), ("shop", ["src"].to_vec()), ("wiki", ["skills"].to_vec()), ("tmp", ["run", "other"].to_vec()), ("run", ["one", "two"].to_vec()), ("other", ["deep"].to_vec())]
+    for (up, kids) in all {
+        let id = ids.get(up) ?? 0u32
+        let _ = t.merge(listing(id, true, 100, 1u32, kids), mut more)
+        for k in kids { ids.insert(k.clone(), t.child(id, std.bytes.of_str(k))) }
+    }
+    (move t, move ids)
+}
+
+priv fn guest_names(t: Tree, all: Vec<(u32, u64)>) -> Vec<str> { all.map({ a => std.text.from_utf8_lossy(t.name(a.0)) }) }
+
+test "folders beside a project are the deepest ones that have what was used, and never around a project" {
+    let (t, ids) = with_guests()
+    let used = [(ids.get("one") ?? NONE, 9u64), (ids.get("two") ?? NONE, 5u64), (ids.get("skills") ?? NONE, 3u64), (ids.get("deep") ?? NONE, 1u64), (ids.get("git") ?? NONE, 4u64), (ids.get("src") ?? NONE, 50u64)].to_vec()
+    let tops = [ids.get("shop") ?? NONE].to_vec()
+    assert guest_names(t, guest_folders(t, used, tops, tops[0], 6)) == ["one", "two", "skills", "deep"].to_vec()
+    // With less room, those with a folder in common share it.
+    assert guest_names(t, guest_folders(t, used, tops, tops[0], 3)) == ["run", "skills", "deep"].to_vec()
+    // One that was used itself has the ones inside of it.
+    used.push((ids.get("run") ?? NONE, 1u64))
+    assert guest_names(t, guest_folders(t, used, tops, tops[0], 6)) == ["run", "skills", "deep"].to_vec()
+}
+
+test "folders beside a project keep clear of it, of each other and of other projects, and stay close" {
+    let near = [Spot { x: 1.9, y: 0.0, r: 0.7 }].to_vec()
+    let all = beside_one([0.32f64, 0.3, 0.25, 0.2, 0.18, 0.17].to_vec(), near)
+    assert all.len() == 6
+    for i in 0..6 {
+        let far = std.f64.hypot(all[i].x, all[i].y)
+        assert far > 1.0 + all[i].r && far < 1.9 + all[i].r
+        assert std.f64.hypot(all[i].x - 1.9, all[i].y) > 0.7 + all[i].r
+        for j in 0..i { assert std.f64.hypot(all[i].x - all[j].x, all[i].y - all[j].y) > all[i].r + all[j].r }
+    }
+}
+
+test "what's in a folder beside a project is inside its cell, and goes along when the project moves" {
+    let (t, ids) = with_guests()
+    let (shop, one) = (ids.get("shop") ?? NONE, ids.get("one") ?? NONE)
+    let m = DiskMap { w: 1000.0, h: 800.0, bounded: true }
+    m.tops.push(Kid { id: shop, weight: 10, spot: Spot { x: 0.1, y: 0.2, r: 0.3 } })
+    assert m.where_is(t, one, "") is .None
+    let all = guests_for(t, [(one, shop, 5u64)].to_vec(), m.tops)
+    assert all.len() == 1 && all[0].id == one && all[0].host == shop
+    m.host(t, all, 1.0)
+    let .Some(before) = m.where_is(t, one, "") else { assert false }
+    assert std.f64.hypot(before.x - 0.1, before.y - 0.2) > 0.3 + before.r
+    m.tops[0].spot.x += 0.5
+    m.host(t, all, 1.0)
+    let .Some(after) = m.where_is(t, one, "") else { assert false }
+    assert std.f64.abs(after.x - before.x - 0.5) < 1.0e-9 && after.r == before.r
+    m.layout(t, 1)
+    assert m.cells.any({ d => d.id == one && d.top == NOWHERE })
+    m.host(t, [], 1.0)
+    assert m.where_is(t, one, "") is .None
+}
+
+test "a folder beside a project may have another project in it, which stays where it is" {
+    let (t, ids) = with_guests()
+    let (shop, run, one, two) = (ids.get("shop") ?? NONE, ids.get("run") ?? NONE, ids.get("one") ?? NONE, ids.get("two") ?? NONE)
+    let deep = ids.get("deep") ?? NONE
+    // A copy of the project is in the folder with everything temporary.
+    let used: Vec<(u32, u64)> = [(two, 5u64), (run, 2u64), (deep, 1u64)]
+    assert guest_names(t, guest_folders(t, used, [shop, one].to_vec(), shop, 6)) == ["run", "deep"].to_vec()
+    let m = DiskMap { w: 1000.0, h: 800.0, bounded: true }
+    m.tops.push(Kid { id: shop, weight: 10, spot: Spot { x: 0.1, y: 0.2, r: 0.3 } })
+    m.tops.push(Kid { id: one, weight: 10, spot: Spot { x: -0.6, y: 0.2, r: 0.1 } })
+    m.host(t, guests_for(t, [(two, shop, 5u64), (run, shop, 2u64)].to_vec(), m.tops), 1.0)
+    let .Some(at) = m.where_is(t, one, "") else { assert false }
+    assert at.x == -0.6 && at.r == 0.1
+}
+
+test "cells beside the projects have names, and showing them doesn't need a project" {
+    let (t, ids) = with_guests()
+    let s = App { mode: .Projects, w: 1000.0, h: 800.0 }
+    s.graph.w = 1000.0; s.graph.h = 800.0; s.graph.bounded = true
+    s.graph.cam = Camera { x: 0.0, y: 0.0, zoom: 300.0 }
+    s.graph.tops.push(Kid { id: ids.get("shop") ?? NONE, weight: 10, spot: Spot { x: 0.0, y: 0.0, r: 0.5 } })
+    s.projects.list = [Project { id: ids.get("shop") ?? NONE, path: "/git/shop", name: "shop" }]
+    s.projects.order = [0]
+    s.graph.host(t, guests_for(t, [(ids.get("one") ?? NONE, ids.get("shop") ?? NONE, 5u64)].to_vec(), s.graph.tops), 1.0)
+    s.graph.layout(t, 1)
+    let names = Fader {}
+    for _i in 0..40 { let _ = s.labels_for(t, s.graph, mut names); let _ = names.step(50.0, 75.0) }
+    assert s.labels_for(t, s.graph, mut names).any({ l => l.text == "one" })
+}
+
+test "a copy of a project that was worked in, too, doesn't split the folder that it's in" {
+    let (t, ids) = with_guests()
+    let (shop, run, one, two, deep) = (ids.get("shop") ?? NONE, ids.get("run") ?? NONE, ids.get("one") ?? NONE, ids.get("two") ?? NONE, ids.get("deep") ?? NONE)
+    let m = DiskMap { w: 1000.0, h: 800.0, bounded: true }
+    m.tops.push(Kid { id: shop, weight: 10, spot: Spot { x: 0.1, y: 0.2, r: 0.3 } })
+    m.tops.push(Kid { id: one, weight: 10, spot: Spot { x: -0.6, y: 0.2, r: 0.1 } })
+    let all = guests_for(t, [(run, shop, 9u64), (two, shop, 5u64), (two, one, 6u64), (deep, one, 1u64)].to_vec(), m.tops)
+    assert all.any({ g => g.id == run })
+    assert !all.any({ g => g.id == two })
+    // The folder that the copy is in belongs to the other project.
+    assert all.all({ g => g.id != run || g.host == shop })
+}
+
+test "folders beside a project come and go with the round" {
+    let (a, b) = (Guest { id: 1u32, host: 9u32, spot: Spot { x: 1.0, y: 0.0, r: 0.2 } }, Guest { id: 2u32, host: 9u32, spot: Spot { x: 0.0, y: 1.0, r: 0.2 } })
+    let all: Vec<Guest> = []
+    while change_guests(mut all, [a].to_vec(), 16.0) { }
+    assert all.len() == 1 && all[0].there == 1.0
+    assert change_guests(mut all, [b].to_vec(), 16.0)
+    // Both are there for a moment, neither of them all the way.
+    assert all.len() == 2 && all.all({ g => g.there > 0.0 && g.there < 1.0 })
+    while change_guests(mut all, [b].to_vec(), 16.0) { }
+    assert all.len() == 1 && all[0].id == 2u32 && all[0].there == 1.0
+}
+
+test "a round has the steps up to the next question in the same session" {
+    let r = Reel {}
+    for i in 0..10 { r.beats.push(Beat { at: i.to_i64(), lane: 0u32, first: 0u32, end: 0u32, source: 0 }) }
+    assert r.beats_of(.None) == (0, 10)
+    r.chapters = [Chapter { beat: 1, at: 1, line: 0 }, Chapter { beat: 3, at: 3, line: 0, lane: 1u32 }, Chapter { beat: 6, at: 6, line: 0 }]
+    assert r.beats_of(.Some(0)) == (1, 6)
+    assert r.beats_of(.Some(1)) == (3, 10)
+    assert r.beats_of(.Some(2)) == (6, 10)
+}

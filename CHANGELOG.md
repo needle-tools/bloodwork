@@ -34,7 +34,10 @@
 - Double-click the header to zoom the window, and drag it to the edge of the screen to tile it (macOS).
 - Switching between Projects and Disk now works like refocusing a microscope: the map blurs, changes while it's out of focus, and sharpens again.
 - Links in agent messages are now clickable. Web addresses open in your browser, files open on the map.
-- Replays now keep temporary files next to the project they were made for, so the view stays there.
+- Replays now show folders outside of your projects, such as those for temporary files, as cells of their own beside the project they were used for, with their names and files.
+- When a replay changes sides quickly, there's now a drop at each place where work happens instead of one that rushes back and forth. Drops that touch flow together.
+- The view now rises, crosses over and comes down again when it goes far, and sets off and stops gently, also when it turns around on the way.
+- Builds have a new icon: a hammer that's easier to recognize.
 - Agent messages in the list of steps now show bold words, code, numbered lists and quotes.
 - Running steps in a followed session now look like finished ones, and sit right below your last question.
 - Point at a subagent to see everything it did, live while it runs. Its card has the same list and overview as the session, and you can scroll it and point at single steps.
@@ -64,6 +67,7 @@
 - Fixed blurry pictures on the cards of steps.
 - Fixed commands that write an archive or a picture showing its bytes as their output, and a made-up percentage.
 - Fixed blurred projects and lines in the background reacting to the pointer.
+- Fixed a project going out of focus in a replay while the session works on files outside of it.
 - Fixed names on the map staying sharp behind panels.
 - Fixed the text of panels showing through the card at the pointer and through tooltips.
 - Fixed the processor use of running programs looking like progress above 100%: it's now shown in cores.

@@ -265,6 +265,8 @@ fn on_curve(w: Wire, t: f32) -> vec2f {
   return u * u * u * w.a + 3.0 * u * u * t * w.b + 3.0 * u * t * t * w.c + t * t * t * w.d + w.bow * 16.0 * k * k; }
 @vertex fn wire_v(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> WireOut {
   let w = wires[i];
+  if (w.pad > 1.5) { return WireOut(vec4f(2.0, 2.0, 0.0, 1.0), vec2f(0.0), 0.0, i); }
+  if (w.pad > 0.5) { return WireOut(clip(mix(w.a, w.d, vec2f(f32(min(v / 2u, 1u)), f32(v & 1u)))), vec2f(0.0), 0.0, i); }
   let half_ = (w.width * 0.5 + 2.0) * select(0.0, 1.0, plane(1.0, top(w.tint0), top(w.tint0), top(w.tint1) * frame.below) > 0.003);
   if (all(w.a == w.d)) {
     // A dot: the strip's first four corners, then nothing.
@@ -275,8 +277,29 @@ fn on_curve(w: Wire, t: f32) -> vec2f {
   let d = on_curve(w, min(1.0, t + 0.01)) - on_curve(w, max(0.0, t - 0.01));
   let n = vec2f(-d.y, d.x) / max(length(d), 0.0001);
   return WireOut(clip(on_curve(w, t) + n * s * half_), vec2f(s * half_, 0.0), t, i); }
+// Two shapes that flow into each other when they're closer than k.
+fn joined(a: f32, b: f32, k: f32) -> f32 { let h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * h * k / 6.0; }
+// Drops: dark inside, with a rim, a bit of light around them and a bright core, all of them flowing together.
+fn drops(w: Wire, first: u32, p: vec2f) -> vec4f {
+  var edge = 1000.0; var core = 1000.0;
+  for (var k = 0u; k < u32(w.span); k++) {
+    let o = wires[first + k]; let far = distance(p, o.a);
+    edge = joined(edge, far - o.b.x, 26.0); core = joined(core, far - o.b.y, 9.0);
+  }
+  let s = frame.scale;
+  let rim = clamp((0.9 - abs(edge)) * s + 0.5, 0.0, 1.0);
+  let inside = clamp(-edge * s + 0.5, 0.0, 1.0);
+  let white = clamp(-core * s + 0.5, 0.0, 1.0);
+  let near = (1.0 - steps(0.0, 9.0, edge)) * 0.2 * (1.0 - inside);
+  let dark = max(inside, 1.0 - steps(0.0, 2.5, edge)) * 0.6;
+  var c = hex(0x071013u); var a = dark;
+  c = mix(c, hex(w.tint0), near / max(near + a * (1.0 - near), 0.001)); a = near + a * (1.0 - near);
+  c = mix(c, hex(w.tint0), rim / max(rim + a * (1.0 - rim), 0.001)); a = rim + a * (1.0 - rim);
+  c = mix(c, vec3f(1.0), white / max(white + a * (1.0 - white), 0.001)); a = white + a * (1.0 - white);
+  return vec4f(c, a); }
 @fragment fn wire_f(in: WireOut) -> @location(0) vec4f {
   let w = wires[in.i];
+  if (w.pad > 0.5) { let c = drops(w, in.i + 1u, in.pos.xy / frame.scale); return vec4f(c.rgb, plane(c.a * w.alpha, 0.0, 0.0, 0.0)); }
   var there = 1.0; var tip = 0.0;
   let at = select(in.t, (w.begin + in.t * w.span) / max(w.whole, 0.001), w.whole > 0.0);
   if (w.grow >= 0.0 && frame.grown < 1.0) {

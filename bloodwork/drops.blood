@@ -1,0 +1,135 @@
+/// Where work happens in a replay: drops that go from place to place. One is enough as long as it gets there in time.
+/// When steps change sides faster than that, another one forms over there and each stays at its end. Those that touch
+/// flow together.
+namespace bloodwork
+
+pub struct Drop {
+    /// On the map, and its speed in points a millisecond.
+    pub x: f64
+    pub y: f64
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+    to: Pt = Pt {}
+    /// How much of it is there, and how much it's the one at work.
+    pub size: f64 = 0.0
+    pub lit: f64 = 0.0
+    /// Since it got its step, or since that ended, in milliseconds.
+    idle: f64 = 0.0
+}
+
+pub struct Drops {
+    pub all: Vec<Drop> = []
+    /// The one at work.
+    pub now: u64 = 0
+    /// The step that is for.
+    step: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+}
+
+/// How far one goes in a millisecond, in points, so that eyes can follow.
+priv const DROP_PACE: f64 = 0.9
+/// Always close enough to go to.
+priv const DROP_NEAR: f64 = 90.0
+/// How long one waits to be needed again, in milliseconds.
+priv const DROP_WAITS: f64 = 1300.0
+/// Closer than this, one that isn't needed anymore flows into another instead of drying up.
+priv const DROP_JOINS: f64 = 240.0
+
+/// Goes on by `ms`. `step` is what's worked on, at `at` on the map, with places it goes to soon in `next`. True while
+/// something moves.
+pub fn Drops.step_on(mut d: Drops, step: u64, at: Pt, next: Vec<Pt>, zoom: f64, ms: f64) -> bool {
+    if d.all.len() == 0 || ms > 1000.0 { d.all = [Drop { x: at.x, y: at.y, to: at, size: 1.0, lit: 1.0 }]; d.now = 0; d.step = step; return true }
+    if step != d.step {
+        d.step = step
+        let (best, least) = (NOWHERE, std.f64.INFINITY)
+        for i in 0..d.all.len() {
+            let far = std.f64.hypot(d.all[i].to.x - at.x, d.all[i].to.y - at.y) * zoom
+            // From where it was needed last, it had that long to get here.
+            let reach = std.f64.max(DROP_NEAR, d.all[i].idle * DROP_PACE)
+            if far <= reach && far < least { best = i; least = far }
+        }
+        if best == NOWHERE { best = d.all.len(); d.all.push(Drop { x: at.x, y: at.y, to: at }) }
+        d.all[d.now].idle = 0.0; d.all[best].idle = 0.0
+        d.now = best
+    }
+    // It stays at its place when that moves.
+    d.all[d.now].to = at
+    let moving = false
+    for i in 0..d.all.len() {
+        let on = i == d.now
+        d.all[i].idle += ms
+        let idle = d.all[i].idle
+        let needed = on || idle < DROP_WAITS || next.any({ p => std.f64.hypot(p.x - d.all[i].to.x, p.y - d.all[i].to.y) * zoom < DROP_NEAR })
+        if !needed {
+            // Into the closest one that stays.
+            let (best, least) = (NOWHERE, DROP_JOINS)
+            for k in 0..d.all.len() { if k != i { let far = std.f64.hypot(d.all[k].x - d.all[i].x, d.all[k].y - d.all[i].y) * zoom; if far < least && (k == d.now || d.all[k].idle < idle) { best = k; least = far } } }
+            if best != NOWHERE { d.all[i].to = Pt { x: d.all[best].x, y: d.all[best].y } }
+        }
+        let a = spring(0.0, d.all[i].vx, (d.all[i].to.x - d.all[i].x) * zoom, ms, 95.0)
+        let b = spring(0.0, d.all[i].vy, (d.all[i].to.y - d.all[i].y) * zoom, ms, 95.0)
+        d.all[i].vx = a.1; d.all[i].vy = b.1
+        d.all[i].x += a.0 / zoom; d.all[i].y += b.0 / zoom
+        let (size, lit) = (d.all[i].size, d.all[i].lit)
+        d.all[i].size = glide(size, if needed { 1.0 } else { 0.0 }, ms, if needed { 90.0 } else { 260.0 })
+        d.all[i].lit = glide(lit, if on { 1.0 } else { 0.0 }, ms, if on { 60.0 } else { 220.0 })
+        if a.0 != 0.0 || b.0 != 0.0 || !on || d.all[i].size != size || d.all[i].lit != lit { moving = true }
+    }
+    // What has flowed into another or dried up is gone.
+    let left: Vec<Drop> = []
+    let now = d.now
+    for k in 0..d.all.len() {
+        if k != d.now && (d.all[k].size <= 0.0 || d.all[k].idle > DROP_WAITS && d.touches(k, zoom)) { continue }
+        if k == d.now { now = left.len() }
+        left.push(d.all[k].clone())
+    }
+    d.all = move left; d.now = now
+    moving
+}
+
+/// Whether it's right where another one is.
+priv fn Drops.touches(d: Drops, k: u64, zoom: f64) -> bool {
+    for j in 0..d.all.len() { if j != k && std.f64.hypot(d.all[j].x - d.all[k].x, d.all[j].y - d.all[k].y) * zoom < 3.0 { return true } }
+    false
+}
+
+/// The one at work.
+pub fn Drops.head(d: Drops) -> Pt { if d.now < d.all.len() { Pt { x: d.all[d.now].x, y: d.all[d.now].y } } else { Pt {} } }
+
+/// How far apart two still have a neck between them, beyond their edges, in points.
+pub const NECK: f64 = 26.0
+/// `Wire.pad` of a drop's outline, and of one of its parts.
+priv const POOL: f32 = 1.0
+priv const PART_: f32 = 2.0
+
+priv fn round_of(d: Drop) -> f64 { (6.2 + 2.6 * d.lit) * std.f64.sqrt(d.size) }
+
+/// Which ones are drawn as one, each as places in `at`.
+pub fn pools(at: Vec<(Pt, f64)>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let done: Vec<bool> = Vec.filled(at.len(), false)
+    for i in 0..at.len() {
+        if done[i] { continue }
+        done[i] = true
+        let one: Vec<u64> = [i]
+        let n: u64 = 0
+        while n < one.len() {
+            let a = at[one[n]]
+            n += 1
+            for k in 0..at.len() { if !done[k] && std.f64.hypot(a.0.x - at[k].0.x, a.0.y - at[k].0.y) < a.1 + at[k].1 + NECK { done[k] = true; one.push(k) } }
+        }
+        out.push(move one)
+    }
+    out
+}
+
+/// Each pool is a frame for the shader, followed by its drops.
+pub fn Drops.draw(d: Drops, m: DiskMap, much: f64, tint: u32, mut out: Vec<Wire>) {
+    let at: Vec<(Pt, f64)> = [(seen_at(m, Spot { x: a.x, y: a.y, r: 0.0 }), round_of(a)) for a in d.all]
+    for p in pools(at) {
+        let (x0, y0, x1, y1) = (std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY)
+        for i in p { let r = at[i].1 + 12.0; x0 = std.f64.min(x0, at[i].0.x - r); y0 = std.f64.min(y0, at[i].0.y - r); x1 = std.f64.max(x1, at[i].0.x + r); y1 = std.f64.max(y1, at[i].0.y + r) }
+        if x1 < 0.0 || y1 < 0.0 || x0 > m.w || y0 > m.h { continue }
+        out.push(Wire { x0: x0.to_f32(), y0: y0.to_f32(), x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: x1.to_f32(), y3: y1.to_f32(), width: 0.0, alpha: much.to_f32(), from: tint, to: tint, span: p.len().to_f64().to_f32(), pad: POOL })
+        for i in p { out.push(Wire { x0: at[i].0.x.to_f32(), y0: at[i].0.y.to_f32(), x1: at[i].1.to_f32(), y1: ((1.7 + 1.2 * d.all[i].lit) * std.f64.sqrt(d.all[i].size)).to_f32(), x2: 0.0, y2: 0.0, x3: 0.0, y3: 0.0, width: 0.0, alpha: 0.0, from: 0u32, to: 0u32, pad: PART_ }) }
+    }
+}

@@ -1,0 +1,50 @@
+namespace bloodwork
+
+priv fn an_aperture(x: f64, y: f64, wide: f64) -> Aperture { Aperture { x, y, wide } }
+priv fn off_by(a: Aperture, b: Aperture) -> f64 { length(way(a, b)) }
+
+test "a long way rises and comes down again, and a short one stays where it is" {
+    for (far, least, most) in [(0.1f64, 1.0f64, 1.02f64), (10.0f64, 9.0f64, 11.0f64), (60.0f64, 50.0f64, 70.0f64)] {
+        let g = Glider {}
+        let (at, to, top) = (an_aperture(0.0, 0.0, 1.0), an_aperture(far, 0.0, 1.0), 0.0f64)
+        for _i in 0..1000 { at = g.step(at, to, 8.0, 6.5); top = std.f64.max(top, at.wide) }
+        assert !g.moving && at.x == far && at.wide == 1.0
+        assert top >= least && top <= most
+    }
+}
+
+test "the view sets off, turns around and stops without a jolt" {
+    let g = Glider {}
+    let at = an_aperture(0.0, 0.0, 1.0)
+    let was = (Glider {}).v
+    let last: f64 = 0.0
+    for i in 0..1200 {
+        let to = if i < 90 { an_aperture(10.0, 4.0, 1.0) } else if i < 140 { an_aperture(-6.0, 0.0, 0.1) } else { an_aperture(2.0, 1.0, 0.5) }
+        at = g.step(at, to, 8.0, 6.5)
+        // How much the speed changes in a frame, and how much that itself does.
+        let push = std.f64.abs(length(g.v) - length(was)) / 0.008
+        assert push < 25.0 && std.f64.abs(push - last) < 4.0
+        last = push; was = g.v
+    }
+    assert !g.moving && at.x == 2.0
+}
+
+test "the view takes the same way at every frame rate" {
+    let (a, b) = (Glider {}, Glider {})
+    let to = an_aperture(8.0, -3.0, 0.2)
+    let (one, two) = (an_aperture(0.0, 0.0, 1.0), an_aperture(0.0, 0.0, 1.0))
+    for _i in 0..20 {
+        for _k in 0..4 { one = a.step(one, to, 8.0, 6.5) }
+        two = b.step(two, to, 32.0, 6.5)
+        assert off_by(one, two) < 0.0001
+    }
+}
+
+test "the view never goes past where it should be by much" {
+    for to in [an_aperture(0.4, 0.0, 1.0), an_aperture(10.0, 0.0, 1.0), an_aperture(0.3, 0.0, 0.025), an_aperture(5.0, 0.0, 8.0)] {
+        let g = Glider {}
+        let at = an_aperture(0.0, 0.0, 1.0)
+        for _i in 0..800 { at = g.step(at, to, 8.0, 13.0); assert at.x < to.x + at.wide * 0.02 }
+        assert !g.moving
+    }
+}

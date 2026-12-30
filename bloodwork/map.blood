@@ -202,6 +202,8 @@ pub struct Tile {
 pub struct DiskMap {
     /// The outermost cells. When empty, those are the folders of the disk.
     pub tops: Vec<Kid> = []
+    /// Folders that are in none of those, but belong to what's shown now.
+    pub guests: Vec<Kid> = []
     /// There's nothing but the outermost cells, even when there are none.
     pub bounded: bool = false
     /// Half the width and height of everything, and what that's on its way from and to on the disk.
@@ -367,6 +369,16 @@ priv fn folder_look(t: Tree, up: u32, id: u32) -> Look {
     Look { tint: blend(own, lineage(t.name(id)), 0.78, 0.79), phase: (seed_of(t.name(id)) * TAU).to_f32() }
 }
 
+pub fn outer_look(t: Tree, id: u32) -> Look { let up = t.dirs[id.to_u64()].up; folder_look(t, if up == NONE { 0u32 } else { up }, id) }
+
+/// The outermost cell that a folder is in, given the folder and all around it: where it is, and its place in `chain`.
+/// What's in a project is there, even when a folder beside the projects has all of it, too.
+priv fn DiskMap.outer(m: DiskMap, chain: Vec<u32>) -> Option<(Spot, u64)> {
+    for n in 0..chain.len() { let k = chain.len() - 1 - n; for c in m.tops { if c.id == chain[k] { return .Some((c.spot, k)) } } }
+    for n in 0..chain.len() { let k = chain.len() - 1 - n; for c in m.guests { if c.id == chain[k] { return .Some((c.spot, k)) } } }
+    .None
+}
+
 priv fn DiskMap.nest_of(m: DiskMap, id: u32) -> Option<u64> { m.nest_on(id, 0) }
 priv fn DiskMap.nest_on(m: DiskMap, id: u32, page: u64) -> Option<u64> {
     try { .Some(m.at.get((page << 32) | id.to_u64())?) } catch { std.NotFound { .. } => .None }
@@ -480,6 +492,11 @@ pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
         let r = k.spot.r * c.zoom
         if r < MIN_RADIUS || x + r < 0.0 || y + r < 0.0 || x - r > m.w || y - r > m.h { continue }
         m.cells.push(Drawn { id: k.id, up: NONE, weight: k.weight, depth: 0u32, x, y, r, open: 0.0, alpha: k.there, look: k.look, top: i })
+    }
+    for k in m.guests {
+        let (x, y, r) = (m.cx() + (k.spot.x - c.x) * c.zoom, m.cy() + (k.spot.y - c.y) * c.zoom, k.spot.r * c.zoom)
+        if k.there < 0.02 || r < MIN_RADIUS || x + r < 0.0 || y + r < 0.0 || x - r > m.w || y - r > m.h { continue }
+        m.cells.push(Drawn { id: k.id, up: NONE, weight: k.weight, depth: 1u32, x, y, r, open: 0.0, alpha: k.there * in_sight(r), look: k.look, top: NOWHERE })
     }
     if m.tops.len() == 0 && !m.bounded { m.cells.push(Drawn {
         id: 0u32, up: NONE, weight: t.dirs[0].total, depth: 0u32
@@ -640,13 +657,7 @@ pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
     let skip: u64 = 0
     let within: f64 = 1.0
     // Start at the outermost cell the folder is in.
-    for k in 0..chain.len() {
-        for top in m.tops {
-            if top.id != chain[chain.len() - 1 - k] { continue }
-            x = top.spot.x; y = top.spot.y; r = top.spot.r; up = top.id; skip = k + 1; within = 0.96
-        }
-        if skip > 0 { break }
-    }
+    if m.outer(chain) is .Some(o) { x = o.0.x; y = o.0.y; r = o.0.r; up = chain[o.1]; skip = chain.len() - o.1; within = 0.96 }
     if (m.tops.len() > 0 || m.bounded) && skip == 0 { return m.home() }
     for k in skip..chain.len() {
         let kid = chain[chain.len() - 1 - k]
@@ -703,10 +714,7 @@ pub fn DiskMap.where_is(mut m: DiskMap, t: Tree, folder: u32, name: str) -> Opti
     while at != 0u32 && at != NONE { chain.push(at); at = t.dirs[at.to_u64()].up }
     let here = Spot { x: 0.0, y: 0.0, r: 1.0 }
     let (up, skip, within) = (0u32, 0u64, 1.0f64)
-    for k in 0..chain.len() {
-        for top in m.tops { if top.id == chain[chain.len() - 1 - k] { here = top.spot; up = top.id; skip = k + 1; within = 0.96 } }
-        if skip > 0 { break }
-    }
+    if m.outer(chain) is .Some(o) { here = o.0; up = chain[o.1]; skip = chain.len() - o.1; within = 0.96 }
     if (m.tops.len() > 0 || m.bounded) && skip == 0 { return .None }
     for k in skip..chain.len() {
         let kid = chain[chain.len() - 1 - k]
@@ -762,13 +770,4 @@ pub fn DiskMap.keep_hold(mut m: DiskMap, was: Spot, now: Spot) {
     m.cam.zoom *= was.r / now.r
     m.cam.x = now.x - x / m.cam.zoom
     m.cam.y = now.y - y / m.cam.zoom
-}
-
-/// The view part of the way from `a` to `b`. Zoom moves by ratio, and the middle keeps pace with it,
-/// so a long flight looks steady.
-pub fn Camera.towards(a: Camera, b: Camera, part: f64) -> Camera {
-    let s = part * part * (3.0 - 2.0 * part)
-    let zoom = a.zoom * std.f64.pow(b.zoom / a.zoom, s)
-    let k = if std.f64.abs(b.zoom / a.zoom - 1.0) < 0.0001 { s } else { (1.0 / a.zoom - 1.0 / zoom) / (1.0 / a.zoom - 1.0 / b.zoom) }
-    Camera { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, zoom }
 }

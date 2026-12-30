@@ -20,10 +20,7 @@ pub fn reach(all: Vec<Pull>) -> Area {
 /// Moves the view. It has weight: it sets off and stops gently whatever it's told, and rests while all
 /// it should show is well inside.
 pub struct Rig {
-    /// In points a millisecond, and for the zoom in 300ths of its logarithm.
-    vx: f64 = 0.0
-    vy: f64 = 0.0
-    vz: f64 = 0.0
+    glider: Glider = Glider {}
     /// Goes to the middle first, wherever it was.
     pub fresh: bool = true
     pub moving: bool = false
@@ -33,10 +30,10 @@ pub struct Rig {
     pub slack: f64 = 0.13
 }
 
-priv const RIG_MS: f64 = 230.0
+priv const RIG_QUICK: f64 = 6.5
 
 pub fn Rig.steer(mut g: Rig, m: DiskMap, need: Area, home: Camera, ms: f64) -> Camera {
-    if need.w <= 0.0 && need.h <= 0.0 { g.moving = false; return m.cam }
+    if need.w <= 0.0 && need.h <= 0.0 { g.moving = false; g.glider = Glider {}; return m.cam }
     let z = m.cam.zoom
     // The middle of what the panels leave free.
     let (x, y) = (m.cam.x - (m.right - m.left) / 2.0 / z, m.cam.y - (m.bottom - m.top) / 2.0 / z)
@@ -44,19 +41,14 @@ pub fn Rig.steer(mut g: Rig, m: DiskMap, need: Area, home: Camera, ms: f64) -> C
     let close = std.f64.max(home.zoom, std.f64.min(fit, home.zoom * 60.0))
     let zoom = if g.fresh { std.f64.max(home.zoom, close * 0.8) } else { std.f64.max(std.f64.max(home.zoom, close * (0.42 + 0.5 * g.calm)), std.f64.min(z, close)) }
     let (free_x, free_y): (f64, f64) = if g.fresh { (0.0, 0.0) } else { (std.f64.max(m.free_w() * 0.05 / zoom, m.free_w() * g.slack / zoom - need.w * 0.5), std.f64.max(m.free_h() * 0.05 / zoom, m.free_h() * g.slack / zoom - need.h * 0.5)) }
-    let to_x = (std.f64.max(need.x - free_x, std.f64.min(x, need.x + free_x)) - x) * z
-    let to_y = (std.f64.max(need.y - free_y, std.f64.min(y, need.y + free_y)) - y) * z
-    let to_z = std.f64.ln(zoom / z) * 300.0
-    // A long way takes longer.
-    let tau = RIG_MS * (1.0 + 0.35 * std.f64.ln(1.0 + std.f64.hypot(to_x, to_y) / 900.0))
-    let a = spring(0.0, g.vx, to_x, ms, tau)
-    let b = spring(0.0, g.vy, to_y, ms, tau)
-    let c = spring(0.0, g.vz, to_z, ms, tau)
-    g.vx = a.1; g.vy = b.1; g.vz = c.1
-    g.moving = a.0 != 0.0 || b.0 != 0.0 || c.0 != 0.0
-    if std.f64.hypot(to_x, to_y) < 3.0 && std.f64.abs(to_z) < 3.0 { g.fresh = false }
-    if !g.moving { return m.cam }
-    m.centred(x + a.0 / z, y + b.0 / z, z * std.f64.exp(c.0 / 300.0))
+    let to = Aperture { x: std.f64.max(need.x - free_x, std.f64.min(x, need.x + free_x)), y: std.f64.max(need.y - free_y, std.f64.min(y, need.y + free_y)), wide: m.free_w() / zoom }
+    let at = m.aperture(m.cam)
+    if std.f64.hypot(to.x - x, to.y - y) * z < 3.0 && std.f64.abs(zoom / z - 1.0) < 0.01 { g.fresh = false }
+    let next = g.glider.step(at, to, ms, RIG_QUICK)
+    g.moving = g.glider.moving
+    // At rest, it doesn't move by what's lost in rounding.
+    if !g.moving && next.x == at.x && next.y == at.y && std.f64.abs(next.wide / at.wide - 1.0) < 1.0e-9 { return m.cam }
+    m.seen_from(next)
 }
 
 /// A place's light: up at once when something happens, down to what stays, and slowly out.
@@ -122,17 +114,19 @@ pub struct Chase {
     lost: Vec<bool> = []
     /// For those in no project, the closest one, once it was looked for.
     near: Vec<u32> = []
-    /// The project its session worked in most, for each place. Empty until it's asked for.
-    bases: Vec<u32> = []
-    sought: Vec<bool> = []
+    /// The folders beside projects, once they were looked for.
+    pub guests: Vec<Guest> = []
+    /// Those of the round that's played, and which one that is.
+    invited: Vec<Guest> = []
+    round: u64 = u64.MAX
+    asked: bool = false
     /// What the round changed so far, for each place, and at which beat that was counted.
     pub done: Vec<u32> = []
     counted: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
     pub rig: Rig = Rig {}
     /// The mark that goes from place to place.
     pub head: Spot = Spot {}
-    head_x: f64 = 0.0
-    head_y: f64 = 0.0
+    drops: Drops = Drops {}
     pub there: bool = false
     /// The project the view stays with.
     home: u32 = NONE
@@ -246,7 +240,7 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
     let moving = c.pace_on(r, ms)
     let n = r.places.len()
     if c.glows.len() != n { c.glows = Vec.filled(n, Glow {}); c.ready = Vec.filled(n, false); c.done = Vec.filled(n, 0u32); c.counted = u64.MAX
-        c.lost.clear(); c.near = Vec.filled(n, NONE); c.sought = Vec.filled(n, false); c.bases = []
+        c.lost.clear(); c.near = Vec.filled(n, NONE); c.guests = []; c.invited = []; c.asked = false; c.round = u64.MAX
         for p in 0..n { c.lost.push(p < r.spots.len() && r.spots[p].1 == "" && !t.locate(std.bytes.of_str(r.places[p])).1) }
     }
     if c.outside.len() != n || c.of_projects != (s.mode == .Projects) {
@@ -290,6 +284,13 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
         if want[p] == 0.0 && c.glows[p].level == 0.0 && c.glows[p].kick == 0.0 && c.glows[p].flash == 0.0 { continue }
         if c.glows[p].step(want[p], ms) { moving = true }
     }
+    if s.mode == .Projects {
+        if !c.asked { c.asked = true; c.take_in(s, t, r) }
+        let round = r.chapter_at(now)
+        if c.round != (round ?? NOWHERE) { c.round = round ?? NOWHERE; c.invite(s, t, r, r.beats_of(round)) }
+        if change_guests(mut c.guests, c.invited, ms) { moving = true }
+        s.graph.host(t, c.guests, s.reeled)
+    }
     // Where everything is. What's needed soon is arranged first, a few places in each frame.
     let around = std.f64.min(220.0, 2.5 + c.rate * 0.5)
     let first = std.f64.max(r.low.to_f64(), r.cursor - around * 2.5).to_u64()
@@ -308,16 +309,9 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
         let at = if mode == .Disk { s.disk.where_is(t, folder, file) } else { s.graph.where_is(t, folder, file) }
         let away = c.lost[p]
         if at is .None && file != "" { away = true; at = if mode == .Disk { s.disk.where_is(t, folder, "") } else { s.graph.where_is(t, folder, "") } }
-        // What's in no project is right beside the one it was needed for, or else the closest one.
+        // A folder around projects has no cell beside them, so what's right in it is next to the one it was needed for.
         let beside = false
-        if at is .None && mode == .Projects {
-            if !c.sought[p] {
-                c.sought[p] = true
-                if c.bases.len() != n { c.bases = r.bases(r.spots.map({ q => if q.0 == NONE { NONE } else { let home = s.home_of(t, q.0); if s.project_of(home) is .Some(_) { home } else { NONE } } })) }
-                c.near[p] = if c.bases[p] != NONE { c.bases[p] } else { closest_to(t, s.graph.tops, folder) }
-            }
-            if c.near[p] != NONE { folder = c.near[p]; at = s.graph.where_is(t, folder, ""); beside = true }
-        }
+        if at is .None && mode == .Projects && c.near[p] != NONE { folder = c.near[p]; at = s.graph.where_is(t, folder, ""); beside = true }
         if c.outside[p] { c.glows[p].known = false; continue }
         let .Some(spot) = at else { c.glows[p].known = false; continue }
         if beside { spot = next_to(spot, r.places[p]) } else if away { spot = lost_in(spot, r.places[p]) }
@@ -332,10 +326,10 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
         c.glows[p].seat = between(was, spot, 1.0 - std.f64.exp(-ms / 150.0))
         moving = true
     }
-    // Only projects where something happens now are in focus.
+    // Only projects where something happens now are in focus, or that it happens for.
     let lit: Vec<bool> = Vec.filled(s.projects.list.len(), false)
     let any = false
-    for p in 0..n { if c.glows[p].level + c.glows[p].flash > 0.03 && r.spots[p].0 != NONE { if s.project_of(s.home_of(t, r.spots[p].0)) is .Some(k) { lit[k] = true; any = true } } }
+    for p in 0..n { if c.glows[p].level + c.glows[p].flash > 0.03 && r.spots[p].0 != NONE { if s.project_of(c.home_at(s, t, p, r.spots[p].0)) is .Some(k) { lit[k] = true; any = true } } }
     if any && mode == .Projects { s.cast = move lit }
     if c.move_head(r, s.map(), ms) { moving = true }
     let (stop, at, ends) = c.fan_at(r)
@@ -390,6 +384,36 @@ pub fn App.chase_on(mut s: App, t: Tree, version: u64, ms: f64) -> bool {
     s.reel = move r
     s.chase = move c
     moving
+}
+
+/// Finds out which places are in no project, and which one each was needed for, or else is closest to.
+priv fn Chase.take_in(mut c: Chase, s: App, t: Tree, r: Reel) {
+    let n = r.places.len()
+    if r.spots.len() != n { return }
+    let homes = r.spots.map({ q => if q.0 == NONE || t.is_free(q.0) { NONE } else { let home = s.home_of(t, q.0); if s.project_of(home) is .Some(_) { home } else { NONE } } })
+    let bases = r.bases(homes)
+    for p in 0..n {
+        let folder = r.spots[p].0
+        if folder == NONE || t.is_free(folder) || homes[p] != NONE || c.outside[p] { continue }
+        c.near[p] = if bases[p] != NONE { bases[p] } else { closest_to(t, s.graph.tops, folder) }
+    }
+}
+
+/// Finds the folders that come up beside the projects for `beats`, from the first to right after the last.
+priv fn Chase.invite(mut c: Chase, s: App, t: Tree, r: Reel, beats: (u64, u64)) {
+    if r.spots.len() != c.near.len() { return }
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    let used: Vec<(u32, u32, u64)> = []
+    for i in beats.0..beats.1 { for q in r.beats[i].first..r.beats[i].end {
+        let p = r.touches[q.to_u64()].place.to_u64()
+        if c.near[p] == NONE { continue }
+        let folder = r.spots[p].0
+        let key = (folder.to_u64() << 32) | c.near[p].to_u64()
+        let k = at.get(key) ?? NOWHERE
+        if k == NOWHERE { k = used.len(); at.insert(key, k); used.push((folder, c.near[p], 0)) }
+        used[k].2 += 1
+    } }
+    c.invited = guests_for(t, used, s.settled())
 }
 
 /// The project a place is shown with.
@@ -449,12 +473,11 @@ fn closest_to(t: Tree, tops: Vec<Kid>, folder: u32) -> u32 {
     NONE
 }
 
-/// A place right outside a cell, always the same one for the same file.
+/// A place right outside a cell, always the same one for the same file, and close to the others from its folder.
 fn next_to(f: Spot, path: str) -> Spot {
-    let p = lost_in(f, path)
-    let far = std.f64.max(1.0e-12, std.f64.hypot(p.x - f.x, p.y - f.y))
-    let out = f.r * (1.1 + 0.12 * far / f.r)
-    Spot { x: f.x + (p.x - f.x) / far * out, y: f.y + (p.y - f.y) / far * out, r: p.r }
+    let p = lost_in(Spot { x: 0.0, y: 0.0, r: 1.0 }, parent_path(path))
+    let far = std.f64.hypot(p.x, p.y)
+    lost_in(Spot { x: f.x + p.x / far * f.r * 1.2, y: f.y + p.y / far * f.r * 1.2, r: f.r * 0.12 }, path)
 }
 
 priv fn Chase.hit_all(mut c: Chase, r: Reel, i: u64, force: f64) {
@@ -503,14 +526,15 @@ priv fn Chase.move_head(mut c: Chase, r: Reel, m: DiskMap, ms: f64) -> bool {
     let part = c.calm()
     let camp = if part < 1.0 { c.camp_of(r) } else { c.camp = g.base; g.base }
     let (x, y) = (camp.x + (g.seat.x - camp.x) * part, camp.y + (g.seat.y - camp.y) * part)
-    let tau = 75.0 + 60.0 * (1.0 - part)
-    if !c.there || ms > 1000.0 { c.there = true; c.head = Spot { x, y, r: 0.0 }; c.head_x = 0.0; c.head_y = 0.0; return true }
-    let z = m.cam.zoom
-    let a = spring(0.0, c.head_x, (x - c.head.x) * z, ms, tau)
-    let b = spring(0.0, c.head_y, (y - c.head.y) * z, ms, tau)
-    c.head_x = a.1; c.head_y = b.1
-    c.head = Spot { x: c.head.x + a.0 / z, y: c.head.y + b.0 / z, r: 0.0 }
-    a.0 != 0.0 || b.0 != 0.0
+    // Those it goes to within a second or so.
+    let next: Vec<Pt> = []
+    if part > 0.5 { for k in (i + 1)..std.num.min(r.last() + 1, i + 2 + std.f64.min(40.0, c.rate * 1.2).to_u64()) { if r.main_of(k) is .Some(n) { let a = c.glows[n.place.to_u64()]; if a.known && r.strand(k) != .Disk { next.push(Pt { x: a.seat.x, y: a.seat.y }) } } } }
+    c.there = true
+    // Too quick to see single steps, there's one for the project.
+    let moving = c.drops.step_on(if part > 0.5 { i } else { u64.MAX - 1 }, Pt { x, y }, next, m.cam.zoom, ms)
+    let head = c.drops.head()
+    c.head = Spot { x: head.x, y: head.y, r: 0.0 }
+    moving
 }
 
 /// The step the mark is at, where that is, and the other files the step has to do with. No step when there are none,
@@ -603,7 +627,7 @@ pub fn App.reel_on(s: App, t: Tree, m: DiskMap) -> Scene_ {
     let c = s.chase
     if s.reeled <= 0.0 || r.beats.len() == 0 || r.spots.len() != r.places.len() || c.glows.len() != r.places.len() { return out }
     let at: Map<u64, u64> = Map.new<u64, u64>()
-    for i in 0..m.cells.len() { at.insert(m.cells[i].key(), i) }
+    for i in 0..m.cells.len() { if m.cells[i].top != NOWHERE || !at.contains(m.cells[i].key()) { at.insert(m.cells[i].key(), i) } }
     out.heat = Vec.filled(m.cells.len(), 0.0f64)
     if r.lanes.any({ l => l.whole }) {
         for d in m.cells {
@@ -683,11 +707,7 @@ pub fn App.reel_on(s: App, t: Tree, m: DiskMap) -> Scene_ {
         }
     }
     if c.there && r.lanes.len() < 40 {
-        let o = seen_at(m, c.head)
-        push_line(mut out.wires, o, o, 21.0, much * 0.55, 0x071013u32, m)
-        push_line(mut out.wires, o, o, 30.0, much * 0.16, HEAD, m)
-        push_arc(mut out.wires, o, 8.5, 0.0, 6.2832, 1.7, much, HEAD, m)
-        push_line(mut out.wires, o, o, 5.0, much, 0xffffffu32, m)
+        c.drops.draw(m, much, HEAD, mut out.wires)
     }
     out
 }

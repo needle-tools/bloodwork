@@ -1,0 +1,80 @@
+/// How the view gets from one place to another. The shortest way isn't a straight line: from far enough away it rises
+/// until both places are close in what's seen, crosses over and comes down again, so what goes by never rushes.
+/// Where the view is and how much it shows are a point in hyperbolic space, and the way is a geodesic of that. Its speed
+/// changes gently, also when it's told to go somewhere else on the way.
+namespace bloodwork
+
+/// The middle of what's seen, and how wide that is, all in units of the map.
+@derive(Copy)
+pub struct Aperture { pub x: f64, pub y: f64, pub wide: f64 }
+
+/// How much rising is worth it instead of going sideways. People like it best at about 1.42, and this is its square.
+priv const RISE: f64 = 2.0
+/// The work of a frame is split into pieces of this many milliseconds, so the way is the same at every frame rate.
+priv const PIECE_MS: f64 = 4.0
+
+/// The speed and its change: to the right, down and up, a second.
+@derive(Copy)
+pub struct Glider { v: [f64; 3] = [0.0f64; 3], a: [f64; 3] = [0.0f64; 3], pub moving: bool = false }
+
+/// The way from `a` to `b`: in which direction it sets off, and as long as it is.
+pub fn way(a: Aperture, b: Aperture) -> [f64; 3] {
+    let (x, y) = ((b.x - a.x) * RISE / a.wide, (b.y - a.y) * RISE / a.wide)
+    let w = b.wide / a.wide
+    let far = std.f64.hypot(x, y)
+    let up = far * far + (w - 1.0) * (w + 1.0)
+    let n = std.f64.hypot(2.0 * far, up)
+    if n <= 0.0 { return [0.0f64; 3] }
+    // The inverse of a hyperbolic cosine, without losing short ways to rounding.
+    let part = std.f64.sqrt((far * far + (w - 1.0) * (w - 1.0)) / (4.0 * w))
+    let long = 2.0 * std.f64.ln(part + std.f64.sqrt(part * part + 1.0))
+    [2.0 * x / n * long, 2.0 * y / n * long, up / n * long]
+}
+
+pub fn length(p: [f64; 3]) -> f64 { std.f64.hypot(std.f64.hypot(p[0], p[1]), p[2]) }
+
+/// Goes on for `ms`. `quick` is how fast it gets there: a short way takes about 5 / `quick` seconds, and a long one more.
+pub fn Glider.step(mut g: Glider, from: Aperture, to: Aperture, ms: f64, quick: f64) -> Aperture {
+    let at = from
+    let left = std.f64.min(ms, 2000.0)
+    while left > 0.0 {
+        let piece = std.f64.min(left, PIECE_MS)
+        left -= piece
+        let h = piece / 1000.0
+        let e = way(at, to)
+        let k = quick / (1.0 + 0.25 * length(e))
+        let fall = std.f64.exp(-k * h)
+        let d: [f64; 3] = [0.0f64; 3]
+        for i in 0..3 {
+            // Three equal delays one after the other: its place, speed and acceleration have no jumps.
+            let c0 = -e[i]
+            let c1 = g.v[i] + k * c0
+            let c2 = (g.a[i] + 2.0 * k * g.v[i] + k * k * c0) / 2.0
+            let all = c0 + c1 * h + c2 * h * h
+            let slope = c1 + 2.0 * c2 * h
+            d[i] = all * fall - c0
+            g.v[i] = (slope - k * all) * fall
+            g.a[i] = (2.0 * c2 - 2.0 * k * slope + k * k * all) * fall
+        }
+        let mid = at.wide * std.f64.exp(d[2] / 2.0) / RISE
+        at = Aperture { x: at.x + d[0] * mid, y: at.y + d[1] * mid, wide: at.wide * std.f64.exp(d[2]) }
+        // What's straight on turns down along the way, and the speed with it.
+        let turn = std.f64.hypot(d[0], d[1])
+        if turn > 1.0e-12 { g.v = turned(g.v, d[0] / turn, d[1] / turn, turn); g.a = turned(g.a, d[0] / turn, d[1] / turn, turn) }
+    }
+    // Less than half a point away.
+    g.moving = length(way(at, to)) > 0.0006 || length(g.v) > 0.004
+    if !g.moving { g = Glider {}; return to }
+    at
+}
+
+priv fn turned(p: [f64; 3], x: f64, y: f64, by: f64) -> [f64; 3] {
+    let along = p[0] * x + p[1] * y
+    let (c, s) = (std.f64.cos(by), std.f64.sin(by))
+    let (next, up) = (along * c + p[2] * s, p[2] * c - along * s)
+    [p[0] + (next - along) * x, p[1] + (next - along) * y, up]
+}
+
+/// What's seen when the view is at `cam`: around the middle of what the panels leave free.
+pub fn DiskMap.aperture(m: DiskMap, cam: Camera) -> Aperture { Aperture { x: cam.x - (m.right - m.left) / 2.0 / cam.zoom, y: cam.y - (m.bottom - m.top) / 2.0 / cam.zoom, wide: m.free_w() / cam.zoom } }
+pub fn DiskMap.seen_from(m: DiskMap, s: Aperture) -> Camera { m.centred(s.x, s.y, m.free_w() / s.wide) }

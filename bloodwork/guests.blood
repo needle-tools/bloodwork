@@ -1,0 +1,180 @@
+/// Folders outside of all projects that a replay goes to, such as the one for temporary files. Each is a cell with
+/// what's really in it, beside the project it was needed for, for as long as the replay is shown.
+namespace bloodwork
+
+/// A folder beside project `host`. Its place is told in radii of that, so it goes along with it.
+@derive(Copy)
+pub struct Guest { pub id: u32, pub host: u32, pub spot: Spot, pub there: f64 = 1.0 }
+
+/// How many folders are told apart beside a project. Others share the folder they're all in.
+priv const GUESTS: u64 = 6
+
+/// Folders that one cell stands for: the deepest one that has all of them, and which those are.
+priv struct Party { id: u32, of: Vec<u64>, much: u64 = 0, whole: bool = false }
+
+/// The subfolder of `up` that `folder` is in, or is.
+priv fn below_of(t: Tree, up: u32, folder: u32) -> u32 {
+    let at = folder
+    while at != NONE && t.dirs[at.to_u64()].up != up { at = t.dirs[at.to_u64()].up }
+    at
+}
+
+/// Its members by the subfolder they're in.
+priv fn Party.parts(p: Party, t: Tree, used: Vec<(u32, u64)>) -> Vec<Party> {
+    let out: Vec<Party> = []
+    for k in p.of {
+        let kid = below_of(t, p.id, used[k].0)
+        let i = out.find_index({ q => q.id == kid }) ?? NOWHERE
+        if i == NOWHERE { i = out.len(); out.push(Party { id: kid, of: [] }) }
+        out[i].of.push(k); out[i].much += used[k].1
+    }
+    out
+}
+
+/// Goes down for as long as everything is in one subfolder.
+priv fn Party.tighten(mut p: Party, t: Tree, used: Vec<(u32, u64)>) {
+    loop {
+        if p.of.any({ k => used[k].0 == p.id }) { p.whole = true; return }
+        let parts = p.parts(t, used)
+        if parts.len() != 1 { return }
+        p.id = parts[0].id
+    }
+}
+
+/// The folders to show for `used`, which are folders and how often each was needed. None of them is in another, in one
+/// of `tops`, or around `main`. At most `most`, unless there's nothing they could share.
+pub fn guest_folders(t: Tree, used: Vec<(u32, u64)>, tops: Vec<u32>, main: u32, most: u64) -> Vec<(u32, u64)> {
+    // What the main project is in can't be beside it. A copy of a project may well be in a folder that is.
+    let around: Map<u32, bool> = Map.new<u32, bool>()
+    let own: Map<u32, bool> = Map.new<u32, bool>()
+    around.insert(0u32, true)
+    for id in tops { own.insert(id, true) }
+    let above = t.dirs[main.to_u64()].up
+    while above != NONE { around.insert(above, true); above = t.dirs[above.to_u64()].up }
+    let all: Vec<Party> = []
+    for k in 0..used.len() {
+        if around.contains(used[k].0) { continue }
+        let (at, inside) = (used[k].0, false)
+        loop {
+            if own.contains(at) { inside = true; break }
+            let up = t.dirs[at.to_u64()].up
+            if up == NONE || around.contains(up) { break }
+            at = up
+        }
+        if inside { continue }
+        let i = all.find_index({ q => q.id == at }) ?? NOWHERE
+        if i == NOWHERE { i = all.len(); all.push(Party { id: at, of: [] }) }
+        all[i].of.push(k); all[i].much += used[k].1
+    }
+    for p in mut all { p.tighten(t, used) }
+    // The ones that did most come apart first, while there's room.
+    loop {
+        let pick = NOWHERE
+        for i in 0..all.len() { if !all[i].whole && (pick == NOWHERE || all[i].much > all[pick].much) { pick = i } }
+        if pick == NOWHERE { break }
+        let parts = all[pick].parts(t, used)
+        if all.len() - 1 + parts.len() > most { all[pick].whole = true; continue }
+        let first = true
+        for q in mut parts { q.tighten(t, used); if first { all[pick] = q.clone(); first = false } else { all.push(q.clone()) } }
+    }
+    all.sort_by_key({ p => -p.much.to_i64() })
+    all.map({ p => (p.id, p.much) })
+}
+
+priv fn clear_of(a: Spot, b: Spot, gap: f64) -> bool { std.f64.hypot(a.x - b.x, a.y - b.y) > a.r + b.r + gap }
+
+/// Places for cells beside one with radius 1 in the middle, next to each other, and clear of `others` when that's close.
+pub fn beside_one(sizes: Vec<f64>, others: Vec<Spot>) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let last: f64 = -0.35
+    for r in sizes {
+        let found = false
+        for clear in [true, false] {
+            let ring: u64 = 0
+            while !found && ring < (if clear { 6u64 } else { 40u64 }) {
+                // To both sides of the one before.
+                for k in 0..72 {
+                    let angle = last + (if k % 2 == 0 { 1.0 } else { -1.0 }) * ((k + 1) / 2).to_f64() * PI / 36.0
+                    let far = 1.07 + r + ring.to_f64() * 0.12
+                    let at = Spot { x: std.f64.cos(angle) * far, y: std.f64.sin(angle) * far, r }
+                    if out.all({ o => clear_of(o, at, 0.05) }) && (!clear || others.all({ o => clear_of(o, at, 0.03) })) { out.push(at); last = angle; found = true; break }
+                }
+                ring += 1
+            }
+        }
+        if !found { out.push(Spot { x: 1.07 + r, y: 0.0, r }) }
+    }
+    out
+}
+
+/// How big a guest is beside its project, by how much was done in it.
+priv fn guest_size(much: u64, most: u64) -> f64 { 0.17 + 0.15 * std.f64.sqrt(much.to_f64() / std.num.max(most, 1u64).to_f64()) }
+
+/// Finds the folders that `used` is about and gives each a place beside its host. `used` has a folder, the project it was
+/// needed for, and how often.
+pub fn guests_for(t: Tree, used: Vec<(u32, u32, u64)>, tops: Vec<Kid>) -> Vec<Guest> {
+    let hosts: Vec<u32> = []
+    let needs: Vec<u64> = []
+    for u in used { if hosts.find_index({ h => h == u.1 }) is .Some(k) { needs[k] += u.2 } else { hosts.push(u.1); needs.push(u.2) } }
+    let out: Vec<Guest> = []
+    if hosts.len() == 0 { return out }
+    let first: u64 = 0
+    for k in 1..hosts.len() { if needs[k] > needs[first] { first = k } }
+    let main = hosts[first]
+    let folders = guest_folders(t, used.map({ u => (u.0, u.2) }), tops.map({ k => k.id }), main, GUESTS * hosts.len())
+    // Each goes to the project that needed it most, unless that's inside of it.
+    let whose: Vec<u32> = []
+    for f in folders {
+        let sums: Vec<(u32, u64)> = []
+        for u in used {
+            let at = u.0
+            while at != NONE && at != f.0 { at = t.dirs[at.to_u64()].up }
+            if at != f.0 || below_of(t, f.0, u.1) != NONE { continue }
+            if sums.find_index({ q => q.0 == u.1 }) is .Some(k) { sums[k].1 += u.2 } else { sums.push((u.1, u.2)) }
+        }
+        sums.sort_by_key({ q => -q.1.to_i64() })
+        whose.push(if sums.len() > 0 { sums[0].0 } else { main })
+    }
+    for h in hosts {
+        let .Some(top) = tops.find_index({ k => k.id == h }) else { continue }
+        let s = tops[top].spot
+        let mine: Vec<(u32, u64)> = []
+        for i in 0..folders.len() { if whose[i] == h { mine.push(folders[i]) } }
+        if mine.len() == 0 || s.r <= 0.0 { continue }
+        let others: Vec<Spot> = []
+        for k in tops { if k.id != h { others.push(Spot { x: (k.spot.x - s.x) / s.r, y: (k.spot.y - s.y) / s.r, r: k.spot.r / s.r }) } }
+        let spots = beside_one(mine.map({ m => guest_size(m.1, mine[0].1) }), others)
+        for i in 0..mine.len() { out.push(Guest { id: mine[i].0, host: h, spot: spots[i] }) }
+    }
+    out
+}
+
+/// Goes from the ones shown to those in `to`: some fade, some come in, and the rest move over. True while that goes on.
+pub fn change_guests(mut all: Vec<Guest>, to: Vec<Guest>, ms: f64) -> bool {
+    let moving = false
+    let out: Vec<Guest> = []
+    for g in all {
+        let next = g
+        if to.find_index({ q => q.id == g.id && q.host == g.host }) is .Some(k) {
+            next.there = glide(g.there, 1.0, ms, 160.0)
+            next.spot = Spot { x: glide(g.spot.x, to[k].spot.x, ms, 160.0), y: glide(g.spot.y, to[k].spot.y, ms, 160.0), r: glide(g.spot.r, to[k].spot.r, ms, 160.0) }
+        } else { next.there = glide(g.there, 0.0, ms, 160.0) }
+        if next.there != g.there || next.spot.x != g.spot.x || next.spot.y != g.spot.y || next.spot.r != g.spot.r { moving = true }
+        if next.there > 0.0 { out.push(next) }
+    }
+    for q in to { if !all.any({ g => g.id == q.id && g.host == q.host }) { let next = q; next.there = glide(0.0, 1.0, ms, 160.0); out.push(next); moving = true } }
+    all = move out
+    moving
+}
+
+/// Shows them where their projects are now.
+pub fn DiskMap.host(mut m: DiskMap, t: Tree, all: Vec<Guest>, there: f64) {
+    if m.guests.map({ k => k.id }) != all.map({ g => g.id }) { m.guests = []; for g in all { m.guests.push(Kid { id: g.id, weight: t.dirs[g.id.to_u64()].total, spot: Spot {}, look: outer_look(t, g.id) }) } }
+    for i in 0..all.len() {
+        let .Some(k) = m.tops.find_index({ q => q.id == all[i].host }) else { m.guests[i].there = 0.0; continue }
+        let h = m.tops[k].spot
+        let g = all[i].spot
+        m.guests[i].spot = Spot { x: h.x + g.x * h.r, y: h.y + g.y * h.r, r: g.r * h.r }
+        m.guests[i].there = there * all[i].there * m.tops[k].there
+    }
+}

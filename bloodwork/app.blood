@@ -509,10 +509,10 @@ pub struct App {
     looked: u64 = 0
     /// A flight between two views.
     flying: bool = false
-    from: Camera = Camera {}
     to: Camera = Camera {}
-    began: u64 = 0
-    flight_ns: u64 = 0
+    glider: Glider = Glider {}
+    /// How fast it is, as for `Glider.step`.
+    quick: f64 = 0.0
     framed: bool = false
     pressed: bool = false
     moved: f32 = 0.0
@@ -828,13 +828,15 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
         let flags = (if d.look.mine { 4u32 } else { 0u32 }) | ((s.hot.of(key) * 255.0).to_u32() << 8u32) | ((s.chosen_.of(key) * 255.0).to_u32() << 16u32)
         let base = if project { 0.91 } else { 0.94 }
         let alpha = d.alpha
-        let me = if s.mode == .Projects { s.projects.order[d.top] } else { 0 }
+        // A folder beside the projects belongs to none of them.
+        let inside = s.mode == .Projects && d.top != NOWHERE
+        let me = if inside { s.projects.order[d.top] } else { 0 }
         // What the selected project has nothing to do with sinks out of focus, and so does what a
         // filter hides and what isn't there yet in a replay.
-        let focus = if s.mode == .Projects { s.focus_of(me) } else { 1.0 }
+        let focus = if inside { s.focus_of(me) } else { 1.0 }
         if m.only.len() > 0 && project { focus *= if d.id.to_u64() < m.only.len() && m.only[d.id.to_u64()] > 0 { 1.0 } else { 0.0 } }
         if at < play.there.len() { focus *= 1.0 - (1.0 - play.there[at]) * s.reeled }
-        let sunk = 1.0 - (1.0 - sunk_of(if s.mode == .Projects { s.presence_of(me) } else { 1.0 }, focus)) * (if s.mode == .Projects && me < s.crisp.len() { s.crisp[me] } else { 1.0 })
+        let sunk = 1.0 - (1.0 - sunk_of(if inside { s.presence_of(me) } else { 1.0 }, focus)) * (if inside && me < s.crisp.len() { s.crisp[me] } else { 1.0 })
         let usual = if real && compare && d.id != 0u32 { growth_heat(d.weight, t.dirs[d.id.to_u64()].base) * (1.0 - told) } else { 0.0 }
         cells.push(Cell {
             x: d.x.to_f32(), y: d.y.to_f32(), r: d.r.to_f32(), open: d.open.to_f32(), alpha: if d.id == 0u32 { 0.0 } else { alpha.to_f32() }
@@ -1082,7 +1084,7 @@ pub fn App.labels_for(s: App, t: Tree, m: DiskMap, mut names: Fader) -> Vec<Labe
                     many += 1
                 }
             }
-            out.push(Label { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), text: name, sub: if below > 0.0 { if seat is .Some(k) && k.1 != "" { "${size_text(d.weight)}, ${k.1}" } else { size_text(d.weight) } } else { "" }, role, size: size.to_f32(), alpha: clear.to_f32(), key: id, below: below.to_f32(), sunk: (if s.mode == .Projects { s.sunk(s.projects.order[d.top]) } else { 0.0 }).to_f32() })
+            out.push(Label { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), text: name, sub: if below > 0.0 { if seat is .Some(k) && k.1 != "" { "${size_text(d.weight)}, ${k.1}" } else { size_text(d.weight) } } else { "" }, role, size: size.to_f32(), alpha: clear.to_f32(), key: id, below: below.to_f32(), sunk: (if s.mode == .Projects && d.top != NOWHERE { s.sunk(s.projects.order[d.top]) } else { 0.0 }).to_f32() })
         }
     }
     out
@@ -1430,7 +1432,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     s.disk.now = if s.headless { 0 } else { s.clock }
     s.graph.now = s.disk.now
     s.make_room()
-    if s.flying { s.fly() }
+    if s.flying { s.fly(ms) }
     s.zoom_on(ms)
     s.know_ours(study)
     s.crew_up()
@@ -2116,28 +2118,26 @@ pub fn App.go(mut s: App, t: Tree, to_: u32, version: u64) needs { DesktopSys } 
 }
 
 pub fn App.fly_to(mut s: App, to: Camera) {
+    // One that's on its way already goes on from there with its speed.
+    if !s.flying { s.glider = Glider {} }
     s.flying = true
     // Whoever goes somewhere isn't taken along any more.
     s.watch.view = false
     s.zoom_left = 0.0
-    s.began = s.clock
-    s.from = s.map().cam
     s.to = to
-    let ratio = s.to.zoom / s.from.zoom
-    let times = std.f64.abs(std.f64.ln(ratio))
-    // Longer for a deeper dive, within reason.
-    s.flight_ns = (std.f64.min(340.0 + times * 90.0, 900.0) * 1_000_000.0).to_u64()
+    s.quick = 14.0
 }
 
-pub fn App.fly(mut s: App) {
-    let part = std.f64.min(1.0, (s.clock - s.began).to_f64() / s.flight_ns.to_f64())
-    let cam = s.from.towards(s.to, part)
-    s.set_cam(cam)
-    if part >= 1.0 { s.flying = false }
+pub fn App.fly(mut s: App, ms: f64) {
+    let (at, to) = (s.map().aperture(s.map().cam), s.map().aperture(s.to))
+    let next = s.glider.step(at, to, ms, s.quick)
+    let cam = s.map().seen_from(next)
+    s.flying = s.glider.moving
+    s.set_cam(if s.flying { cam } else { s.to })
 }
 
 /// Ends a flight at once.
-pub fn App.arrive(mut s: App) { s.clock += s.flight_ns + 1; s.fly() }
+pub fn App.arrive(mut s: App) { s.clock += 900_000_000; s.flying = false; s.glider = Glider {}; s.set_cam(s.to) }
 
 /// Zooms in and back out again and says how long the work for one frame takes, in microseconds:
 /// typical, and the slowest of a hundred.
