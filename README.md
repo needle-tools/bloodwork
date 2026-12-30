@@ -212,7 +212,7 @@ With 1.16 million folders and 10 million files:
 | Search files, per key press | 14 to 37 ms |
 | Search in 17 GB of agent transcripts | 50 to 110 ms |
 | Search by meaning, per text | 0.14 ms |
-| Memory, window open | about 420 MB |
+| Memory, window open at 1240 × 800 | about 420 MB |
 | Memory, menu bar only | about 280 MB |
 | Index on disk | 56 MB |
 
