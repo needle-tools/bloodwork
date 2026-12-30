@@ -201,13 +201,13 @@ test "lines that are scrolled away don't stay over the ones that come" {
 }
 
 test "a click opens the file it's on, also when the project got new files since the list was made" {
-    provide { LexSys, std.sys.Host } {
+    provide { DiskSys, LexSys, std.sys.Host } {
         let s = App {}
         s.mode = .Projects
         s.resize(1200.0, 780.0)
         s.full.list = [Project { id: 1u32, name: "one", path: "/work/one" }]
         let study = Mutex.new(Study {})
-        study.with { mut u => u.files = [FileList.read(std.bytes.of_str(".gitignore\0AGENTS.md\0bench/a.py\0src/b.ts\0"))] }
+        study.with { mut u => u.roots = ["/work/one"]; u.files = [FileList.read(std.bytes.of_str(".gitignore\0AGENTS.md\0bench/a.py\0src/b.ts\0"))] }
         s.read_in(0, "AGENTS.md", study)
         assert s.reader.list.len() == 4
         // An agent makes one more.
@@ -231,4 +231,72 @@ test "a click opens the file it's on, also when the project got new files since 
         assert tree_text(s.reader) == "- bench\n  a.py\n  new.py\n+ src\n.gitignore\nAGENTS.md\n"
         let _ = Mutex.into_inner(move study)
     }
+}
+
+priv fn relist(study: Mutex<Study>, names: str) { study.with { mut u => u.files = [FileList.read(std.bytes.of_str(names))]; u.relisted += 1 } }
+
+test "a file that's moved or renamed is followed, and one that's gone leaves its folder selected" {
+    provide { DiskSys, LexSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-moved", |raw: str| {
+        let dir = tidy_path(raw)
+        for d in ["src", "src/map", "lib"] { std.sys.Fs.create_dir("$dir/$d")? }
+        for f in ["src/map/a.ts", "src/map/b.ts", "src/c.ts"] { std.sys.Fs.write("$dir/$f", std.bytes.of_str("// $f"))? }
+        let s = App {}
+        s.resize(1200.0, 780.0)
+        s.full.list = [Project { id: 1u32, name: "one", path: dir.clone() }]
+        let study = Mutex.new(Study {})
+        study.with { mut u => u.roots = [dir.clone()] }
+        relist(study, "src/c.ts\0src/map/a.ts\0src/map/b.ts\0")
+        s.read_in(0, "src/map/a.ts", study)
+        s.reader.known_as(file_id("$dir/src/map/a.ts"))
+        // Somewhere else, with another name.
+        std.sys.Fs.rename("$dir/src/map/a.ts", "$dir/lib/new.ts")?
+        relist(study, "lib/new.ts\0lib/other.ts\0src/c.ts\0src/map/b.ts\0")
+        s.renew_files(study)
+        assert s.reader.path == "lib/new.ts" && s.reader.on == "lib/new.ts" && s.reader.note == ""
+        assert tree_text(s.reader) == "- lib\n  new.ts\n  other.ts\n- src\n  - map\n    b.ts\n  c.ts\n"
+        // Gone for good, with the folder it was in.
+        s.read_in(0, "src/map/b.ts", study)
+        s.reader.known_as(file_id("$dir/src/map/b.ts"))
+        std.sys.Fs.remove("$dir/src/map/b.ts")?
+        relist(study, "lib/new.ts\0src/c.ts\0")
+        s.renew_files(study)
+        assert s.reader.open && s.reader.on == "src" && s.reader.on_dir && s.reader.path == "" && s.reader.note != ""
+        assert s.reader.list.len() == 4
+        // And back, as after an undo.
+        std.sys.Fs.write("$dir/src/map/b.ts", std.bytes.of_str("// b"))?
+        relist(study, "lib/new.ts\0src/c.ts\0src/map/b.ts\0")
+        s.renew_files(study)
+        assert s.reader.path == "src/map/b.ts" && s.reader.lines == ["// b"]
+        let _ = Mutex.into_inner(move study)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "the list never looks empty when it gets shorter" {
+    let names = ""
+    for i in 0..200 { names = "${names}src/f$i.ts\0" }
+    let r = Reader { files: FileList.read(std.bytes.of_str("${names}a.ts\0")) }
+    r.path = "src/f199.ts"
+    r.narrow_to("")
+    r.reveal(400.0)
+    assert r.list_top > 1000.0
+    r.turn_branch("src")
+    let at = in_view(r.list_top, r.list.len(), FILE_H, 400.0)
+    assert at.first == 0 && at.end == r.list.len()
+}
+
+test "a file that can't be shown says why" {
+    provide { LexSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-why", |raw: str| {
+        let dir = tidy_path(raw)
+        std.sys.Fs.write("$dir/a.ts", std.bytes.of_str("// a"))?
+        assert why_unread("$dir/a.ts") == "This file can't be opened"
+        let r = Reader { root: dir.clone() }
+        r.read("gone.ts")
+        assert r.note == "This file was moved or deleted."
+        if !on_windows() {
+            let c = std.sys.command("/bin/ln")
+            for w in ["-s", "$dir/nothing", "$dir/link"] { std.sys.arg(mut c, w) }
+            let _ = std.sys.run_bytes(c, 1000)?
+            assert why_unread("$dir/link") == "This link points to a file that doesn't exist"
+        }
+    })? } catch { std.sys.IoError { .. } => assert false } }
 }

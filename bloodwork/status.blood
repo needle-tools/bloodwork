@@ -137,7 +137,22 @@ pub fn find_git() -> str needs { std.sys.Fs } {
 pub fn git_in(program: str, dir: str, args: [str]) -> Option<Vec<u8>> needs { std.sys.Process } { git_up_to(program, dir, args, MOST_OUTPUT) }
 
 /// All files of a project that git knows of or would take, each ending in a NUL.
-pub fn git_files(program: str, dir: str) -> Option<Vec<u8>> needs { std.sys.Process } { git_up_to(program, dir, LIST_ARGS, MOST_LIST) }
+pub fn git_files(program: str, dir: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let .Some(all) = git_up_to(program, dir, LIST_ARGS, MOST_LIST) else { return .None }
+    // Until the next commit git also lists what isn't there anymore.
+    let gone = git_up_to(program, dir, ["ls-files", "-z", "--deleted"], MOST_LIST) ?? []
+    if gone.len() == 0 { return .Some(all) }
+    let away: Map<str, u64> = Map.new<str, u64>()
+    for p in std.text.from_utf8_lossy(gone).split("\0") { away.insert(p.clone(), 1) }
+    let out: Vec<u8> = Vec.with_capacity(all.len())
+    let from: u64 = 0
+    for i in 0..all.len() {
+        if all[i] != 0 { continue }
+        if (away.get(std.text.from_utf8_lossy(all[from..i])) ?? 0u64) == 0 { for k in from..(i + 1) { out.push(all[k]) } }
+        from = i + 1
+    }
+    .Some(out)
+}
 
 /// The same with room for an answer of `most` bytes.
 pub fn git_up_to(program: str, dir: str, args: [str], most: u64) -> Option<Vec<u8>> needs { std.sys.Process } {

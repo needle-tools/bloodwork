@@ -109,3 +109,21 @@ test "an ID can be in capitals, and a session in several files is one" {
     let all: Vec<Session> = [Session { id: "abcdef-1", file: "/1", ended: 1 }, Session { id: "abcdef-1", file: "/2", ended: 2 }, Session { id: "fedcba-1", file: "/3" }]
     assert sessions_like(all, "FEDCBA") == [2u64] && sessions_like(all, "abcd") == [1u64]
 }
+
+test "what's listed is there, also when it was moved without telling git" {
+    provide { std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-list", |raw: str| {
+        let dir = tidy_path(raw)
+        let git = find_git()
+        for d in ["a", "b"] { std.sys.Fs.create_dir("$dir/$d")? }
+        for f in ["a/x.ts", "a/ü y.ts"] { std.sys.Fs.write("$dir/$f", std.bytes.of_str(f))? }
+        assert git_in(git, dir, ["init", "-q"]) is .Some(_)
+        assert git_in(git, dir, ["add", "."]) is .Some(_)
+        std.sys.Fs.rename("$dir/a/x.ts", "$dir/b/x.ts")?
+        let .Some(got) = git_files(git, dir) else { assert false; return }
+        let f = FileList.read(got)
+        let all: Vec<str> = []
+        for i in 0..f.len() { all.push(f.path(i)) }
+        all.sort()
+        assert all == ["a/ü y.ts", "b/x.ts"]
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

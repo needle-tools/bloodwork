@@ -1345,6 +1345,7 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { s
     s.lap("learn")
     s.take_answers(live, study)
     s.take_sought(study)
+    s.renew_files(study)
     // The GPU gets ready while the first file may be open already.
     if s.reader.open { let _new = s.reader.learn_colours() }
     if s.jumped && !s.jump { study.with { mut t => t.sought_out = true }; EventSys.beckon() }
@@ -2680,16 +2681,19 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Seek(i) => s.seek_beat(i)
         .Beats(by) => s.reel.hop(by.to_i64())
         // While something plays, sideways goes along its time.
-        .Walk(way) if s.reel.what != .Nothing && (way == .In || way == .Out) => s.reel.hop(if way == .In { 1 } else { -1 })
-        .Walk(way) if s.reader.open => {
-            if way == .In || way == .Out { return }
-            if s.reader.beside(if way == .Next { 1 } else { -1 }) is .Some(path) { s.reader.read(path); s.reader.reveal(s.reader_h() - 40.0) }
+        .Walk(way) if s.reader.open && s.reader.root != "" => {
+            let path = s.reader.walk(way)
+            if path != "" { s.reader.read(path) }
+            s.reader.keep_on(s.reader_h() - 40.0)
         }
+        .Walk(way) if s.reel.what != .Nothing && (way == .In || way == .Out) => s.reel.hop(if way == .In { 1 } else { -1 })
+        .Walk(_) if s.reader.open => return
         // The lines of a bundle are too close to point at each.
         .Walk(way) => { if way == .Next || way == .Back { if s.step_lane(if way == .Next { 1 } else { -1 }) { return } }; s.reel.follow = false; live.with { mut l => s.walk(l.index.tree, l.version, way) } }
         // With nothing selected, what's in focus are the ones that are followed.
         .Focus if s.watch.on && !s.reader.open && s.selected == 0u32 && s.tied is .None && s.cluster is .None => { s.watch.view = true; s.watch.fresh = true }
-        .Focus => { if s.reader.open { return }; s.reel.follow = false; live.with { mut l => s.focus_on(l.index.tree, l.version) } }
+        .Focus if s.reader.open => { if s.reader.on_dir { let p = s.reader.on.clone(); s.reader.turn_branch(p) } }
+        .Focus => { s.reel.follow = false; live.with { mut l => s.focus_on(l.index.tree, l.version) } }
         .Closer(by) => {
             if s.reader.open { return }
             live.with { mut l => let at = s.zoom_spot(l.index.tree, l.version); s.zoom_x = at.x; s.zoom_y = at.y }
@@ -2732,9 +2736,14 @@ pub fn App.reader_at(s: App) -> (f32, f32, bool) {
     (left, right, s.reader.root != "" && s.w - left - right > 620.0)
 }
 
-/// Wraps what the viewer shows to the room it has now.
-priv fn App.lay_reader(mut s: App) needs { DesktopSys } {
+/// Wraps what the viewer shows to the room it has now, and remembers which file it is.
+priv fn App.lay_reader(mut s: App) needs { DesktopSys, DiskSys } {
     if !s.reader.open { return }
+    s.reader.list_top = scrolled(s.reader.list_top, 0.0, s.reader.list.len(), FILE_H, s.reader_h() - 40.0)
+    if s.reader.root != "" && s.reader.path != "" && s.reader.known != s.reader.path {
+        s.reader.known_as(file_id("${s.reader.root}/${s.reader.path}"))
+        s.reader.root_id = file_id(s.reader.root)
+    }
     let (left, right, files) = s.reader_at()
     let room = s.w - left - right - 24.0 - (if files { FILES_W + 1.0 } else { 0.0 }) - NUMBER_W - 12.0
     let letter = DesktopSys.text_width(b"0000000000", READ_SIZE, true) / 10.0
@@ -2763,7 +2772,7 @@ pub fn App.read_in(mut s: App, i: u64, path: str, study: Mutex<Study>) needs { L
     if i >= s.full.list.len() { return }
     s.jump = false; s.theme = false; s.filters_open = false
     if !s.reader.open || s.reader.project != i || s.reader.root == "" {
-        s.reader = Reader { project: i, title: s.full.list[i].name.clone(), root: s.full.list[i].path.clone(), files: study.with { mut t => if i < t.files.len() { t.files[i].clone() } else { FileList {} } } }
+        s.reader = Reader { project: i, title: s.full.list[i].name.clone(), root: s.full.list[i].path.clone(), files: study.with({ mut t => t.files_of(s.full.list[i].path) }) ?? FileList {} }
         s.reader.narrow_to("")
     }
     s.reader.open = true

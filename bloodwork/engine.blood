@@ -203,6 +203,8 @@ fn take_in(live: Mutex<Live>, pieces: Vec<Vec<Piece>>) needs { FileSys, std.sys.
     }
 }
 priv const HOLD_NS: u64 = 3_000_000
+/// How soon after each other projects are looked for.
+priv const SEEK_EVERY_NS: u64 = 1_000_000_000
 
 /// Does something with the whole index a bit at a time, so nobody waits long for it. `step` says whether there's more. Only for the
 /// thread that changes it, or for what doesn't mind that it changes in between.
@@ -318,6 +320,8 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
     // What's in the file of the projects. They take megabytes, and only whether they're the same matters.
     let mark = mark_of([])
     let (check, checked) = (false, false)
+    // How many repositories had come or gone when the projects were looked for, when that was, and how long it took.
+    let (repos, looked, look_took) = (0u64, 0u64, 0u64)
     let dir = std.text.from_utf8_lossy(std.bytes.of_str(path)[0..(std.bytes.rfind_byte(std.bytes.of_str(path), '/') ?? 0)])
     let growth_at: str = ""
     let heard: u64 = 0
@@ -342,6 +346,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             mark = mark_of(kept)
             let old: Option<Projects> = if kept.len() > 0 { live.with { mut l => Projects.unpack(kept, l.index.tree) } } else { .None }
             check = old is .Some(_) && !checked
+            if old is .None { repos = live.with { mut l => l.index.tree.repos } }
             let all = if old is .Some(p) { p.clone() } else { look_for_projects(live, model) }
             if old is .None { let now = all.packed(); mark = mark_of(now); checked = true; write_kept(keep, now) }
             show_projects(live, move all, root_, size)
@@ -391,10 +396,18 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             continue
         }
         if live.with({ mut l => l.phase == .Live && std.mem.take(mut l.seek) }) { check = true }
+        // Something that makes repositories all the time isn't looked at each time.
+        let since_look = std.perf.now_ns() - looked
+        let pause = std.num.max(SEEK_EVERY_NS, look_took * 20)
+        let moved = checked && live.with { mut l => l.index.tree.repos != repos }
+        if moved && since_look >= pause { check = true }
         if check && !orders.stop && live.with({ mut l => l.phase == .Live }) {
             check = false
             checked = true
+            repos = live.with { mut l => l.index.tree.repos }
+            looked = std.perf.now_ns()
             let all = look_for_projects(live, model)
+            look_took = std.perf.now_ns() - looked
             let now = all.packed()
             if mark_of(now) != mark { mark = mark_of(now); write_kept(keep, now); show_projects(live, move all, root_, size); continue }
         }
@@ -431,6 +444,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         }
         let ask = live.with { mut l => l.ledger_rest(now_ms()) }
         if ask < nap { nap = ask }
+        if moved && !check { nap = std.num.min(nap, (pause - std.num.min(since_look, pause)) / 1_000_000 + 1) }
         if n == 0 { let most = std.num.min(nap, (SAMPLE_S * 1000).to_u64()); EventSys.wait(most) }
         // Something writes all the time, often to the same folders. While nobody looks closely, a few seconds' worth is read at once.
         let lull: u64 = live.with { mut l => if l.phase == .Scanning || l.orders.waiting() || (l.phase != .Live && !l.away) { 0 } else { lull_ms(if l.away { .Away } else if l.beside { .Beside } else { .Here }, spent) } }

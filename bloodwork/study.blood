@@ -15,6 +15,9 @@ pub struct Study {
     pub version: u64 = 0
     /// How often a project's list of files changed.
     pub relisted: u64 = 0
+    /// The project whose files are on screen, and whether something changed in it since they were listed.
+    front: str = ""
+    front_moved: bool = false
     /// Folders of all projects. Everything below is in the same order.
     roots: Vec<str> = []
     /// Goes up when `roots` changes, so late answers about the old ones are dropped.
@@ -171,10 +174,24 @@ priv fn Study.told(mut s: Study, i: u64) {
     s.version += 1
 }
 
+/// Says which project's files are on screen, so they're listed again as soon as something changes there.
+pub fn Study.face(mut s: Study, root: str) { if s.front != root { s.front = root.clone(); s.front_moved = root != "" } }
+
+/// The project on screen, if its files have to be listed again.
+priv fn Study.front_due(mut s: Study) -> Option<u64> {
+    if !s.front_moved || s.gaze != .Here { return .None }
+    s.front_moved = false
+    s.roots.find_index({ r => r == s.front })
+}
+
+/// The files of the project at `root`.
+pub fn Study.files_of(s: Study, root: str) -> Option<FileList> { if s.roots.find_index({ r => r == root }) is .Some(i) { .Some(s.files[i].clone()) } else { .None } }
+
 /// Something changed in a project's folder.
 pub fn Study.touch(mut s: Study, i: u64) {
     if i >= s.roots.len() { return }
     s.standing[i] = s.standing[i].touched()
+    if s.roots[i] == s.front { s.front_moved = true }
     if !s.again.contains(i) { s.again.push(i) }
     if !s.stale.contains(i) { s.stale.push(i) }
 }
@@ -282,6 +299,7 @@ pub fn run_study(study: Mutex<Study>, model: Model, keep: str, trust: Trust, hom
     let place = Trust { log_a: trust.log_a, log_b: trust.log_b, setup }
     let heard: u64 = 0
     let (saved, freshened, reread) = (std.perf.now_ns(), std.perf.now_ns(), std.perf.now_ns())
+    let (fronted, front_took) = (0u64, 0u64)
     loop {
         let before: Vec<Known> = if study.with({ mut s => s.round != listed }) { std.mem.replace(mut old, []) } else { [] }
         let (stop, round, roots, again) = study.with { mut s =>
@@ -315,6 +333,16 @@ pub fn run_study(study: Mutex<Study>, model: Model, keep: str, trust: Trust, hom
             if again.len() > 20 && news { note(study, "Asking git") }
             work(.AskGit, again, roots, round, git, study, model)
             note(study, "")
+        }
+        // One that takes long to list waits longer.
+        if std.perf.now_ns() - fronted > front_took * 20 {
+            let (which, all) = study.with { mut s => (if s.round == round { s.front_due() } else { let none: Option<u64> = .None; none }, s.roots.clone()) }
+            if which is .Some(i) {
+                let from = std.perf.now_ns()
+                work(.List, [i], all, round, git, study, model)
+                fronted = std.perf.now_ns(); front_took = fronted - from
+                DesktopSys.send('c')
+            }
         }
         let now = std.perf.now_ns()
         // A build changes files all the time. What they're about can wait until it's quieter.

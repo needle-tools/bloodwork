@@ -202,3 +202,39 @@ test "the engine hears about hidden folders while it runs" {
         assert ok == [true, true, true]
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
+
+test "projects show up, move and go away while the engine runs" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, DesktopSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-repos", |dir_: str| {
+        let dir = tidy_path(if dir_.starts_with("/var/") { "/private$dir_/disk" } else { "$dir_/disk" })
+        for d in ["$dir_/kept", "$dir", "$dir/one", "$dir/one/.git"] { std.sys.Fs.create_dir(d)? }
+        let ok: Vec<bool> = []
+        if Live.open(std.bytes.of_str(dir), [], 1_800_000_000) is .Some(l) {
+            let live = Mutex.new(l)
+            scope {
+                let engine = fork { run_engine(live, "$dir_/kept/index.bin", "", Model {}, 0) }
+                ok.push(wait_for(live, { l => l.phase == .Live }))
+                live.with { mut l => l.orders.size = 0.5; l.orders.projects = true }
+                EventSys.poke()
+                ok.push(wait_for(live, { l => shown_projects(l) == ["one"] }))
+                try { std.sys.Fs.create_dir("$dir/two")?; std.sys.Fs.create_dir("$dir/two/.git")? } catch { std.sys.IoError { .. } => {} }
+                ok.push(wait_for(live, { l => shown_projects(l) == ["one", "two"] }))
+                try { std.sys.Fs.rename("$dir/one", "$dir/three")? } catch { std.sys.IoError { .. } => {} }
+                ok.push(wait_for(live, { l => shown_projects(l) == ["three", "two"] }))
+                try { std.sys.Fs.remove("$dir/two/.git")? } catch { std.sys.IoError { .. } => {} }
+                ok.push(wait_for(live, { l => shown_projects(l) == ["three"] }))
+                live.with { mut l => l.orders.stop = true }
+                EventSys.poke()
+                std.tasks.Task.join_ok(move engine)
+            }
+            let _ = Mutex.into_inner(move live)
+        }
+        assert ok == [true, true, true, true, true]
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+/// The names of the projects the engine told the window about last.
+priv fn shown_projects(l: Live) -> Vec<str> {
+    let out: Vec<str> = if l.projects is .Some(p) { p.list.map({ q => q.name.clone() }) } else { [] }
+    out.sort()
+    out
+}

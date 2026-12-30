@@ -1,10 +1,12 @@
 // Files on disk that are mapped, so what nobody asks for takes no memory. What's in them is up to `stock.blood`.
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
 #include "../win/win.h"
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -17,6 +19,69 @@
 #include <malloc/malloc.h>
 #include <sys/resource.h>
 #endif
+
+// What a file or folder is known by on its disk, which stays when it's moved. 0 when there's none.
+uint64_t bloodwork_file_id(const uint8_t *path, size_t len) {
+#ifdef _WIN32
+    wchar_t *at = win_path(path, len);
+    HANDLE f = at ? CreateFileW(at, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL) : INVALID_HANDLE_VALUE;
+    free(at);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION about;
+    const BOOL ok = GetFileInformationByHandle(f, &about);
+    CloseHandle(f);
+    return ok ? (uint64_t)about.nFileIndexHigh << 32 | about.nFileIndexLow : 0;
+#else
+    char *at = strndup((const char *)path, len);
+    struct stat about;
+    const bool ok = at && stat(at, &about) == 0;
+    free(at);
+    return ok ? about.st_ino : 0;
+#endif
+}
+
+// Why a file can't be read: 1 it's gone, 2 its content is only online, 3 it's not allowed, 4 it's a link to nothing, 0 something else.
+uint64_t bloodwork_why_unread(const uint8_t *path, size_t len) {
+#ifdef _WIN32
+    wchar_t *at = win_path(path, len);
+    const DWORD about = at ? GetFileAttributesW(at) : INVALID_FILE_ATTRIBUTES;
+    uint64_t why = 0;
+    if (about == INVALID_FILE_ATTRIBUTES) {
+        const DWORD e = GetLastError();
+        why = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? 1 : e == ERROR_ACCESS_DENIED ? 3 : 0;
+    } else if (about & (0x00400000 | FILE_ATTRIBUTE_OFFLINE)) why = 2;  // Recalled when its content is read.
+    else {
+        HANDLE f = CreateFileW(at, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        else {
+            const DWORD e = GetLastError();
+            const bool gone = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+            why = gone ? (about & FILE_ATTRIBUTE_REPARSE_POINT ? 4 : 1) : e == ERROR_ACCESS_DENIED ? 3 : 0;
+        }
+    }
+    free(at);
+    return why;
+#else
+    char *at = strndup((const char *)path, len);
+    if (!at) return 0;
+    struct stat about;
+    uint64_t why = 0;
+    if (stat(at, &about) != 0) {
+        const int e = errno;
+        why = e == EACCES || e == EPERM ? 3 : e != ENOENT && e != ENOTDIR ? 0 : lstat(at, &about) == 0 ? 4 : 1;
+    }
+#ifdef __APPLE__
+    else if (about.st_flags & SF_DATALESS) why = 2;
+#endif
+    else {
+        const int f = open(at, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (f >= 0) close(f);
+        else if (errno == EACCES || errno == EPERM) why = 3;
+    }
+    free(at);
+    return why;
+#endif
+}
 
 typedef struct { void *at; uint64_t len; } Shelf;
 

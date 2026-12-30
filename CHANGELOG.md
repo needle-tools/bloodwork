@@ -6,6 +6,9 @@
 
 - The file viewer now shows your files in folders, with an icon for each type of file. Search results have these icons as well.
 - The file viewer now wraps long lines. A new button in its header turns that off.
+- The arrow keys now move through folders as well as files in the file viewer. The right arrow opens a folder, and the left arrow closes it.
+- The file viewer now follows a file that's moved or renamed.
+- When a file can't be shown, the viewer now says why: for example because it was deleted, or because it isn't downloaded.
 
 ### Fixed
 
@@ -13,6 +16,9 @@
 - Fixed the file viewer opening the wrong file after files were added to a project or deleted from it. Its list now shows such changes right away.
 - Fixed search results opening the wrong file for the same reason.
 - Fixed searches with very many matches sometimes showing different files each time.
+- Fixed new, moved and deleted projects only showing up on the project map after a restart.
+- Fixed the file list looking empty when it got shorter.
+- Fixed deleted files staying in a project's file list until the next commit.
 
 ## 1.4.0 – 2026-12-30 – Your own views
 

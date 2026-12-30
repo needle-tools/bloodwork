@@ -26,6 +26,15 @@ pub struct Reader {
     opened: Vec<str> = []
     closed: Vec<str> = []
     pub list_top: f64 = 0.0
+    /// The row that's selected, by its path: the file being shown, or a folder.
+    pub on: str = ""
+    pub on_dir: bool = false
+    /// What the file system knows the shown file and the project's folder by, wherever they're moved to. 0 when it isn't known.
+    pub id: u64 = 0
+    pub root_id: u64 = 0
+    /// The file `id` is about, and one that's gone but may come back.
+    pub known: str = ""
+    pub gone: str = ""
     /// The file being shown, below `root`.
     pub path: str = ""
     pub size: u64 = 0
@@ -101,6 +110,7 @@ pub fn Reader.fill(mut r: Reader, path: str, raw: [u8]) { r.take(path, raw); r.c
 /// Takes a file's lines, without colours yet.
 pub fn Reader.take(mut r: Reader, path: str, raw: [u8]) {
     r.path = path.clone()
+    r.on = path.clone(); r.on_dir = false; r.gone = ""
     r.size = raw.len()
     r.lines.clear(); r.rows.clear(); r.per = 0; r.inks.clear(); r.starts.clear(); r.starts.push(0u32)
     r.note = ""; r.learned = false
@@ -271,11 +281,22 @@ pub fn Reader.inks_of(r: Reader, i: u64) -> Vec<Ink> {
     out
 }
 
+/// Why a file that's listed can't be shown.
+pub fn why_unread(path: str) -> str needs { LexSys } {
+    match LexSys.why_unread(std.bytes.of_str(path)) {
+        1 => "This file was moved or deleted"
+        2 => "This file isn't downloaded"
+        3 => "Bloodwork has no permission to open this file"
+        4 => "This link points to a file that doesn't exist"
+        _ => "This file can't be opened"
+    }
+}
+
 pub fn Reader.read(mut r: Reader, path: str) needs { LexSys, std.sys.Fs } {
     let full = "${r.root}/$path"
     let size: u64 = try { std.sys.Fs.stat(full)?.len } catch { std.sys.IoError { .. } => 0 }
     if size > MOST_BYTES { r.fill(path, []); r.size = size; r.note = "This file is too big to show here."; return }
-    let .Some(raw) = read_start(full, MOST_BYTES, true) else { r.fill(path, []); r.note = "This file can't be read, or it's only in the cloud."; return }
+    let .Some(raw) = read_start(full, MOST_BYTES, true) else { r.fill(path, []); r.note = "${why_unread(full)}."; return }
     r.take(path, raw)
     if !r.learn_colours() { r.colour() }
 }
@@ -296,12 +317,104 @@ pub fn Reader.narrow_to(mut r: Reader, want: str) {
     r.grow()
 }
 
-/// Takes a newer list of the project's files. What's open and narrowed stays so.
+/// Takes a newer list of the project's files. What's open and narrowed stays so, and a folder that's selected and gone gives way to
+/// the closest one around it that's still there.
 pub fn Reader.renew(mut r: Reader, f: FileList) {
     if r.files.same(f) { return }
     r.files = f.clone()
     r.order = tree_order(r.files)
     r.grow()
+    if r.on_dir { r.stay_near(r.on.clone()) }
+}
+
+/// Remembers what the file system knows the shown file by.
+pub fn Reader.known_as(mut r: Reader, id: u64) { r.known = r.path.clone(); r.id = id }
+
+/// Selects the folder at `path`, or the closest one around it that's still there.
+priv fn Reader.stay_near(mut r: Reader, path: str) {
+    let at = path.clone()
+    while at != "" && !r.has_folder(at) { at = dir_part(at) }
+    r.on = move at
+    r.on_dir = r.on != ""
+}
+
+priv fn Reader.has_folder(r: Reader, path: str) -> bool {
+    let want = std.bytes.of_str("$path/")
+    r.order.any({ k => let d = r.files.folder(k.to_u64()); d.len() >= want.len() && std.bytes.eq(d[0..want.len()], want) })
+}
+
+/// The file being shown is gone, and nobody knows where to.
+pub fn Reader.lose(mut r: Reader) {
+    let was = r.path.clone()
+    r.take("", [])
+    r.note = "This file was moved or deleted."
+    r.stay_near(dir_part(was))
+    r.gone = was
+    r.known = ""; r.id = 0
+}
+
+/// Files that are in the newer list `f` and not in `old`, those called `name` first.
+pub fn new_files(old: FileList, f: FileList, name: str) -> Vec<str> {
+    let had: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..old.len() { had.insert(old.path(i), i) }
+    let (first, rest): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..f.len() {
+        let p = f.path(i)
+        if (had.get(p) ?? NOWHERE) != NOWHERE { continue }
+        if name_part(p) == name { first.push(p) } else { rest.push(p) }
+    }
+    for p in rest { first.push(p.clone()) }
+    first
+}
+
+/// The row of the list that's selected, if it's there.
+priv fn Reader.row_on(r: Reader) -> Option<u64> {
+    if r.on == "" { return .None }
+    let want = std.bytes.of_str(r.on)
+    let name = std.bytes.of_str(name_part(r.on))
+    for i in 0..r.list.len() {
+        let b = r.list[i]
+        if (b.file == NONE) != r.on_dir { continue }
+        if r.on_dir { if std.bytes.eq(r.files.folder(b.run.to_u64())[0..b.to.to_u64()], want) { return .Some(i) } }
+        else if std.bytes.eq(r.files.name(b.file.to_u64()), name) && r.files.path(b.file.to_u64()) == r.on { return .Some(i) }
+    }
+    .None
+}
+
+/// Goes through the list with the arrow keys: up and down, into folders and out of them. Gives the file to show now, or nothing.
+pub fn Reader.walk(mut r: Reader, way: Way) -> str {
+    if r.list.len() == 0 { return "" }
+    let at = r.row_on()
+    let to: u64 = 0
+    if at is .Some(i) {
+        let b = r.list[i]
+        match way {
+            .Next => to = std.num.min(i + 1, r.list.len() - 1)
+            .Back => to = if i > 0 { i - 1 } else { 0 }
+            .In => {
+                if b.file != NONE { return "" }
+                if !b.open { let p = r.folder_of(b); r.turn_branch(p); return "" }
+                to = i + 1
+            }
+            .Out => {
+                if b.file == NONE && b.open { let p = r.folder_of(b); r.turn_branch(p); return "" }
+                if b.deep == 0 { return "" }
+                to = i
+                while r.list[to].deep >= b.deep { to -= 1 }
+            }
+        }
+        if to == i { return "" }
+    }
+    let b = r.list[to]
+    r.on_dir = b.file == NONE
+    r.on = if r.on_dir { r.folder_of(b) } else { r.files.path(b.file.to_u64()) }
+    if r.on_dir { "" } else { r.on.clone() }
+}
+
+/// Scrolls just far enough for the selected row to be in view.
+pub fn Reader.keep_on(mut r: Reader, h: f64) {
+    if r.row_on() is .Some(i) { r.list_top = std.f64.max(std.f64.min(r.list_top, i.to_f64() * FILE_H), (i + 1).to_f64() * FILE_H - h) }
+    r.list_top = scrolled(r.list_top, 0.0, r.list.len(), FILE_H, h)
 }
 
 /// Which of two folders or names comes first in a tree. Case only counts when nothing else differs, and what's in a folder comes
@@ -393,8 +506,9 @@ priv fn Reader.gather(r: Reader, at: u64, end: u64, words_: Vec<str>, mut out: V
 /// The path of a folder in the list.
 pub fn Reader.folder_of(r: Reader, b: Bough) -> str { std.text.from_utf8_lossy(r.files.folder(b.run.to_u64())[0..b.to.to_u64()]) }
 
-/// Opens the folder at `path` in the list, or closes it.
+/// Opens the folder at `path` in the list, or closes it, and selects it.
 pub fn Reader.turn_branch(mut r: Reader, path: str) {
+    r.on = path.clone(); r.on_dir = true
     let turned = if words_in(r.narrow).len() > 0 { r.closed.clone() } else { r.opened.clone() }
     if turned.contains(path) { turned = turned.filter({ p => p != path }) } else { turned.push(path.clone()) }
     if words_in(r.narrow).len() > 0 { r.closed = move turned } else { r.opened = move turned }

@@ -122,7 +122,9 @@ priv fn draw_packages(s: App, mut v: ui.View<Msg>) {
 }
 
 /// Which rows of a long list are in view.
-priv fn in_view(top: f64, rows: u64, row_h: f64, h: f64) -> ui.ListAt {
+priv fn in_view(at: f64, rows: u64, row_h: f64, h: f64) -> ui.ListAt {
+    // When there are fewer rows than before, there are always some to see.
+    let top = std.f64.min(at, std.f64.max(0.0, (rows + 2).to_f64() * row_h - h))
     let first = (top / row_h).to_u64()
     let end = first + (h / row_h).to_u64() + 2
     ui.ListAt { first, end: if end < rows { end } else { rows }, anchor: first, top: (first.to_f64() * row_h - top).to_f32(), sticky: .None, count: rows }
@@ -155,7 +157,7 @@ priv fn draw_reader(s: App, mut v: ui.View<Msg>) {
             v.row("both", ui.Box.fill()) { mut v =>
                 if wide {
                     v.col("files", ui.Box { w: .Fixed(FILES_W), h: .Fill }) { mut v =>
-                        v.row("narrow", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => small_field(mut v, "words", "Find a file", r.narrow, { move q => .Narrow(q) }) }
+                        v.row("narrow", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => small_field(mut v, "words", "Find a file", r.narrow, { move q => .Narrow(q) }); v.on_key(.Down, ui.Mods {}, .Walk(.Next)); v.on_key(.Up, ui.Mods {}, .Walk(.Back)) }
                         // Rows that scroll away are gone at once. They'd fade with the viewer otherwise, over those that come.
                         v.list("names", ui.Box { w: .Fill, h: .Fill, snap: true }, in_view(r.list_top, r.list.len(), FILE_H, s.reader_h() - 40.0)) { mut v =>
                             let at = in_view(r.list_top, r.list.len(), FILE_H, s.reader_h() - 40.0)
@@ -184,8 +186,10 @@ priv fn draw_reader(s: App, mut v: ui.View<Msg>) {
 priv fn draw_file(mut v: ui.View<Msg>, i: u64, r: Reader, b: Bough) {
     let dir = b.file == NONE
     let path = if dir { r.folder_of(b) } else { r.files.path(b.file.to_u64()) }
-    let on = !dir && path == r.path
-    let look = v.style(ui.Style { bg: if on { .Some(pane(0x2a363cu32, 0.8)) } else { .None }, hover_bg: .Some(pane(0x232d32u32, 0.8)), pad: ui.Insets { left: 10.0 + b.deep.to_f32() * 14.0, right: 8.0 } })
+    let on = dir == r.on_dir && path == r.on
+    // The file being shown can still be told when a folder is selected.
+    let faint = !on && !dir && path == r.path
+    let look = v.style(ui.Style { bg: if on { .Some(pane(0x2a363cu32, 0.8)) } else if faint { .Some(pane(0x2a363cu32, 0.35)) } else { .None }, hover_bg: .Some(pane(0x232d32u32, 0.8)), pad: ui.Insets { left: 10.0 + b.deep.to_f32() * 14.0, right: 8.0 } })
     v.row_ix(i, ui.Box { h: .Fixed(FILE_H.to_f32()), style: look, align: .Center, gap: 6.0 }) { mut v =>
         v.on_click(if dir { .Branch_(path.clone()) } else { .Read(r.project, path.clone()) })
         v.row("turn", ui.Box { w: .Fixed(9.0), align: .Center }) { mut v => if dir { icon(mut v, "icon", if b.open { "chevron-down" } else { "chevron" }, 9.0, MUTED) } }

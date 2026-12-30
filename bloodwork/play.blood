@@ -336,7 +336,7 @@ pub fn App.new_projects(mut s: App, move all: Projects) {
     }
     if s.awaited is .Past(k) { if k < to.len() && to[k] != NOWHERE { s.awaited = .Past(to[k]) } else { s.awaited = .Nothing; s.doing = "" } }
     // The viewer still has the folder of one that's gone.
-    if s.reader.project < to.len() { s.reader.project = to[s.reader.project] }
+    if s.reader.project < to.len() { s.reader.project = to[s.reader.project] } else if s.reader.root != "" { s.reader.project = at.get(s.reader.root) ?? NOWHERE }
     s.quotes = in_projects(s.quotes, to)
     s.found = in_projects(s.found, to)
     s.full = move all
@@ -372,7 +372,6 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
         (std.mem.take(mut u.answers), b, u.told_of)
     }
     s.told_of = told_of
-    s.renew_files(study)
     if fresh is .Some(b) { s.new_briefs(b.clone()); if s.crew.place != "" { let at = s.crew.place.clone(); s.crew.among = study.with { mut u => who_was_in(u.sessions, u.briefs, at) } } }
     for i in 0..got.len() {
         let a = std.mem.replace(mut got[i], Answer { to: .Said("") })
@@ -405,14 +404,44 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
     }
 }
 
-/// Files that were added or deleted while the viewer is open come and go in its list.
-pub fn App.renew_files(mut s: App, study: Mutex<Study>) {
-    let (i, known) = (s.reader.project, s.relisted)
-    let (now, fresh): (u64, Option<FileList>) = study.with { mut u => (u.relisted, if u.relisted != known && s.reader.open && i < u.files.len() { .Some(u.files[i].clone()) } else { .None }) }
+/// Files that were added, moved or deleted while the viewer is open do so in its list. The one being shown is followed.
+pub fn App.renew_files(mut s: App, study: Mutex<Study>) needs { DiskSys, LexSys, std.sys.Fs } {
+    let (root, known) = (if s.reader.open { s.reader.root.clone() } else { "" }, s.relisted)
+    let (now, fresh) = study.with { mut u => u.face(root); (u.relisted, if root != "" && u.relisted != known { u.files_of(root) } else { let none: Option<FileList> = .None; none }) }
+    if now == known { return }
     s.relisted = now
+    if root == "" { return }
+    // The whole project may have moved.
+    if s.reader.project == NOWHERE && s.reader.root_id != 0 && file_id(root) == 0 {
+        if s.full.list.find_index({ p => file_id(p.path) == s.reader.root_id }) is .Some(i) {
+            root = s.full.list[i].path.clone()
+            s.reader.root = root.clone(); s.reader.project = i; s.reader.title = s.full.list[i].name.clone()
+            fresh = study.with { mut u => u.files_of(root) }
+        }
+    }
+    let .Some(f) = fresh else { return }
     // One that's empty is still being read.
-    if fresh is .Some(f) { if f.len() > 0 { s.reader.renew(f) } }
+    if f.len() == 0 { return }
+    let old = s.reader.files.clone()
+    s.reader.renew(f)
+    let h = s.reader_h() - 40.0
+    if s.reader.gone != "" { if file_id("$root/${s.reader.gone}") != 0 { let back = s.reader.gone.clone(); s.reader.read(back); s.reader.reveal(h) } }
+    else if s.reader.path != "" && file_id("$root/${s.reader.path}") == 0 {
+        let name = name_part(s.reader.path)
+        let new = new_files(old, f, name)
+        let id = s.reader.id
+        let named: u64 = 0
+        for p in new { if name_part(p) == name { named += 1 } }
+        // One that was written again elsewhere has the same name at least.
+        let to: Option<u64> = if id != 0 { new.find_index({ p => file_id("$root/$p") == id }) } else { .None }
+        if to is .None { if named == 1 { to = .Some(0u64) } }
+        if to is .Some(k) { s.reader.read(new[k]); s.reader.reveal(h) } else { s.reader.lose() }
+    }
+    s.reader.keep_on(h)
 }
+
+/// What the file system knows a file or folder by, also after it was moved. 0 when there's none.
+pub fn file_id(path: str) -> u64 needs { DiskSys } { DiskSys.file_id(std.bytes.of_str(path)) }
 
 /// Finds who worked beside the commits of the project at `root`.
 priv fn App.find_along(s: App, mut r: Reel, root: str, study: Mutex<Study>) {
