@@ -352,7 +352,10 @@ priv fn Reader.grow(mut r: Reader) {
             }
             if around.len() == 0 || around[around.len() - 1].1 {
                 if !all { r.gather(at, end, words_, mut mine) }
-                mine.sort_by({ a, b => tree_cmp(r.files.name(a.to_u64()), r.files.name(b.to_u64())) })
+                // Git lists them nearly in this order.
+                let sorted = true
+                for i in 1..mine.len() { if tree_cmp(r.files.name(mine[i - 1].to_u64()), r.files.name(mine[i].to_u64())) == .Greater { sorted = false; break } }
+                if !sorted { mine.sort_by({ a, b => tree_cmp(r.files.name(a.to_u64()), r.files.name(b.to_u64())) }) }
                 for m in mine { out.push(Bough { file: m, deep: around.len().to_u32() }) }
             }
         }
@@ -363,10 +366,17 @@ priv fn Reader.grow(mut r: Reader) {
 
 /// The files with all `words_` in the runs from `at` to `end` of the order.
 priv fn Reader.gather(r: Reader, at: u64, end: u64, words_: Vec<str>, mut out: Vec<u32>) {
+    // What the folder's path has already doesn't have to be in the names.
+    let dir = lower(std.text.from_utf8_lossy(r.files.folder(r.order[at].to_u64())))
+    let left = words_.filter({ w => !dir.contains(w) })
+    let across = left.any({ w => w.contains("/") })
     for k in at..end {
         let run = r.order[k].to_u64()
         for i in r.files.firsts[run].to_u64()..r.files.run_end(run) {
-            if words_.len() > 0 { let low_ = lower(r.files.path(i)); if words_.any({ w => !low_.contains(w) }) { continue } }
+            if left.len() > 0 {
+                let low_ = if across { lower(r.files.path(i)) } else { lower(std.text.from_utf8_lossy(r.files.name(i))) }
+                if left.any({ w => !low_.contains(w) }) { continue }
+            }
             out.push(i.to_u32())
         }
     }
