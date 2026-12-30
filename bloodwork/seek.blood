@@ -96,11 +96,12 @@ priv fn look_at_folders(t: Tree, ask: Vec<u8>) -> Vec<u32> needs { std.tasks.Tas
 }
 
 /// The same for each name of a file, those in files first.
-priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: Option<u64>, rolls: Vec<Roll>) -> Vec<u32> needs { FileSys, std.tasks.Tasks } {
-    let out: Vec<u32> = Vec.filled(t.shelf.names(), 0u32)
+priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: Option<u64>, rolls: Vec<Roll>, mut out: Vec<u32>) needs { FileSys, std.tasks.Tasks } {
+    fit_to(mut out, t.shelf.names(), 0u32)
     let first_late = t.shelf.names_late()
     std.tasks.par_for_chunks_mut(mut out, NAMES_AT_ONCE, { i, mut part =>
         if is_late(turn) { return }
+        for q in 0..part.len { part[q] = 0u32 }
         let from = i * NAMES_AT_ONCE
         let to = from + part.len
         for q in 0..t.shelf.bases.len() {
@@ -116,16 +117,22 @@ priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: O
         let a = std.num.max(from, first_late)
         if a < to { mark_names(t.shelf.starts, t.shelf.text, a - first_late, to - first_late, ask, table, want, mut part[(a - from)..(to - from)]) }
     })
-    out
 }
 pub const LOOK_LANES: u64 = 8
 priv const FOLDERS_AT_ONCE: u64 = 65_536
 
-priv struct Marks { dirs: Vec<u16>, near: Vec<u8>, own: Vec<u16>, ready: Vec<u16>, whole: u64 = 0 }
+/// What a search works with. Someone who types searches again and again, and taking that much memory anew each time takes as long as
+/// a quarter of the search. Nothing in it says anything about the next one.
+pub struct Desk { look: Vec<u32> = [], all: Vec<u32> = [], ups: Vec<u32> = [], done: Vec<bool> = [], said: Vec<u8> = [], ready: Vec<u16> = [], m: Marks = Marks {} }
+/// Makes it as long as that. What's in it is anything then.
+priv fn fit_to<T>(mut v: Vec<T>, n: u64, move x: T) { if v.len() != n { v = []; v = Vec.filled(n, move x) } }
+
+@derive(std.Default)
+priv struct Marks { dirs: Vec<u16> = [], near: Vec<u8> = [], own: Vec<u16> = [], ready: Vec<u16> = [], whole: u64 = 0 }
 
 /// The folders of one part of a path. The word's last part starts a file's name when the folders end with the
 /// rest, and a folder's when those above it do.
-priv fn Tree.path_marks(t: Tree, mut m: Marks, word: str, bit: u16) needs { std.tasks.Tasks } {
+priv fn Tree.path_marks(t: Tree, mut m: Marks, mut said: Vec<u8>, move ready: Vec<u16>, word: str, bit: u16) needs { std.tasks.Tasks } {
     let steps = steps_of(word)
     let k = steps.len() - 1
     let last = std.slice.to_vec(std.bytes.of_str(steps[k]))
@@ -136,20 +143,23 @@ priv fn Tree.path_marks(t: Tree, mut m: Marks, word: str, bit: u16) needs { std.
         let ends = above.len() == 0 || (name.len() >= above.len() && same_low(name[(name.len() - above.len())..name.len()], above))
         (if ends { 1u8 } else { 0u8 }) | (if last.len() > 0 && name.len() >= last.len() && same_low(name[0..last.len()], last) { 2u8 } else { 0u8 })
     })
-    let said: Vec<u8> = Vec.filled(t.size(), 0u8)
+    fit_to(mut said, t.size(), 0u8)
     std.tasks.par_for_chunks_mut(mut said, NAMES_AT_ONCE, { c, mut part =>
         let names: Vec<u32> = Vec.filled(part.len, 0u32)
         t.fill_names(c * NAMES_AT_ONCE, mut names)
         for q in 0..part.len {
             let how = may[names[q].to_u64()]
+            part[q] = 0u8
             if how == 0u8 { continue }
             let i = (c * NAMES_AT_ONCE + q).to_u32()
             if (how & 1u8) != 0u8 && t.ends_with(i, steps, k) { part[q] = 1u8 }
             if (how & 2u8) != 0u8 && t.up(i) != NONE && t.ends_with(t.up(i), steps, k) { part[q] = part[q] | 2u8 }
         }
     })
-    m.ready = Vec.filled(t.size(), 0u16)
+    m.ready = move ready
+    fit_to(mut m.ready, t.size(), 0u16)
     for i in 0..said.len() {
+        m.ready[i] = 0u16
         if said[i] == 0u8 { continue }
         if (said[i] & 1u8) != 0u8 { m.ready[i] = bit }
         if (said[i] & 2u8) != 0u8 || last.len() == 0 { m.own[i] = m.own[i] | bit }
@@ -178,28 +188,29 @@ priv fn Tree.ends_with(t: Tree, id: u32, steps: Vec<str>, n: u64) -> bool {
 }
 
 /// What holds for each folder with all that's above it.
-priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16)>, calm: Vec<u8>) -> Marks needs { std.tasks.Tasks } {
+priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16)>, calm: Vec<u8>, mut desk: Desk) needs { std.tasks.Tasks } {
     let n = t.size()
-    let m = Marks { dirs: Vec.filled(n, 0u16), near: Vec.filled(n, 0u8), own: Vec.filled(n, 0u16), ready: [] }
+    let (m, all, ups, done) = (std.mem.take(mut desk.m), std.mem.take(mut desk.all), std.mem.take(mut desk.ups), std.mem.take(mut desk.done))
+    fit_to(mut m.dirs, n, 0u16); fit_to(mut m.near, n, 0u8); fit_to(mut m.own, n, 0u16); fit_to(mut all, n, 0u32); fit_to(mut ups, n, NONE); fit_to(mut done, n, false)
+    // Only a word with a path in it has these.
+    if m.ready.len() > 0 { desk.ready = std.mem.take(mut m.ready) }
     // What a name says goes to the folders that have it. A file gets something for a folder that fits, less than for its own name.
     if look.any({ x => x != 0u32 }) {
-        let all: Vec<u32> = Vec.filled(n, 0u32)
         std.tasks.par_for_chunks_mut(mut all, FOLDERS_AT_ONCE, { i, mut part => t.fill_names(i * FOLDERS_AT_ONCE, mut part); for k in 0..part.len { part[k] = look[part[k].to_u64()] } })
         std.tasks.par_for_chunks_mut(mut m.own, FOLDERS_AT_ONCE, { i, mut part => for k in 0..part.len { part[k] = (all[i * FOLDERS_AT_ONCE + k] & 0xFFFFu32).to_u16() } })
         std.tasks.par_for_chunks_mut(mut m.near, FOLDERS_AT_ONCE, { i, mut part => for k in 0..part.len { let at = i * FOLDERS_AT_ONCE + k; part[k] = std.num.min(255u32, calm[at].to_u32() + ((all[at] >> 16u32) & 0xFFu32) * 2u32 / 5u32).to_u8() } })
-    } else { let _ = std.slice.copy_bytes(mut m.near.view_of_mut(), calm) }
+    } else { let _ = std.slice.copy_bytes(mut m.near.view_of_mut(), calm); for x in mut m.own { x = 0u16 } }
     if n > 0 { let top = if look.len() > 0 { look[t.name_id(0u32).to_u64()] } else { 0u32 }; m.near[0] = std.num.min(255u32, 100u32 + ((top >> 16u32) & 0xFFu32) * 2u32 / 5u32).to_u8() }
-    for s in slashed { t.path_marks(mut m, s.0, s.1) }
+    for s in slashed { t.path_marks(mut m, mut desk.said, std.mem.take(mut desk.ready), s.0, s.1) }
     let there = if from_top(w.inside) { t.locate(std.bytes.of_str(w.inside)) } else { (NONE, false) }
     if there.1 { m.own[there.0.to_u64()] = m.own[there.0.to_u64()] | IN_BIT }
     // Hidden folders aren't looked into.
     for id in t.unseen() { m.own[id.to_u64()] = m.own[id.to_u64()] | DEAD_BIT }
     // Parents first. Almost always they have the smaller number, so there's rarely anything to climb.
-    let ups: Vec<u32> = Vec.filled(n, NONE)
     std.tasks.par_for_chunks_mut(mut ups, FOLDERS_AT_ONCE, { i, mut part => t.fill_ups(i * FOLDERS_AT_ONCE, mut part) })
     let climb: Vec<u64> = []
     // Which ones it was already the turn of. That's only asked once one came before its own.
-    let (early, done): (bool, Vec<bool>) = (false, Vec.filled(n, false))
+    let early = false
     for i in 0..n {
         let first = ups[i].to_u64()
         if first < i && !(early && done[i]) { m.dirs[i] = m.own[i] | m.dirs[first]; continue }
@@ -209,11 +220,12 @@ priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16
             let up = ups[at]
             if up != NONE && up.to_u64() > i && !done[up.to_u64()] { early = true; climb.push(at); at = up.to_u64(); continue }
             m.dirs[at] = if up == NONE { m.own[at] } else { m.own[at] | m.dirs[up.to_u64()] }
-            done[at] = true
+            if early { done[at] = true }
             if climb.len() == 0 { break }
             at = climb.pop() ?? i
         }
     }
+    if early { for x in mut done { x = false } }
     if w.within.len() > 0 {
         // What's outside counts as hidden.
         let seen: Vec<bool> = Vec.filled(n, false)
@@ -225,7 +237,7 @@ priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16
             if !seen[i] { m.dirs[i] = m.dirs[i] | DEAD_BIT }
         } })
     }
-    m
+    desk.m = move m; desk.all = move all; desk.ups = move ups; desk.done = move done
 }
 
 /// What it takes to say what folders are worth: the parent and the name of each, which names are other people's, and when each was used last.
@@ -272,9 +284,9 @@ priv fn Grounds.go_down(g: Grounds, with_: |u64, u32| -> ()) {
 pub fn Tree.calmness(t: Tree) -> Vec<u8> { t.lay([], 0).calm }
 
 /// Finds what's asked for. `most` is how many files to name, and `sums` whether each folder should say how much of it was found.
-pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { t.look_in_turn(w, most, sums, calm, .None, []) }
+pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { let desk = Desk {}; t.look_in_turn(w, most, sums, calm, .None, [], mut desk) }
 /// The same, but what it finds is of no use once `is_late` says so.
-priv fn Tree.look_in_turn(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>, turn: Option<u64>, rolls: Vec<Roll>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+priv fn Tree.look_in_turn(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>, turn: Option<u64>, rolls: Vec<Roll>, mut desk: Desk) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let out = Harvest { kinds: Vec.filled(KINDS_WIDE, 0u64) }
     if !t.shelf.on || !w.any() { return out }
     let began = std.perf.now_ns()
@@ -307,24 +319,24 @@ priv fn Tree.look_in_turn(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>
     // Working out the kind of every name takes longer than looking for a word in it.
     let table: Vec<u64> = if want != 0 { ending_table(w.ends) } else { [] }
 
-    let look = look_at_files(t, names_, table, want, turn, rolls)
+    look_at_files(t, names_, table, want, turn, rolls, mut desk.look)
     if is_late(turn) { return out }
     let named = std.perf.now_ns()
     let about = look_at_folders(t, folders_)
-    let m = t.fold_marks(w, about, slashed, calm)
-    if w.inside != "" && !from_top(w.inside) && !m.own.any({ x => (x & IN_BIT) != 0u16 }) {
+    t.fold_marks(w, about, slashed, calm, mut desk)
+    if w.inside != "" && !from_top(w.inside) && !desk.m.own.any({ x => (x & IN_BIT) != 0u16 }) {
         // No folder is called exactly that, so any with it in its name will do.
         let again: Vec<u8> = std.slice.to_vec(folders_)
         ask_for(mut again, 13u8, 0u8, std.bytes.of_str(w.inside))
         about = look_at_folders(t, again)
-        m = t.fold_marks(w, about, slashed, calm)
+        t.fold_marks(w, about, slashed, calm, mut desk)
     }
-    t.folders_like(w, m, full, most, mut out)
+    t.folders_like(w, desk.m, full, most, mut out)
     let folded = std.perf.now_ns()
     if is_late(turn) { return out }
     if !w.folders {
-        let (each, limits) = t.go_through_files(w, m, full, look, most, sums, turn, rolls, mut out)
-        if sums { out.sifter = .Some(Sifter { sums: each, dirs: std.mem.take(mut m.dirs), ready: std.mem.take(mut m.ready), names: names_.clone(), table: std.slice.to_vec(table), kinds: want, want: limits }) }
+        let (each, limits) = t.go_through_files(w, desk.m, full, desk.look, most, sums, turn, rolls, mut out)
+        if sums { out.sifter = .Some(Sifter { sums: each, dirs: std.mem.take(mut desk.m.dirs), ready: std.mem.take(mut desk.m.ready), names: names_.clone(), table: std.slice.to_vec(table), kinds: want, want: limits }) }
     }
     let done = std.perf.now_ns()
     out.took = [(named - began) / 1000, (folded - named) / 1000, (done - folded) / 1000]
@@ -415,14 +427,16 @@ priv fn in_order_of_fit(names: Vec<(bool, Option<Fit>, i64)>) -> Vec<u64> {
 /// Finds what's asked for, with errors in words when there's nothing without. The names that fit best come first, and of those that fit
 /// equally well the ones touched last. Files among
 /// other people's packages and in what programs made stay behind the others.
-pub fn Tree.hunt(t: Tree, w: Wish, most: u64, sums: bool, l: Lay, now: i64) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+pub fn Tree.hunt(t: Tree, w: Wish, most: u64, sums: bool, l: Lay, now: i64) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { let desk = Desk {}; t.hunt_on(w, most, sums, l, now, mut desk) }
+/// The same with what the last search worked with.
+pub fn Tree.hunt_on(t: Tree, w: Wish, most: u64, sums: bool, l: Lay, now: i64, mut desk: Desk) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let sorting = w.rank == .Best && w.words.len() > 0 && most > 0
     let room = if sorting { std.num.max(most, SORTED) } else { most }
-    let (how, out) = (w.clone(), t.look_in_turn(w, room, sums, l.near, l.turn, l.rolls))
+    let (how, out) = (w.clone(), t.look_in_turn(w, room, sums, l.near, l.turn, l.rolls, mut desk))
     if is_late(l.turn) { return out }
     if out.count == 0 && out.dir_count == 0 && w.words.len() > 0 {
         let eased = w.eased()
-        let h = t.look_in_turn(eased, room, sums, l.near, l.turn, l.rolls)
+        let h = t.look_in_turn(eased, room, sums, l.near, l.turn, l.rolls, mut desk)
         if h.count > 0 || h.dir_count > 0 { how = move eased; out = move h; out.nearly = true }
     }
     if !sorting { return out }

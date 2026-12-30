@@ -226,7 +226,7 @@ test "a search that's open stays right while folders move, come and go" {
         for i in 1u32..40_000 { let up = if i < 40u32 { 0u32 } else { d.next(i.to_u64()).to_u32() }; shed.put(mut t, mut d, i, up) }
         assert t.tidy(0u32, "$dir/index-1.bin", 1) is .Some
         // The search opens here, and nothing it has is made again.
-        let open = t.lay([], 0)
+        let (open, desk) = (t.lay([], 0), Desk {})
         for round in 0u64..9 {
             for _i in 0..60 {
                 let id = 1u32 + d.next(t.size() - 1).to_u32()
@@ -251,10 +251,17 @@ test "a search that's open stays right while folders move, come and go" {
                 let (count, bytes, each) = shed.says(word)
                 let w = Wish.read(word, 0, "")
                 w.errors = false
-                let (h, fresh) = (t.hunt(w, 50, true, open, 0), t.hunt(w, 50, true, t.lay([], 0), 0))
+                let (h, fresh) = (t.hunt_on(w, 50, true, open, 0, mut desk), t.hunt(w, 50, true, t.lay([], 0), 0))
                 assert h.count == count && h.bytes == bytes && h.hits.len() == std.num.min(count, 50) && fresh.count == count
                 if h.sifter is .Some(f) { assert f.sums == each } else { assert count == 0 }
                 for c in h.hits { let (id, name) = (c.dir, t.shelf.entry(c.run, c.file.to_u64())); assert !shed.gone[id.to_u64()] && shed.files[id.to_u64()].any({ f => f.1.to_i64() == name.size }) }
+            }
+            // Nothing of one search stays for the next, whatever each of them asks.
+            for word in ["d2/castle", "castle", "d1/", "item -castle", "in:d25 glb", "d3", "kind:3d", "item77", "d2/item"] {
+                let w = Wish.read(word, 0, "")
+                let (h, fresh) = (t.hunt_on(w, 50, false, open, 0, mut desk), t.hunt(w, 50, false, t.lay([], 0), 0))
+                assert h.count == fresh.count && h.bytes == fresh.bytes && h.dir_count == fresh.dir_count && h.dirs == fresh.dirs && h.nearly == fresh.nearly
+                assert h.hits.map({ c => (c.dir, c.size, c.name) }) == fresh.hits.map({ c => (c.dir, c.size, c.name) })
             }
         }
     })? } catch { std.sys.IoError { .. } => assert false } }

@@ -84,7 +84,7 @@ void free(void *at) {
     // Saying that the old one may be reused doesn't: what's written there later isn't counted at all.
     if (((uintptr_t)at & (PAGE - 1)) == 0 && at) {
         const size_t bytes = malloc_size(at);
-        if (bytes >= 1 << 20) mmap(at, bytes / PAGE * PAGE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, VM_MAKE_TAG(VM_MEMORY_MALLOC_LARGE), 0);
+        if (bytes >= 4 << 20) mmap(at, bytes / PAGE * PAGE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, VM_MAKE_TAG(VM_MEMORY_MALLOC_LARGE), 0);
     }
     if (!free_it) find_free();
     free_it(at);

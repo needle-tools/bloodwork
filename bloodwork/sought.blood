@@ -63,13 +63,15 @@ pub fn Tree.sums_up(t: Tree, mut sums: Vec<i64>) {
 }
 
 /// Looks for the words in everything there is.
-pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool, most: u64 = LISTED, naming: bool = true) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool, most: u64 = LISTED, naming: bool = true) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } { let desk = Desk {}; t.seek_files_on(query, l, now, home, light, most, naming, mut desk) }
+/// The same with what the last search worked with.
+pub fn Tree.seek_files_on(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool, most: u64, naming: bool, mut desk: Desk) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let began = std.perf.now_ns()
     let out = Sought { query: query.clone(), early: !t.shelf.on || (naming && t.nameless() * 20 > t.live) }
     let w = Wish.read(query, now, home)
     if !w.any() { return out }
     w.within = l.within.clone()
-    let h = t.hunt(w, if light { 0 } else if w.filters > 0 { most } else { 6 }, light, l, now)
+    let h = t.hunt_on(w, if light { 0 } else if w.filters > 0 { most } else { 6 }, light, l, now, mut desk)
     out.nearly = h.nearly; out.count = h.count; out.bytes = h.bytes; out.dir_count = h.dir_count
     for c in h.hits {
         let path = t.catch_path(c)
@@ -117,12 +119,13 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
     let lay = Lay {}
     let known: Vec<(str, i64)> = []
     let calm_at: u64 = 0
+    let desk = Desk {}
     loop {
         EventSys.await_words()
         let (stop, words, light, within, most) = study.with { mut s => (s.stop, std.mem.take(mut s.wanted), std.mem.replace(mut s.light, false), s.within.clone(), std.mem.replace(mut s.listing, LISTED)) }
         if stop { return }
         let over = study.with { mut s => std.mem.take(mut s.sought_out) }
-        if over && words == "" { lay = Lay {}; calm_at = 0; continue }
+        if over && words == "" { lay = Lay {}; desk = Desk {}; calm_at = 0; continue }
         // After the words: those that come with a new number are never taken for old ones.
         let turn = EventSys.asked()
         let now = std.perf.now_ns()
@@ -138,13 +141,13 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
             lay.within = within.clone()
             // Only the map waits for what it shows itself, whatever someone types next.
             lay.turn = if light { .None } else { .Some(turn) }
-            if words == "" { .None } else { .Some(l.index.tree.seek_files(words, lay, today, home, light, most, l.naming)) }
+            if words == "" { .None } else { .Some(l.index.tree.seek_files_on(words, lay, today, home, light, most, l.naming, mut desk)) }
         }
         if found is .Some && !is_late(lay.turn) {
             study.with { mut s => s.sought = move found }
             DesktopSys.send('l')
         }
-        if over { lay = Lay {}; calm_at = 0; continue }
+        if over { lay = Lay {}; desk = Desk {}; calm_at = 0; continue }
         // A filter on the map stays for long, and there's no next letter.
         if light { continue }
         // The next letter goes faster with files unpacked. If it's there already it comes first, and the rest is for later.
