@@ -60,11 +60,12 @@ test "helpers without a step of their own have a row, too, and several of one st
         m.watch.log.meet(Kid_ { key: k, call: 5, title: "Reviewer $k", busy: k == 300, now: "Reading x.ts" })
     }
     m.watch.log.join_kids()
-    assert shown(m.watch.log) == [5]
+    // One of the three is at work, so their step is below the list, and so is that one further in.
+    assert shown(m.watch.log) == [] && m.watch.log.at_work().map({ h => h.0 }) == [5]
     let .Some(n) = m.watch.log.all[0].inner else { assert false }
     assert n.many == 3 && n.sum.did == 3 && n.busy && m.watch.log.at_work().len() == 1
     m.go_into(5)
-    assert shown(m.watch.log) == [100, 200, 300]
+    assert shown(m.watch.log) == [100, 200] && m.watch.log.at_work().map({ h => h.0 }) == [300]
     m.go_into(200)
     assert shown(m.watch.log) == [201]
 }
@@ -329,4 +330,24 @@ test "what a helper does right now is in its row without the list being put toge
     // One that's done changes more than that.
     l.meet(Kid_ { key: 100, call: 2, title: "Look at the oven" })
     assert l.version == before + 1
+}
+
+test "a helper that's at work is only below the list, and has its row in it once it's done" {
+    let l = with_helpers()
+    l.meet(Kid_ { key: 100, call: 2, title: "Look at the oven", busy: true, now: "Reading a.ts" })
+    l.join_kids()
+    assert shown(l) == [1, 3, 4] && l.at_work().map({ h => h.0 }) == [2]
+    // It was started for this question all the same.
+    assert l.turns([Chapter { beat: 0, at: 50, line: 0, text: "Bake" }]).0[0].steps() == 10
+    l.meet(Kid_ { key: 100, call: 2, title: "Look at the oven" })
+    l.join_kids()
+    assert shown(l) == [1, 2, 3, 4]
+}
+
+test "helpers that don't fit below the list keep their rows in it" {
+    let l = Log { of: 9 }
+    let _ = l.hear([ act_at(i, .Helper, "Bread $i", (i * 100).to_i64(), (i * 100 + 10).to_i64()) for i in 1..10u64 ], true)
+    for i in 1..10u64 { let _ = l.hear([act_at(i + 100, .Read, "a.ts", (i * 100 + 20).to_i64(), (i * 100 + 30).to_i64())], false, i + 1000); l.meet(Kid_ { key: i + 1000, call: i, title: "Bread $i", busy: true }) }
+    l.join_kids()
+    assert l.at_work().len() == 9 && shown(l) == [6, 7, 8, 9]
 }
