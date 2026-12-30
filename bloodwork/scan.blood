@@ -146,12 +146,20 @@ pub fn Index.settle(mut ix: Index, pieces: Vec<Vec<Piece>>) -> i64 needs { FileS
     delta
 }
 pub fn Index.take(mut ix: Index, p: Piece) -> i64 needs { FileSys } {
-    // Its disk was taken away meanwhile, so an empty folder says nothing.
-    if p.ids.len() > 0 && !ix.can_read(p.ids[0]) { return 0 }
-    ix.listed += p.listed
-    let delta = ix.tree.merge(p, mut ix.deep)
-    if ix.tree.shelf.on { ix.tree.settle_files(p) }
-    delta
+    let (was, at) = (ix.tree.total(0u32), 0u64)
+    let _ = ix.take_on(p, mut at, 0xFFFF_FFFF_FFFF_FFFFu64)
+    ix.tree.total(0u32) - was
+}
+/// The same until it's `until`: the folders all at once, and then their files, of which there can be many. `at` is how far it is.
+/// Says whether there's more.
+pub fn Index.take_on(mut ix: Index, p: Piece, mut at: u64, until: u64) -> bool needs { FileSys } {
+    if at == 0 {
+        // Its disk was taken away meanwhile, so an empty folder says nothing.
+        if p.ids.len() > 0 && !ix.can_read(p.ids[0]) { return false }
+        ix.listed += p.listed
+        let _ = ix.tree.merge(p, mut ix.deep)
+    }
+    ix.tree.shelf.on && ix.tree.settle_files(p, mut at, until)
 }
 
 /// The letter of the drive whose table can answer what's queued: all of it is to be read.

@@ -185,14 +185,14 @@ priv fn tell(live: Mutex<Live>, seen: u64) -> u64 needs { DesktopSys } {
 
 /// Puts what was read into the index. After a while without anyone looking that can be a lot, so the window gets its turn in between.
 fn take_in(live: Mutex<Live>, pieces: Vec<Vec<Piece>>) needs { FileSys, std.sys.Clock } {
-    let (lane, at): (u64, u64) = (0, 0)
+    let (lane, at, file): (u64, u64, u64) = (0, 0, 0)
     while lane < pieces.len() {
         let scans = live.with { mut l =>
             let until = std.perf.now_ns() + HOLD_NS
             while lane < pieces.len() {
                 if at >= pieces[lane].len() { lane += 1; at = 0; continue }
-                let _ = l.index.take(pieces[lane][at])
-                at += 1
+                if l.index.take_on(pieces[lane][at], mut file, until) { break }
+                at += 1; file = 0
                 if std.perf.now_ns() > until { break }
             }
             l.version += 1
