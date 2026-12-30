@@ -60,6 +60,17 @@ test "a turn says what it took: files once each, failures, and shares of its too
     assert t.facts() == ["2 min", "tools 2 min", "4 steps", "1 file"]
 }
 
+test "a turn counts every file that a command changed, and none that it only read" {
+    let l = Log { of: 1 }
+    let script = step_at(2, 2000, 100); script.files = [Used { path: "/g/a.ts", wrote: true }, Used { path: "/g/b.ts", wrote: true }, Used { path: "/g/c.ts", wrote: false }]
+    let failed = step_at(3, 3000, 100); failed.bad = true; failed.files = [Used { path: "/g/d.ts", wrote: true }, Used { path: "/g/e.ts", wrote: true }]
+    let _ = l.hear([edit_of(1, .Edit, "/g/a.ts", 3, 1), move script, move failed], true)
+    assert l.turns([Chapter { beat: 0, at: 500, line: 0, text: "Go" }]).0[0].files == 2
+    // The summary lists as many as it counts.
+    let sum = l.sum()
+    assert sum.changed == 2 && sum.files.filter({ f => f.edits > 0 }).map({ f => (f.path.clone(), f.edits, f.plus) }) == [("/g/a.ts", 2, 3), ("/g/b.ts", 1, 0)]
+}
+
 test "the list goes exactly as far as the fingers do, and ends at both ends" {
     let (l, asked) = long_list(50, 20)
     let c = Scroll {}
