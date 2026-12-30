@@ -11,6 +11,7 @@ priv fn viewer_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
         .Query(q) => s.query = q.clone()
         .Browse => s.toast = "browse"
         .Peek => s.toast = "peek"
+        .Read(_, path) => s.toast = path.clone()
         _ => {}
     }
     cmds
@@ -197,4 +198,37 @@ test "lines that are scrolled away don't stay over the ones that come" {
     let _ = w.step_with(s, mut sh, text, draw_app)
     assert s.reader.top == 400.0
     assert w.slab.shown.exiting_from.to_u64() == w.slab.shown.id.len()
+}
+
+test "a click opens the file it's on, also when the project got new files since the list was made" {
+    provide { LexSys, std.sys.Host } {
+        let s = App {}
+        s.mode = .Projects
+        s.resize(1200.0, 780.0)
+        s.full.list = [Project { id: 1u32, name: "one", path: "/work/one" }]
+        let study = Mutex.new(Study {})
+        study.with { mut u => u.files = [FileList.read(std.bytes.of_str(".gitignore\0AGENTS.md\0bench/a.py\0src/b.ts\0"))] }
+        s.read_in(0, "AGENTS.md", study)
+        assert s.reader.list.len() == 4
+        // An agent makes one more.
+        study.with { mut u => u.files[0] = FileList.read(std.bytes.of_str(".gitignore\0AGENTS.md\0bench/a.py\0bench/new.py\0src/b.ts\0")); u.relisted += 1 }
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let w = ui.Scene.open<Msg>(4096u64, 1200.0, 780.0)
+        w.prefer(.Instant)
+        for want in [(2.0f32, ".gitignore"), (3.0, "AGENTS.md")] {
+            let _ = w.step_with(s, mut sh, text, draw_app)
+            let y = TOP_H + 10.0 + 46.0 + 40.0 + FILE_H.to_f32() * (want.0 + 0.5)
+            w.input_with(mut s, .Move { x: 100.0, y }, draw_app, viewer_on)
+            let _ = w.step_with(s, mut sh, text, draw_app)
+            w.input_with(mut s, .Down { x: 100.0, y }, draw_app, viewer_on)
+            w.input_with(mut s, .Up { x: 100.0, y }, draw_app, viewer_on)
+            assert s.toast == want.1
+        }
+        // The list has it as well now, and what was open stays open.
+        s.reader.turn_branch("bench")
+        s.renew_files(study)
+        assert tree_text(s.reader) == "- bench\n  a.py\n  new.py\n+ src\n.gitignore\nAGENTS.md\n"
+        let _ = Mutex.into_inner(move study)
+    }
 }

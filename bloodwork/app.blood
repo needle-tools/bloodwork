@@ -167,7 +167,7 @@ pub enum Msg {
     Sift(str)
     /// The files of a project, one of them, or one by its path.
     Browse_(u64)
-    Read(u64, u32)
+    Read(u64, str)
     /// The file that's selected on the map.
     View
     ReadPath(u64, str)
@@ -443,6 +443,8 @@ pub struct App {
     menu_at: u64 = 0
     briefs: Vec<Brief> = []
     told_of: u64 = 0
+    /// The last change to a project's list of files that the viewer knows of.
+    relisted: u64 = 0
     tales: bool = false
     /// The ruler is being dragged.
     scrubbing: bool = false
@@ -2056,7 +2058,7 @@ priv fn file_goal(full: Projects, files: Vec<FileList>, h: Hit) -> Goal {
     let at = raw.len()
     while at > 0 && raw[at - 1] != '/' { at -= 1 }
     let dir = if at > 1 { "/${std.text.from_utf8_lossy(raw[0..(at - 1)])}" } else { "" }
-    Goal { name: std.text.from_utf8_lossy(raw[at..raw.len()]), about: "${full.list[h.project.to_u64()].name}$dir", icon: file_look(path).0, go: .Read(h.project.to_u64(), h.file) }
+    Goal { name: std.text.from_utf8_lossy(raw[at..raw.len()]), about: "${full.list[h.project.to_u64()].name}$dir", icon: file_look(path).0, go: .Read(h.project.to_u64(), path) }
 }
 
 priv fn kind_word(p: Project) -> str { if p.kind == "" { "" } else { "${p.kind}, " } }
@@ -2601,8 +2603,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             let full = s.panel.path.clone()
             s.show_there(full, 0, live, study)
         }
-        .Read(i, f) if i == NOWHERE => { if f.to_u64() < s.reader.files.len() { let path = s.reader.files.path(f.to_u64()); s.reader.read(path) } }
-        .Read(i, f) => { let path = study.with { mut t => if i < t.files.len() && f.to_u64() < t.files[i].len() { t.files[i].path(f.to_u64()) } else { "" } }; if s.reader.open { s.read_in(i, path, study) } else if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
+        .Read(i, path) if i == NOWHERE => s.reader.read(path)
+        .Read(i, path) => { if s.reader.open { s.read_in(i, path, study) } else if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
         .ReadPath(i, path) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", 0, live, study) } }
         .Tie(a, b) => { s.selected = 0u32; s.tied = .Some((a, b)); s.listed += 1 }
         .ReadLine(i, path, line) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", line, live, study) } }

@@ -354,7 +354,7 @@ priv fn in_projects(all: Vec<Goal>, to: Vec<u64>) -> Vec<Goal> {
         n.go = match g.go.clone() {
             .Tell(_) => .Tell(.Past(k))
             .TellTime(_, t) => .TellTime(.Past(k), t)
-            .Read(_, f) => .Read(k, f)
+            .Read(_, p) => .Read(k, p)
             .ReadLine(_, p, l) => .ReadLine(k, p, l)
             .ReadPath(_, p) => .ReadPath(k, p)
             other => other
@@ -372,6 +372,7 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
         (std.mem.take(mut u.answers), b, u.told_of)
     }
     s.told_of = told_of
+    s.renew_files(study)
     if fresh is .Some(b) { s.new_briefs(b.clone()); if s.crew.place != "" { let at = s.crew.place.clone(); s.crew.among = study.with { mut u => who_was_in(u.sessions, u.briefs, at) } } }
     for i in 0..got.len() {
         let a = std.mem.replace(mut got[i], Answer { to: .Said("") })
@@ -402,6 +403,15 @@ pub fn App.take_answers(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
             .When { file: _, line } => { if s.watch.land is .Some(l) { if l.0 == line { s.watch.land = if a.at > 0 { .Some((line, a.at)) } else { .None } } } }
         }
     }
+}
+
+/// Files that were added or deleted while the viewer is open come and go in its list.
+pub fn App.renew_files(mut s: App, study: Mutex<Study>) {
+    let (i, known) = (s.reader.project, s.relisted)
+    let (now, fresh): (u64, Option<FileList>) = study.with { mut u => (u.relisted, if u.relisted != known && s.reader.open && i < u.files.len() { .Some(u.files[i].clone()) } else { .None }) }
+    s.relisted = now
+    // One that's empty is still being read.
+    if fresh is .Some(f) { if f.len() > 0 { s.reader.renew(f) } }
 }
 
 /// Finds who worked beside the commits of the project at `root`.

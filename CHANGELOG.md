@@ -10,6 +10,8 @@
 ### Fixed
 
 - Fixed old lines showing through the text for a moment while scrolling in the file viewer.
+- Fixed the file viewer opening the wrong file after files were added to a project or deleted from it. Its list now shows such changes right away.
+- Fixed search results opening the wrong file for the same reason.
 
 ## 1.4.0 – 2026-12-30 – Your own views
 
