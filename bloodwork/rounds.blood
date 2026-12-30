@@ -115,13 +115,14 @@ priv const SETTLES_MS: i64 = 600_000
 /// session's places last changed, in milliseconds, or 0.
 pub fn uncommitted(s: Session, root: str, g: Git, stamps: Vec<i64>) -> (Vec<str>, i64) {
     let open: Vec<bool> = []
-    for p in s.places { open.push(g.changes.any({ c => p == "$root/${c.path}" || (c.path.ends_with("/") && p.starts_with("$root/${c.path}")) })) }
+    let places = s.places.all()
+    for p in places { open.push(g.changes.any({ c => p == "$root/${c.path}" || (c.path.ends_with("/") && p.starts_with("$root/${c.path}")) })) }
     let (files, last): (Vec<str>, i64) = ([], 0i64)
-    for t in s.steps {
+    for t in s.steps.all() {
         if t.kind != EDIT || !open[t.place.to_u64()] { continue }
         let stamp = stamps[t.place.to_u64()]
         if t.at < g.last() * 1000 && (stamp == 0 || stamp - t.at > SETTLES_MS) { continue }
-        let rel = std.text.from_utf8_lossy(std.bytes.of_str(s.places[t.place.to_u64()])[(root.len() + 1)..s.places[t.place.to_u64()].len()])
+        let rel = std.text.from_utf8_lossy(std.bytes.of_str(places[t.place.to_u64()])[(root.len() + 1)..places[t.place.to_u64()].len()])
         if !files.contains(rel) { files.push(rel) }
         last = std.num.max(last, t.at)
     }
@@ -137,7 +138,7 @@ pub fn Study.rounds(u: Study) -> Vec<Round> needs { std.sys.Fs } {
         for a in u.briefs[i].at {
             let .Some(k) = held(at, a.0) else { continue }
             let stamps: Vec<i64> = []
-            for p in u.sessions[i].places { stamps.push(if p.starts_with("${a.0}/") && u.git[k].changes.any({ c => p.starts_with("${a.0}/${c.path}") }) { stamp_of(p) / 1_000_000 } else { 0i64 }) }
+            for p in u.sessions[i].places.all() { stamps.push(if p.starts_with("${a.0}/") && u.git[k].changes.any({ c => p.starts_with("${a.0}/${c.path}") }) { stamp_of(p) / 1_000_000 } else { 0i64 }) }
             let got = uncommitted(u.sessions[i], a.0, u.git[k], stamps)
             if got.0.len() > 0 { out.push(Round { session: i, project: k, root: a.0.clone(), files: got.0.clone(), at: got.1 }) }
         }

@@ -178,10 +178,10 @@ priv fn repos_of(all: Vec<Session>, who: Vec<u64>, changes: bool) -> Vec<str> ne
     let much: Vec<(str, u64)> = []
     for i in who {
         let per: Vec<u64> = Vec.filled(all[i].places.len(), 0)
-        for t in all[i].steps { if t.kind == EDIT || t.kind == REMOVED || t.kind == COMMIT || (!changes && t.kind == READ) { per[t.place.to_u64()] += 1 } }
+        for t in all[i].steps.all() { if t.kind == EDIT || t.kind == REMOVED || t.kind == COMMIT || (!changes && t.kind == READ) { per[t.place.to_u64()] += 1 } }
         for k in 0..per.len() {
             if per[k] == 0 { continue }
-            let root = repo_of(all[i].places[k], mut known)
+            let root = repo_of(all[i].places.at(k), mut known)
             if root == "" { continue }
             if much.find_index({ m => m.0 == root }) is .Some(q) { much[q].1 += per[k] } else { much.push((root, per[k])) }
         }
@@ -198,7 +198,7 @@ priv fn session_json(all: Vec<Session>, i: u64, more: Vec<(str, str)>) -> str {
 }
 
 /// What a folder's sessions are about: whether one worked in there.
-priv fn worked_in(s: Session, folder: str) -> bool { s.cwd == folder || s.cwd.starts_with("$folder/") || s.places.any({ p => p == folder || p.starts_with("$folder/") }) }
+priv fn worked_in(s: Session, folder: str) -> bool { s.cwd == folder || s.cwd.starts_with("$folder/") || s.places.below(folder).any({ x => x }) }
 
 priv fn full_folder(path: str) -> str needs { std.sys.Env } {
     full_path(path, std.sys.Env.var("PWD") ?? "/")
@@ -214,10 +214,10 @@ priv const MEANT: f64 = 3.0
 pub fn changed_by(all: Vec<Session>, path: str) -> Vec<(u64, u64, i64, u64)> {
     let out: Vec<(u64, u64, i64, u64)> = []
     for i in 0..all.len() {
-        let there = all[i].places.map({ p => p == path || p.starts_with("$path/") })
+        let there = all[i].places.below(path)
         if !there.any({ x => x }) { continue }
         let (n, at, line): (u64, i64, u64) = (0, 0, 0)
-        for s in all[i].steps { if s.kind == EDIT && s.outcome != FAILED && s.place.to_u64() < there.len() && there[s.place.to_u64()] { n += 1; if s.at >= at { at = s.at; line = s.line } } }
+        for s in all[i].steps.all() { if s.kind == EDIT && s.outcome != FAILED && s.place.to_u64() < there.len() && there[s.place.to_u64()] { n += 1; if s.at >= at { at = s.at; line = s.line } } }
         if n > 0 { out.push((i, n, at, line)) }
     }
     out.sort_by_key({ o => -o.2 })
@@ -352,7 +352,7 @@ priv fn show_line(s: Session, line: u64, a: Asked) -> u8 needs { UnpackSys, std.
     if !fine { return refuse(a, "Nothing starts at $line in this session. Search results give the right number.") }
     // What came of a question is what one wants to know next.
     let (next, answer): (u64, str) = (NOWHERE, "")
-    if s.steps.any({ t => t.kind == PROMPT && t.line == line }) {
+    if s.steps.all().any({ t => t.kind == PROMPT && t.line == line }) {
         for l in s.end_lines { if l > line { next = l; break } }
         if next != NOWHERE { let more = lines_at(s.file, [next], 8_388_608); answer = std.text.trim(without_keys(line_text(more[0].view_of(), s.teller))) }
     }
@@ -371,8 +371,8 @@ priv fn show_session(a: Asked, dir: str, home: str, model: Model, now: i64) -> u
     let (edits, commits, reads): (Vec<(str, u64)>, u64, u64) = ([], 0, 0)
     for k in who {
         let per: Vec<u64> = Vec.filled(t.all[k].places.len(), 0)
-        for p in t.all[k].steps { if p.kind == EDIT || p.kind == REMOVED { per[p.place.to_u64()] += 1 } else if p.kind == COMMIT && p.outcome != FAILED && p.outcome != UNCHANGED { commits += 1 } else if p.kind == READ { reads += 1 } }
-        for q in 0..per.len() { if per[q] > 0 { let path = t.all[k].places[q].clone(); if edits.find_index({ e => e.0 == path }) is .Some(x) { edits[x].1 += per[q] } else { edits.push((path, per[q])) } } }
+        for p in t.all[k].steps.all() { if p.kind == EDIT || p.kind == REMOVED { per[p.place.to_u64()] += 1 } else if p.kind == COMMIT && p.outcome != FAILED && p.outcome != UNCHANGED { commits += 1 } else if p.kind == READ { reads += 1 } }
+        for q in 0..per.len() { if per[q] > 0 { let path = t.all[k].places.at(q); if edits.find_index({ e => e.0 == path }) is .Some(x) { edits[x].1 += per[q] } else { edits.push((path, per[q])) } } }
     }
     // Files of projects first: what a shell writes to most is logs.
     let rooted: Map<str, str> = Map.new<str, str>()
@@ -382,7 +382,7 @@ priv fn show_session(a: Asked, dir: str, home: str, model: Model, now: i64) -> u
     edits.sort_by_key({ e => -(weight.get(e.0) ?? 0) })
     let repos = repos_of(t.all, who, false)
     let lines: Vec<u64> = []
-    for p in s.steps { if p.kind == PROMPT { lines.push(p.line) } }
+    for p in s.steps.all() { if p.kind == PROMPT { lines.push(p.line) } }
     let answers: Vec<(u64, str)> = []
     let ends = lines_at(s.file, s.end_lines, 8_388_608)
     for k in 0..ends.len() { let said = without_keys(line_text(ends[k].view_of(), s.teller)); if std.text.trim(said) != "" { answers.push((s.end_lines[k], said)) } }
@@ -510,8 +510,8 @@ pub fn scratch_of(path: str) -> str {
 priv fn scratch_folders(all: Vec<Session>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<(str, str)> = []
     let writer: Map<str, u64> = Map.new<str, u64>()
-    for i in 0..all.len() { for t in all[i].steps { if t.kind == EDIT {
-        let path = all[i].places[t.place.to_u64()]
+    for i in 0..all.len() { for t in all[i].steps.all() { if t.kind == EDIT {
+        let path = all[i].places.at(t.place.to_u64())
         let f = scratch_of(path)
         if f != "" && !writer.contains(f) { writer.insert(f, i) }
     } } }
@@ -597,7 +597,7 @@ priv fn show_left(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 n
     let wrote: Map<str, bool> = Map.new<str, bool>()
     let loose: Vec<str> = []
     let known: Map<str, str> = Map.new<str, str>()
-    for k in who { for p in t.all[k].steps { if p.kind == EDIT { let path = t.all[k].place(p); if !wrote.contains(path) { wrote.insert(path.clone(), true); if repo_of(path, mut known) == "" { loose.push(path) } } } } }
+    for k in who { for p in t.all[k].steps.all() { if p.kind == EDIT { let path = t.all[k].place(p); if !wrote.contains(path) { wrote.insert(path.clone(), true); if repo_of(path, mut known) == "" { loose.push(path) } } } } }
     let repos = repos_of(t.all, who, true)
     // A worktree it made may be anywhere.
     let roots: Vec<str> = []
@@ -656,7 +656,7 @@ priv fn show_left(a: Asked, dir: str, home: str, model: Model, now: i64) -> u8 n
         let q = t.all[k]
         if mine.contains(k) || q.parent != "" || q.title == "" || q.ended / 1000 < from || q.began / 1000 > until { continue }
         let there = false
-        for p in q.steps { if (p.kind == EDIT || p.kind == COMMIT) && p.at / 1000 >= from && p.at / 1000 <= until { let path = q.place(p); if roots.any({ r => path == r || path.starts_with("$r/") }) { there = true; break } } }
+        for p in q.steps.all() { if (p.kind == EDIT || p.kind == COMMIT) && p.at / 1000 >= from && p.at / 1000 <= until { let path = q.place(p); if roots.any({ r => path == r || path.starts_with("$r/") }) { there = true; break } } }
         if there { others.push(first_line(q.title)) }
     }
     let sum: i64 = transcripts

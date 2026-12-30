@@ -98,8 +98,8 @@ priv fn Session.look_again(mut s: Session, before: Session, t: Transcript) needs
     let all = Session { teller: t.teller, brief: true }
     read_one(mut all, t)
     if all.asks.len() != s.asks.len() { return }
-    s.steps = std.mem.take(mut all.steps)
-    s.places = std.mem.take(mut all.places)
+    s.steps = std.mem.replace(mut all.steps, Strides {})
+    s.places = std.mem.replace(mut all.places, Paths {})
     // These say which of the steps still wait for an answer.
     s.waiting = std.mem.take(mut all.waiting)
     s.done_reading()
@@ -191,9 +191,9 @@ priv fn places_of(roots: Vec<str>) -> Map<str, u64> {
 priv fn brief_one(s: Session, at: Map<str, u64>, roots: Vec<str>) -> Brief {
     let b = Brief { title: named(s), bare: std.text.trim(s.title) == "", teller: s.teller, began: s.began, ended: s.ended, asks: s.asks.len(), key: mark_of(std.bytes.of_str(s.file)) }
     let owner: Vec<u64> = []
-    for p in s.places { owner.push(if root_of(at, p) is .Some(k) { k } else { NOWHERE }) }
+    for p in s.places.all() { owner.push(if root_of(at, p) is .Some(k) { k } else { NOWHERE }) }
     let much: Vec<(u64, u64)> = []
-    for t in s.steps {
+    for t in s.steps.all() {
         if t.kind == EDIT || t.kind == REMOVED { b.edits += 1 } else if t.kind == READ { b.reads += 1 } else if t.kind == COMMIT { b.commits += 1 }
         let k = owner[t.place.to_u64()]
         if k == NOWHERE { continue }
@@ -494,7 +494,7 @@ priv fn take_news(study: Mutex<Study>, model: Model, homes: Homes, now: Vec<Tran
     let due: Vec<Transcript> = []
     for t in now { there.insert(t.file.clone(), true); if !known.contains(t.file) { due.push(Transcript { file: t.file.clone(), teller: t.teller, size: t.size, changed: t.changed }) } }
     let (news, _read) = read_transcripts(move old, due, 6, words)
-    for s in mut news { for p in mut s.places { p = main_checkout(p, mut checkouts) }; s.understand(model) }
+    for s in mut news { let homes_: Vec<str> = []; for p in s.places.all() { homes_.push(main_checkout(p, mut checkouts)) }; s.places = Paths.of(move homes_); s.understand(model) }
     // Tens of thousands of folders, and next time there are only a few.
     checkouts = Map.new<str, str>()
     let names = try { codex_names(std.sys.Fs.read("${homes.codex}/session_index.jsonl")?) } catch { std.sys.IoError { .. } => Map.new<str, str>() }

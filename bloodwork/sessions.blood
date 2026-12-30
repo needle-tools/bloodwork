@@ -45,7 +45,7 @@ pub struct Session {
     /// Someone gave it that title.
     pub named: bool = false
     pub cwd: str = ""
-    pub steps: Vec<Step> = []
+    pub steps: Strides = Strides {}
     /// The start of everything that was asked, one for each `PROMPT` step, and what each is about.
     pub asks: Vec<str> = []
     pub about: Vectors = Vectors {}
@@ -57,7 +57,7 @@ pub struct Session {
     /// Their words, until it's known what they're about.
     pub closes: Vec<str> = []
     /// Files and folders, each once.
-    pub places: Vec<str> = []
+    pub places: Paths = Paths {}
     /// How much of the file has been read, and when it had last changed.
     pub done: u64 = 0
     pub changed: i64 = 0
@@ -313,7 +313,7 @@ priv fn git_outcome(raw: [u8], kind: u8, failed: bool) -> u8 {
     UNKNOWN
 }
 
-pub fn Session.place(s: Session, t: Step) -> str { s.places[t.place.to_u64()].clone() }
+pub fn Session.place(s: Session, t: Step) -> str { s.places.at(t.place.to_u64()) }
 
 priv fn Session.place_of(mut s: Session, path: str) -> u32 {
     let known = s.place_at.get(path) ?? NONE
@@ -356,7 +356,7 @@ pub fn Session.read_lines(mut s: Session, raw: [u8], base: u64, teller: Teller) 
 /// What commands found, on its own.
 pub fn Session.finds(s: Session) -> Session {
     let out = Session { file: s.file.clone(), teller: s.teller }
-    for t in s.steps { if t.kind == FOUND { out.add(t.at, t.line, FOUND, s.place(t), t.outcome) } }
+    for t in s.steps.all() { if t.kind == FOUND { out.add(t.at, t.line, FOUND, s.place(t), t.outcome) } }
     out
 }
 
@@ -364,14 +364,14 @@ pub fn Session.finds(s: Session) -> Session {
 pub fn Session.with_finds(s: Session, finds: Session) -> Session {
     let out = s.clone()
     out.unsettle()
-    for t in finds.steps { out.add(t.at, t.line, FOUND, finds.place(t), t.outcome) }
-    let order = [ (out.steps[i].line, i) for i in 0..out.steps.len() ]
+    for t in finds.steps.all() { out.add(t.at, t.line, FOUND, finds.place(t), t.outcome) }
+    let order = [ (out.steps.at(i).line, i) for i in 0..out.steps.len() ]
     order.sort_by_key({ o => o })
-    out.steps = [ out.steps[o.1] for o in order ]
+    out.steps = Strides.of([ out.steps.at(o.1) for o in order ])
     out
 }
 
-pub fn Session.done_reading(mut s: Session) { if s.steps.len() > 0 { s.began = s.steps[0].at; s.ended = s.steps[s.steps.len() - 1].at } }
+pub fn Session.done_reading(mut s: Session) { if s.steps.len() > 0 { s.began = s.steps.at(0).at; s.ended = s.steps.at(s.steps.len() - 1).at } }
 
 priv fn Session.start_over(mut s: Session) {
     let fresh = Session { file: s.file.clone(), teller: s.teller, brief: s.brief }
@@ -385,7 +385,7 @@ pub fn Session.settle(mut s: Session) { s.place_at = Map.new<str, u32>() }
 pub fn Session.unsettle(mut s: Session) {
     if s.place_at.len() == s.places.len() { return }
     s.place_at = Map.new<str, u32>()
-    for i in 0..s.places.len() { s.place_at.insert(s.places[i].clone(), i.to_u32()) }
+    for i in 0..s.places.len() { s.place_at.insert(s.places.at(i), i.to_u32()) }
 }
 
 /// The start of what someone asked, without what tools put around it.
@@ -522,7 +522,7 @@ priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
     if s.git_steps(at, from, command, cwd) {
         let k = s.steps.len()
         let out: [u8] = if nicify.line_field(line, i, b"aggregated_output") is .Some(v) { line[v..nicify.line_value_end(line, v)] } else { line[0..0] }
-        while k > 0 && s.steps[k - 1].line == from { k -= 1; if s.steps[k].kind != EDIT { s.steps[k].outcome = git_outcome(out, s.steps[k].kind, bad) } }
+        while k > 0 && s.steps.at(k - 1).line == from { k -= 1; let kind = s.steps.at(k).kind; if kind != EDIT { s.steps.end(k, git_outcome(out, kind, bad)) } }
         return
     }
     // Codex says nothing about a command as soon as one part of it isn't clear.
@@ -530,7 +530,7 @@ priv fn Session.codex_line(mut s: Session, line: [u8], from: u64) {
     let folder = workplace(command, cwd)
     let told = if s.brief { "" } else if nicify.line_field(line, i, b"aggregated_output") is .Some(v) { nicify.line_text(line, v, MOST_TOLD) } else { "" }
     let first = s.steps.len()
-    while first > 0 && s.steps[first - 1].line == from { first -= 1 }
+    while first > 0 && s.steps.at(first - 1).line == from { first -= 1 }
     if read.len() > 0 { for p in read { s.add(at, from, READ, p.0, if bad { FAILED } else { DONE }) }; s.found(at, from, told, folder); return }
     if nicify.line_field(line, i, b"parsed_cmd") is .Some(c) { for v in nicify.line_values(line, c) {
         let .Some(t) = nicify.line_field(line, v, b"type") else { continue }
@@ -696,16 +696,16 @@ pub fn Session.ended_as(mut s: Session, mark: u64, out: [u8], bad: bool) {
     let w = s.waiting[k]
     s.waiting.retain({ o => o.id != mark })
     for i in w.first..w.end {
-        let kind = s.steps[i].kind
-        if kind == COMMIT || kind == PUSH { if out.len() > 0 { s.steps[i].outcome = git_outcome(out, kind, bad) } }
-        else if bad { s.steps[i].outcome = FAILED }
+        let kind = s.steps.at(i).kind
+        if kind == COMMIT || kind == PUSH { if out.len() > 0 { s.steps.end(i, git_outcome(out, kind, bad)) } }
+        else if bad { s.steps.end(i, FAILED) }
     }
     if w.folder == NONE || out.len() < 4 { return }
     let told = if out[0] == '"' { nicify.line_text(out, 0, MOST_TOLD) } else { "" }
     if out[0] == '[' { for v in nicify.line_values(out, 0) { told = "$told${nicify.line_text_in(out, v, b"text", MOST_TOLD)}\n" } }
-    let folder = s.places[w.folder.to_u64()].clone()
+    let folder = s.places.at(w.folder.to_u64())
     // It's seen when the answer is there.
-    s.found(std.num.max(s.now_at, if w.end > w.first { s.steps[w.end - 1].at } else { 0 }), w.line, told, folder)
+    s.found(std.num.max(s.now_at, if w.end > w.first { s.steps.at(w.end - 1).at } else { 0 }), w.line, told, folder)
 }
 
 /// What one line of a transcript says, for reading: the question, the command with what it printed, or

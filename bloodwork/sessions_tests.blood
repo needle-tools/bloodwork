@@ -45,11 +45,11 @@ test "a Codex session tells what was asked, read, changed and committed" {
     s.read_more(raw, .Codex)
     assert s.id == "s1" && s.parent == "p0" && s.title == "Fix the map"
     assert s.steps.len() == 5
-    assert s.steps[0].kind == PROMPT && s.steps[1].kind == READ && s.steps[2].kind == EDIT && s.steps[3].kind == EDIT && s.steps[4].kind == COMMIT
-    assert s.place(s.steps[1]) == "/work/app/src/a.ts" && s.steps[1].place == s.steps[2].place
-    assert s.place(s.steps[3]) == "/work/app/b.ts" && s.place(s.steps[4]) == "/work/app"
-    assert s.steps[4].outcome == DONE
-    assert s.steps[1].at - s.steps[0].at == 1000i64
+    assert s.steps.at(0).kind == PROMPT && s.steps.at(1).kind == READ && s.steps.at(2).kind == EDIT && s.steps.at(3).kind == EDIT && s.steps.at(4).kind == COMMIT
+    assert s.place(s.steps.at(1)) == "/work/app/src/a.ts" && s.steps.at(1).place == s.steps.at(2).place
+    assert s.place(s.steps.at(3)) == "/work/app/b.ts" && s.place(s.steps.at(4)) == "/work/app"
+    assert s.steps.at(4).outcome == DONE
+    assert s.steps.at(1).at - s.steps.at(0).at == 1000i64
     assert s.done == raw.len()
 }
 
@@ -65,8 +65,8 @@ test "a Claude session does too, and a failed edit counts as failed" {
     s.read_more(raw, .Claude)
     assert s.id == "c1" && s.title == "Make it quick"
     assert s.steps.len() == 4
-    assert s.steps[1].kind == READ && s.steps[2].kind == EDIT && s.steps[2].outcome == FAILED
-    assert s.steps[3].kind == PUSH && s.steps[3].outcome == UNCHANGED
+    assert s.steps.at(1).kind == READ && s.steps.at(2).kind == EDIT && s.steps.at(2).outcome == FAILED
+    assert s.steps.at(3).kind == PUSH && s.steps.at(3).outcome == UNCHANGED
 }
 
 test "reading on from where it stopped gives the same as reading at once, and half a line waits" {
@@ -116,7 +116,7 @@ test "what's typed into a program is skipped, and what comes after it isn't" {
 test "a file that's written and committed in one go counts as both" {
     let s = Session { cwd: "/work" }
     s.shell_steps(1, 0, "echo 1 > a.txt && git add a.txt && git commit -m one", "/work", DONE)
-    assert s.steps.map({ p => p.kind }) == [EDIT, COMMIT]
+    assert s.steps.all().map({ p => p.kind }) == [EDIT, COMMIT]
 }
 
 test "moving and removing are changes, and a script says which files it works on" {
@@ -137,11 +137,11 @@ test "what a command found is a step of its own, and one without files happens i
 {"type":"assistant","timestamp":"2026-05-01T10:00:03.000Z","cwd":"/work","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"npm test"}}]}}
 """
     s.read_more(std.bytes.of_str("$raw\n"), .Claude)
-    let got = s.steps.map({ t => (s.place(t), t.kind) })
+    let got = s.steps.all().map({ t => (s.place(t), t.kind) })
     assert got == [("/work/shop", READ), ("/work/shop/src/oven.ts", FOUND), ("/work/shop/src/till.ts", FOUND), ("/work", RAN)]
     // And it's still the same after it was kept.
     let back = unpack_sessions(pack_sessions([s.clone()]).view_of())
-    assert back.len() == 1 && back[0].steps.map({ t => t.kind }) == s.steps.map({ t => t.kind })
+    assert back.len() == 1 && back[0].steps.all().map({ t => t.kind }) == s.steps.all().map({ t => t.kind })
 }
 
 test "a replay gets what commands found without another step" {
@@ -152,7 +152,7 @@ test "a replay gets what commands found without another step" {
 """
     let (bare, all) = (Session { brief: true }, Session {})
     bare.read_more(std.bytes.of_str("$raw\n"), .Claude); all.read_more(std.bytes.of_str("$raw\n"), .Claude)
-    assert bare.steps.map({ t => t.kind }) == [READ, READ] && bare.places == ["/work/shop", "/work/a.md"]
+    assert bare.steps.all().map({ t => t.kind }) == [READ, READ] && bare.places.all() == ["/work/shop", "/work/a.md"]
     let (r, q) = (Reel {}, Reel {})
     let _ = r.add_session(bare, NONE, "/work"); let _ = q.add_session(bare.with_finds(all.finds()), NONE, "/work")
     assert r.beats.len() == 2 && q.beats.len() == 2 && r.touches.len() == 2
@@ -177,11 +177,11 @@ test "a session kept by an older version is read again and then goes on" {
             text = "$text${runs_(2, "cat b.ts")}"
             std.sys.Fs.write(file, std.bytes.of_str(text))?
             let (all, _b) = read_transcripts(move all, grown_to(file, text, 2), 1, "")
-            assert !all[0].old && all[0].steps.map({ t => t.kind }) == [REMOVED, READ]
+            assert !all[0].old && all[0].steps.all().map({ t => t.kind }) == [REMOVED, READ]
             text = "$text{\"type\":\"user\",\"timestamp\":\"2026-05-01T10:00:05.000Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"is_error\":true,\"content\":\"b.ts: gone\"}]}}\n"
             std.sys.Fs.write(file, std.bytes.of_str(text))?
             let (all, _c) = read_transcripts(move all, grown_to(file, text, 3), 1, "")
-            assert all[0].steps.len() == 2 && all[0].steps[1].outcome == FAILED
+            assert all[0].steps.len() == 2 && all[0].steps.at(1).outcome == FAILED
         })?
     }
 }
