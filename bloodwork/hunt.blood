@@ -144,21 +144,30 @@ pub fn mark_names(starts: [u32], text: [u8], from: u64, to: u64, ask: [u8], tabl
     }
 }
 
+/// Whether the hit at `i` of the heap is worse than this one. Among equals it's the one that comes later in the index, so what's
+/// kept doesn't depend on which thread found it first.
+@inline(always) priv fn is_worse(out: [u64], i: u64, key: u64, file: u64, run: u64) -> bool {
+    let at = HITS_AT + i * HIT_WIDE
+    if out[at] != key { return out[at] < key }
+    if out[at + 2] != run { out[at + 2] > run } else { out[at + 1] > file }
+}
+
 /// Keeps the best as a heap, the worst of them on top. Before them is how many there are.
-priv fn keep_hit(mut out: [u64], most: u64, key: u64, file: u64, run: u64, what: u64, time: u64) {
+fn keep_hit(mut out: [u64], most: u64, key: u64, file: u64, run: u64, what: u64, time: u64) {
     let n = out[HITS_AT - 1]
     let i: u64 = 0
     if n < most {
         i = n
         out[HITS_AT - 1] = n + 1
-        while i > 0 && out[HITS_AT + (i - 1) / 2 * HIT_WIDE] > key { move_hit(mut out, (i - 1) / 2, i); i = (i - 1) / 2 }
+        while i > 0 && !is_worse(out, (i - 1) / 2, key, file, run) { move_hit(mut out, (i - 1) / 2, i); i = (i - 1) / 2 }
     } else {
-        if most == 0 || key <= out[HITS_AT] { return }
+        if most == 0 || !is_worse(out, 0, key, file, run) { return }
         loop {
             let k = i * 2 + 1
             if k >= most { break }
-            if k + 1 < most && out[HITS_AT + (k + 1) * HIT_WIDE] < out[HITS_AT + k * HIT_WIDE] { k += 1 }
-            if out[HITS_AT + k * HIT_WIDE] >= key { break }
+            let c = HITS_AT + k * HIT_WIDE
+            if k + 1 < most && is_worse(out, k + 1, out[c], out[c + 1], out[c + 2]) { k += 1 }
+            if !is_worse(out, k, key, file, run) { break }
             move_hit(mut out, k, i)
             i = k
         }

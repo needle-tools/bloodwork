@@ -74,3 +74,25 @@ test "a project's list has all of its files" {
     for b in r.list { if b.file != NONE { assert !seen[b.file.to_u64()]; seen[b.file.to_u64()] = true } }
     assert !seen.contains(false) && r.list.len() == 130_000 + 1301
 }
+
+test "which files are kept doesn't depend on the order they're found in, also among equals" {
+    let d = Dice { at: 5 }
+    // Few different scores, so most have many equals.
+    let hits: Vec<(u64, u64, u64)> = []
+    for i in 0u64..600 { hits.push((d.next(4) + 1, i, i / 7)) }
+    let best = hits.clone()
+    best.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+    for most in [1u64, 50, 200, 599, 700] {
+        for _round in 0..12 {
+            let out: Vec<u64> = Vec.filled(HITS_AT + most * HIT_WIDE, 0u64)
+            for h in hits { keep_hit(mut out, most, h.0, h.1, h.2, 0, 0) }
+            let got: Vec<u64> = []
+            for i in 0..out[HITS_AT - 1] { got.push(out[HITS_AT + i * HIT_WIDE + 1]) }
+            got.sort()
+            let want = best[0..std.num.min(most, 600)].to_vec().map({ h => h.1 })
+            want.sort()
+            assert got == want
+            for i in 1u64..600 { let k = d.next(i + 1); let h = hits[i]; hits[i] = hits[k]; hits[k] = h }
+        }
+    }
+}
