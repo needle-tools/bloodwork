@@ -189,10 +189,11 @@ edit("win/shell_win.c",
      ("    int step = s->script_step++;\n    switch (step) {\n", "    int step = s->script_step++ + 7;\n    switch (step) {\n"),
      ("default: ev.kind = step < s->script_len ?", "default: ev.kind = step - 7 < s->script_len ?"))
 # The buttons of the window share a row with the app's own, so what's pressed there has to reach the app. macOS would
-# move the window instead, and the app does that itself.
+# move the window instead, and the app does that itself. The system asks views in its title bar how much of them it
+# has to leave alone, and takes none for an answer unless they say so.
 edit("mac/shell_mac.m",
      ("- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }",
-      "- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }\n- (BOOL)mouseDownCanMoveWindow { return NO; }"),
+      "- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }\n- (BOOL)mouseDownCanMoveWindow { return NO; }\n- (NSRect)_opaqueRectForWindowMoveWhenInTitlebar { return self.bounds; }"),
      ("- (BOOL)wantsUpdateLayer { return YES; }\n- (NSView *)hitTest:(NSPoint)point {",
       "- (BOOL)wantsUpdateLayer { return YES; }\n- (BOOL)mouseDownCanMoveWindow { return NO; }\n- (NSView *)hitTest:(NSPoint)point {"),
      ("win.toolbarStyle = NSWindowToolbarStyleUnified;", "win.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;"))

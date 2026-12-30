@@ -140,3 +140,35 @@ test "the panel scrolls to its last line" {
     // The last one is at the bottom then, and the pointer is a bit above it.
     assert hit[0] != "" && hit[0] != hit[1] && hit[2].starts_with("18")
 }
+
+priv fn header_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Grab(_) => s.toast = "${s.toast}grab "
+        .Down { .. } => s.toast = "${s.toast}map "
+        .Tip(_, _, _, _) | .TipOff | .Over(_) => {}
+        _ => s.toast = "${s.toast}click "
+    }
+    cmds
+}
+
+test "a press in the header is either for a button or moves the window" {
+    let s = App { corner: 72.0, browse: true, peek: true }
+    s.resize(1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(4096u64, 1200.0, 780.0)
+    w.prefer(.Instant)
+    let (clicks, grabs) = (0u64, 0u64)
+    for i in 0..220 {
+        let x = 84.0f32 + i.to_f32() * 5.0
+        s.toast = ""
+        let _ = w.step_with(s, mut sh, text, draw_app)
+        w.input_with(mut s, .Move { x, y: 20.0 }, draw_app, header_on)
+        let _ = w.step_with(s, mut sh, text, draw_app)
+        w.input_with(mut s, .Down { x, y: 20.0 }, draw_app, header_on)
+        w.input_with(mut s, .Up { x, y: 20.0 }, draw_app, header_on)
+        assert s.toast == "click " || s.toast == "grab "
+        if s.toast == "click " { clicks += 1 } else { grabs += 1 }
+    }
+    assert clicks > 60 && grabs > 60
+}
