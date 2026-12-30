@@ -96,7 +96,7 @@ priv fn look_at_folders(t: Tree, ask: Vec<u8>) -> Vec<u32> needs { std.tasks.Tas
 }
 
 /// The same for each name of a file, those in files first.
-priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: Option<u64>) -> Vec<u32> needs { FileSys, std.tasks.Tasks } {
+priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: Option<u64>, rolls: Vec<Roll>) -> Vec<u32> needs { FileSys, std.tasks.Tasks } {
     let out: Vec<u32> = Vec.filled(t.shelf.names(), 0u32)
     let first_late = t.shelf.names_late()
     std.tasks.par_for_chunks_mut(mut out, NAMES_AT_ONCE, { i, mut part =>
@@ -108,7 +108,7 @@ priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: O
             let (a, z) = (std.num.max(from, b.names_from), std.num.min(to, b.names_from + b.names))
             if a >= z { continue }
             let p = Peek {}
-            t.shelf.stocks[q].each_names(mut p, a - b.names_from, z - b.names_from, { at, starts, text =>
+            each_name_kept(rolls, t.shelf.stocks[q], mut p, a - b.names_from, z - b.names_from, { at, starts, text =>
                 let k = at + b.names_from - from
                 mark_names(starts, text, 0, starts.len() - 1, ask, table, want, mut part[k..(k + starts.len() - 1)])
             })
@@ -272,9 +272,9 @@ priv fn Grounds.go_down(g: Grounds, with_: |u64, u32| -> ()) {
 pub fn Tree.calmness(t: Tree) -> Vec<u8> { t.lay([], 0).calm }
 
 /// Finds what's asked for. `most` is how many files to name, and `sums` whether each folder should say how much of it was found.
-pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { t.look_in_turn(w, most, sums, calm, .None) }
+pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { t.look_in_turn(w, most, sums, calm, .None, []) }
 /// The same, but what it finds is of no use once `is_late` says so.
-priv fn Tree.look_in_turn(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>, turn: Option<u64>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+priv fn Tree.look_in_turn(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>, turn: Option<u64>, rolls: Vec<Roll>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let out = Harvest { kinds: Vec.filled(KINDS_WIDE, 0u64) }
     if !t.shelf.on || !w.any() { return out }
     let began = std.perf.now_ns()
@@ -307,7 +307,7 @@ priv fn Tree.look_in_turn(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>
     // Working out the kind of every name takes longer than looking for a word in it.
     let table: Vec<u64> = if want != 0 { ending_table(w.ends) } else { [] }
 
-    let look = look_at_files(t, names_, table, want, turn)
+    let look = look_at_files(t, names_, table, want, turn, rolls)
     if is_late(turn) { return out }
     let named = std.perf.now_ns()
     let about = look_at_folders(t, folders_)
@@ -323,7 +323,7 @@ priv fn Tree.look_in_turn(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>
     let folded = std.perf.now_ns()
     if is_late(turn) { return out }
     if !w.folders {
-        let (each, limits) = t.go_through_files(w, m, full, look, most, sums, turn, mut out)
+        let (each, limits) = t.go_through_files(w, m, full, look, most, sums, turn, rolls, mut out)
         if sums { out.sifter = .Some(Sifter { sums: each, dirs: std.mem.take(mut m.dirs), ready: std.mem.take(mut m.ready), names: names_.clone(), table: std.slice.to_vec(table), kinds: want, want: limits }) }
     }
     let done = std.perf.now_ns()
@@ -346,6 +346,8 @@ pub struct Lay {
     pub within: Vec<str> = []
     /// Someone types, and this is `EventSys.asked` for these words. Once it's another number, nobody wants to know any more.
     pub turn: Option<u64> = .None
+    /// Files that are unpacked while someone searches.
+    pub rolls: Vec<Roll> = []
 }
 /// Whether the rest of a search can be left out, because someone typed something else since `turn`.
 pub fn is_late(turn: Option<u64>) -> bool needs { FileSys } { if turn is .Some(n) { FileSys.asked() != n } else { false } }
@@ -382,6 +384,13 @@ priv fn Grounds.lay(mut g: Grounds, now: i64) -> Lay {
     out
 }
 
+/// Gives back all its memory at once.
+pub fn Lay.let_go(mut l: Lay) needs { FileSys } {
+    for r in mut l.rolls { r.let_go() }
+    FileSys.let_go(mut l.calm.view_of_mut()); FileSys.let_go(mut l.near.view_of_mut()); FileSys.let_go_4(mut l.used.view_of_mut())
+    l = Lay {}
+}
+
 /// Folders that came since are worth about as much as the one they're in.
 pub fn Lay.add_new(mut l: Lay, t: Tree) {
     while l.calm.len() < t.size() {
@@ -416,18 +425,18 @@ priv fn in_order_of_fit(names: Vec<(bool, Option<Fit>, i64)>) -> Vec<u64> {
 pub fn Tree.hunt(t: Tree, w: Wish, most: u64, sums: bool, l: Lay, now: i64) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
     let sorting = w.rank == .Best && w.words.len() > 0 && most > 0
     let room = if sorting { std.num.max(most, SORTED) } else { most }
-    let (how, out) = (w.clone(), t.look_in_turn(w, room, sums, l.near, l.turn))
+    let (how, out) = (w.clone(), t.look_in_turn(w, room, sums, l.near, l.turn, l.rolls))
     if is_late(l.turn) { return out }
     if out.count == 0 && out.dir_count == 0 && w.words.len() > 0 {
         let eased = w.eased()
-        let h = t.look_in_turn(eased, room, sums, l.near, l.turn)
+        let h = t.look_in_turn(eased, room, sums, l.near, l.turn, l.rolls)
         if h.count > 0 || h.dir_count > 0 { how = move eased; out = move h; out.nearly = true }
     }
     if !sorting { return out }
     let q = how.needle()
     let names: Vec<(bool, Option<Fit>, i64)> = []
     let peek = Peek {}
-    for c in out.hits { names.push((l.calm[c.dir.to_u64()] <= 40u8, q.fit(t.shelf.name_of(mut peek, c.run, c.name), how.errors), l.touched(c.dir, c.time, now))) }
+    for c in out.hits { names.push((l.calm[c.dir.to_u64()] <= 40u8, q.fit(t.shelf.name_from(l.rolls, mut peek, c.run, c.name), how.errors), l.touched(c.dir, c.time, now))) }
     let hits = out.hits.clone()
     out.hits = in_order_of_fit(names).map({ i => hits[i] })
     names = []
@@ -460,7 +469,7 @@ priv fn Tree.folders_like(t: Tree, w: Wish, m: Marks, full: u16, most: u64, mut 
     out.dirs = top.map({ x => x.1 })
 }
 
-priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u32>, most: u64, sums: bool, turn: Option<u64>, mut out: Harvest) -> (Vec<i64>, Vec<u32>) needs { FileSys, std.tasks.Tasks } {
+priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u32>, most: u64, sums: bool, turn: Option<u64>, rolls: Vec<Roll>, mut out: Harvest) -> (Vec<i64>, Vec<u32>) needs { FileSys, std.tasks.Tasks } {
     let want: Vec<u32> = [
         full.to_u32(), (full & IN_BIT).to_u32(), small_size(w.least), if w.most >= 0 { small_size(w.most) } else { 0xFFFF_FFFFu32 },
         small_time(w.since), if w.until >= 0 { small_time(w.until) } else { 0xFFFF_FFFFu32 },
@@ -482,6 +491,7 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
         let (name, size, time, hot): (Vec<u32>, Vec<u32>, Vec<u32>, Vec<bool>) = ([], [], [], [])
         // For each run: its folder, what's known of that, and which words can go on in a file's name there.
         let (whose, folders): (Vec<u32>, Vec<u32>) = (Vec.filled(RUNS_AT_ONCE, NONE), Vec.filled(RUNS_AT_ONCE, 0u32))
+        let dense = false
         let ready: Vec<u16> = Vec.filled(if m.ready.len() > 0 { RUNS_AT_ONCE } else { 0u64 }, 0u16)
         loop {
             let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
@@ -498,29 +508,43 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
             if b == NOWHERE { fit_late(t.shelf.name, t.shelf.size, t.shelf.time, t.shelf.lines, a, a + n, folders, ready, look[first_late..look.len()], want, mut got, mut runs) }
             else {
                 let s = t.shelf.bases[b]
+                let unpacked = is_kept(rolls, t.shelf.stocks[b])
                 let marks = look[s.names_from..(s.names_from + s.names)]
-                t.shelf.stocks[b].read_runs(mut peek, a, mut spans[0..(n + 1)])
+                read_runs_kept(rolls, t.shelf.stocks[b], mut peek, a, mut spans[0..(n + 1)])
                 let (first, last) = (spans[0].to_u64(), spans[n].to_u64())
                 if last <= first { continue }
                 for k in 0..(n + 1) { spans[k] = spans[k] - first.to_u32() }
                 let many = last - first
                 while name.len() < many { name.push(0u32); size.push(0u32); time.push(0u32) }
-                t.shelf.stocks[b].read_files(mut peek, NAMES_OF, first, mut name[0..many])
+                let q = with_names(rolls, t.shelf.stocks[b], last)
+                if q == NOWHERE { t.shelf.stocks[b].read_files(mut peek, NAMES_OF, first, mut name[0..many]) }
+                let named = if q == NOWHERE { name.view_of()[0..many] } else { rolls[q].names(first, last) }
                 // Most of what's asked for is in few files, and only those need the rest.
+                // When nearly all fit, looking for the ones that do is of no use.
+                let all = unpacked && dense
                 hot.clear()
-                for _k in first / FILE_BLOCK..(last / FILE_BLOCK + 1) { hot.push(false) }
-                find_named(name.view_of()[0..many], spans.view_of()[0..(n + 1)], first, folders, ready, marks, want, mut hot)
+                for _k in first / BLOCK..(last / BLOCK + 1) { hot.push(all) }
+                if !all { find_named(named, spans.view_of()[0..(n + 1)], first, mut folders, ready, marks, want, mut hot) }
                 let any = false
-                for k in 0..hot.len() {
-                    if !hot[k] { continue }
+                let k: u64 = 0
+                while k < hot.len() {
+                    if !hot[k] { k += 1; continue }
                     any = true
-                    let from = std.num.max(first, (first / FILE_BLOCK + k) * FILE_BLOCK) - first
-                    let to = std.num.min(last, (first / FILE_BLOCK + k + 1) * FILE_BLOCK) - first
-                    t.shelf.stocks[b].read_files(mut peek, SIZES_OF, first + from, mut size[from..to])
-                    t.shelf.stocks[b].read_files(mut peek, TIMES_OF, first + from, mut time[from..to])
+                    let to = k + 1
+                    while to < hot.len() && hot[to] { to += 1 }
+                    // What isn't unpacked yet only comes in whole blocks.
+                    let whole = if unpacked { BLOCK } else { FILE_BLOCK }
+                    let from = std.num.max(first, (first / BLOCK + k) * BLOCK / whole * whole)
+                    let end = std.num.min(last, ((first / BLOCK + to) * BLOCK + whole - 1) / whole * whole)
+                    read_files_kept(rolls, t.shelf.stocks[b], mut peek, SIZES_OF, from, mut size[(from - first)..(end - first)])
+                    read_files_kept(rolls, t.shelf.stocks[b], mut peek, TIMES_OF, from, mut time[(from - first)..(end - first)])
+                    k = end / BLOCK - first / BLOCK
+                    if end == last { break }
                 }
-                if !any { continue }
-                fit_files(name.view_of()[0..many], size.view_of()[0..many], time.view_of()[0..many], spans.view_of()[0..(n + 1)], first, s.runs_from + a, folders, ready, marks, want, mut got, mut runs)
+                if !any { dense = false; continue }
+                let before = got[0]
+                fit_files(named, size.view_of()[0..many], time.view_of()[0..many], spans.view_of()[0..(n + 1)], first, s.runs_from + a, folders, ready, marks, want, mut got, mut runs)
+                dense = (got[0] - before) * 4 > many
             }
             for k in 0..runs.len() { if runs[k] > 0 { each.push((whose[k], runs[k])) } }
         }

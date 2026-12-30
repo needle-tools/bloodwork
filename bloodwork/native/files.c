@@ -65,3 +65,17 @@ uint64_t bloodwork_shelf_copy(uint64_t handle, uint64_t at, uint8_t *out, size_t
     memcpy(out, (const uint8_t *)s->at + at, (size_t)n);
     return n;
 }
+
+// The memory of these numbers is needed no more, and nobody reads them again. macOS keeps large pieces for a long time after they
+// were freed and counts them for the app. Windows gives them back by itself.
+static void let_go(void *at, size_t bytes) {
+#ifdef __APPLE__
+    const uintptr_t page = (uintptr_t)getpagesize(), from = ((uintptr_t)at + page - 1) / page * page, to = ((uintptr_t)at + bytes) / page * page;
+    if (at && from < to) madvise((void *)from, to - from, MADV_FREE_REUSABLE);
+#else
+    (void)at; (void)bytes;
+#endif
+}
+void bloodwork_let_go_1(uint8_t *at, size_t n) { let_go(at, n); }
+void bloodwork_let_go_4(uint32_t *at, size_t n) { let_go(at, n * 4); }
+void bloodwork_let_go_8(uint64_t *at, size_t n) { let_go(at, n * 8); }

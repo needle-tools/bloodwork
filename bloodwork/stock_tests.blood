@@ -102,6 +102,59 @@ test "files come back from a packed file, also when it's written from the one be
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
+/// What's kept while someone searches says the same as the file, however much of it is there yet.
+priv fn assert_kept(rolls: Vec<Roll>, s: Stock, mut d: Dice) needs { FileSys } {
+    let peek = Peek {}
+    for _i in 0..4 {
+        let from = d.next(s.files)
+        let n = 1 + d.next(s.files - from)
+        for c in 0..3 {
+            let (a, b): (Vec<u32>, Vec<u32>) = (Vec.filled(n, 0u32), Vec.filled(n, 1u32))
+            s.read_files(mut peek, c, from, mut a); if c == NAMES_OF { let q = with_names(rolls, s, from + n); if q == NOWHERE { continue }; for i in 0..n { b[i] = rolls[q].names(from, from + n)[i] } } else { read_files_kept(rolls, s, mut peek, c, from, mut b) }
+            assert a == b
+        }
+        // To the last one and past it, as a search asks for where the last run ends.
+        let run = d.next(s.runs / 4096 + 1) * 4096
+        let (a, b): (Vec<u32>, Vec<u32>) = (Vec.filled(s.runs - run + 1, 0u32), Vec.filled(s.runs - run + 1, 1u32))
+        s.read_runs(mut peek, run, mut a); read_runs_kept(rolls, s, mut peek, run, mut b)
+        assert a == b
+        let (some, other): (Vec<str>, Vec<str>) = ([], [])
+        let name = d.next(s.names)
+        let to = name + 1 + d.next(s.names - name)
+        s.each_names(mut peek, name, to, { at, starts, text => for i in 0..(starts.len - 1) { some.push("${at + i} ${std.text.from_utf8_lossy(text[starts[i].to_u64()..starts[i + 1].to_u64()])}") } })
+        each_name_kept(rolls, s, mut peek, name, to, { at, starts, text => for i in 0..(starts.len - 1) { other.push("${at + i} ${std.text.from_utf8_lossy(text[starts[i].to_u64()..starts[i + 1].to_u64()])}") } })
+        assert some.len() == to - name && some == other
+        let alone = name_kept(rolls, s, name)
+        assert "$name $alone" == some[0] || (alone == "" && !is_kept(rolls, s))
+    }
+}
+
+test "what's unpacked for a search is the same as in the file, while it's put together and when another file takes its place" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks } { try { std.r#test.with_temp_dir("bloodwork-roll", |dir: str| {
+        let d = Dice { at: 4 }
+        let stocks: Vec<Stock> = []
+        for k in 0u64..2 { let .Some(w) = write_plain("$dir/a.$k", k + 1, some_files(mut d, 40_000), Stock {}, { _r => false }) else { assert false; return }; stocks.push(w.stock.clone()) }
+        let rolls: Vec<Roll> = []
+        assert_kept(rolls, stocks[0], mut d)
+        keep_up(mut rolls, [stocks[0].clone()])
+        let turns: u64 = 0
+        loop {
+            assert_kept(rolls, stocks[0], mut d)
+            // One it doesn't have is read from the file.
+            assert_kept(rolls, stocks[1], mut d)
+            if !fill_rolls(mut rolls, [stocks[0].clone()]) { break }
+            turns += 1
+        }
+        assert turns > 3 && is_kept(rolls, stocks[0]) && !is_kept(rolls, stocks[1])
+        keep_up(mut rolls, [stocks[1].clone()])
+        assert rolls.len() == 1 && !is_kept(rolls, stocks[0]) && !is_kept(rolls, stocks[1])
+        while fill_rolls(mut rolls, [stocks[1].clone()]) {}
+        assert is_kept(rolls, stocks[1])
+        assert_kept(rolls, stocks[1], mut d); assert_kept(rolls, stocks[0], mut d)
+        for s in stocks { FileSys.close_shelf(s.handle) }
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
 test "no files at all are fine too" {
     provide { FileSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-stock", |dir: str| {
         let .Some(w) = write_plain("$dir/a", 3, Plain {}, Stock {}, { _r => false }) else { assert false; return }

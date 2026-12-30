@@ -193,6 +193,163 @@ pub fn Stock.read_names(s: Stock, mut p: Peek, from: u64, to: u64, mut starts: V
 /// A name has at most 65,535 bytes, so a block of them can't have more than this.
 priv const BLOCK_LETTERS: u64 = 33_555_456
 
+// ---- While someone searches ----
+
+/// Names that are kept together, in whole blocks of a file.
+priv const NAMES_KEPT: u64 = 32_768
+/// How many blocks are unpacked before others get their turn.
+priv const KEPT_AT_ONCE: u64 = 32
+
+/// What a search goes through in a packed file, unpacked. With it a letter doesn't have to unpack it all again. It's only about
+/// what's in the file, which never changes, so it doesn't matter to it what becomes of folders. It's in few large pieces, because
+/// the memory of many small ones isn't given back when they go.
+pub struct Roll {
+    handle: u64 = 0
+    id: u64 = 0
+    /// Where the files of each run begin.
+    runs: Slim = Slim {}
+    /// Where the letters of some names begin, and in them where each of these names does and the last one ends.
+    parts: Vec<u64> = []
+    starts: Vec<u32> = []
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The name of each file. Every letter goes through all of them, so they aren't packed.
+    ids: Vec<u32> = []
+    /// Sizes and times.
+    cols: [Slim; 2] = [Slim {}, Slim {}]
+}
+/// Room for the letters of a name. If they need more, it grows.
+priv const LETTERS_EACH: u64 = 64
+
+priv fn roll_of(rolls: Vec<Roll>, s: Stock) -> u64 { rolls.find_index({ r => r.handle == s.handle && r.id == s.id }) ?? NOWHERE }
+
+/// Lets go of files that aren't used any more, and makes room for new ones.
+pub fn keep_up(mut rolls: Vec<Roll>, stocks: Vec<Stock>) needs { FileSys } {
+    for r in mut rolls { if !stocks.any({ s => s.handle == r.handle && s.id == r.id }) { r.let_go() } }
+    rolls.retain({ r => stocks.any({ s => s.handle == r.handle && s.id == r.id }) })
+    for s in stocks {
+        if s.flat || roll_of(rolls, s) != NOWHERE { continue }
+        let r = Roll { handle: s.handle, id: s.id, runs: Slim.roomy(s.runs), parts: Vec.with_capacity(blocks(s.names, NAMES_KEPT)) }
+        r.starts = Vec.with_capacity(s.names + blocks(s.names, NAMES_KEPT))
+        r.text = std.bytes.Bytes.with_capacity(s.names * LETTERS_EACH)
+        r.ids = Vec.with_capacity(s.files)
+        for c in 0..2 { r.cols[c] = Slim.roomy(s.files) }
+        rolls.push(move r)
+    }
+}
+/// Unpacks some more. Says whether any is left. `rolls` has to be up to date with `stocks`.
+pub fn fill_rolls(mut rolls: Vec<Roll>, stocks: Vec<Stock>) -> bool needs { FileSys, std.tasks.Tasks } {
+    for s in stocks {
+        let k = roll_of(rolls, s)
+        if k == NOWHERE || rolls[k].is_full(s) { continue }
+        rolls[k].fill(s)
+        return true
+    }
+    false
+}
+priv fn Roll.is_full(r: Roll, s: Stock) -> bool { r.runs.n == s.runs && r.parts.len() == blocks(s.names, NAMES_KEPT) && r.cols[1].n == s.files }
+priv struct Letters_ { starts: Vec<u32> = [], text: std.bytes.Bytes = std.bytes.Bytes.new() }
+priv fn Roll.fill(mut r: Roll, s: Stock) needs { FileSys, std.tasks.Tasks } {
+    let each = KEPT_AT_ONCE / LOOK_LANES
+    if r.runs.n < s.runs {
+        let p = Peek {}
+        let at: Vec<u32> = Vec.filled(std.num.min(s.runs - r.runs.n, RUN_BLOCK * 8), 0u32)
+        s.read_runs(mut p, r.runs.n, mut at)
+        r.runs.append(Slim.of(at))
+        return
+    }
+    let done = r.parts.len()
+    if done < blocks(s.names, NAMES_KEPT) {
+        let some: Vec<Letters_> = Vec.from_fn(std.num.min(blocks(s.names, NAMES_KEPT) - done, LOOK_LANES), { _i => Letters_ {} })
+        std.tasks.par_for_chunks_mut(mut some, 1u64, { i, mut part =>
+            let p = Peek {}
+            for q in 0..part.len { let k = done + i + q; s.read_names(mut p, k * NAMES_KEPT, std.num.min(s.names, (k + 1) * NAMES_KEPT), mut part[q].starts, mut part[q].text) }
+        })
+        for l in some {
+            r.parts.push(r.text.len())
+            for x in l.starts { r.starts.push(x) }
+            r.text.push_bytes(l.text.view_of())
+        }
+        return
+    }
+    if r.ids.len() < s.files {
+        let from = r.ids.len()
+        let all: Vec<u32> = Vec.filled(std.num.min(s.files - from, FILE_BLOCK * KEPT_AT_ONCE), 0u32)
+        std.tasks.par_for_chunks_mut(mut all, FILE_BLOCK * each, { i, mut part => let p = Peek {}; s.read_files(mut p, NAMES_OF, from + i * FILE_BLOCK * each, mut part) })
+        for x in all { r.ids.push(x) }
+        return
+    }
+    let c: u64 = if r.cols[0].n < s.files { 0 } else { 1 }
+    let from = r.cols[c].n / FILE_BLOCK
+    let some: Vec<Slim> = Vec.from_fn(std.num.min(blocks(s.files, FILE_BLOCK) - from, KEPT_AT_ONCE), { _i => Slim {} })
+    std.tasks.par_for_chunks_mut(mut some, each, { i, mut part =>
+        let p = Peek {}
+        for q in 0..part.len {
+            let b = from + i * each + q
+            let all: Vec<u32> = Vec.filled(std.num.min(FILE_BLOCK, s.files - b * FILE_BLOCK), 0u32)
+            s.read_files(mut p, SIZES_OF + c, b * FILE_BLOCK, mut all)
+            part[q] = Slim.of(all)
+        }
+    })
+    for x in some { r.cols[c].append(x) }
+}
+
+/// Whether all of it is unpacked.
+pub fn is_kept(rolls: Vec<Roll>, s: Stock) -> bool { let q = roll_of(rolls, s); q != NOWHERE && rolls[q].is_full(s) }
+/// `Stock.read_files` for sizes and times, from what's unpacked already if it can be.
+pub fn read_files_kept(rolls: Vec<Roll>, s: Stock, mut p: Peek, col: u64, from: u64, mut out: [u32]) needs { FileSys } {
+    let q = roll_of(rolls, s)
+    if q != NOWHERE && rolls[q].cols[col - SIZES_OF].n >= from + out.len { rolls[q].cols[col - SIZES_OF].fill_from(from, mut out) } else { s.read_files(mut p, col, from, mut out) }
+}
+/// Which of them has the names of all files up to `to`, or NOWHERE.
+pub fn with_names(rolls: Vec<Roll>, s: Stock, to: u64) -> u64 { let q = roll_of(rolls, s); if q != NOWHERE && rolls[q].ids.len() >= to { q } else { NOWHERE } }
+pub fn Roll.names(r: Roll, from: u64, to: u64) -> [u32] { r.ids.view_of()[from..to] }
+/// The letters of one name, or none when they aren't unpacked yet.
+pub fn name_kept(rolls: Vec<Roll>, s: Stock, name: u64) -> str {
+    let (q, b) = (roll_of(rolls, s), name / NAMES_KEPT)
+    if q == NOWHERE || b >= rolls[q].parts.len() || name >= s.names { return "" }
+    let r = rolls[q]
+    std.text.from_utf8_lossy(r.text.view_of()[(r.parts[b] + r.starts[name + b].to_u64())..(r.parts[b] + r.starts[name + b + 1].to_u64())])
+}
+/// `Stock.read_runs`, from what's unpacked already if it can be. `from` begins a block.
+pub fn read_runs_kept(rolls: Vec<Roll>, s: Stock, mut p: Peek, from: u64, mut out: [u32]) needs { FileSys } {
+    let q = roll_of(rolls, s)
+    if q == NOWHERE || rolls[q].runs.n < s.runs { s.read_runs(mut p, from, mut out); return }
+    let n = std.num.min(out.len, s.runs - from)
+    rolls[q].runs.fill(from, mut out[0..n])
+    if n < out.len { out[n] = s.files.to_u32() }
+}
+/// `Stock.each_names`, from what's unpacked already if it can be.
+pub fn each_name_kept(rolls: Vec<Roll>, s: Stock, mut p: Peek, from: u64, to: u64, with_: |u64, [u32], [u8]| -> ()) needs { FileSys } {
+    let q = roll_of(rolls, s)
+    let at = from
+    while at < to {
+        let b = at / NAMES_KEPT
+        let z = std.num.min(to, (b + 1) * NAMES_KEPT)
+        if q != NOWHERE && b < rolls[q].parts.len() {
+            let r = rolls[q]
+            // Each part before has one more number than names.
+            with_(at, r.starts.view_of()[(at + b)..(z + b + 1)], r.text.view_of()[r.parts[b]..(if b + 1 < r.parts.len() { r.parts[b + 1] } else { r.text.len() })])
+        }
+        else { s.each_names(mut p, at, z, with_) }
+        at = z
+    }
+}
+/// Gives back all its memory at once.
+pub fn Roll.let_go(mut r: Roll) needs { FileSys } {
+    r.runs.let_go()
+    for c in 0..2 { r.cols[c].let_go() }
+    FileSys.let_go_4(mut r.starts.view_of_mut()); FileSys.let_go_4(mut r.ids.view_of_mut())
+    let n = r.text.len()
+    FileSys.let_go(mut r.text.slice_mut(0, n))
+    r.starts = []; r.ids = []; r.text = std.bytes.Bytes.new(); r.parts = []; r.handle = 0; r.id = 0
+}
+/// How much memory they take.
+pub fn Roll.bytes(r: Roll) -> u64 {
+    let n = r.runs.bytes() + r.parts.len() * 8 + (r.starts.len() + r.ids.len()) * 4 + r.text.len()
+    for c in 0..2 { n += r.cols[c].bytes() }
+    n
+}
+
 // ---- One by one ----
 
 priv const FILES_NEAR: u64 = 24

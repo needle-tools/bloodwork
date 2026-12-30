@@ -121,7 +121,8 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
         EventSys.await_words()
         let (stop, words, light, within, most) = study.with { mut s => (s.stop, std.mem.take(mut s.wanted), std.mem.replace(mut s.light, false), s.within.clone(), std.mem.replace(mut s.listing, LISTED)) }
         if stop { return }
-        if study.with({ mut s => std.mem.take(mut s.sought_out) }) && words == "" { lay = Lay {}; calm_at = 0; continue }
+        let over = study.with { mut s => std.mem.take(mut s.sought_out) }
+        if over && words == "" { lay.let_go(); calm_at = 0; continue }
         // After the words: those that come with a new number are never taken for old ones.
         let turn = EventSys.asked()
         let now = std.perf.now_ns()
@@ -130,17 +131,28 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
         let today = std.time.wall_ns() / 1_000_000_000
         // Which folders are full of other people's files, and which projects are in use, hardly changes.
         if stale { known = uses.clone() }
-        if stale || lay.calm.len() == 0 { lay = lay_by_turns(live, known, today); calm_at = now }
+        if stale || lay.calm.len() == 0 { let rolls = std.mem.take(mut lay.rolls); lay.let_go(); lay = lay_by_turns(live, known, today); lay.rolls = move rolls; calm_at = now }
         let found: Option<Sought> = live.with { mut l =>
             lay.add_new(l.index.tree)
+            keep_up(mut lay.rolls, l.index.tree.shelf.stocks)
             lay.within = within.clone()
             // Only the map waits for what it shows itself, whatever someone types next.
             lay.turn = if light { .None } else { .Some(turn) }
             if words == "" { .None } else { .Some(l.index.tree.seek_files(words, lay, today, home, light, most, l.naming)) }
         }
-        if found is .None || is_late(lay.turn) { continue }
-        study.with { mut s => s.sought = move found }
-        DesktopSys.send('l')
+        if found is .Some && !is_late(lay.turn) {
+            study.with { mut s => s.sought = move found }
+            DesktopSys.send('l')
+        }
+        if over { lay.let_go(); calm_at = 0; continue }
+        // A filter on the map stays for long, and there's no next letter.
+        if light { continue }
+        // The next letter goes faster with files unpacked. If it's there already it comes first, and the rest is for later.
+        by_turns(live, { mut l =>
+            if EventSys.asked() != turn { return false }
+            keep_up(mut lay.rolls, l.index.tree.shelf.stocks)
+            fill_rolls(mut lay.rolls, l.index.tree.shelf.stocks)
+        })
     }
 }
 

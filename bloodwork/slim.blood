@@ -117,6 +117,32 @@ pub fn Slim.fill(s: Slim, from: u64, mut out: [u32]) {
     }
 }
 
+/// One that has room for `n` numbers however wide they are. What isn't used of it takes no memory, and it's given back in one piece.
+pub fn Slim.roomy(n: u64) -> Slim { let b = n / BLOCK + 1; Slim { heads: Vec.with_capacity(b), least: Vec.with_capacity(b), bits: Vec.with_capacity(b * BLOCK / 2) } }
+/// Puts others behind the ones that are there, which have to fill their blocks.
+pub fn Slim.append(mut s: Slim, more: Slim) {
+    let at = s.bits.len()
+    for h in more.heads { s.heads.push(h + at) }
+    for x in more.least { s.least.push(x) }
+    s.bits.reserve(more.bits.len())
+    for x in more.bits { s.bits.push(x) }
+    s.n += more.n
+}
+
+/// Gives back all its memory at once. That's only worth it for a large one.
+pub fn Slim.let_go(mut s: Slim) needs { FileSys } {
+    FileSys.let_go_8(mut s.heads.view_of_mut()); FileSys.let_go_4(mut s.least.view_of_mut()); FileSys.let_go_8(mut s.bits.view_of_mut())
+    s = Slim {}
+}
+
+/// The same from anywhere.
+pub fn Slim.fill_from(s: Slim, from: u64, mut out: [u32]) {
+    let odd = std.num.min((BLOCK - from % BLOCK) % BLOCK, out.len)
+    for i in 0..odd { out[i] = s.at(from + i) }
+    let n = out.len
+    if odd < n { s.fill(from + odd, mut out[odd..n]) }
+}
+
 pub fn Slim.bytes(s: Slim) -> u64 { s.heads.len() * 12 + s.bits.len() * 8 }
 
 /// For a few of many: which ones have something, and what.

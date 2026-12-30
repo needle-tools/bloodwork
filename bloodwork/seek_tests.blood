@@ -179,6 +179,87 @@ test "files follow the disk, and are the same after saving, tidying and loading"
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
+/// Folders with files, plainly: the one each is in or NONE when it's gone, what it's called, and its files with their sizes.
+priv struct Shed { up: Vec<u32> = [NONE], name: Vec<str> = [""], files: Vec<Vec<(str, u32)>> = [[]], gone: Vec<bool> = [false] }
+priv fn Shed.is_empty(s: Shed, id: u32) -> bool { !s.up.any({ u => u == id }) }
+priv fn Shed.is_in(s: Shed, id: u32, top: u32) -> bool { let at = id; while at != NONE { if at == top { return true }; at = s.up[at.to_u64()] }; false }
+/// A folder with some files, in place of one that's gone or as a new one.
+priv fn Shed.put(mut s: Shed, mut t: Tree, mut d: Dice, id: u32, up: u32) {
+    let name = if d.next(40) == 0 { "Castle" } else { "d${d.next(300)}" }
+    let dir = Dir { name: t.names.add(std.bytes.of_str(name)), up }
+    if id.to_u64() == t.size() { let _ = t.push_dir(dir); s.up.push(up); s.name.push(name); s.files.push([]); s.gone.push(false) }
+    else { t.put_dir(id, dir); s.up[id.to_u64()] = up; s.name[id.to_u64()] = name; s.gone[id.to_u64()] = false }
+    s.write(mut t, mut d, id)
+}
+priv fn Shed.write(mut s: Shed, mut t: Tree, mut d: Dice, id: u32) {
+    let (rows, text, own): (Vec<u32>, Vec<u8>, Vec<(str, u32)>) = ([], [], [])
+    for _i in 0..d.next(6) {
+        let name = if d.next(30) == 0 { "castle-${d.next(9)}.glb" } else { "item${d.next(9000)}.ts" }
+        let size = d.next(90_000).to_u32()
+        for x in [text.len().to_u32(), name.len().to_u32(), size, 5u32, 0u32] { rows.push(x) }
+        for b in std.bytes.of_str(name) { text.push(b) }
+        own.push((name, size))
+    }
+    hash_names(mut rows, text)
+    t.put_late(id, rows, text)
+    s.files[id.to_u64()] = own
+}
+/// What a search for one word should say: how many files, how much that is, and how much of it is in each folder.
+priv fn Shed.says(s: Shed, word: str) -> (u64, i64, Vec<i64>) {
+    let (count, bytes, each) = (0u64, 0i64, Vec.filled(s.up.len(), 0i64))
+    for i in 0..s.up.len() {
+        if s.gone[i] { continue }
+        let (at, inside) = (i.to_u32(), false)
+        while at != NONE && !inside { inside = s.name[at.to_u64()].lower().contains(word); at = s.up[at.to_u64()] }
+        for f in s.files[i] { if inside || f.0.contains(word) { count += 1; each[i] += f.1.to_i64() } }
+        bytes += each[i]
+    }
+    (count, bytes, each)
+}
+
+test "a search that's open stays right while folders move, come and go" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks } { try { std.r#test.with_temp_dir("bloodwork-open", |dir: str| {
+        let d = Dice { at: 21 }
+        let t = Tree.new("/r")
+        t.keep_files()
+        let shed = Shed {}
+        for i in 1u32..40_000 { let up = if i < 40u32 { 0u32 } else { d.next(i.to_u64()).to_u32() }; shed.put(mut t, mut d, i, up) }
+        assert t.tidy(0u32, "$dir/index-1.bin", 1) is .Some
+        // The search opens here, and nothing it has is made again.
+        let open = t.lay([], 0)
+        for round in 0u64..9 {
+            for _i in 0..60 {
+                let id = 1u32 + d.next(t.size() - 1).to_u32()
+                let at = id.to_u64()
+                let to = d.next(t.size()).to_u32()
+                if shed.gone[at] { if !shed.gone[to.to_u64()] { shed.put(mut t, mut d, id, to) }; continue }
+                match d.next(4) {
+                    0u64 => { if !shed.gone[to.to_u64()] && !shed.is_in(to, id) { t.set_up(id, to); shed.up[at] = to } }
+                    1u64 => { if shed.is_empty(id) { t.forget_files(id); t.set_flags(id, FREE); shed.gone[at] = true; shed.up[at] = NONE; shed.files[at] = [] } }
+                    2u64 => shed.write(mut t, mut d, id)
+                    _ => { if !shed.gone[to.to_u64()] { let new = t.size().to_u32(); shed.put(mut t, mut d, new, to) } }
+                }
+            }
+            if round % 4 == 3 { assert t.tidy(0u32, "$dir/index-1.bin", round + 2) is .Some }
+            // As the seeker does it, which has some of the file unpacked, then all, and then another one takes its place.
+            open.add_new(t)
+            keep_up(mut open.rolls, t.shelf.stocks)
+            let new = round == 0 || round % 4 == 3
+            for _i in 0..(if new { 2u64 } else { 100u64 }) { let _ = fill_rolls(mut open.rolls, t.shelf.stocks) }
+            assert open.rolls.len() == 1 && is_kept(open.rolls, t.shelf.stocks[0]) == !new
+            for word in ["castle", "item", "item77", "d25", "glb", "nothere"] {
+                let (count, bytes, each) = shed.says(word)
+                let w = Wish.read(word, 0, "")
+                w.errors = false
+                let (h, fresh) = (t.hunt(w, 50, true, open, 0), t.hunt(w, 50, true, t.lay([], 0), 0))
+                assert h.count == count && h.bytes == bytes && h.hits.len() == std.num.min(count, 50) && fresh.count == count
+                if h.sifter is .Some(f) { assert f.sums == each } else { assert count == 0 }
+                for c in h.hits { let (id, name) = (c.dir, t.shelf.entry(c.run, c.file.to_u64())); assert !shed.gone[id.to_u64()] && shed.files[id.to_u64()].any({ f => f.1.to_i64() == name.size }) }
+            }
+        }
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
 test "damaged files are left alone" {
     provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys } { try { std.r#test.with_temp_dir("bloodwork-seek", |raw: str| {
         // As the app has it.
