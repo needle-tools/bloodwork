@@ -207,12 +207,14 @@ With 1.16 million folders and 10 million files:
 | | |
 | --- | --- |
 | First scan | 68 s |
-| Reopening | 68 ms |
-| Search, per key press | 0.8 to 4 ms |
+| Loading the index | 43 ms |
+| Start to first picture | 0.4 s |
+| Search files, per key press | 14 to 37 ms |
 | Search in 17 GB of agent transcripts | 50 to 110 ms |
 | Search by meaning, per text | 0.14 ms |
-| Memory, window open | about 550 MB |
-| Memory, menu bar only | about 430 MB |
+| Memory, window open | about 420 MB |
+| Memory, menu bar only | about 280 MB |
+| Index on disk | 56 MB |
 
 ## How it works
 

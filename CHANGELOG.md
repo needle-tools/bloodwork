@@ -79,6 +79,7 @@
 - Fixed a crash when starting to follow sessions again.
 - Fixed the window freezing for seconds when the map changes to only a few projects, for example in a replay.
 - Fixed the window freezing shortly after the start.
+- Fixed the window freezing while Bloodwork catches up on what changed while it was closed.
 - Fixed unsaved text getting lost without a word when the disk is full: the editor now says so, and saves it as soon as there's room.
 - Fixed typing in the search lagging while files and sessions are searched.
 - Fixed older Codex sessions opening without their steps.
