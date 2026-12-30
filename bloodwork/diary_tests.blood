@@ -139,3 +139,21 @@ test "everything is written again once the changes are many, but not all the tim
     // A big build a few minutes after the last time.
     assert !diary_of(300).is_done(true, 200_000) && !diary_of(500).is_done(true, 200_000) && diary_of(501).is_done(false, 200_000)
 }
+
+test "when most of the index changed, it's packed again and takes as little as before" {
+    provide { std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-diary", |dir: str| {
+        let t = Tree.new("/r")
+        for k in 0..200_000u64 { let id = add_dir(mut t, 0u32, "n$k"); t.set_total(id, 5) }
+        let l = Live { index: Index { tree: move t, dev: 0u32 }, place: Place { event: 4 }, phase: .Live }
+        let live = Mutex.new(move l)
+        let index = "$dir/index-1.bin"
+        assert save_whole(live, index)
+        // A big folder was read again.
+        live.with { mut x => for id in 1u32..150_000u32 { x.index.tree.set_total(id, 6) }; assert !x.index.tree.bulky(); for id in 150_000u32..150_100u32 { x.index.tree.set_total(id, 6) }; assert x.index.tree.bulky() }
+        // Writing down what's new doesn't make it less.
+        assert write_entry(live, index) && live.with({ mut x => x.index.tree.bulky() })
+        assert save_whole(live, index)
+        live.with { mut x => assert !x.index.tree.bulky() && x.index.tree.rows.len() == 0 && x.index.tree.total(7u32) == 6 && x.index.tree.total(160_000u32) == 5 }
+        let _ = Mutex.into_inner(move live)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

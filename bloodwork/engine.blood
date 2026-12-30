@@ -400,12 +400,13 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         }
         let due = live.with { mut l =>
             if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(std.time.wall_ns() / 1_000_000_000, now_ms()) }
-            let due = l.dirty && l.may_save(orders.stop) && (orders.stop || orders.rebase || l.save_now || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else if many { SAVE_WHOLE_MS } else { SAVE_EVERY_MS }))
+            let bulky = !l.unsaved && l.index.tree.bulky()
+            let due = (l.dirty || bulky) && l.may_save(orders.stop) && (orders.stop || orders.rebase || l.save_now || bulky || saved.elapsed_ms() > (if l.unsaved { RETRY_MS } else if many { SAVE_WHOLE_MS } else { SAVE_EVERY_MS }))
             if due { l.dirty = false; l.save_now = false }
             due
         }
         if due {
-            let brief = !many && live.with { mut l => l.diary.fits && (orders.stop || !(l.index.tree.shelf.flat() || l.diary.is_done(l.index.tree.shelf.untidy(), wholly.elapsed_ms()))) }
+            let brief = !many && live.with { mut l => l.diary.fits && (orders.stop || !(l.index.tree.shelf.flat() || l.index.tree.bulky() || l.diary.is_done(l.index.tree.shelf.untidy(), wholly.elapsed_ms()))) }
             let fine = brief && write_entry(live, path)
             if !fine {
                 // The files come first, so nothing of the last index is gone before the new one is there.
