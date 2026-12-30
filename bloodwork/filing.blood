@@ -11,7 +11,9 @@ pub fn unmap(move m: std.ReadMap) { try { m.close()? } catch { _ => {} } }
 priv const PIECE: u64 = 1_048_576
 
 /// A file on its way to the disk. It takes the place of the old one once all of it is there.
-pub linear struct Saver { path: str, fd: std.os.Fd, pub b: std.bytes.Bytes, ok: bool, sum: u64 = 0 }
+pub linear struct Saver { path: str, fd: std.os.Fd, pub b: std.bytes.Bytes, ok: bool, sum: u64 = 0,
+    /// It has to be on the disk for certain before anything refers to it.
+    pub sure: bool = false }
 
 /// Sums up bytes, eight at a time, so a file that was damaged or only half written is noticed.
 pub fn sum_on(sum: u64, raw: [u8]) -> u64 {
@@ -64,9 +66,11 @@ priv fn Saver.flush(mut s: Saver) needs { std.sys.Fs } {
 pub fn Saver.finish(move s: Saver) -> bool needs { std.sys.Fs } {
     s.flush()
     if s.b.len() > 0 { try { std.sys.Fs.write_all(s.fd, s.b.view_of())? } catch { std.sys.IoError { .. } => s.ok = false } }
-    let Saver { path, fd, b: _, ok, sum: _ } = s
+    let Saver { path, fd, b: _, ok, sum: _, sure } = s
     try {
+        let kept = !sure || (try { std.sys.Fs.sync(fd, .Ordered)?; true } catch { std.sys.IoError { .. } => false })
         std.sys.Fs.close(move fd)?
+        if !kept { ok = false }
         if !ok { std.sys.Fs.remove("$path.new")?; return false }
         std.sys.Fs.rename("$path.new", path)?
         true

@@ -1,0 +1,170 @@
+namespace bloodwork
+
+/// What a file should say: for each run its folder and the files it has.
+priv struct Plain { ids: Vec<u32> = [], files: Vec<Vec<(str, u32, u32)>> = [] }
+
+priv fn some_files(mut d: Dice, runs: u64) -> Plain {
+    let p = Plain {}
+    let id: u32 = 0u32
+    for r in 0..runs {
+        id += 1u32 + d.next(3).to_u32()
+        p.ids.push(id)
+        let n = if r == runs / 2 { 20_000 } else { d.next(5) }
+        p.files.push([ (if d.next(3) == 0 { "read me" } else { "é${d.next(4000)}.ts" }, d.next(0xFFFF_FFFF).to_u32(), d.next(9000).to_u32()) for _k in 0..n ])
+    }
+    p
+}
+/// Writes all of it from memory, or in part from `old`, whose runs are the first ones.
+priv fn write_plain(path: str, id: u64, p: Plain, old: Stock, from_old: |u64| -> bool) -> Option<Written> needs { FileSys, std.sys.Fs } {
+    let (text, starts, each): (Vec<u8>, Vec<u32>, Vec<Vec<u32>>) = ([], [0u32], [])
+    // Names in memory are there once, too.
+    let known: Map<str, u32> = Map.new()
+    for fs in p.files {
+        let own: Vec<u32> = []
+        for f in fs {
+            if !known.contains(f.0) { known.insert(f.0.clone(), (starts.len() - 1).to_u32()); for b in std.bytes.of_str(f.0) { text.push(b) }; starts.push(text.len().to_u32()) }
+            own.push(known.get(f.0) ?? 0u32)
+        }
+        each.push(move own)
+    }
+    write_stock(path, id, old, text, starts, { mut h =>
+        let to = std.num.min(p.ids.len(), h.from + 700)
+        for r in h.from..to {
+            h.ids.push(p.ids[r])
+            if from_old(r) { h.runs.push(r.to_u32()); h.counts.push(0u32); continue }
+            h.runs.push(LATE); h.counts.push(p.files[r].len().to_u32())
+            for k in 0..p.files[r].len() { h.name.push(each[r][k]); h.size.push(p.files[r][k].1); h.time.push(p.files[r][k].2) }
+        }
+        h.from = to
+        h.done = to == p.ids.len()
+    })
+}
+priv fn assert_says(s: Stock, p: Plain, mut d: Dice) needs { FileSys } {
+    let peek = Peek {}
+    assert s.runs == p.files.len()
+    let all: Vec<(str, u32, u32)> = []
+    for r in 0..p.files.len() {
+        let (a, b) = peek.span_of(s, r)
+        assert a == all.len() && b == a + p.files[r].len()
+        for f in p.files[r] { all.push(f.clone()) }
+    }
+    assert s.files == all.len()
+    for _i in 0..3000 {
+        let k = d.next(all.len())
+        let (name, size, time) = peek.file(s, k)
+        let letters = std.bytes.Bytes.new()
+        peek.name(s, name, mut letters)
+        assert std.text.from_utf8_lossy(letters.view_of()) == all[k].0 && size == all[k].1 && time == all[k].2
+    }
+    // Pieces from anywhere to anywhere.
+    let (starts, text): (Vec<u32>, std.bytes.Bytes) = ([], std.bytes.Bytes.new())
+    for _i in 0..12 {
+        let a = d.next(all.len())
+        let n = 1 + d.next(all.len() - a)
+        let (name, size, time): (Vec<u32>, Vec<u32>, Vec<u32>) = (Vec.filled(n, 0u32), Vec.filled(n, 0u32), Vec.filled(n, 0u32))
+        s.read_files(mut peek, NAMES_OF, a, mut name); s.read_files(mut peek, SIZES_OF, a, mut size); s.read_files(mut peek, TIMES_OF, a, mut time)
+        s.read_names(mut peek, 0, s.names, mut starts, mut text)
+        let step = 1 + n / 200
+        let k: u64 = 0
+        while k < n {
+            let i = name[k].to_u64()
+            assert std.text.from_utf8_lossy(text.view_of()[starts[i].to_u64()..starts[i + 1].to_u64()]) == all[a + k].0 && size[k] == all[a + k].1 && time[k] == all[a + k].2
+            k += step
+        }
+        let from = d.next(s.names)
+        let to = from + 1 + d.next(s.names - from)
+        let (some, letters): (Vec<u32>, std.bytes.Bytes) = ([], std.bytes.Bytes.new())
+        s.read_names(mut peek, from, to, mut some, mut letters)
+        assert some.len() == to - from + 1 && std.bytes.eq(letters.view_of(), text.view_of()[starts[from].to_u64()..starts[to].to_u64()])
+    }
+}
+
+test "files come back from a packed file, also when it's written from the one before" {
+    provide { FileSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-stock", |dir: str| {
+        let d = Dice { at: 9 }
+        let p = some_files(mut d, 9000)
+        let old = Stock {}
+        for round in 1u64..5 {
+            let was = old.clone()
+            let from_old = p.files.map({ _f => round > 1 && d.next(4) != 0 })
+            for r in 0..p.files.len() { if !from_old[r] { p.files[r] = [ ("n${d.next(3000)}", d.next(100).to_u32(), 7u32) for _k in 0..d.next(6) ] } }
+            let .Some(w) = write_plain("$dir/a.$round", round, p, was, { r => from_old[r] }) else { assert false; return }
+            assert_says(w.stock, p, mut d)
+            for r in 0..p.ids.len() { assert span_back(w.owners.at(r), r) == p.ids[r] }
+            // Every name once.
+            let seen: Map<str, bool> = Map.new()
+            for fs in p.files { for f in fs { seen.insert(f.0.clone(), true) } }
+            assert w.stock.names == seen.len()
+            if was.handle != 0 { FileSys.close_shelf(was.handle) }
+            old = w.stock.clone()
+        }
+        FileSys.close_shelf(old.handle)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "no files at all are fine too" {
+    provide { FileSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-stock", |dir: str| {
+        let .Some(w) = write_plain("$dir/a", 3, Plain {}, Stock {}, { _r => false }) else { assert false; return }
+        assert w.stock.files == 0 && w.stock.names == 0 && w.stock.runs == 0 && w.stock.id == 3
+        FileSys.close_shelf(w.stock.handle)
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+test "a packed file that's cut off or damaged anywhere isn't opened" {
+    provide { FileSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-stock", |dir: str| {
+        let d = Dice { at: 4 }
+        let .Some(w) = write_plain("$dir/a", 1, some_files(mut d, 300), Stock {}, { _r => false }) else { assert false; return }
+        FileSys.close_shelf(w.stock.handle)
+        let raw = std.sys.Fs.read("$dir/a")?
+        for i in 0..60 {
+            let bad = raw.view_of()[0..(if i % 2 == 0 { d.next(raw.len()) } else { raw.len() })].to_vec()
+            if i % 2 == 1 { let at = d.next(raw.len()); bad[at] = bad[at] ^ (1u32 << d.next(8).to_u32()).to_u8() }
+            std.sys.Fs.write("$dir/b", bad)?
+            assert open_stock("$dir/b") is .None
+        }
+        assert open_stock("$dir/none") is .None
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
+
+/// One as it was written before files were packed.
+priv fn flat_file(id: u64, p: Plain) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let all: Vec<(str, u32, u32)> = []
+    let ends: Vec<u32> = [0u32]
+    for fs in p.files { for f in fs { all.push(f.clone()) }; ends.push(all.len().to_u32()) }
+    let letters: u64 = 0
+    for f in all { letters += f.0.len() }
+    b.push_u64_le(0x3130_5345_4C49_4642u64)
+    for x in [id, all.len(), letters, all.len(), p.files.len()] { b.push_u64_le(x) }
+    let at: u64 = 0
+    b.push_u32_le(0u32)
+    for f in all { at += f.0.len(); b.push_u32_le(at.to_u32()) }
+    for i in 0..all.len() { b.push_u32_le(i.to_u32()) }
+    for f in all { b.push_u32_le(f.1) }
+    for f in all { b.push_u32_le(f.2) }
+    for x in ends { b.push_u32_le(x) }
+    for f in all { b.push_bytes(std.bytes.of_str(f.0)) }
+    b
+}
+test "a file from before they were packed is read, and packed from then on" {
+    provide { FileSys, std.sys.Host } { try { std.r#test.with_temp_dir("bloodwork-stock", |dir: str| {
+        let d = Dice { at: 77 }
+        let p = some_files(mut d, 5000)
+        let raw = flat_file(12, p)
+        std.sys.Fs.write("$dir/a", raw.view_of().to_vec())?
+        let .Some(old) = open_stock("$dir/a") else { assert false; return }
+        assert old.flat && old.id == 12
+        assert_says(old, p, mut d)
+        let .Some(w) = write_plain("$dir/b", 13, p, old, { _r => true }) else { assert false; return }
+        assert !w.stock.flat
+        assert_says(w.stock, p, mut d)
+        FileSys.close_shelf(old.handle); FileSys.close_shelf(w.stock.handle)
+        // Cut off, or with places that go backwards.
+        std.sys.Fs.write("$dir/a", raw.view_of()[0..(raw.len() - 1)].to_vec())?
+        assert open_stock("$dir/a") is .None
+        let bad = raw.view_of().to_vec()
+        bad[52] = 255u8; bad[55] = 255u8
+        std.sys.Fs.write("$dir/a", bad)?
+        assert open_stock("$dir/a") is .None
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}

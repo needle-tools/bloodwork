@@ -14,7 +14,7 @@ priv const RUNS_AT_ONCE: u64 = 16_384
 
 /// One file that was found.
 @derive(Copy)
-pub struct Catch { pub run: u32, pub file: u32, pub dir: u32, pub score: u64 }
+pub struct Catch { pub run: u32, pub file: u32, pub dir: u32, pub score: u64, pub name: u32, pub size: i64, pub time: i64 }
 
 pub struct Harvest {
     pub count: u64 = 0
@@ -63,11 +63,11 @@ pub fn Sifter.keep(f: Sifter, id: u32, files: Vec<Leaf>) -> Vec<Leaf> {
     mark_names(starts, text, 0, n, f.names, f.table, f.kinds, mut marks)
     let want = f.want.clone()
     want[7] = n.to_u32()
-    let got: Vec<u64> = Vec.filled(HITS_AT + n * 3, 0u64)
+    let got: Vec<u64> = Vec.filled(HITS_AT + n * HIT_WIDE, 0u64)
     let d = id.to_u64()
-    let _sum = fit_run(name, size, time, marks, 0, n, 0, f.dirs[d].to_u32(), if d < f.ready.len() { f.ready[d] } else { 0u16 }, want, mut got)
+    let _sum = fit_run(name, size, time, marks, 0, n, 0, 0, f.dirs[d].to_u32(), if d < f.ready.len() { f.ready[d] } else { 0u16 }, want, mut got)
     let fits: Vec<bool> = Vec.filled(n, false)
-    for i in 0..got[HITS_AT - 1] { fits[got[HITS_AT + i * 3 + 1]] = true }
+    for i in 0..got[HITS_AT - 1] { fits[got[HITS_AT + i * HIT_WIDE + 1]] = true }
     let out: Vec<Leaf> = []
     for i in 0..n { if fits[i] { out.push(files[i].clone()) } }
     out
@@ -99,14 +99,17 @@ priv fn look_at_folders(t: Tree, ask: Vec<u8>) -> Vec<u32> needs { std.tasks.Tas
 priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: Option<u64>) -> Vec<u32> needs { FileSys, std.tasks.Tasks } {
     let out: Vec<u32> = Vec.filled(t.shelf.names(), 0u32)
     let first_late = t.shelf.names_late()
-    let go = FileSys.marker()
     std.tasks.par_for_chunks_mut(mut out, NAMES_AT_ONCE, { i, mut part =>
         if is_late(turn) { return }
         let from = i * NAMES_AT_ONCE
         let to = from + part.len
-        for b in t.shelf.bases {
+        for q in 0..t.shelf.bases.len() {
+            let b = t.shelf.bases[q]
             let (a, z) = (std.num.max(from, b.names_from), std.num.min(to, b.names_from + b.names))
-            if a < z { FileSys.shelf_names(b.handle, a - b.names_from, z - b.names_from, ask, table, want, mut part[(a - from)..(z - from)], go) }
+            if a >= z { continue }
+            let (p, starts, text): (Peek, Vec<u32>, std.bytes.Bytes) = (Peek {}, [], std.bytes.Bytes.new())
+            t.shelf.stocks[q].read_names(mut p, a - b.names_from, z - b.names_from, mut starts, mut text)
+            mark_names(starts, text.view_of(), 0, z - a, ask, table, want, mut part[(a - from)..(z - from)])
         }
         let a = std.num.max(from, first_late)
         if a < to { mark_names(t.shelf.starts, t.shelf.text, a - first_late, to - first_late, ask, table, want, mut part[(a - from)..(to - from)]) }
@@ -388,10 +391,8 @@ pub fn Tree.hunt(t: Tree, w: Wish, most: u64, sums: bool, l: Lay, now: i64) -> H
     if !sorting { return out }
     let q = how.needle()
     let names: Vec<(bool, Option<Fit>, i64)> = []
-    for c in out.hits {
-        let e = t.shelf.entry(c.run, c.file.to_u64())
-        names.push((l.calm[c.dir.to_u64()] <= 40u8, q.fit(t.shelf.name_of(c.run, e.name), how.errors), l.touched(c.dir, e.time, now)))
-    }
+    let peek = Peek {}
+    for c in out.hits { names.push((l.calm[c.dir.to_u64()] <= 40u8, q.fit(t.shelf.name_of(mut peek, c.run, c.name), how.errors), l.touched(c.dir, c.time, now))) }
     let hits = out.hits.clone()
     out.hits = in_order_of_fit(names).map({ i => hits[i] })
     names = []
@@ -435,14 +436,15 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
     let late = t.shelf.lines.len() / LINE_WIDE
     let from: u64 = 0
     while from < late { jobs.push((NOWHERE, from)); from += RUNS_AT_ONCE }
-    let room = HITS_AT + most * 3
-    let go = FileSys.fitter()
+    let room = HITS_AT + most * HIT_WIDE
     let next = std.sync.Atomic.new(0u64)
     let first_late = t.shelf.names_late()
     let parts = std.tasks.run_workers<(Vec<u64>, Vec<(u32, u64)>)>(LOOK_LANES, { _lane =>
         let got: Vec<u64> = Vec.filled(room, 0u64)
         let each: Vec<(u32, u64)> = []
         let runs: Vec<u64> = Vec.filled(if sums { RUNS_AT_ONCE } else { 0u64 }, 0u64)
+        let (peek, spans): (Peek, Vec<u32>) = (Peek {}, Vec.filled(RUNS_AT_ONCE + 1, 0u32))
+        let (name, size, time): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
         // For each run: its folder, what's known of that, and which words can go on in a file's name there.
         let (whose, folders): (Vec<u32>, Vec<u32>) = (Vec.filled(RUNS_AT_ONCE, NONE), Vec.filled(RUNS_AT_ONCE, 0u32))
         let ready: Vec<u16> = Vec.filled(if m.ready.len() > 0 { RUNS_AT_ONCE } else { 0u64 }, 0u16)
@@ -459,7 +461,22 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
                 if ready.len() > 0 { ready[k] = if whose[k] == NONE { 0u16 } else { m.ready[d] } }
             }
             if b == NOWHERE { fit_late(t.shelf.name, t.shelf.size, t.shelf.time, t.shelf.lines, a, a + n, folders, ready, look[first_late..look.len()], want, mut got, mut runs) }
-            else { let s = t.shelf.bases[b]; FileSys.shelf_files(s.handle, a, a + n, s.runs_from, folders, ready, look[s.names_from..(s.names_from + s.names)], want, mut got, mut runs, go) }
+            else {
+                let s = t.shelf.bases[b]
+                let marks = look[s.names_from..(s.names_from + s.names)]
+                t.shelf.stocks[b].read_runs(mut peek, a, mut spans[0..(n + 1)])
+                let (first, last) = (spans[0].to_u64(), spans[n].to_u64())
+                if last <= first { continue }
+                for k in 0..(n + 1) { spans[k] = spans[k] - first.to_u32() }
+                let many = last - first
+                while name.len() < many { name.push(0u32); size.push(0u32); time.push(0u32) }
+                t.shelf.stocks[b].read_files(mut peek, NAMES_OF, first, mut name[0..many])
+                // Most of what's asked for is in few files, and only those need the rest.
+                if !any_named(name.view_of()[0..many], spans.view_of()[0..(n + 1)], folders, ready, marks, want) { continue }
+                t.shelf.stocks[b].read_files(mut peek, SIZES_OF, first, mut size[0..many])
+                t.shelf.stocks[b].read_files(mut peek, TIMES_OF, first, mut time[0..many])
+                fit_files(name.view_of()[0..many], size.view_of()[0..many], time.view_of()[0..many], spans.view_of()[0..(n + 1)], first, s.runs_from + a, folders, ready, marks, want, mut got, mut runs)
+            }
             for k in 0..runs.len() { if runs[k] > 0 { each.push((whose[k], runs[k])) } }
         }
         (got, each)
@@ -470,9 +487,9 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
         out.bytes += p[1].to_i64()
         for i in 0..KINDS_WIDE { out.kinds[i] += p[2 + i] }
         for i in 0..p[HITS_AT - 1] {
-            let q = HITS_AT + i * 3
+            let q = HITS_AT + i * HIT_WIDE
             let run = p[q + 2].to_u32()
-            out.hits.push(Catch { score: p[q], file: p[q + 1].to_u32(), run, dir: t.shelf.folder_of(run) })
+            out.hits.push(Catch { score: p[q], file: p[q + 1].to_u32(), run, dir: t.shelf.folder_of(run), name: (p[q + 3] >> 32u32).to_u32(), size: full_size((p[q + 3] & 0xFFFF_FFFF).to_u32()), time: p[q + 4].to_i64() })
         }
         for (d, b) in each { all[d.to_u64()] = b.to_i64() }
     }
@@ -483,4 +500,4 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
 }
 
 /// Where a file that was found is.
-pub fn Tree.catch_path(t: Tree, c: Catch) -> str needs { FileSys } { "${path_str(t, c.dir)}/${t.shelf.name_of(c.run, t.shelf.entry(c.run, c.file.to_u64()).name)}".replace("//", "/") }
+pub fn Tree.catch_path(t: Tree, c: Catch) -> str needs { FileSys } { let p = Peek {}; "${path_str(t, c.dir)}/${t.shelf.name_of(mut p, c.run, c.name)}".replace("//", "/") }

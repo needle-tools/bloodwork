@@ -39,13 +39,15 @@ pub fn Live.name_all(mut l: Live) {
 
 /// Writes the mapped files of a place again when much has changed. Returns the number of the ones that aren't needed
 /// once the note is written, or 0.
-priv fn tidy_up(live: Mutex<Live>, top: u32, file: str) -> u64 needs { FileSys, std.sys.Clock } {
+priv fn tidy_up(live: Mutex<Live>, top: u32, file: str) -> u64 needs { FileSys, std.sys.Fs, std.sys.Clock } {
     let chore: Option<Chore> = live.with { mut l => if l.index.tree.shelf.untidy() { .Some(l.index.tree.chore(top)) } else { .None } }
     let .Some(c) = chore else { return 0 }
-    let handle = c.write(file, std.time.wall_ns().to_u64())
+    let id = std.time.wall_ns().to_u64()
+    // Only this thread changes the index, so searches go on in between.
+    let written = write_stock(shelf_path(file, id), id, c.old, c.text, c.starts, { mut h => live.with { mut l => l.index.tree.fill_haul(c, mut h) } })
     // Without room on the disk, everything stays in memory.
-    if handle == 0 { return 0 }
-    live.with { mut l => l.index.tree.tidied(top, c, handle) }
+    let .Some(w) = written else { return 0 }
+    live.with { mut l => l.index.tree.tidied(top, w) }
 }
 
 /// Writes what's new about files beside the index, which is saved right after this. Not having it costs a reading at the
