@@ -194,12 +194,14 @@ pub struct Tile {
 }
 
 pub struct DiskMap {
-    /// The outermost cells. When empty, that's the root folder on its own.
+    /// The outermost cells. When empty, those are the folders of the disk.
     pub tops: Vec<Kid> = []
     /// There's nothing but the outermost cells, even when there are none.
     pub bounded: bool = false
-    /// Half the width and height of everything.
+    /// Half the width and height of everything, and what that's on its way from and to on the disk.
     pub half: Pt = Pt { x: 1.0, y: 1.0 }
+    half_was: Pt = Pt { x: 1.0, y: 1.0 }
+    half_to: Pt = Pt { x: 1.0, y: 1.0 }
     /// What the panels cover on each side. The view is centred in what's left.
     pub left: f64 = 0.0
     pub right: f64 = 0.0
@@ -322,10 +324,11 @@ priv fn still_fits(nest: Nest, now: Vec<(u32, i64)>) -> bool {
     true
 }
 
-priv fn arrange(t: Tree, id: u32, now: Vec<(u32, i64)>, rest: u64, version: u64) -> Nest {
+priv fn arrange(t: Tree, id: u32, page: u64, now: Vec<(u32, i64)>, rest: u64, version: u64) -> Nest {
     let bytes: Vec<i64> = []
     for k in now { bytes.push(k.1) }
-    let spots = pack(folder_radii(bytes))
+    // Nothing is around the folders of the disk itself.
+    let spots = if id == 0u32 && page == 0 { side_by_side(folder_radii(bytes)) } else { pack(folder_radii(bytes)) }
     let kids: Vec<Kid> = []
     for i in 0..now.len() { kids.push(Kid { id: now[i].0, weight: now[i].1, spot: spots[i], look: folder_look(t, id, now[i].0) }) }
     Nest { kids, rest, checked: version }
@@ -384,7 +387,7 @@ priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, page: u64, version: u64
         m.nests[k].rest = rest
         if still_fits(m.nests[k], now) { return true }
         m.packs += 1 + now.len() / MAX_KIDS
-        let next = arrange(t, id, now, rest, version)
+        let next = arrange(t, id, page, now, rest, version)
         let part = m.along_(m.nests[k].turned, TURN_NS)
         for n in mut next.kids {
             // New ones grow where they'll be.
@@ -395,14 +398,36 @@ priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, page: u64, version: u64
         next.turned = m.now
         if m.now != 0 { m.moving = true }
         m.nests[k] = move next
+        if id == 0u32 && page == 0 { m.measure() }
         return true
     }
     m.packs += 1 + now.len() / MAX_KIDS
     m.at.insert((page << 32) | id.to_u64(), m.nests.len())
-    let fresh = arrange(t, id, now, rest, version)
+    let fresh = arrange(t, id, page, now, rest, version)
     fresh.born = m.now
     m.nests.push(move fresh)
+    if id == 0u32 && page == 0 { m.measure() }
     true
+}
+
+/// Whether it shows the whole disk, and not only some folders.
+pub fn DiskMap.is_whole(m: DiskMap) -> bool { m.tops.len() == 0 && !m.bounded }
+
+/// Finds out how much room the outermost cells of the disk take. The view of everything follows them there.
+pub fn DiskMap.measure(mut m: DiskMap) {
+    let kids = if m.is_whole() { if m.nest_of(0u32) is .Some(k) { m.nests[k].kids.clone() } else { [] } } else { m.tops.clone() }
+    let to = Pt { x: 1.0, y: 1.0 }
+    if kids.len() > 0 { let (x0, x1, y0, y1) = bounds(kids.map({ k => k.spot })); to = Pt { x: std.f64.max(x1, -x0), y: std.f64.max(y1, -y0) } }
+    let home = m.at_home()
+    m.half_was = if home { m.half } else { to }
+    m.half_to = to
+    m.reach_to(if home && m.is_whole() && m.now != 0 { 0.0 } else { 1.0 })
+}
+
+priv fn DiskMap.reach_to(mut m: DiskMap, part: f64) {
+    let home = m.at_home()
+    m.half = Pt { x: m.half_was.x + (m.half_to.x - m.half_was.x) * part, y: m.half_was.y + (m.half_to.y - m.half_was.y) * part }
+    if home { m.cam = m.home() }
 }
 
 /// Makes some folders the outermost cells. They only change places when their sizes really changed.
@@ -419,9 +444,10 @@ pub fn DiskMap.seat(mut m: DiskMap, t: Tree, ids: Vec<u32>) {
     if now.len() > 0 && still_fits(Nest { kids: m.tops.clone(), rest: 0, checked: 0 }, now) { return }
     let bytes: Vec<i64> = []
     for k in now { bytes.push(k.1) }
-    let spots: Vec<Spot> = if now.len() == 1 { [Spot { x: 0.0, y: 0.0, r: 1.0 }].to_vec() } else { pack(folder_radii(bytes)) }
+    let spots: Vec<Spot> = if now.len() == 1 { [Spot { x: 0.0, y: 0.0, r: 1.0 }].to_vec() } else { side_by_side(folder_radii(bytes)) }
     m.tops = []
     for i in 0..now.len() { let up = t.dirs[now[i].0.to_u64()].up; m.tops.push(Kid { id: now[i].0, weight: now[i].1, spot: spots[i], look: folder_look(t, if up == NONE { 0u32 } else { up }, now[i].0) }) }
+    m.measure()
 }
 
 /// Folders packed into a shared cell of `id`, the one that opens to part `page`.
@@ -438,6 +464,7 @@ pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
     m.start_look()
     m.pending = false
     m.moving = false
+    if m.is_whole() { if m.nest_of(0u32) is .Some(k) { if m.half.x != m.half_to.x || m.half.y != m.half_to.y { let part = m.along_(m.nests[k].turned, TURN_NS); m.reach_to(part) } } }
     let c = m.cam
     for i in 0..m.tops.len() {
         let k = m.tops[i]
@@ -519,8 +546,8 @@ pub fn DiskMap.hit(m: DiskMap, x: f64, y: f64) -> Option<u64> {
         let dx = x - d.x
         let dy = y - d.y
         if dx * dx + dy * dy <= d.r * d.r {
-            // Children always come after their parents, so the last hit is the innermost.
-            if d.r >= 4.0 && d.alpha > 0.3 { found = .Some(i) }
+            // Children always come after their parents, so the last hit is the innermost. The disk itself isn't a cell.
+            if d.r >= 4.0 && d.alpha > 0.3 && d.id != 0u32 { found = .Some(i) }
         }
         i += 1
     }

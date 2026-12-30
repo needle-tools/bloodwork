@@ -9,6 +9,7 @@
 - Subagents now have an overview and a summary of their own, and the map goes to where they work. The names at the top lead back out.
 - Added ⌘3 to ⌘9 to switch between your views.
 - Choose how much of a session you see, with the new slider below its steps: only your questions and the answers, which tools were used, a line for what was done in between, every step, or every step with all its files.
+- The filters now work for the disk, too: show only 3D files, videos, or whatever is big or new.
 - The overview of a session now has a time ruler, so you can see what happened minutes, hours or days ago.
 - When a command works with several files, the map now shows all of them, tied to the step. That works for live sessions and in replays.
 - Search only projects, sessions, files or folders with the new buttons below the search field, or with `kind:project` and `kind:session`. Click a heading such as "412 files" to list all of them.
@@ -17,6 +18,8 @@
 ### Improved
 
 - The buttons above the map now share one row with the buttons of the window, so lists and panels have more room.
+- The folders of the disk now lie side by side and use the whole window. Before, one big cell was around all of them.
+- The buttons above the map are now evenly spaced, with icons of the same size, and Sessions has a label.
 - Sessions now show up in the search by their title, ranked with everything else by how well they match.
 - A session you pick in the search now opens with all its steps, at the place that was found.
 - The panel beside a replayed session now shows which tools it used, how often, and for how long tools ran. Click a project there to go to it.
@@ -32,6 +35,7 @@
 
 ### Fixed
 
+- Fixed clicks between the buttons above the map reaching the map behind an open panel (Windows).
 - Fixed Bloodwork staying at "Catching up", and keeping the processor busy, while programs write a lot of files (macOS).
 - Fixed Bloodwork reading the same changes again at the next start when it was quit while busy.
 - Fixed Bloodwork reading the whole disk again at every start when some folders can't be read, such as those of Mail or Chrome without Full Disk Access.

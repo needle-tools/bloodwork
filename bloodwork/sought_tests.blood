@@ -164,3 +164,17 @@ test "what was found shows while a search still has the index" {
         let _ = Mutex.into_inner(move study)
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
+
+test "a filter of the disk takes the place of the one before, and the rest stays" {
+    let q = with_filter("", "kind:3d")
+    q = set_filter(q, ">", ">100MB")
+    assert q == "kind:3d >100MB" && filter_at(q, SIZES_SHOWN) == 3
+    q = set_filter(q, ">", ">1GB")
+    assert q == "kind:3d >1GB" && filter_at(q, TIMES_SHOWN) == 0
+    q = set_filter(q, "changed:", "changed:7d")
+    assert filter_at(q, TIMES_SHOWN) == 2
+    assert set_filter(set_filter(q, ">", ""), "changed:", "") == "kind:3d"
+    // Every step is one that the search understands.
+    for k in SIZES_SHOWN { if k.0 != "" { assert Wish.read(k.0, 1_000_000_000, "/Users/ada").filters == 1 } }
+    for k in TIMES_SHOWN { if k.0 != "" { assert Wish.read(k.0, 1_000_000_000, "/Users/ada").filters == 1 } }
+}

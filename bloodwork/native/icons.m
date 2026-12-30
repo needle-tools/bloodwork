@@ -27,14 +27,15 @@ static NSString *const ICONS[] = {
 
 // The rest of the window's icons, by name.
 static const struct { NSString *__unsafe_unretained name; int box; NSString *__unsafe_unretained body; } GLYPHS[] = {
-    { @"overview", 20, @"<g fill='none' stroke='white' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'><path d='M2 7a5 5 0 1 0 10 0A5 5 0 1 0 2 7M11 14.5a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0M3 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0'/></g>" },
-    { @"disk", 20, @"<g fill='none' stroke='white' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'><path d='M3 5a7 3 0 1 1 14 0a7 3 0 0 1-14 0v10a7 3 0 0 0 14 0V5M3 10a7 3 0 0 0 14 0'/></g>" },
+    { @"overview", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='8.500' cy='8.800' r='5.300'/><circle cx='17' cy='16.800' r='3.700'/><circle cx='6.800' cy='18.700' r='1.900'/></g>" },
+    { @"disk", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4.500 6.500a7.500 3 0 1 1 15 0a7.500 3 0 0 1-15 0v11a7.500 3 0 0 0 15 0v-11M4.500 12a7.500 3 0 0 0 15 0'/></g>" },
     { @"gear", 20, @"<g fill='none' stroke='white' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M8.37 1.96L11.63 1.96L11.80 3.96L12.99 4.46L14.53 3.17L16.83 5.47L15.54 7.01L16.04 8.20L18.04 8.37L18.04 11.63L16.04 11.80L15.54 12.99L16.83 14.53L14.53 16.83L12.99 15.54L11.80 16.04L11.63 18.04L8.37 18.04L8.20 16.04L7.01 15.54L5.47 16.83L3.17 14.53L4.46 12.99L3.96 11.80L1.96 11.63L1.96 8.37L3.96 8.20L4.46 7.01L3.17 5.47L5.47 3.17L7.01 4.46L8.20 3.96z'/><circle cx='10' cy='10' r='2.7'/></g>" },
     { @"theme", 20, @"<g fill='none' stroke='white' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'><path d='M10 2a8 8 0 1 1 0 16a8 8 0 1 1 0-16v16M7 4v12M4.5 6v8'/></g>" },
     { @"sidebar", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 5h16v14H4z'/><path d='M9 5v14'/></g>" },
-    { @"search", 16, @"<g fill='none' stroke='white' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><circle cx='6.5' cy='6.5' r='5'/><path d='M10 10l5 5'/></g>" },
-    { @"maponly", 16, @"<g fill='none' stroke='white' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M1 6V1h5m4 0h5v5M1 10v5h5m4 0h5v-5'/></g>" },
-    { @"restore", 16, @"<g fill='none' stroke='white' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M1 5h4V1m6 0v4h4M1 11h4v4m6 0v-4h4'/></g>" },
+    { @"details", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 5h16v14H4z'/><path d='M15 5v14'/></g>" },
+    { @"search", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><circle cx='10.500' cy='10.500' r='6'/><path d='M15 15l5 5'/></g>" },
+    { @"maponly", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 8.500V5h4M16 5h4v3.500M20 15.500V19h-4M8 19H4v-3.500'/></g>" },
+    { @"restore", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 9h4.500V5M15.500 5v4H20M20 15h-4.500v4M8.500 19v-4H4'/></g>" },
     { @"chevron", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M9 5l7 7-7 7'/></g>" },
     { @"back", 24, @"<g fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M15 5l-7 7 7 7'/></g>" },
     { @"chevron-down", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M5 9l7 7 7-7'/></g>" },

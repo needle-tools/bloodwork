@@ -110,7 +110,9 @@ Agents print environment files and commands with passwords in them, and all of i
 
 ### Filters
 
-Agents at work, uncommitted, unpushed, unpublished, behind main, last commit, your share of the commits, number of files, owner.
+For projects: agents at work, uncommitted, unpushed, unpublished, behind main, last commit, your share of the commits, number of files, owner.
+
+For the disk: kind of file, size, last change.
 
 ### Keyboard
 

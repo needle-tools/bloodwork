@@ -26,7 +26,7 @@ pub struct Sought {
 
 /// Kinds that have a button.
 priv const WHAT_SHOWN: [(str, str); 4] = [("Projects", "kind:project"), ("Sessions", "kind:session"), ("Files", "kind:file"), ("Folders", "kind:folder")]
-priv const KINDS_SHOWN: [(str, str); 8] = [("3D", "3d"), ("Images", "image"), ("Videos", "video"), ("Audio", "audio"), ("Code", "code"), ("Documents", "document"), ("Archives", "archive"), ("AI models", "ai")]
+pub const KINDS_SHOWN: [(str, str); 8] = [("3D", "3d"), ("Images", "image"), ("Videos", "video"), ("Audio", "audio"), ("Code", "code"), ("Documents", "document"), ("Archives", "archive"), ("AI models", "ai")]
 priv const MORE_SHOWN: [(str, str); 3] = [("Over 100 MB", ">100MB"), ("This week", "changed:7d"), ("Biggest first", "by:size")]
 
 /// The same words with one filter more, or with one less if it's there. A filter of the same sort gives way.
@@ -290,7 +290,8 @@ pub fn App.show_sought(mut s: App) {
 /// Takes what the seeker found.
 pub fn App.take_sought(mut s: App, study: Mutex<Study>) needs { std.sys.Clock } {
     let .Some(got) = study.with({ mut u => std.mem.replace(mut u.sought, .None) }) else { return }
-    if got.sifter is .Some(_) { s.sift(got.sifter.clone()); s.listed += 1; return }
+    // Only for what's still asked for.
+    if got.sifter is .Some(f) { if f.by == s.lit_by { s.sift(got.sifter.clone()); s.listed += 1 }; return }
     s.sought = got.clone()
     s.listed += 1
     if !s.jump || std.text.trim(s.query) != s.sought.query { return }
@@ -336,6 +337,32 @@ pub fn App.unhold(mut s: App) -> Option<Vec<Goal>> {
 /// When the list stops waiting, or 0.
 pub fn App.settles_at(s: App) -> u64 { if s.next is .None { 0 } else { s.held_at + (if s.sought.query == std.text.trim(s.query) { SAID_WAIT } else { FILES_WAIT }) } }
 
+/// Looks for what these filters leave, to show only that on the map. Without any it shows everything again.
+pub fn App.ask_light(mut s: App, words: str, study: Mutex<Study>) needs { EventSys } {
+    let by = std.text.trim(words).clone()
+    s.lit_by = by.clone()
+    s.listed += 1
+    if by == "" { s.sift(.None); return }
+    study.with { mut u => u.wanted = by.clone(); u.light = true }
+    EventSys.beckon()
+}
+
+/// The same words with `part` for a filter of this sort, or without one.
+pub fn set_filter(query: str, sort: str, part: str) -> str {
+    let words = query.split(" ").filter({ w => w != "" && !w.starts_with(sort) }).map({ w => w.clone() })
+    if part != "" { words.push(part.clone()) }
+    std.text.join(words, " ")
+}
+
+/// Sizes and times the filters of the disk have, and what those are called.
+pub const SIZES_SHOWN: [(str, str); 6] = [("", "Any size"), (">1MB", "Over 1 MB"), (">10MB", "Over 10 MB"), (">100MB", "Over 100 MB"), (">1GB", "Over 1 GB"), (">10GB", "Over 10 GB")]
+pub const TIMES_SHOWN: [(str, str); 6] = [("", "Any time"), ("changed:1d", "Last day"), ("changed:7d", "Last week"), ("changed:30d", "Last month"), ("changed:90d", "Last 3 months"), ("changed:365d", "Last year")]
+/// Which of them is asked for.
+pub fn filter_at(query: str, all: [(str, str)]) -> u64 {
+    for i in 1..all.len() { if query.split(" ").any({ w => w == all[i].0 }) { return i } }
+    0
+}
+
 /// Shows only what a filter leaves, or everything again.
 pub fn App.sift(mut s: App, move by: Option<Sifter>) {
     let only: Vec<i64> = if by is .Some(f) { f.sums.map({ x => x }) } else { [] }
@@ -351,6 +378,7 @@ pub fn App.sift(mut s: App, move by: Option<Sifter>) {
 pub fn App.refit_view(mut s: App, t: Tree, version: u64) {
     if !s.refit { return }
     s.refit = false
+    if s.mode == .Disk && s.disk.is_whole() { s.disk.prepare(t, 0u32, version) }
     let only = s.map().only
     let id = s.selected
     let there = id != 0u32 && id.to_u64() < t.dirs.len() && (only.len() == 0 || (id.to_u64() < only.len() && only[id.to_u64()] > 0))

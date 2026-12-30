@@ -132,6 +132,8 @@ pub enum Msg {
     ShowFull(str)
     GoThere(u32)
     LightUp
+    /// Shows only what these filters leave.
+    Light(str)
     /// Quick Look for what's selected, and its usual app.
     Glance
     GlanceAt(str)
@@ -678,6 +680,8 @@ pub struct App {
     pub sought: Sought = Sought {}
     pub sifter: Option<Sifter> = .None
     pub glow_by: str = ""
+    /// The filters that were asked for. What they leave takes a moment.
+    lit_by: str = ""
     /// macOS keeps folders of what's measured to itself.
     pub kept_out: bool = false
     query: str = ""
@@ -827,7 +831,7 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
         let sunk = 1.0 - (1.0 - sunk_of(if s.mode == .Projects { s.presence_of(me) } else { 1.0 }, focus)) * (if s.mode == .Projects && me < s.crisp.len() { s.crisp[me] } else { 1.0 })
         let usual = if real && compare && d.id != 0u32 { growth_heat(d.weight, t.dirs[d.id.to_u64()].base) * (1.0 - told) } else { 0.0 }
         cells.push(Cell {
-            x: d.x.to_f32(), y: d.y.to_f32(), r: d.r.to_f32(), open: d.open.to_f32(), alpha: alpha.to_f32()
+            x: d.x.to_f32(), y: d.y.to_f32(), r: d.r.to_f32(), open: d.open.to_f32(), alpha: if d.id == 0u32 { 0.0 } else { alpha.to_f32() }
             phase: d.look.phase, turn: d.look.turn, base, git: top_byte(1.0 - focus) | if project && me < s.signs.len() { s.signs[me].0.to_u32() | (s.signs[me].1.to_u32() << 8u32) | (s.signs[me].2.to_u32() << 16u32) } else { 0u32 }
             fill: d.look.tint, flags: flags | top_byte(sunk), port: d.look.port, ports: d.look.ports, blob: d.look.blob, blobs: d.look.blobs
             heat: (if at < play.heat.len() { if play.heat[at] != 0.0 { play.heat[at] * told } else { usual } } else { usual }).to_f32()
@@ -1038,6 +1042,8 @@ pub fn App.labels_for(s: App, t: Tree, m: DiskMap, mut names: Fader) -> Vec<Labe
     let many: u64 = 0
     for k in order {
         let d = m.cells[k.0]
+        // The disk itself has no cell.
+        if d.id == 0u32 { continue }
         let key = d.key()
         for role in [Role.Name, Role.Edge] {
             let open = role == .Edge
@@ -2541,9 +2547,10 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .FoundWheel(dy) => { s.found_at += dy.to_f64(); s.keep_found(); s.want_more(study) }
         .ShowFull(path) => { s.turn_to(.Disk); s.show_there(path, 0, live, study) }
         .GoThere(id) => { s.jump = false; s.reader.open = false; s.turn_to(.Disk); s.listed += 1; live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .LightUp => { s.jump = false; s.turn_to(.Disk); let q = std.text.trim(s.query).clone(); study.with { mut u => u.wanted = q.clone(); u.light = true }; EventSys.beckon() }
+        .LightUp => { s.jump = false; s.turn_to(.Disk); s.ask_light(std.text.trim(s.query).clone(), study) }
+        .Light(q) => s.ask_light(q.clone(), study)
         .AllowAll => DesktopSys.browse(std.bytes.of_str("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"))
-        .LightOut => { s.sift(.None); s.listed += 1 }
+        .LightOut => s.ask_light("", study)
         .Step(by) => {
             let n = s.found.len()
             if n > 0 { s.chosen = (s.chosen + n + (if by > 0i32 { 1 } else { n - 1 })) % n; s.show_chosen(); s.want_more(study) }
@@ -2561,7 +2568,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Isolate(i) => { s.widen(); s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); if i < s.full.list.len() { s.selected = s.full.list[i].id }; s.rescope(.Around(i), true) }
         .Package(i) => { s.widen(); s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); s.selected = 0u32; s.rescope(.Package(i), true) }
         .ShowAll => { s.widen(); s.jump = false; s.turn_to(.Projects); s.stay = s.wide; s.wide = .None; s.rescope(.All, true) }
-        .FiltersOpen => { s.filters_open = !s.filters_open; s.jump = false; s.theme = false; s.turn_to(.Projects) }
+        .FiltersOpen => { s.filters_open = !s.filters_open; s.jump = false; s.theme = false }
         .Keep(k) => { s.filters.state = k; s.listed += 1 }
         .Days(x) => { s.days_at = x.to_f64(); s.filters.days = age_at(s.days_at); s.listed += 1 }
         .Files(x) => { s.files_at = x.to_f64(); s.filters.files = if x <= 0.0 { 0.0 } else { files_at(s.files_at) }; s.listed += 1 }

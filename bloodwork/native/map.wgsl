@@ -391,7 +391,7 @@ fn cover(p: vec2f) -> Cover {
   let below = frame.map.y - p.y;
   // With a question over the controls it reaches higher.
   let tall = 84.0 * max(glass.mix_.w - 1.0, 0.0);
-  o.ends = max(chrome * max(0.62 * (1.0 - steps(26.0, 96.0, p.y)), 0.52 * (1.0 - steps(14.0, 58.0, below))), 0.86 * min(glass.mix_.w, 1.0) * (1.0 - steps(62.0 + tall * 0.7, 128.0 + tall, below)));
+  o.ends = max(chrome * max(0.62 * (1.0 - steps(16.0, 62.0, p.y)), 0.52 * (1.0 - steps(14.0, 58.0, below))), 0.86 * min(glass.mix_.w, 1.0) * (1.0 - steps(62.0 + tall * 0.7, 128.0 + tall, below)));
   o.away = max(max(o.side, o.ends), max(glass.mix_.x, glass.mix_.y));
   o.sheet_edge = off_slip(p, glass.sheet, glass.both.y); o.tip_edge = off_slip(p, glass.tip, glass.both.w); o.edge = off_slip(p, glass.card, glass.card_.y);
   o.sheet = glass.both.x * (1.0 - smoothstep(-0.6, 0.6, o.sheet_edge));

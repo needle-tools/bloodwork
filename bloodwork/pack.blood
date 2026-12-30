@@ -132,3 +132,64 @@ priv fn extent(all: Vec<Spot>, x: f64, y: f64) -> f64 {
     for p in all { most = std.f64.max(most, std.f64.hypot(p.x - x, p.y - y) + p.r) }
     most
 }
+
+/// How much wider than high the outermost cells are laid out, about like the window.
+pub const WIDE: f64 = 1.6
+/// Space around the outermost cells, as a share of their radius.
+priv const BESIDE: f64 = 0.07
+
+/// Places circles with these radii, biggest first, side by side without anything around them. They're centred, and reach
+/// `WIDE` to the sides or 1 up and down.
+pub fn side_by_side(radii: [f64]) -> Vec<Spot> {
+    let out: Vec<Spot> = Vec.with_capacity(radii.len())
+    // Pairs with a corner between them that the next one can touch both from. It's never bigger than the one before, so a
+    // pair that's too far apart once stays that.
+    let pairs: Vec<(u64, u64)> = []
+    for r in radii {
+        let c = Spot { r: r * (1.0 + BESIDE) }
+        if out.len() > 0 {
+            let best = std.f64.INFINITY
+            let at = c
+            // Beside each one there is, and in the corner between each two.
+            for a in out { for way in [-1.0f64, 1.0] { try_at(out, Spot { x: a.x + way * (a.r + c.r), y: a.y, r: c.r }, mut best, mut at) } }
+            let kept: u64 = 0
+            for i in 0..pairs.len() {
+                let (a, b) = (out[pairs[i].0], out[pairs[i].1])
+                if !within_reach(a, b, c.r) { continue }
+                pairs[kept] = pairs[i]
+                kept += 1
+                let n = c
+                against(a, b, mut n); try_at(out, n, mut best, mut at)
+                against(b, a, mut n); try_at(out, n, mut best, mut at)
+            }
+            pairs.truncate(kept)
+            c = at
+            for i in 0..out.len() { if within_reach(out[i], c, c.r) { pairs.push((i, out.len())) } }
+        }
+        out.push(c)
+    }
+    if out.len() == 0 { return out }
+    let (x0, x1, y0, y1) = bounds(out)
+    let k = 2.0 / std.f64.max((x1 - x0) / WIDE, y1 - y0)
+    for p in mut out { p.x = (p.x - (x0 + x1) / 2.0) * k; p.y = (p.y - (y0 + y1) / 2.0) * k; p.r = p.r * k / (1.0 + BESIDE) }
+    out
+}
+
+/// Whether something of radius `r` can touch both.
+priv fn within_reach(a: Spot, b: Spot, r: f64) -> bool { let (x, y, d) = (a.x - b.x, a.y - b.y, a.r + b.r + 2.0 * r); x * x + y * y <= d * d }
+
+/// Takes `c` when it's free there and nearer to the middle than the best so far.
+priv fn try_at(all: Vec<Spot>, c: Spot, mut best: f64, mut at: Spot) {
+    let x = c.x / WIDE
+    let far = x * x + c.y * c.y
+    if far >= best || all.any({ o => hits(o, c) }) { return }
+    best = far
+    at = c
+}
+
+/// The box around circles: left, right, top and bottom.
+pub fn bounds(all: Vec<Spot>) -> (f64, f64, f64, f64) {
+    let (x0, x1, y0, y1) = (std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY)
+    for p in all { x0 = std.f64.min(x0, p.x - p.r); x1 = std.f64.max(x1, p.x + p.r); y0 = std.f64.min(y0, p.y - p.r); y1 = std.f64.max(y1, p.y + p.r) }
+    (x0, x1, y0, y1)
+}
