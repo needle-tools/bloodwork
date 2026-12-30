@@ -23,9 +23,8 @@
 
 - Commands that name no file now show up in the folder they ran in, and files that a script works on show up as well.
 - Bloodwork now writes far less to the disk, both right after the start and while agents are at work.
-- Bloodwork now needs about half the memory while it runs.
-- The index now takes a fifth of the space on your disk. The first start converts it, without scanning again.
-- Changes on the disk are now saved every few minutes, so Bloodwork has less to catch up on at the next start.
+- Bloodwork now needs about half the memory, and far less space on your disk.
+- Bloodwork now has less to catch up on when you open it again.
 - The buttons above the map now share one row with the buttons of the window, so lists and panels have more room.
 - The folders of the disk now lie side by side and use the whole window. Before, one big cell was around all of them.
 - The buttons above the map are now evenly spaced, with icons of the same size, and Sessions has a label.
@@ -80,6 +79,7 @@
 - Fixed the window freezing for seconds when the map changes to only a few projects, for example in a replay.
 - Fixed the window freezing shortly after the start.
 - Fixed the window freezing while Bloodwork catches up on what changed while it was closed.
+- Fixed small projects missing from the map when there are very many.
 - Fixed unsaved text getting lost without a word when the disk is full: the editor now says so, and saves it as soon as there's room.
 - Fixed typing in the search lagging while files and sessions are searched.
 - Fixed older Codex sessions opening without their steps.

@@ -193,7 +193,7 @@ Indexing and search run on your Mac. Bloodwork loads the icons of web pages that
 
 ## Performance
 
-Measuring 40,687 folders with 326,242 files on an M2 Max:
+Measuring a folder with 326,242 files on an M2 Max:
 
 | | Median time |
 | --- | --- |
@@ -201,20 +201,6 @@ Measuring 40,687 folders with 326,242 files on an M2 Max:
 | `du -sk` | 3.6 s |
 
 Unlike `du`, Bloodwork counts data shared by APFS clones once.
-
-With 1.16 million folders and 10 million files:
-
-| | |
-| --- | --- |
-| First scan | 68 s |
-| Loading the index | 43 ms |
-| Start to first picture | 0.4 s |
-| Search files, per key press | 14 to 37 ms |
-| Search in 17 GB of agent transcripts | 50 to 110 ms |
-| Search by meaning, per text | 0.14 ms |
-| Memory, window open at 1240 × 800 | about 420 MB |
-| Memory, menu bar only | about 280 MB |
-| Index on disk | 56 MB |
 
 ## How it works
 
