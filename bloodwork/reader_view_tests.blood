@@ -9,6 +9,8 @@ priv fn viewer_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
         .Grab(clicks) => s.toast = "grabbed $clicks"
         .Down { .. } => s.toast = "map"
         .Query(q) => s.query = q.clone()
+        .Browse => s.toast = "browse"
+        .Peek => s.toast = "peek"
         _ => {}
     }
     cmds
@@ -48,14 +50,60 @@ test "the header moves the window instead of the map" {
     let w = ui.Scene.open<Msg>(4096u64, 1200.0, 780.0)
     w.prefer(.Instant)
     let _ = w.step_with(s, mut sh, text, draw_app)
-    w.input_with(mut s, .Move { x: 600.0, y: 48.0 }, draw_app, viewer_on)
+    w.input_with(mut s, .Move { x: 600.0, y: 20.0 }, draw_app, viewer_on)
     let _ = w.step_with(s, mut sh, text, draw_app)
-    w.input_with(mut s, .Down { x: 600.0, y: 48.0 }, draw_app, viewer_on)
+    w.input_with(mut s, .Down { x: 600.0, y: 20.0 }, draw_app, viewer_on)
     assert s.toast == (if on_windows() { "map" } else { "grabbed 1" })
-    w.input_with(mut s, .Up { x: 600.0, y: 48.0 }, draw_app, viewer_on)
+    w.input_with(mut s, .Up { x: 600.0, y: 20.0 }, draw_app, viewer_on)
     w.input_with(mut s, .Down { x: 600.0, y: 300.0 }, draw_app, viewer_on)
     assert s.toast == "map"
     w.input_with(mut s, .Up { x: 600.0, y: 300.0 }, draw_app, viewer_on)
+}
+
+test "every button of the header stays in the narrowest window" {
+    for browse in [false, true].to_vec() {
+        let s = App { corner: 72.0, browse, mode: .Disk }
+        s.resize(760.0, 480.0)
+        for name in ["sourdough-shop-archive", "ovens-and-other-things", "checkout-with-slots"].to_vec() { s.crumbs.push((1u32, name.clone())) }
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let w = ui.Scene.open<Msg>(4096u64, 760.0, 480.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, text, draw_app)
+        w.input_with(mut s, .Move { x: 732.0, y: 20.0 }, draw_app, viewer_on)
+        let _ = w.step_with(s, mut sh, text, draw_app)
+        w.input_with(mut s, .Down { x: 732.0, y: 20.0 }, draw_app, viewer_on)
+        w.input_with(mut s, .Up { x: 732.0, y: 20.0 }, draw_app, viewer_on)
+        assert s.toast == "peek"
+    }
+}
+
+test "the header is one row beside the buttons of the window, and works over the panels" {
+    let s = App { corner: 72.0, browse: true, peek: true }
+    s.resize(1200.0, 780.0)
+    s.corner = 72.0
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(4096u64, 1200.0, 780.0)
+    w.prefer(.Instant)
+    // Over the list, over the map and over the panel, where there's no button.
+    for x in [170.0f32, 600.0, 1194.0].to_vec() {
+        s.toast = ""
+        let _ = w.step_with(s, mut sh, text, draw_app)
+        w.input_with(mut s, .Move { x, y: 20.0 }, draw_app, viewer_on)
+        let _ = w.step_with(s, mut sh, text, draw_app)
+        w.input_with(mut s, .Down { x, y: 20.0 }, draw_app, viewer_on)
+        assert s.toast == (if on_windows() { if x == 600.0 { "map" } else { "" } } else { "grabbed 1" })
+        w.input_with(mut s, .Up { x, y: 20.0 }, draw_app, viewer_on)
+    }
+    // The first button is right of them, and pressing it doesn't move the window.
+    s.toast = ""
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    w.input_with(mut s, .Move { x: 95.0, y: 20.0 }, draw_app, viewer_on)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    w.input_with(mut s, .Down { x: 95.0, y: 20.0 }, draw_app, viewer_on)
+    w.input_with(mut s, .Up { x: 95.0, y: 20.0 }, draw_app, viewer_on)
+    assert s.toast == "browse"
 }
 
 test "the wheel moves the list of what was found" {

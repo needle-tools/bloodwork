@@ -188,6 +188,14 @@ edit("win/shell_win.c",
 edit("win/shell_win.c",
      ("    int step = s->script_step++;\n    switch (step) {\n", "    int step = s->script_step++ + 7;\n    switch (step) {\n"),
      ("default: ev.kind = step < s->script_len ?", "default: ev.kind = step - 7 < s->script_len ?"))
+# The buttons of the window share a row with the app's own, so what's pressed there has to reach the app. macOS would
+# move the window instead, and the app does that itself.
+edit("mac/shell_mac.m",
+     ("- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }",
+      "- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }\n- (BOOL)mouseDownCanMoveWindow { return NO; }"),
+     ("- (BOOL)wantsUpdateLayer { return YES; }\n- (NSView *)hitTest:(NSPoint)point {",
+      "- (BOOL)wantsUpdateLayer { return YES; }\n- (BOOL)mouseDownCanMoveWindow { return NO; }\n- (NSView *)hitTest:(NSPoint)point {"),
+     ("win.toolbarStyle = NSWindowToolbarStyleUnified;", "win.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;"))
 # For tests that use the app as a person would, without a window.
 edit("mac/shell_mac.m",
      ("static uint64_t poll_headless_shell(\n", '#include "drive.inc"\n\nstatic uint64_t poll_headless_shell(\n'),

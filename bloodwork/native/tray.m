@@ -214,6 +214,8 @@ void bloodwork_tray_open(uint64_t window) { if (kept_in(NULL, NULL, 0)) return;
                 NSWindow *window = note.object;
                 if (is_map(window)) bloodwork_ui_send(window.occlusionState & NSWindowOcclusionStateVisible ? 'v' : 'h');
             }];
+        for (NSNotificationName name in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) { if (is_map(note.object)) bloodwork_ui_send('v'); }];
         // Opening the app again brings its window back, also when the menu bar has no room for the item.
         [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
             usingBlock:^(NSNotification *note) { (void)note; bloodwork_ui_send('a'); if (!g_updating && !g_settings && !settings_open()) bloodwork_ui_send('o'); g_settings = false; }];
@@ -704,23 +706,22 @@ void bloodwork_grab(uint64_t clicks) {
     }
 }
 
-// The edge at the top that belongs to the system, without its three buttons.
-static bool on_edge(NSEvent *e) {
-    NSWindow *w = e.window;
-    if (!w || !is_map(w) || (w.styleMask & NSWindowStyleMaskFullScreen)) return false;
-    const CGFloat y = w.frame.size.height - e.locationInWindow.y;
-    if (y < 4 || y >= w.frame.size.height - NSMaxY(w.contentLayoutRect)) return false;
-    return ![[w.contentView.superview hitTest:e.locationInWindow] isKindOfClass:NSButton.class];
+// How far the window's own three buttons reach in from the left. They're away while it fills the screen.
+uint64_t bloodwork_buttons_end(void) {
+    @autoreleasepool {
+        for (NSWindow *w in NSApp.windows) if (is_map(w) && !(w.styleMask & NSWindowStyleMaskFullScreen)) {
+            NSView *last = [w standardWindowButton:NSWindowZoomButton];
+            return last ? (uint64_t)ceil(NSMaxX([last convertRect:last.bounds toView:nil])) : 0;
+        }
+        return 0;
+    }
 }
 
 // The window never hears of a move that carries something.
 static NSEvent *follow_button(NSEvent *e) {
     if (e.type == NSEventTypeLeftMouseDown) {
         g_held = e; g_held_path = g_under;
-        if (!on_edge(e)) return e;
-        g_held_path = nil;
-        grab(e.window, e, e.clickCount);
-        return nil;
+        return e;
     }
     if (!g_held_path || e.window != g_held.window) return e;
     const NSPoint a = g_held.locationInWindow, b = e.locationInWindow;

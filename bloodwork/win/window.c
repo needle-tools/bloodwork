@@ -48,6 +48,7 @@ static void choose_now(wchar_t *lines) {
 
 // Windows moves its windows by their own title bar.
 void bloodwork_grab(uint64_t clicks) { (void)clicks; }
+uint64_t bloodwork_buttons_end(void) { return 0; }
 
 void bloodwork_hold(const uint8_t *path, uint64_t len) {
     wchar_t *new = len ? win_shown(path, len) : NULL;

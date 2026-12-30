@@ -16,6 +16,7 @@
 
 ### Improved
 
+- The buttons above the map now share one row with the buttons of the window, so lists and panels have more room.
 - Sessions now show up in the search by their title, ranked with everything else by how well they match.
 - A session you pick in the search now opens with all its steps, at the place that was found.
 - The panel beside a replayed session now shows which tools it used, how often, and for how long tools ran. Click a project there to go to it.
