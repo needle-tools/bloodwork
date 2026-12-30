@@ -104,15 +104,21 @@ static NSImage *find_icon(NSString *name) {
     NSString *svg = [NSString stringWithFormat:@"<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' viewBox='0 0 %d %d'>%@</svg>", box, box, box, box, body];
     return [[NSImage alloc] initWithData:[svg dataUsingEncoding:NSUTF8StringEncoding]];
 }
-// How wide a line gets, in the fonts the ui draws with.
+// How wide a line gets, in the fonts the ui draws with, and in ones like them as long as there's no window.
+extern float ui_text_drawn_width(const uint8_t *text, uint64_t len, float size, uint32_t face);
+enum { FACE_REGULAR = 0, FACE_MEDIUM = 1, FACE_MONO = 4 }; // as ui_linux.h numbers them
 static float width_in(const uint8_t *text, uint64_t len, NSFont *font) {
     NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
     return s && font ? (float)[s sizeWithAttributes:@{ NSFontAttributeName: font }].width : 0;
 }
 float bloodwork_text_width(const uint8_t *text, uint64_t len, float size, bool mono) {
+    const float w = ui_text_drawn_width(text, len, size, mono ? FACE_MONO : FACE_REGULAR);
+    if (w >= 0) return w;
     @autoreleasepool { return width_in(text, len, mono ? CFBridgingRelease(CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, size, NULL)) : [NSFont systemFontOfSize:size]); }
 }
 float bloodwork_strong_width(const uint8_t *text, uint64_t len, float size) {
+    const float w = ui_text_drawn_width(text, len, size, FACE_MEDIUM);
+    if (w >= 0) return w;
     @autoreleasepool { return width_in(text, len, [NSFont systemFontOfSize:size weight:NSFontWeightMedium]); }
 }
 

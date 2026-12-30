@@ -83,6 +83,10 @@ static void forget_fonts(UiText *t) {
     memset(t->fonts, 0, sizeof(t->fonts));
 }
 
+// The one the window draws with. ui_text_drawn_width measures with its fonts.
+static UiText *drawn;
+static os_unfair_lock drawn_mu = OS_UNFAIR_LOCK_INIT;
+
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
@@ -91,11 +95,17 @@ UiText *ui_text_create(float scale) {
     if (!t->atlas) { free(t); return NULL; }
     t->scale = isfinite(scale) && scale >= 0.25f ? scale : 1.0f;
     forget_glyphs(t);
+    os_unfair_lock_lock(&drawn_mu);
+    drawn = t;
+    os_unfair_lock_unlock(&drawn_mu);
     return t;
 }
 
 void ui_text_destroy(UiText *t) {
     if (!t) return;
+    os_unfair_lock_lock(&drawn_mu);
+    if (drawn == t) drawn = NULL;
+    os_unfair_lock_unlock(&drawn_mu);
     forget_lines(t);
     forget_fonts(t);
     for (uint32_t i = 0; i < t->id_count; i++) CFRelease(t->ids[i]);
@@ -534,6 +544,26 @@ float ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t len,
         if (own) CFRelease(own);
         return w;
     }
+}
+
+// How wide a line is in the font the window draws it with, or less than 0 when no window draws yet. With a font of
+// its own, CoreText now and then leaves out the spacing of small letters while another thread draws.
+float ui_text_drawn_width(const uint8_t *text, uint64_t len, float size_pt, uint32_t face) {
+    uint16_t sm = size_milli_of(size_pt);
+    float w = -1.0f;
+    @autoreleasepool {
+        os_unfair_lock_lock(&drawn_mu);
+        if (drawn && sm && len <= UINT32_MAX) {
+            os_unfair_lock_lock(&drawn->mu);
+            CTFontRef f = get_font(drawn, face, sm);
+            CTLineRef l = f && len ? make_line(f, text, (uint32_t)len) : NULL;
+            w = l ? (float)CTLineGetTypographicBounds(l, NULL, NULL, NULL) : 0.0f;
+            if (l) CFRelease(l);
+            os_unfair_lock_unlock(&drawn->mu);
+        }
+        os_unfair_lock_unlock(&drawn_mu);
+    }
+    return w;
 }
 
 bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]) {
