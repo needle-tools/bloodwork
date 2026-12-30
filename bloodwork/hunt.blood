@@ -218,10 +218,12 @@ pub fn fit_files(name: [u32], size: [u32], time: [u32], runs: [u32], first: u64,
         if k < sums.len { sums[k] = sum }
     }
 }
-/// Whether the names of any of these files fit, so that it's worth looking at their sizes and times.
-pub fn any_named(name: [u32], runs: [u32], folders: [u32], ready: [u16], marks: [u32], want: [u32]) -> bool {
+/// Which blocks of files have any whose name fits, so that it's worth looking at their sizes and times. `first` is the number of the
+/// first file, and `hot` begins with the block that one is in.
+pub fn find_named(name: [u32], runs: [u32], first: u64, folders: [u32], ready: [u16], marks: [u32], want: [u32], mut hot: [bool]) {
     let full = want[0].to_u16()
     let need = want[1].to_u16()
+    let skip = first % FILE_BLOCK
     for k in 0..(runs.len - 1) {
         let dir = (folders[k] & 0xFFFFu32).to_u16()
         if (dir & NAME_DEAD) != 0u16 || (dir & need) != need { continue }
@@ -230,10 +232,9 @@ pub fn any_named(name: [u32], runs: [u32], folders: [u32], ready: [u16], marks: 
             let n = name[i].to_u64()
             if n >= marks.len { continue }
             let m = (marks[n] & 0xFFFFu32).to_u16()
-            if ((m | dir | (if (m & NAME_TAIL) != 0u16 { more } else { 0u16 })) & (full | NAME_DEAD)) == full { return true }
+            if ((m | dir | (if (m & NAME_TAIL) != 0u16 { more } else { 0u16 })) & (full | NAME_DEAD)) == full { hot[(skip + i) / FILE_BLOCK] = true }
         }
     }
-    false
 }
 
 /// The same for files in memory, where a run is a start, a count, its room and the folder.

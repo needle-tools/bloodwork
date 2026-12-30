@@ -144,37 +144,51 @@ pub fn Stock.read_runs(s: Stock, mut p: Peek, from: u64, mut out: [u32]) needs {
         k += some
     }
 }
+/// Goes through the names `from..to`, some at a time. `with_` gets the number of the first, where each begins and the last ends,
+/// and the letters they're in. What can't be read has no letters.
+pub fn Stock.each_names(s: Stock, mut p: Peek, from: u64, to: u64, with_: |u64, [u32], [u8]| -> ()) needs { FileSys } {
+    let starts: Vec<u32> = []
+    let at = from
+    while at < to {
+        let b = at / NAME_BLOCK
+        let z = std.num.min(s.names, std.num.min(to, (b + 1) * NAME_BLOCK))
+        if z <= at { return }
+        if s.flat {
+            starts.clear()
+            for _i in at..(z + 1) { starts.push(0u32) }
+            p.flat_nums(s, s.cols[0] + at * 4, mut starts)
+            let (first, n) = (starts[0], (starts[z - at] - starts[0]).to_u64())
+            if p.packed.len() < n { p.packed = std.bytes.Bytes.zeroed(n * 2) }
+            let there = n == 0 || FileSys.copy_shelf(s.handle, s.cols[5] + first.to_u64(), mut p.packed.slice_mut(0, n)) == n
+            for x in mut starts { x = if there { x - first } else { 0u32 } }
+            with_(at, starts, p.packed.view_of()[0..n])
+        } else {
+            let n = std.num.min(NAME_BLOCK, s.names - b * NAME_BLOCK)
+            p.open_up(s, s.name_at[b], s.name_at[b + 1], BLOCK_LETTERS)
+            let raw = p.plain.view_of()
+            starts.clear()
+            // How long each is comes first.
+            let end = n * 2
+            for i in 0..(z - b * NAME_BLOCK) {
+                if i >= at - b * NAME_BLOCK { starts.push(end.to_u32()) }
+                if raw.len() >= n * 2 { end += raw[i].to_u64() | (raw[n + i].to_u64() << 8u32) }
+            }
+            starts.push(end.to_u32())
+            if raw.len() < end { for x in mut starts { x = 0u32 } }
+            with_(at, starts, raw)
+        }
+        at = z
+    }
+}
 /// The names `from..to`: their letters, and in `starts` where each begins, and where the last one ends.
 pub fn Stock.read_names(s: Stock, mut p: Peek, from: u64, to: u64, mut starts: Vec<u32>, mut text: std.bytes.Bytes) needs { FileSys } {
     starts.clear(); text.clear()
     starts.push(0u32)
-    if s.flat {
-        let all: Vec<u32> = Vec.filled(to - from + 1, 0u32)
-        p.flat_nums(s, s.cols[0] + from * 4, mut all)
-        let n = (all[to - from] - all[0]).to_u64()
-        if p.packed.len() < n { p.packed = std.bytes.Bytes.zeroed(n * 2) }
-        if n > 0 && FileSys.copy_shelf(s.handle, s.cols[5] + all[0].to_u64(), mut p.packed.slice_mut(0, n)) != n { for _i in from..to { starts.push(0u32) }; return }
-        text.push_bytes(p.packed.view_of()[0..n])
-        for i in 1..all.len() { starts.push(all[i] - all[0]) }
-        return
-    }
-    let at = from
-    while at < to {
-        let b = at / NAME_BLOCK
-        let n = std.num.min(NAME_BLOCK, s.names - b * NAME_BLOCK)
-        p.open_up(s, s.name_at[b], s.name_at[b + 1], BLOCK_LETTERS)
-        let raw = p.plain.view_of()
-        let (a, z) = (at - b * NAME_BLOCK, std.num.min(n, to - b * NAME_BLOCK))
-        let (skip, end) = (n * 2, n * 2)
-        if raw.len() >= n * 2 { for i in 0..z { let len = raw[i].to_u64() | (raw[n + i].to_u64() << 8u32); if i < a { skip += len }; end += len } }
-        if raw.len() < end || raw.len() < n * 2 { for _i in a..z { starts.push(text.len().to_u32()) } }
-        else {
-            let last = text.len().to_u32()
-            for i in a..z { last += raw[i].to_u32() | (raw[n + i].to_u32() << 8u32); starts.push(last) }
-            text.push_bytes(raw[skip..end])
-        }
-        at = b * NAME_BLOCK + z
-    }
+    s.each_names(mut p, from, to, { _at, some, raw =>
+        let (first, last, n) = (some[0], text.len().to_u32(), some.len() - 1)
+        for i in 1..(n + 1) { starts.push(last + some[i] - first) }
+        text.push_bytes(raw[first.to_u64()..some[n].to_u64()])
+    })
 }
 /// A name has at most 65,535 bytes, so a block of them can't have more than this.
 priv const BLOCK_LETTERS: u64 = 33_555_456

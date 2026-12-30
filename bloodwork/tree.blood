@@ -329,17 +329,41 @@ pub fn Tree.is_at(t: Tree, id: u32, path: str) -> bool {
 }
 
 /// The same from a folder on, whose path ends before `from`.
-pub fn Tree.locate_from(t: Tree, up: u32, path: [u8], from: u64) -> (u32, bool) {
+pub fn Tree.locate_from(t: Tree, up: u32, path: [u8], from: u64) -> (u32, bool) { t.go_along(up, path, from, { at, name => t.child(at, name) }) }
+priv fn Tree.go_along(t: Tree, up: u32, path: [u8], from: u64, child: |u32, [u8]| -> u32) -> (u32, bool) {
     let (at, i) = (up, from)
     loop {
         while i < path.len() && path[i] == '/' { i += 1 }
         if i >= path.len() { return (at, true) }
         let end = std.bytes.find_byte(path, i, path.len(), '/')
-        let kid = t.child(at, path[i..end])
+        let kid = child(at, path[i..end])
         if kid == NONE { return (at, false) }
         at = kid
         i = end
     }
+}
+
+/// Finds many folders by their paths. Once it comes through a folder again, it notes down what's in that, so a folder with thousands
+/// in it is only gone through twice. The index must not change meanwhile.
+pub struct Finder { been: Map<u32, bool> = Map.new(), kids: Map<u64, u32> = Map.new() }
+pub fn Finder.locate(mut f: Finder, t: Tree, path: str) -> (u32, bool) {
+    let raw = std.bytes.of_str(path)
+    let n = t.root.len()
+    // Several places aren't inside a folder with a path.
+    if t.many() || raw.len() < n || !std.bytes.eq(raw[0..n], t.root) || (n < raw.len() && t.root[n - 1] != '/' && raw[n] != '/') { return t.locate(raw) }
+    t.go_along(0u32, raw, n, { at, name => f.child(t, at, name) })
+}
+priv fn Finder.child(mut f: Finder, t: Tree, up: u32, name: [u8]) -> u32 {
+    if !f.been.contains(up) { f.been.insert(up, false); return t.child(up, name) }
+    let above = up.to_u64() << 32u32
+    if !(f.been.get(up) ?? false) {
+        f.been.insert(up, true)
+        let kid = t.first(up)
+        // The first of a name counts, as it does when there's one to look for.
+        while kid != NONE { let k = above | t.name_id(kid).to_u64(); if !f.kids.contains(k) { f.kids.insert(k, kid) }; kid = t.next(kid) }
+    }
+    let want = t.names.find(name)
+    if want == NONE { NONE } else { f.kids.get(above | want.to_u64()) ?? NONE }
 }
 
 priv fn add_up(mut t: Tree, from: u32, delta: i64) {
