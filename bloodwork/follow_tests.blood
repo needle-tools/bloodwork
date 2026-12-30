@@ -250,6 +250,32 @@ test "a command of Codex keeps what it was, printed and took" {
     assert d.what == "Run Vitest tests a.test.js" && d.how == "npx vitest run a.test.js" && d.out.contains("2 failed") && d.bad && d.note.contains("5") && d.ended - d.began == 3500
 }
 
+test "a command that Codex stopped waiting for is one step, as long as it really took" {
+    let a = Tail { s: Session { cwd: "/work" }, teller: .Codex }
+    let asks = codex_line(1, "{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"exec\",\"input\":\"const r = await tools.exec_command({cmd: 'make all'}); text(r.output);\"}")
+    let answers = codex_line(11, "{\"type\":\"custom_tool_call_output\",\"call_id\":\"c1\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script running with cell ID 5\"}]}")
+    let ends = codex_line(40, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"id\":\"x9\",\"command\":[\"zsh\",\"-lc\",\"make all\"],\"aggregated_output\":\"built\",\"exit_code\":0,\"duration\":{\"secs\":38,\"nanos\":0}}}")
+    let _ = a.take(std.bytes.of_str("$asks\n$answers\n"))
+    let first = a.deeds[0].id
+    let _ = a.take(std.bytes.of_str("$asks\n$answers\n$ends\n"))
+    assert a.deeds.len() == 1 && a.deeds[0].id == first && a.deeds[0].out == "built"
+    assert a.deeds[0].began == START + 1000 && a.deeds[0].ended == START + 40_000
+    // The same command once more is a step of its own.
+    let again = codex_line(59, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"id\":\"x10\",\"command\":[\"zsh\",\"-lc\",\"make all\"],\"aggregated_output\":\"built\",\"exit_code\":0,\"duration\":{\"secs\":5,\"nanos\":0}}}")
+    let _ = a.take(std.bytes.of_str("$asks\n$answers\n$ends\n$again\n"))
+    assert a.deeds.len() == 2 && a.deeds[1].ended - a.deeds[1].began == 5000
+}
+
+test "Codex says what it's running as soon as it starts, not what it read before" {
+    let a = Tail { s: Session { cwd: "/work" }, teller: .Codex }
+    let read = codex_line(1, "{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"zsh\",\"-lc\",\"cat src/a.ts\"],\"cwd\":\"/work\",\"parsed_cmd\":[{\"type\":\"read\",\"path\":\"src/a.ts\"}],\"exit_code\":0}}")
+    let runs = codex_line(2, "{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"exec\",\"input\":\"const r = await tools.exec_command({cmd: 'npx vitest run a.test.js'}); text(r.output);\"}")
+    let _ = a.take(std.bytes.of_str("$read\n"))
+    assert a.what == "Reading a.ts"
+    let _ = a.take(std.bytes.of_str("$read\n$runs\n"))
+    assert a.doing == .Running && a.what == a.deeds[a.deeds.len() - 1].what && a.what.contains("Vitest")
+}
+
 test "a quick step that's queued behind a command doesn't wait for a person" {
     let a = Tail { teller: .Claude }
     let read = "{\"type\":\"tool_use\",\"id\":\"r\",\"name\":\"Read\",\"input\":{\"file_path\":\"/w/a.png\"}}"

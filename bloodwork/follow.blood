@@ -295,6 +295,7 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
     if nicify.line_says(line, t, b"task_complete") { a.end_all(at); a.ends(nicify.line_text_in(line, p, b"last_agent_message", 60_000), at); return }
     if nicify.line_says(line, t, b"function_call") || nicify.line_says(line, t, b"custom_tool_call") {
         let name = nicify.line_text_in(line, p, b"name", 100)
+        let what = ""
         if !name.starts_with("request_user_input") { if nicify.line_field(line, p, b"call_id") is .Some(id) {
             let given = std.bytes.of_str(nicify.line_text_in(line, p, b"arguments", 40_000))
             let space = nicify.line_text_in(line, p, b"namespace", 100)
@@ -305,9 +306,10 @@ priv fn Tail.hear_codex(mut a: Tail, line: [u8]) {
             if a.fresh.len() == 0 && a.deeds.all({ x => x.ended != 0 }) { a.early.clear() }
             for l in nicify.shell_lines(u.calls) { for p in paths_in(l, a.s.cwd) { a.fresh.push(Hop { path: p.0.clone(), kind: p.1, at }) } }
             a.keep(d.id, move u)
+            what = if d.what == "" { "Working" } else { d.what.clone() }
             a.begin(move d)
         } }
-        if name.starts_with("request_user_input") { a.now(.Asking, "", at) } else { a.doing = .Running; a.heard = std.num.max(a.heard, at) }
+        a.now(if name.starts_with("request_user_input") { .Asking } else { .Running }, what, at)
         return
     }
     if nicify.line_says(line, t, b"function_call_output") || nicify.line_says(line, t, b"custom_tool_call_output") { if nicify.line_field(line, p, b"call_id") is .Some(id) { let mark = mark_of(line[id..nicify.line_string_end(line, id)]); a.end(mark, at, false); a.tell(mark, texts_in(line, p, b"output")); a.saw(mark, line, p) }; if a.doing == .Running || a.doing == .Asking { a.doing = .Thinking; a.since = at }; a.heard = std.num.max(a.heard, at); return }
@@ -370,8 +372,14 @@ priv fn Tail.codex_ran(mut a: Tail, line: [u8], item: u64, c: u64, at: i64) -> s
     } }
     let i = a.deeds.find_index({ x => x.ended == 0 && (x.what == "" || x.script) }) ?? NOWHERE
     if i == NOWHERE { i = a.deeds.find_index({ x => x.what == what && x.out == "" && (x.ended == 0 || at - x.ended < 2000) }) ?? NOWHERE }
+    // Codex may stop waiting for one. Then its call has long ended, and the command began while that was open.
+    if i == NOWHERE {
+        let from = at - took
+        i = a.deeds.find_index({ x => (x.script || x.what == what && !x.long) && x.ended != 0 && x.began <= from + 1000 && from <= x.ended }) ?? NOWHERE
+        if i != NOWHERE { d.long = true }
+    }
     if i != NOWHERE {
-        d.id = a.deeds[i].id; d.began = a.deeds[i].began; d.ended = a.deeds[i].ended
+        d.id = a.deeds[i].id; d.began = a.deeds[i].began; d.ended = if d.long { std.num.max(a.deeds[i].ended, at) } else { a.deeds[i].ended }
         a.deeds[i] = move d
         a.turns += 1
         return what
