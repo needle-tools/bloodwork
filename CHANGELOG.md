@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Improved
+
+- Subagents at work now have their name on the map, and their marks are easier to see. Click one to see its steps.
+- Sessions below the map now show how many of their subagents are at work.
+- Replays now mark the changes made by subagents.
+
+### Fixed
+
+- Fixed subagents missing from the map when their files aren't on it. They now show up next to the session that started them.
+
 ## 1.4.1 – 2026-12-30 – A better file viewer
 
 ### Added
