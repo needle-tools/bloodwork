@@ -93,13 +93,8 @@ struct TileOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
     if (abs(p.x) > wide || abs(p.y) > wide) { continue; }
     let sides = u32(n.w); let own = (n.w - f32(sides)) / 0.999; var off = length(p) - n.z;
     if (sides > 0u && form > 0.0) {
-      // How far beyond its sides. Round corners don't have to be exact this far out, but without any kink.
-      let first = u32(more.x); let soft = more.y * n.z; var most = -1.0e6; var sum = 0.0;
-      for (var i = 0u; i < sides; i++) {
-        let s = kernels[first + i]; let d = dot(p, s.xy) - s.z * n.z + soft; most = max(most, d);
-        let part = max(d, 0.0) / wide; sum += part * part * part * part;
-      }
-      off = mix(off, select(most, sqrt(sqrt(sum)) * wide, most > 0.0) - soft, form);
+      let room = max(more.z, 0.0) + reach; let size = max(n.z, 0.001);
+      off = mix(off, -sided(u32(more.x), sides, vec2f(p.x, -p.y) / size, more.y, room / size) * size, form);
     }
     // This deep inside one, no other changes anything any more. That's most of the picture.
     if (more.z - off > 20.0) { field = pow(1.0 + 20.0 / reach, 3.0); sunk = field * own; break; }
