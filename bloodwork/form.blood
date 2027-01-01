@@ -10,9 +10,8 @@ pub const GRID_SOFT: f64 = 0.16
 pub const TISSUE_SOFT: f64 = 0.55
 /// Rectangles all shrink by the same share, so the space between them leaves their sizes right.
 priv const GRID_SHARE: f64 = 0.985
-/// Space between two cells of a tissue, and between two that belong to different clusters, for a cell of usual size.
+/// Space between two cells of a tissue, for a cell of usual size.
 priv const SEAM: f64 = 0.045
-priv const BORDER: f64 = 0.17
 
 /// A cell with straight sides. `at` is its middle and the biggest circle around that, and the sides are in units of that
 /// circle: which way each faces and how far away it is.
@@ -301,7 +300,6 @@ pub struct Dough {
     want: Vec<f64> = []
     weight: Vec<f64> = []
     at: Vec<Pt> = []
-    clan: Vec<u64> = []
     now: Laid = Laid { area: [], mid: [], first: [], other: [], much: [], fits: [], least: 0.0 }
     /// What the weights should become, and how much of that is tried next.
     more: Vec<f64> = []
@@ -313,16 +311,16 @@ pub struct Dough {
 }
 
 /// Fills the shape with these corners with one cell for each of `start`, which are circles that don't overlap. Their areas are
-/// what the sizes go by, and each stays as near to where it was as it can. `clan` says which of them belong together.
-pub fn tissue(around: Vec<Pt>, start: Vec<Spot>, clan: Vec<u64>) -> Vec<Form> {
-    let d = knead(around, start, clan)
+/// what the sizes go by, and each stays as near to where it was as it can.
+pub fn tissue(around: Vec<Pt>, start: Vec<Spot>) -> Vec<Form> {
+    let d = knead(around, start)
     while !d.done { d.step() }
     d.forms()
 }
 
-pub fn knead(around: Vec<Pt>, start: Vec<Spot>, clan: Vec<u64>) -> Dough {
+pub fn knead(around: Vec<Pt>, start: Vec<Spot>) -> Dough {
     let n = start.len()
-    let d = Dough { clan: clan.clone(), low: Pt { x: std.f64.INFINITY, y: std.f64.INFINITY }, high: Pt { x: -std.f64.INFINITY, y: -std.f64.INFINITY } }
+    let d = Dough { low: Pt { x: std.f64.INFINITY, y: std.f64.INFINITY }, high: Pt { x: -std.f64.INFINITY, y: -std.f64.INFINITY } }
     for p in around { d.room.push(Corner { at: p, next: OUTSIDE }) }
     let (all, mid) = measure_of(d.room)
     d.all = all
@@ -382,7 +380,7 @@ pub fn Dough.forms(d: Dough) -> Vec<Form> {
     let n = d.at.len()
     let out: Vec<Form> = []
     if n == 0 { return out }
-    let (at, weight, clan, room, all) = (d.at.clone(), d.weight.clone(), d.clan.clone(), d.room.clone(), d.all)
+    let (at, weight, room, all) = (d.at.clone(), d.weight.clone(), d.room.clone(), d.all)
     let y = yard_of(at, weight, d.low, d.high)
     let usual = std.f64.sqrt(all / n.to_f64() / PI)
     for i in 0..n {
@@ -399,7 +397,7 @@ pub fn Dough.forms(d: Dough) -> Vec<Form> {
             let long = std.f64.hypot(b.x - a.x, b.y - a.y)
             if long < own * 1.0e-6 { continue }
             let (nx, ny) = ((b.y - a.y) / long, (a.x - b.x) / long)
-            let gap = (if c[k].next != OUTSIDE && clan[c[k].next] != clan[i] { BORDER } else { SEAM }) * std.f64.min(own, usual)
+            let gap = SEAM * std.f64.min(own, usual)
             let d = (a.x - to.x) * nx + (a.y - to.y) * ny - gap / 2.0
             r = std.f64.min(r, d)
             lines.push((nx, ny, d))

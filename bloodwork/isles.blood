@@ -1,0 +1,237 @@
+/// Clusters as islands. In every shape of the cells a cluster keeps its own ground, about where it is when its cells are round,
+/// and only what's on it is a block of rectangles or a tissue then.
+namespace bloodwork
+
+/// The ground a cluster takes, for the names above it.
+@derive(Copy)
+pub struct Isle { pub low: Pt = Pt {}, pub high: Pt = Pt {} }
+
+/// The outermost cells in another shape, and the clusters they're in. Without clusters there are no islands either.
+pub struct Land { pub forms: Vec<Form> = [], pub isles: Vec<Isle> = [] }
+
+/// Water between two islands, in radii of a usual cell.
+priv const STRAIT: f64 = 1.6
+/// How much more ground a cluster has than its round cells cover.
+priv const SPARE: f64 = 1.12
+/// Rectangles get no thinner than this.
+priv const THINNEST: f64 = 0.55
+/// How often they all come closer together, and how often they only make room for each other after that.
+priv const DRIFTS: u64 = 60
+priv const CALMS: u64 = 60
+
+/// Land on its way, for doing it a bit at a time.
+pub struct Survey {
+    way: Packing = .Round
+    half: Pt = Pt {}
+    many: u64 = 0
+    spots: Vec<Spot> = []
+    weights: Vec<f64> = []
+    /// The cells of each cluster, its outline around the middle, and where that is.
+    mine: Vec<Vec<u64>> = []
+    shores: Vec<Vec<Pt>> = []
+    at: Vec<Pt> = []
+    /// How its round cells get there: where their middle was, and how much bigger everything gets.
+    from: Vec<Pt> = []
+    grows: Vec<f64> = []
+    strait: f64 = 0.0
+    round: u64 = 0
+    /// The cluster whose cells are laid out now, and its tissue.
+    next: u64 = 0
+    dough: Option<Dough> = .None
+    out: Land = Land {}
+    pub done: bool = false
+}
+
+/// Everything in one go, for the background.
+pub fn land_of(way: Packing, spots: Vec<Spot>, weights: Vec<f64>, clans: Vec<u64>, half: Pt) -> Land {
+    let s = survey(way, spots, weights, clans, half)
+    while !s.done { s.step() }
+    s.land()
+}
+
+/// The outermost cells as `way` has them, in a box for `half`. `spots` are their round places, `weights` their sizes, and
+/// `clans` the cluster of each, or nothing when there are none.
+pub fn survey(way: Packing, spots: Vec<Spot>, weights: Vec<f64>, clans: Vec<u64>, half: Pt) -> Survey {
+    let n = spots.len()
+    let s = Survey { way, half, many: n, spots: spots.clone(), weights: weights.clone() }
+    for _i in 0..n { s.out.forms.push(Form {}) }
+    if n == 0 || way == .Round { s.done = true; return s }
+    if clans.len() != n {
+        s.spots = into_box(spots, half)
+        s.mine.push([ i for i in 0..n ])
+        s.shores.push(corners_for(box_for(half))); s.at.push(Pt {}); s.from.push(Pt {}); s.grows.push(1.0)
+        s.round = DRIFTS + CALMS
+        return s
+    }
+    let most: u64 = 0
+    for c in clans { most = std.num.max(most, c + 1) }
+    for _c in 0..most { s.mine.push([]); s.out.isles.push(Isle {}) }
+    let (ground, heavy): (f64, f64) = (0.0, 0.0)
+    for i in 0..n { s.mine[clans[i]].push(i); ground += PI * spots[i].r * spots[i].r * SPARE; heavy += std.f64.max(0.0, weights[i]) }
+    s.strait = STRAIT * std.f64.sqrt(ground / n.to_f64() / PI)
+    for c in 0..most {
+        let (shore, sum, big): (Vec<Pt>, f64, f64) = ([], 0.0, 0.0)
+        for i in s.mine[c] {
+            let k = spots[i]
+            sum += PI * k.r * k.r * SPARE; big += std.f64.max(0.0, weights[i])
+            for q in 0..12 { let a = (q.to_f64() + 0.5) / 12.0 * TAU; shore.push(Pt { x: k.x + std.f64.cos(a) * k.r, y: k.y + std.f64.sin(a) * k.r }) }
+        }
+        if shore.len() == 0 { s.shores.push([]); s.at.push(Pt {}); s.from.push(Pt {}); s.grows.push(1.0); continue }
+        shore = hull_of(shore)
+        let (area, mid) = ground_of(shore)
+        // Rectangles are as big as their sizes, in every cluster alike.
+        let want = if way == .Grid { if heavy > 0.0 { ground * big / heavy } else { 0.0 } } else { sum }
+        if way == .Grid {
+            let (low, high) = bounds_of(shore)
+            let thin = std.f64.min(1.0 / THINNEST, std.f64.max(THINNEST, (high.x - low.x) / std.f64.max(1.0e-9, high.y - low.y)))
+            let tall = std.f64.sqrt(want / thin) / 2.0
+            shore = [Pt { x: -tall * thin, y: -tall }, Pt { x: tall * thin, y: -tall }, Pt { x: tall * thin, y: tall }, Pt { x: -tall * thin, y: tall }]
+            mid = Pt { x: (low.x + high.x) / 2.0, y: (low.y + high.y) / 2.0 }
+            s.grows.push(1.0)
+        } else {
+            let k = std.f64.sqrt(want / std.f64.max(1.0e-12, area))
+            for p in mut shore { p = Pt { x: (p.x - mid.x) * k, y: (p.y - mid.y) * k } }
+            s.grows.push(k)
+        }
+        s.from.push(mid); s.at.push(mid); s.shores.push(move shore)
+    }
+    s
+}
+
+/// Does a bit more of it.
+pub fn Survey.step(mut s: Survey) {
+    if s.done { return }
+    if s.round < DRIFTS + CALMS {
+        let moved = s.drift(s.round < DRIFTS)
+        s.round = if !moved && s.round >= DRIFTS { DRIFTS + CALMS } else { s.round + 1 }
+        if s.round == DRIFTS + CALMS { s.fit_in() }
+        return
+    }
+    if s.next >= s.mine.len() { s.done = true; return }
+    let c = s.next
+    if s.mine[c].len() == 0 { s.next += 1; return }
+    if s.way == .Grid {
+        let (low, high) = bounds_of(s.shores[c])
+        let all = treemap([ std.f64.max(0.0, s.weights[i]) for i in s.mine[c] ], [ Pt { x: s.spots[i].x - s.from[c].x, y: s.spots[i].y - s.from[c].y } for i in s.mine[c] ], low.x + s.at[c].x, low.y + s.at[c].y, high.x - low.x, high.y - low.y)
+        for q in 0..all.len() { s.out.forms[s.mine[c][q]] = box_form(all[q]) }
+        s.next += 1
+        return
+    }
+    let d = if std.mem.take(mut s.dough) is .Some(had) { had } else {
+        let (k, m, to) = (s.grows[c], s.from[c], s.at[c])
+        // A bit smaller, so that none of them reaches over the edge.
+        knead([ Pt { x: p.x + to.x, y: p.y + to.y } for p in s.shores[c] ], [ Spot { x: (s.spots[i].x - m.x) * k * 0.97 + to.x, y: (s.spots[i].y - m.y) * k * 0.97 + to.y, r: s.spots[i].r * k * 0.97 } for i in s.mine[c] ])
+    }
+    if !d.done { d.step(); s.dough = .Some(d); return }
+    let all = d.forms()
+    for q in 0..all.len() { s.out.forms[s.mine[c][q]] = all[q].clone() }
+    s.next += 1
+}
+/// What came out of it.
+pub fn Survey.land(mut s: Survey) -> Land { std.mem.replace(mut s.out, Land {}) }
+
+/// Lets everyone come closer to the middle, and moves those apart that are too close. Says whether any were.
+priv fn Survey.drift(mut s: Survey, closer: bool) -> bool {
+    let n = s.at.len()
+    // It gets as wide as a window.
+    if closer { for p in mut s.at { p = Pt { x: p.x * 0.985, y: p.y * 0.976 } } }
+    let far = [ std.f64.max(0.0, farthest(h)) for h in s.shores ]
+    let any = false
+    for i in 0..n { for k in 0..i {
+        if s.shores[i].len() == 0 || s.shores[k].len() == 0 { continue }
+        let (dx, dy, reach) = (s.at[i].x - s.at[k].x, s.at[i].y - s.at[k].y, far[i] + far[k] + s.strait)
+        if dx * dx + dy * dy >= reach * reach { continue }
+        let (room, way) = between_shores(s.shores[k], s.at[k], s.shores[i], s.at[i])
+        let short = s.strait - room
+        if short <= s.strait * 0.02 { continue }
+        any = true
+        // The smaller one goes further.
+        let (a, b) = (far[i] * far[i], far[k] * far[k])
+        let part = b / (a + b)
+        s.at[i] = Pt { x: s.at[i].x + way.x * short * part, y: s.at[i].y + way.y * short * part }
+        s.at[k] = Pt { x: s.at[k].x - way.x * short * (1.0 - part), y: s.at[k].y - way.y * short * (1.0 - part) }
+    } }
+    any
+}
+
+/// Brings all islands into the box, in its middle and as big as they can be.
+priv fn Survey.fit_in(mut s: Survey) {
+    let (low, high) = (Pt { x: std.f64.INFINITY, y: std.f64.INFINITY }, Pt { x: -std.f64.INFINITY, y: -std.f64.INFINITY })
+    for c in 0..s.at.len() {
+        if s.shores[c].len() == 0 { continue }
+        let (a, b) = bounds_of(s.shores[c])
+        low = Pt { x: std.f64.min(low.x, a.x + s.at[c].x), y: std.f64.min(low.y, a.y + s.at[c].y) }
+        high = Pt { x: std.f64.max(high.x, b.x + s.at[c].x), y: std.f64.max(high.y, b.y + s.at[c].y) }
+    }
+    if high.x <= low.x || high.y <= low.y { return }
+    let to = box_for(s.half)
+    let k = std.f64.min(to.x * 2.0 / (high.x - low.x), to.y * 2.0 / (high.y - low.y))
+    for c in 0..s.at.len() {
+        s.at[c] = Pt { x: (s.at[c].x - (low.x + high.x) / 2.0) * k, y: (s.at[c].y - (low.y + high.y) / 2.0) * k }
+        s.grows[c] *= k
+        for p in mut s.shores[c] { p = Pt { x: p.x * k, y: p.y * k } }
+        if s.shores[c].len() == 0 { continue }
+        let (a, b) = bounds_of(s.shores[c])
+        s.out.isles[c] = Isle { low: Pt { x: a.x + s.at[c].x, y: a.y + s.at[c].y }, high: Pt { x: b.x + s.at[c].x, y: b.y + s.at[c].y } }
+    }
+}
+
+/// How much room is between two shapes, and the way from `a` to `b` where that is. Below 0 they overlap.
+priv fn between_shores(a: Vec<Pt>, at: Pt, b: Vec<Pt>, to: Pt) -> (f64, Pt) {
+    let (one, two) = (beyond(a, b, Pt { x: to.x - at.x, y: to.y - at.y }), beyond(b, a, Pt { x: at.x - to.x, y: at.y - to.y }))
+    if one.0 >= two.0 { one } else { (two.0, Pt { x: -two.1.x, y: -two.1.y }) }
+}
+/// How far `b`, which is `off` away, is from the side of `a` that it's farthest from, and which way that faces.
+priv fn beyond(a: Vec<Pt>, b: Vec<Pt>, off: Pt) -> (f64, Pt) {
+    let (most, way) = (-std.f64.INFINITY, Pt { x: 1.0, y: 0.0 })
+    for i in 0..a.len() {
+        let (p, q) = (a[i], a[if i + 1 == a.len() { 0 } else { i + 1 }])
+        let long = std.f64.hypot(q.x - p.x, q.y - p.y)
+        if long <= 0.0 { continue }
+        let n = Pt { x: (q.y - p.y) / long, y: (p.x - q.x) / long }
+        let near = std.f64.INFINITY
+        for c in b { near = std.f64.min(near, (c.x + off.x) * n.x + (c.y + off.y) * n.y) }
+        let room = near - (p.x * n.x + p.y * n.y)
+        if room > most { most = room; way = n }
+    }
+    (most, way)
+}
+
+priv fn farthest(all: Vec<Pt>) -> f64 { let most: f64 = 0.0; for p in all { most = std.f64.max(most, std.f64.hypot(p.x, p.y)) }; most }
+priv fn bounds_of(all: Vec<Pt>) -> (Pt, Pt) {
+    let (low, high) = (Pt { x: std.f64.INFINITY, y: std.f64.INFINITY }, Pt { x: -std.f64.INFINITY, y: -std.f64.INFINITY })
+    for p in all { low = Pt { x: std.f64.min(low.x, p.x), y: std.f64.min(low.y, p.y) }; high = Pt { x: std.f64.max(high.x, p.x), y: std.f64.max(high.y, p.y) } }
+    (low, high)
+}
+/// How big a shape is, and where its middle is.
+priv fn ground_of(all: Vec<Pt>) -> (f64, Pt) {
+    let (area, x, y): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    // From one of its corners, or far away from 0 little would be left of it.
+    for i in 1..all.len() - 1 {
+        let (a, b, c) = (all[0], all[i], all[i + 1])
+        let k = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) / 2.0
+        area += k; x += k * (a.x + b.x + c.x) / 3.0; y += k * (a.y + b.y + c.y) / 3.0
+    }
+    if area <= 0.0 { (0.0, all[0]) } else { (area, Pt { x: x / area, y: y / area }) }
+}
+/// The outline around points, in the same turning direction as `corners_for`.
+pub fn hull_of(all: Vec<Pt>) -> Vec<Pt> {
+    let row = all.clone()
+    row.sort_by(| a, b | if a.x < b.x || (a.x == b.x && a.y < b.y) { .Less } else if a.x == b.x && a.y == b.y { .Equal } else { .Greater })
+    let out: Vec<Pt> = []
+    for turn in 0..2 {
+        let from = out.len()
+        for q in 0..row.len() {
+            let p = row[if turn == 0 { q } else { row.len() - 1 - q }]
+            while out.len() >= from + 2 {
+                let (a, b) = (out[out.len() - 2], out[out.len() - 1])
+                if (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) > 0.0 { break }
+                out.truncate(out.len() - 1)
+            }
+            out.push(p)
+        }
+        // The last one starts the way back.
+        out.truncate(out.len() - 1)
+    }
+    out
+}

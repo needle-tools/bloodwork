@@ -4,11 +4,12 @@
 
 ### Added
 
-- Choose how the map looks with the new layout button: rectangles whose area is exactly their size, the round cells from before, or a dense tissue that fills the window. Works for projects and the disk.
-- Show more connections between projects, level by level. With a project selected, each level goes one connection further.
+- Added two new layouts for the projects and disk maps: a treemap, where the area of each rectangle is its exact size on disk, and a dense layout with room for more names. Project clusters stay together in every layout.
+- Added a slider for how many connections between projects are visible, from none to all. With a project selected, it sets how many levels of dependencies you see.
 
 ### Improved
 
+- Connections between projects are now hidden until you select a project. Show more of them with the new slider in the layout panel.
 - Subagents at work now have their name on the map, and their marks are easier to see. Click one to see its steps.
 - Sessions below the map now show how many of their subagents are at work.
 - Replays now mark the changes made by subagents.
@@ -16,7 +17,8 @@
 ### Fixed
 
 - Fixed subagents missing from the map when their files aren't on it. They now show up next to the session that started them.
-- Fixed the window freezing for many seconds while following sessions, after a build or install had changed very many folders.
+- Fixed freezes of several seconds while following sessions during large builds or installs.
+- Fixed short freezes while Bloodwork searched or updated its index in the background.
 
 ## 1.4.1 – 2026-12-30 – A better file viewer
 

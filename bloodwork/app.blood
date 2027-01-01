@@ -1136,23 +1136,31 @@ pub fn App.labels_for(s: App, t: Tree, m: DiskMap, mut names: Fader) -> Vec<Labe
     out
 }
 
+/// Where a cluster is on screen, in the shape its cells have now.
+priv fn App.isle_now(s: App, m: DiskMap, i: u64) -> Isle {
+    let g = s.groups_now[i]
+    let (a, b) = (on_screen(s.projects, m, Pt { x: g.x - g.w / 2.0, y: g.y + g.h / 2.0 }), on_screen(s.projects, m, Pt { x: g.x + g.w / 2.0, y: g.y - g.h / 2.0 }))
+    let t = std.f64.abs(m.form)
+    if t == 0.0 || i >= m.isles.len() { return Isle { low: a, high: b } }
+    let o = m.isles[i]
+    let (c, d) = (Pt { x: m.cx() + (o.low.x - m.cam.x) * m.cam.zoom, y: m.cy() + (o.low.y - m.cam.y) * m.cam.zoom }, Pt { x: m.cx() + (o.high.x - m.cam.x) * m.cam.zoom, y: m.cy() + (o.high.y - m.cam.y) * m.cam.zoom })
+    Isle { low: Pt { x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t }, high: Pt { x: b.x + (d.x - b.x) * t, y: b.y + (d.y - b.y) * t } }
+}
+
 /// Names above the clusters, as long as they're small enough to see several of.
 pub fn App.name_groups(s: App, m: DiskMap, mut names: Fader, mut out: Vec<Label>, mut taken: Vec<(f64, f64, f64, f64)>) {
-    // Above a cluster there's only room between round ones.
-    if std.f64.abs(m.form) > 0.5 { return }
     let k = s.projects.scale * m.cam.zoom
     let order: Vec<(u64, f64)> = []
-    for i in 0..s.projects.groups.len() { order.push((i, s.groups_now[i].w * s.groups_now[i].h)) }
+    let now: Vec<Isle> = []
+    for i in 0..s.projects.groups.len() { now.push(s.isle_now(m, i)); order.push((i, (now[i].high.x - now[i].low.x) * (now[i].high.y - now[i].low.y))) }
     order.sort_by_key({ o => -o.1.to_i64() })
     // Where every cluster is, so a long name doesn't cover its neighbours.
     let boxes: Vec<(f64, f64, f64, f64)> = []
-    for g in s.groups_now {
-        let p = on_screen(s.projects, m, Pt { x: g.x, y: g.y })
-        boxes.push((p.x - g.w * k * 0.37, p.y - g.h * k * 0.40, g.w * k * 0.74, g.h * k * 0.80))
-    }
+    for b in now { let (w, h) = (b.high.x - b.low.x, b.high.y - b.low.y); boxes.push((b.low.x + w * 0.13, b.low.y + h * 0.10, w * 0.74, h * 0.80)) }
     for o in order {
         let g = s.groups_now[o.0]
-        let clear = smooth((g.w * k - 40.0) / 12.0) * smooth((m.h * 1.5 - g.h * k) / (m.h * 0.3))
+        let (gw, gh) = (now[o.0].high.x - now[o.0].low.x, now[o.0].high.y - now[o.0].low.y)
+        let clear = smooth((gw - 40.0) / 12.0) * smooth((m.h * 1.5 - gh) / (m.h * 0.3))
         if clear <= 0.0 { continue }
         let left = false
         let deep: f64 = 1.0
@@ -1162,20 +1170,20 @@ pub fn App.name_groups(s: App, m: DiskMap, mut names: Fader, mut out: Vec<Label>
         let whole = s.projects.clusters[g.cluster].name
         let cut = whole.find(" · ") ?? whole.len()
         let name = if cut < whole.len() { std.text.from_utf8_lossy(std.bytes.of_str(whole)[(cut + 4)..whole.len()]) } else { whole.clone() }
-        let top = on_screen(s.projects, m, Pt { x: g.x, y: g.y + g.h / 2.0 })
+        let top = Pt { x: (now[o.0].low.x + now[o.0].high.x) / 2.0, y: now[o.0].low.y }
         // The whole name if there's room for it, else as much as its cluster is wide.
         let whole_w = name.char_count().to_f64() * 5.9 + 9.0
         let y = top.y - 15.0
         let found = false
-        let tries: [f64; 3] = [whole_w, std.f64.min(whole_w, std.f64.max(84.0, g.w * k)), std.f64.min(whole_w, g.w * k)]
+        let tries: [f64; 3] = [whole_w, std.f64.min(whole_w, std.f64.max(84.0, gw)), std.f64.min(whole_w, gw)]
         for n in 0..3 {
             let wide = tries[n]
             let id = name_key(o.0, 10 + n)
             let at = std.f64.max(m.left + 4.0, std.f64.min(m.w - m.right - wide - 4.0, top.x - wide / 2.0))
             // Moved too far from its cluster it would name another one.
-            let near = std.f64.abs(at + wide / 2.0 - top.x) <= g.w * k * 0.5 + 8.0
+            let near = std.f64.abs(at + wide / 2.0 - top.x) <= gw * 0.5 + 8.0
             let free = near && !found && y >= m.top - 12.0 && y + 17.0 <= m.h - 22.0 && !taken.any({ t => at < t.0 + t.2 && t.0 < at + wide && y < t.1 + t.3 && t.1 < y + 17.0 })
-            if free && wide > g.w * k {
+            if free && wide > gw {
                 for i in 0..boxes.len() { let b = boxes[i]; if i != o.0 && at < b.0 + b.2 && b.0 < at + wide && y < b.1 + b.3 && b.1 < y + 17.0 { free = false; break } }
             }
             if free { found = true; taken.push((at, y, wide, 17.0)); names.ask(id) }
@@ -1922,17 +1930,17 @@ pub fn App.follow(mut s: App, t: Tree) {
     let first = s.links_on.len() != n
     let was: Vec<bool> = []
     let lit: Vec<bool> = []
-    for i in 0..n { was.push(if first { s.links_in[i] } else { s.links_on[i] }); lit.push(if first { false } else { s.links_own[i] }) }
+    for i in 0..n { was.push(!first && s.links_on[i]); lit.push(if first { false } else { s.links_own[i] }) }
     s.focus = picked
     s.links_on.clear(); s.links_own.clear(); s.links_dip.clear(); s.grow.clear(); s.near.clear()
     let chain: Vec<bool> = []
+    let usual = ties_shown(ties, weights, s.links_in, s.settings.deep)
     if picked is .Some(p) {
-        s.near = chain_of(s.projects.list.len(), ties, p)
-        for i in 0..n { chain.push(s.near[ties[i].0] && s.near[ties[i].1]) }
-        deeper(ties, weights, mut chain, mut s.near, s.settings.deep)
+        let (around, near) = ties_around(s.projects.list.len(), ties, p, s.settings.deep)
+        chain = around.clone(); s.near = near.clone()
         for i in 0..n {
             let own = ties[i].0 == p || ties[i].1 == p
-            s.links_on.push(chain[i] || s.links_in[i])
+            s.links_on.push(chain[i] || usual[i])
             s.links_own.push(own)
             // Lines further along the chain run below the ones that matter most.
             s.links_dip.push(chain[i] && !own)
@@ -1947,10 +1955,7 @@ pub fn App.follow(mut s: App, t: Tree) {
         s.grown = if s.settings.growth_ms > 0.0 && !s.headless { 0.0 } else { 1.0 }
         s.grown_at = 0
     } else {
-        let all = s.links_in.clone()
-        let none: Vec<bool> = Vec.filled(s.projects.list.len(), false)
-        deeper(ties, weights, mut all, mut none, s.settings.deep)
-        for i in 0..n { s.links_on.push(all[i]); s.links_own.push(false); s.links_dip.push(false); s.grow.push(-1.0) }
+        for i in 0..n { s.links_on.push(usual[i]); s.links_own.push(false); s.links_dip.push(false); s.grow.push(-1.0) }
         s.grown = 1.0
         if s.link_tint.len() != n { s.link_tint = Vec.filled(n, USES) }
     }

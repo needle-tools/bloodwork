@@ -81,26 +81,27 @@ test "the whole disk is in view in every shape" {
 }
 
 test "each level of connections goes one further from what's selected" {
-    // 0 uses 1, which uses 2. 3 uses 2 as well, and 4 uses 3. 5 and 6 are on their own.
-    let ties: Vec<(u64, u64)> = [(0, 1), (1, 2), (3, 2), (4, 3), (5, 6)]
-    let weights: Vec<f64> = Vec.filled(5, 1.0f64)
-    for want in [(0u64, 2u64), (1, 3), (2, 4), (ALL_LEVELS, 4)] {
-        let (shown, near): (Vec<bool>, Vec<bool>) = ([true, true, false, false, false], [true, true, true, false, false, false, false])
-        deeper(ties, weights, mut shown, mut near, want.0)
+    // 0 uses 1, which uses 2. 3 uses 2 as well, and 4 uses 3. 5 and 6 are on their own. 0 uses 7 too, and that uses 1.
+    let ties: Vec<(u64, u64)> = [(0, 1), (1, 2), (3, 2), (4, 3), (5, 6), (0, 7), (7, 1)]
+    for want in [(0u64, 2u64, false), (1, 4, true), (2, 4, true), (ALL_LEVELS, 6, true)] {
+        let (shown, near) = ties_around(8, ties, 0, want.0)
         assert shown.filter({ k => k }).len() == want.1
-        assert near[4] == (want.1 == 4)
+        assert shown[0] && shown[5] && near[2] == want.2 && !near[5]
+        // What else uses the same package only belongs to it at the end.
+        assert near[3] == (want.0 == ALL_LEVELS)
     }
 }
 
-test "without a selection each level adds the strongest connection of every project, and the last one all" {
-    let ties: Vec<(u64, u64)> = [(0, 1), (0, 2), (0, 3), (1, 3)]
-    let weights: Vec<f64> = [1.0, 3.0, 2.0, 1.0]
-    for want in [(0u64, 1u64), (1, 3), (2, 4), (ALL_LEVELS, 4)] {
-        let (shown, near): (Vec<bool>, Vec<bool>) = ([true, false, false, false], Vec.filled(4, false))
-        deeper(ties, weights, mut shown, mut near, want.0)
-        assert shown.filter({ k => k }).len() == want.1
-        if want.0 == 1 { assert shown[1] && shown[3] }
-    }
+test "without a selection there are no connections at first, and each level adds some" {
+    // 0, 1 and 2 are a cluster, and 3 is in another one.
+    let ties: Vec<(u64, u64)> = [(0, 1), (0, 2), (1, 2), (0, 3), (1, 3), (1, 4)]
+    let weights: Vec<f64> = [1.0, 3.0, 2.0, 1.0, 1.0, 5.0]
+    let inside: Vec<bool> = [true, true, true, false, false, false]
+    let all: [Vec<bool>; 5] = [
+        [false, false, false, false, false, false], [false, true, true, false, false, false], [true, true, true, false, false, false]
+        [true, true, true, true, false, true], [true, true, true, true, true, true]
+    ]
+    for deep in 0..5u64 { assert ties_shown(ties, weights, inside, deep) == all[deep] }
 }
 
 test "the shape and the levels are kept" {
@@ -108,7 +109,7 @@ test "the shape and the levels are kept" {
         let s = Settings.parse(Settings { form, deep: 3 }.text())
         assert s.form == form && s.deep == 3
     }
-    assert Settings.parse("form 900\nlevels 77\n").form == 0.0 && Settings.parse("levels 77\n").deep == 0
+    assert Settings.parse("form 900\nties 77\n").form == 0.0 && Settings.parse("ties 77\n").deep == 0
 }
 
 test "wires leave cells with straight sides at their edge" {

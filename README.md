@@ -116,9 +116,21 @@ For the disk: kind of file, size, last change.
 
 ### Layout
 
-The layout button changes the shape of the cells: rectangles, round or dense. Rectangles are best for comparing sizes, as their area is exactly the size on disk. Dense uses the whole window, so more names fit.
+The layout button switches the map between three layouts:
 
-For projects, a second slider shows more connections. Each level adds the next strongest ones, or goes one connection further from the selected project.
+- **Rectangles by size**: a treemap. The area of each rectangle is its exact size on disk.
+- **Round**: the default.
+- **Dense**: less space between cells, so more names fit.
+
+The Connections slider sets which dependencies between projects are visible:
+
+- **Only when selected**: the direct dependencies of the selected project.
+- **A few**: the strongest one of each project in its cluster.
+- **In clusters**: all within a cluster.
+- **Between clusters**: also the strongest ones to other clusters.
+- **All**: every dependency.
+
+With a project selected, each step adds another level of dependencies.
 
 ### Keyboard
 

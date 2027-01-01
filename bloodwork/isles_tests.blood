@@ -1,0 +1,76 @@
+namespace bloodwork
+
+/// Four clusters of different sizes, each a few circles that touch, and one that's a project on its own.
+priv fn clusters_(far: f64) -> (Vec<Spot>, Vec<f64>, Vec<u64>) {
+    let (spots, weights, clans): (Vec<Spot>, Vec<f64>, Vec<u64>) = ([], [], [])
+    let mids: [Pt; 5] = [Pt { x: -3.0, y: -1.5 }, Pt { x: 3.0, y: -1.5 }, Pt { x: -3.0, y: 1.5 }, Pt { x: 3.0, y: 1.5 }, Pt { x: 0.0, y: 0.0 }]
+    for c in 0..5u64 {
+        let many: u64 = if c == 4 { 1 } else { 4 + c * 5 }
+        let radii: Vec<f64> = [ 0.1 + 0.2 / (1.0 + i.to_f64()) for i in 0..many ]
+        for p in pack(radii) { spots.push(Spot { x: mids[c].x * far + p.x, y: mids[c].y * far + p.y, r: p.r }); weights.push(p.r * p.r); clans.push(c) }
+    }
+    (spots, weights, clans)
+}
+/// From its real corners, since a cell of a tissue reaches further to one side than to the other.
+priv fn edges_of_form(f: Form) -> (Pt, Pt) {
+    let (low, high) = (Pt { x: std.f64.INFINITY, y: std.f64.INFINITY }, Pt { x: -std.f64.INFINITY, y: -std.f64.INFINITY })
+    for c in corners_of(f.sides) {
+        let p = Pt { x: f.at.x + c.x * f.at.r, y: f.at.y + c.y * f.at.r }
+        low = Pt { x: std.f64.min(low.x, p.x), y: std.f64.min(low.y, p.y) }
+        high = Pt { x: std.f64.max(high.x, p.x), y: std.f64.max(high.y, p.y) }
+    }
+    (low, high)
+}
+
+test "in every shape clusters stay apart, with their own cells on them" {
+    for way in [Packing.Grid, Packing.Tissue] {
+        let (spots, weights, clans) = clusters_(1.0)
+        let half = Pt { x: 4.0, y: 2.5 }
+        let land = land_of(way, spots, weights, clans, half)
+        let to = box_for(half)
+        assert land.forms.len() == spots.len() && land.isles.len() == 5
+        for i in 0..spots.len() {
+            let ((a, b), o) = (edges_of_form(land.forms[i]), land.isles[clans[i]])
+            assert land.forms[i].at.r > 0.0
+            assert a.x >= o.low.x - 0.01 && a.y >= o.low.y - 0.01 && b.x <= o.high.x + 0.01 && b.y <= o.high.y + 0.01
+            // All of it is in view.
+            assert std.f64.abs(land.forms[i].at.x) <= to.x && std.f64.abs(land.forms[i].at.y) <= to.y
+            for k in 0..i {
+                let (p, q) = (land.forms[i].clone(), land.forms[k].clone())
+                assert inside_by(p.sides, 0.0, (q.at.x - p.at.x) / p.at.r, (q.at.y - p.at.y) / p.at.r) < 0.0
+            }
+        }
+        // There's water between any two.
+        if way == .Grid { for i in 0..5 { for k in 0..i {
+            let (a, b) = (land.isles[i], land.isles[k])
+            assert std.f64.max(std.f64.max(a.low.x - b.high.x, b.low.x - a.high.x), std.f64.max(a.low.y - b.high.y, b.low.y - a.high.y)) > 0.0
+        } } }
+    }
+}
+
+test "clusters stay on the side where they are as round cells" {
+    for way in [Packing.Grid, Packing.Tissue] {
+        let (spots, weights, clans) = clusters_(1.0)
+        let land = land_of(way, spots, weights, clans, Pt { x: 4.0, y: 2.5 })
+        for c in 0..4u64 {
+            let o = land.isles[c]
+            assert ((o.low.x + o.high.x) > 0.0) == (c == 1 || c == 3) && ((o.low.y + o.high.y) > 0.0) == (c >= 2)
+        }
+    }
+}
+
+test "rectangles are as big as their sizes across all clusters" {
+    let (spots, weights, clans) = clusters_(1.0)
+    weights[0] = 7.0; weights[10] = 0.5
+    let land = land_of(.Grid, spots, weights, clans, Pt { x: 4.0, y: 2.5 })
+    let unit = land.forms[0].full / weights[0]
+    for i in 0..spots.len() { let k = land.forms[i].full / weights[i] / unit; assert k > 0.999 && k < 1.001 }
+}
+
+test "clusters on top of each other come apart, and empty ones don't matter" {
+    let (spots, weights, clans) = clusters_(0.0)
+    for c in mut clans { if c == 4 { c = 6 } }
+    let land = land_of(.Grid, spots, weights, clans, Pt { x: 4.0, y: 2.5 })
+    for i in 0..spots.len() { for k in 0..i { let (a, b) = (land.forms[i].at, land.forms[k].at); assert std.f64.hypot(a.x - b.x, a.y - b.y) > 0.01 } }
+    assert land_of(.Tissue, [], [], [], Pt { x: 1.0, y: 1.0 }).forms.len() == 0
+}

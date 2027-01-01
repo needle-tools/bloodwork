@@ -47,7 +47,7 @@ pub const GROWTH_MOST: f64 = 2300.0
 
 pub fn Settings.text(s: Settings) -> str {
     let rims = if s.rims { "on" } else { "off" }
-    "form ${std.f64.round(s.form * 100.0 + 100.0).to_u64()}\nlevels ${s.deep}\ndetail ${s.detail.at()}\nsite-icons ${if s.icons { "on" } else { "off" }}\noptics ${s.optics.to_u64()}\nrims $rims\ngrowth ${s.growth_ms.to_u64()}\nsize ${std.f64.round(s.size * 100.0).to_u64()}\nwrap ${if s.wrap { "on" } else { "off" }}\ncontents ${if s.contents { "on" } else { "off" }}\nsound ${s.sound.to_u64()}\norder ${s.order.name()}\nmenu-free ${if s.free { "on" } else { "off" }}\nmenu-changes ${if s.changes { "on" } else { "off" }}\nmenu-recent ${if s.recent { "on" } else { "off" }}\n"
+    "form ${std.f64.round(s.form * 100.0 + 100.0).to_u64()}\nties ${s.deep}\ndetail ${s.detail.at()}\nsite-icons ${if s.icons { "on" } else { "off" }}\noptics ${s.optics.to_u64()}\nrims $rims\ngrowth ${s.growth_ms.to_u64()}\nsize ${std.f64.round(s.size * 100.0).to_u64()}\nwrap ${if s.wrap { "on" } else { "off" }}\ncontents ${if s.contents { "on" } else { "off" }}\nsound ${s.sound.to_u64()}\norder ${s.order.name()}\nmenu-free ${if s.free { "on" } else { "off" }}\nmenu-changes ${if s.changes { "on" } else { "off" }}\nmenu-recent ${if s.recent { "on" } else { "off" }}\n"
 }
 
 /// Reads what `text` wrote. Anything missing or out of range keeps its usual value.
@@ -68,7 +68,7 @@ pub fn Settings.parse(raw: str) -> Settings {
         let n = whole.to_f64()
         if line.starts_with("detail ") && whole <= Detail.Files.at() { s.detail = detail_at(whole) }
         if line.starts_with("form ") && whole <= 200 { s.form = std.f64.round(n / 100.0) - 1.0 }
-        if line.starts_with("levels ") && whole <= ALL_LEVELS { s.deep = whole }
+        if line.starts_with("ties ") && whole <= ALL_LEVELS { s.deep = whole }
         if line.starts_with("optics ") && n <= 100.0 { s.optics = n }
         if line.starts_with("growth ") && n <= GROWTH_MOST { s.growth_ms = n }
         if line.starts_with("sound ") && n <= 100.0 { s.sound = n }
@@ -77,23 +77,23 @@ pub fn Settings.parse(raw: str) -> Settings {
     s
 }
 
-/// Everything `from` needs and everything that needs it, at any distance. `ties` go from user to used.
+/// Everything `from` needs and everything that needs it, up to `far` connections away. `ties` go from user to used.
 /// The two directions are followed apart, so a shared library doesn't pull in its other users.
-pub fn chain_of(n: u64, ties: Vec<(u64, u64)>, from: u64) -> Vec<bool> {
-    let out: Vec<bool> = []
-    for i in 0..n { out.push(i == from) }
+pub fn chain_of(n: u64, ties: Vec<(u64, u64)>, from: u64, far: u64 = NOWHERE) -> Vec<bool> {
+    let out: Vec<bool> = [ i == from for i in 0..n ]
     for down in [true, false] {
-        let seen: Vec<bool> = []
-        for i in 0..n { seen.push(i == from) }
+        let away: Vec<u64> = Vec.filled(n, NOWHERE)
+        away[from] = 0
         let queue: Vec<u64> = [from]
         let at: u64 = 0
         while at < queue.len() {
             let me = queue[at]
             at += 1
+            if away[me] >= far { continue }
             for t in ties {
                 let (a, b) = if down { (t.0, t.1) } else { (t.1, t.0) }
-                if a != me || seen[b] { continue }
-                seen[b] = true
+                if a != me || away[b] != NOWHERE { continue }
+                away[b] = away[me] + 1
                 out[b] = true
                 queue.push(b)
             }
@@ -102,25 +102,35 @@ pub fn chain_of(n: u64, ties: Vec<(u64, u64)>, from: u64) -> Vec<bool> {
     out
 }
 
-/// Which lines show when `deep` more levels are added to those that are `shown`. Around the projects in `near` each level
-/// goes one connection further, and brings in who's there. Without any, each adds the strongest one of every project that
-/// isn't there yet.
-pub fn deeper(ties: Vec<(u64, u64)>, weights: Vec<f64>, mut shown: Vec<bool>, mut near: Vec<bool>, deep: u64) {
-    if near.any({ k => k }) {
-        for _level in 0..(if deep >= ALL_LEVELS { near.len() } else { deep }) {
-            let more: Vec<u64> = []
-            for i in 0..ties.len() { if !shown[i] && (near[ties[i].0] || near[ties[i].1]) { shown[i] = true; more.push(i) } }
-            if more.len() == 0 { break }
-            for i in more { near[ties[i].0] = true; near[ties[i].1] = true }
-        }
-        return
+/// Which lines show without a selection. First there are none, then the strongest one of every project inside its cluster, then
+/// all that are `inside` of one, then the strongest one that leads out of it as well, and at last all.
+pub fn ties_shown(ties: Vec<(u64, u64)>, weights: Vec<f64>, inside: Vec<bool>, deep: u64) -> Vec<bool> {
+    let n = ties.len()
+    if deep == 0 { return Vec.filled(n, false) }
+    if deep >= ALL_LEVELS { return Vec.filled(n, true) }
+    let out: Vec<bool> = [ deep > 1 && inside[i] for i in 0..n ]
+    let best: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..n {
+        if inside[i] != (deep == 1) { continue }
+        let had = best.get(ties[i].0) ?? NOWHERE
+        if had == NOWHERE || weights[i] > weights[had] { best.insert(ties[i].0, i) }
     }
-    if deep >= ALL_LEVELS { for i in 0..shown.len() { shown[i] = true }; return }
-    for _level in 0..deep {
-        let best: Vec<u64> = Vec.filled(near.len(), NOWHERE)
-        for i in 0..ties.len() { let me = ties[i].0; if !shown[i] && (best[me] == NOWHERE || weights[i] > weights[best[me]]) { best[me] = i } }
-        for i in best { if i != NOWHERE { shown[i] = true } }
+    if deep != 2 { for i in best.values() { out[i] = true } }
+    out
+}
+
+/// Which lines show around a selected project, and which projects those reach: its own ones first, and with each level those one
+/// connection further. At last it's everything that hangs together with it in any way.
+pub fn ties_around(n: u64, ties: Vec<(u64, u64)>, from: u64, deep: u64) -> (Vec<bool>, Vec<bool>) {
+    let near = if deep >= ALL_LEVELS { [ i == from for i in 0..n ] } else { chain_of(n, ties, from, deep + 1) }
+    if deep < ALL_LEVELS {
+        // Two that it uses may use each other, which is one connection further.
+        let inner = chain_of(n, ties, from, deep)
+        return ([ near[t.0] && near[t.1] && (inner[t.0] || inner[t.1]) for t in ties ], near)
     }
+    let more = true
+    while more { more = false; for t in ties { if near[t.0] != near[t.1] { near[t.0] = true; near[t.1] = true; more = true } } }
+    ([ near[t.0] for t in ties ], near)
 }
 
 /// When each line starts to grow, as a share of the whole time: -1 for lines that just stay. 2 is

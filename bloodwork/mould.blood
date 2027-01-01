@@ -4,8 +4,6 @@ namespace bloodwork
 /// How much of a cell what's in it takes, so its own edge stays visible. The same everywhere, so areas at one depth compare.
 priv const GRID_INSIDE: f64 = 0.965
 priv const TISSUE_INSIDE: f64 = 0.94
-/// The share of a cluster's rectangle its projects take.
-priv const CLAN_SHARE: f64 = 0.975
 
 /// Where the cells of one folder are when they aren't round, and where they were before.
 pub struct Shaped {
@@ -30,40 +28,16 @@ priv fn key_of(way: Packing, sides: Vec<Quad>) -> u64 {
     h
 }
 
-/// Rectangles for `weights` in a box, about where `places` has them. Those of a clan are together in one of their own.
-pub fn boxes_of(weights: Vec<f64>, places: Vec<Pt>, clans: Vec<u64>, half: Pt) -> Vec<Form> {
-    let n = weights.len()
-    let out: Vec<Form> = []
-    for _i in 0..n { out.push(Form {}) }
-    let many: u64 = 1
-    for c in clans { many = std.num.max(many, c + 1) }
-    let (sums, mids): (Vec<f64>, Vec<Pt>) = (Vec.filled(many, 0.0f64), Vec.filled(many, Pt { x: 0.0, y: 0.0 }))
-    let mine: Vec<Vec<u64>> = []
-    for _c in 0..many { mine.push([]) }
-    for i in 0..n {
-        let w = weights[i]
-        if w <= 0.0 { continue }
-        let c = if clans.len() == n { clans[i] } else { 0 }
-        sums[c] += w; mids[c].x += places[i].x * w; mids[c].y += places[i].y * w
-        mine[c].push(i)
-    }
-    for c in 0..many { if sums[c] > 0.0 { mids[c].x /= sums[c]; mids[c].y /= sums[c] } }
-    let boxes = treemap(sums, mids, -half.x, -half.y, half.x * 2.0, half.y * 2.0)
-    let part = if many > 1 { CLAN_SHARE } else { 1.0 }
-    for c in 0..many {
-        let b = boxes[c]
-        let (w, h) = (b.2 * part, b.3 * part)
-        let inner = treemap([weights[i] for i in mine[c]], [places[i] for i in mine[c]], b.0 + (b.2 - w) / 2.0, b.1 + (b.3 - h) / 2.0, w, h)
-        for q in 0..mine[c].len() { out[mine[c][q]] = box_form(inner[q]) }
-    }
-    out
+/// Rectangles for `weights` in a box, about where `places` has them.
+pub fn boxes_of(weights: Vec<f64>, places: Vec<Pt>, half: Pt) -> Vec<Form> {
+    treemap(weights, places, -half.x, -half.y, half.x * 2.0, half.y * 2.0).map({ b => box_form(b) })
 }
 
 /// What's inside a cell with these sides.
 priv fn filled(way: Packing, kids: Vec<Kid>, sides: Vec<Quad>) -> Vec<Form> {
     if way == .Grid {
         let to = reach_of(sides)
-        return boxes_of([std.f64.max(0.0, k.weight.to_f64()) for k in kids], [Pt { x: k.spot.x, y: k.spot.y } for k in kids], [], Pt { x: to.x * GRID_INSIDE, y: to.y * GRID_INSIDE })
+        return boxes_of([std.f64.max(0.0, k.weight.to_f64()) for k in kids], [Pt { x: k.spot.x, y: k.spot.y } for k in kids], Pt { x: to.x * GRID_INSIDE, y: to.y * GRID_INSIDE })
     }
     let d = dough_of(kids, sides)
     while !d.done { d.step() }
@@ -71,7 +45,7 @@ priv fn filled(way: Packing, kids: Vec<Kid>, sides: Vec<Quad>) -> Vec<Form> {
 }
 priv fn dough_of(kids: Vec<Kid>, sides: Vec<Quad>) -> Dough {
     let around = [Pt { x: p.x * TISSUE_INSIDE, y: p.y * TISSUE_INSIDE } for p in corners_of(sides)]
-    knead(around, [Spot { x: k.spot.x * TISSUE_INSIDE, y: k.spot.y * TISSUE_INSIDE, r: k.spot.r * TISSUE_INSIDE } for k in kids], Vec.filled(kids.len(), 0u64))
+    knead(around, [Spot { x: k.spot.x * TISSUE_INSIDE, y: k.spot.y * TISSUE_INSIDE, r: k.spot.r * TISSUE_INSIDE } for k in kids])
 }
 
 /// The same as `fit`, but stops at `until` and goes on the next time. True once it fits.
@@ -148,7 +122,7 @@ pub fn DiskMap.is_on(m: DiskMap, d: Drawn, x: f64, y: f64) -> bool {
 
 /// Works out the other shape of the outermost cells: `rounds` are their usual places, and those not `kept` aren't there.
 /// `ready` is the tissue when it's known. A big one takes a few frames. True when they changed.
-pub fn DiskMap.mould_tops(mut m: DiskMap, way: Packing, rounds: Vec<Spot>, clans: Vec<u64>, kept: Vec<bool>, ready: Vec<Form>) -> bool {
+pub fn DiskMap.mould_tops(mut m: DiskMap, way: Packing, rounds: Vec<Spot>, clans: Vec<u64>, kept: Vec<bool>, ready: Land) -> bool {
     if way == .Round || rounds.len() != m.tops.len() || rounds.len() == 0 { return false }
     let n = rounds.len()
     let key = stirred_in(stirred_in(key_of(way, []), n), (m.half.x * 1.0e7).to_u64())
@@ -157,31 +131,31 @@ pub fn DiskMap.mould_tops(mut m: DiskMap, way: Packing, rounds: Vec<Spot>, clans
     if m.tops_shape.key == key && m.tops_shape.forms.len() == n { m.kneaded = .None; return false }
     let some: Vec<u64> = []
     for i in 0..n { if i >= kept.len() || kept[i] { some.push(i) } }
-    let made: Vec<Form> = []
-    if way == .Grid { made = boxes_of([std.f64.max(0.0, m.tops[i].weight.to_f64()) for i in some], [Pt { x: rounds[i].x, y: rounds[i].y } for i in some], if clans.len() == n { [clans[i] for i in some] } else { [] }, box_for(m.half)) }
-    else if all && ready.len() == n { made = ready.clone() }
+    let made = Land {}
+    if way == .Tissue && all && ready.forms.len() == n { made = ready.clone() }
     else {
         if m.kneading != key || m.kneaded is .None {
             m.kneading = key
-            m.kneaded = .Some(knead(corners_for(box_for(m.half)), into_box([rounds[i] for i in some], m.half), if clans.len() == n { [clans[i] for i in some] } else { Vec.filled(some.len(), 0u64) }))
+            m.kneaded = .Some(survey(way, [rounds[i] for i in some], [m.tops[i].weight.to_f64() for i in some], if clans.len() == n { [clans[i] for i in some] } else { [] }, m.half))
         }
         let from = std.perf.now_ns()
         let .Some(d) = std.mem.take(mut m.kneaded) else { return false }
         while !d.done && (m.now == 0 || std.perf.now_ns() - from < KNEAD_NS) { d.step() }
         if !d.done { m.kneaded = .Some(d); m.pending = true; return false }
-        made = d.forms()
+        made = d.land()
     }
     let part = m.along_(m.tops_turned, TURN_NS)
     let (old, same) = (m.tops_shape.forms.len() == n, m.tops_way == way)
     let next = Shaped { key }
     for _i in 0..n { next.forms.push(Form {}) }
-    for k in 0..some.len() { next.forms[some[k]] = made[k].clone() }
+    for k in 0..some.len() { next.forms[some[k]] = made.forms[k].clone() }
     if old && same { for i in 0..n {
         next.was.push(m.tops_shape.at(i, part))
         // What a filter takes away fades where it is.
         if next.forms[i].sides.len() == 0 { next.forms[i] = m.tops_shape.forms[i].clone() }
     } }
     m.tops_shape = move next
+    m.isles = made.isles.clone()
     m.tops_way = way
     m.tops_turned = if old && same { m.now } else { 0 }
     true
