@@ -29,10 +29,10 @@ pub fn Stroke.col(s: Stroke) -> i64 { (s.at & 0xFFFFu32).to_i64() - LEFT }
 pub fn Stroke.wide(s: Stroke) -> u64 { (s.at >> 16u32).to_u64() }
 priv fn stroke(row: u64, col: i64, wide: u64, slot: u32, tint: u32) -> Stroke { Stroke { row: row.to_u32(), at: (col + LEFT).to_u32() | (wide.to_u32() << 16u32), slot, tint } }
 
-/// Which letters are in the atlas. ASCII is there from the start.
+/// Which letters are in the atlas. ASCII is there from the start, and then the arrows and dots of the buttons.
 pub struct Letters {
     slots: Map<u32, u32> = Map.new<u32, u32>()
-    used: u32 = 96
+    used: u32 = 99
     fresh: Vec<u32> = []
 }
 /// Places in the atlas. The one after ASCII stands for letters that no longer fit.
@@ -185,6 +185,8 @@ pub const PAPER_W: f64 = 1.2648
 pub const PAPER_H: f64 = 1.0912
 /// How far a picture's corners are from the middle, in radii.
 pub const PIC_FIT: f64 = 0.92
+/// How much of a rectangle's width or height a picture takes.
+pub const BOX_FIT: f64 = 0.88
 /// The radius at which the paper fits, as a part of the window's shorter side.
 pub const PAGE_FIT: f64 = 0.677
 /// How wide a letter is and how high its row, at the size it's read at.
@@ -259,14 +261,15 @@ pub fn page_limit(p: Paper, span: f64) -> f64 {
 }
 
 /// Lays page `p` out in a cell at cx,cy. `span` is the window's shorter side, and `view` what panels leave.
-pub fn lay(p: Paper, cx: f64, cy: f64, r: f64, span: f64, view: Pane) -> Spread {
+/// `wide` and `high` are how far the cell goes to the sides and up, in radii, when it's a rectangle.
+pub fn lay(p: Paper, cx: f64, cy: f64, r: f64, span: f64, view: Pane, wide: f64 = 0.0, high: f64 = 0.0) -> Spread {
     let fit = span * PAGE_FIT
     let k = r / fit
     let paper = Pane { x: cx - r * PAPER_W / 2.0, y: cy - r * PAPER_H / 2.0, w: r * PAPER_W, h: r * PAPER_H }
     let s = Spread { paper, free: view }
     if p.pic_w > 0.0 {
         // Its corners reach the inside of the membrane, whatever its shape.
-        let scale = r * 2.0 * PIC_FIT / std.f64.hypot(p.pic_w, p.pic_h)
+        let scale = if wide > 0.0 { r * 2.0 * std.f64.min(wide * BOX_FIT / p.pic_w, high * BOX_FIT / p.pic_h) } else { r * 2.0 * PIC_FIT / std.f64.hypot(p.pic_w, p.pic_h) }
         s.pic = Pane { w: p.pic_w * scale, h: p.pic_h * scale, x: cx - p.pic_w * scale / 2.0, y: cy - p.pic_h * scale / 2.0 }
         return s
     }

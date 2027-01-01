@@ -91,17 +91,30 @@ pub fn Projects.pack(p: Projects) -> std.bytes.Bytes {
     b
 }
 
-/// Reads them back for the index as it is now. `.None` when one of them is gone, or the file is no good.
+/// Those that still have a place in `to`, or all of them when there's none for every project.
+priv fn Vectors.only(v: Vectors, to: Vec<u64>) -> Vectors {
+    let n = v.scales.len()
+    if n != to.len() || n == 0 { return v.clone() }
+    let long = v.cells.len() / n
+    let out = Vectors {}
+    for i in 0..n { if to[i] != NOWHERE { out.cells.push_bytes(v.cells.view_of()[i * long..(i + 1) * long]); out.scales.push(v.scales[i]) } }
+    out
+}
+
+/// Reads them back for the index as it is now, without those that are gone. `.None` when none are left, or the file is no good.
 pub fn Projects.unpack(raw: [u8], t: Tree) -> Option<Projects> {
     let e = Eye {}
     if e.whole(raw) != PROJECTS_MAGIC { return .None }
     let out = Projects {}
     let f = Finder {}
+    // Where each one is now. Some may be gone since, and everything else goes by these numbers.
+    let to: Vec<u64> = []
     for _i in 0..e.count(raw) {
         let path = e.text(raw)
         let (id, exact) = f.locate(t, path)
-        if !e.ok || !exact || id == NONE || t.in_sight(id) != id { return .None }
-        let q = Project { id, path, name: e.text(raw), bytes: t.total(id) }
+        if !e.ok { return .None }
+        let there = exact && id != NONE && t.in_sight(id) == id
+        let q = Project { id, path, name: e.text(raw), bytes: if there { t.total(id) } else { 0 } }
         q.kind = e.text(raw); q.host = e.text(raw); q.owner = e.text(raw); q.repository = e.text(raw); q.about = e.text(raw)
         q.kinds = e.short(raw)
         q.mine = e.flag(raw)
@@ -112,19 +125,23 @@ pub fn Projects.unpack(raw: [u8], t: Tree) -> Option<Projects> {
             let eco = eco_of(if b == 0 { 0u32 } else { raw[a].to_u32() })
             q.needs_.push(Need { eco, name: e.text(raw), want: e.text(raw), have: e.text(raw), dev: e.flag(raw) })
         }
-        out.list.push(move q)
+        to.push(if there { out.list.len() } else { NOWHERE })
+        if there { out.list.push(move q) }
     }
     for _i in 0..e.count(raw) {
         let l = Link { user: e.short(raw), used: e.short(raw), weight: e.share(raw), cost: e.share(raw) }
-        if l.user.to_u64() >= out.list.len() || l.used.to_u64() >= out.list.len() { return .None }
-        out.links.push(l)
+        if l.user.to_u64() >= to.len() || l.used.to_u64() >= to.len() { return .None }
+        let (a, b) = (to[l.user.to_u64()], to[l.used.to_u64()])
+        if a != NOWHERE && b != NOWHERE { l.user = a.to_u32(); l.used = b.to_u32(); out.links.push(l) }
     }
     for _i in 0..e.count(raw) {
         let (user, used, line) = (e.short(raw), e.short(raw), e.whole(raw))
-        if user.to_u64() >= out.list.len() || used.to_u64() >= out.list.len() { return .None }
-        out.proofs.push(Proof { user, used, line, file: e.text(raw), name: e.text(raw), want: e.text(raw), have: e.text(raw), dev: e.flag(raw) })
+        if user.to_u64() >= to.len() || used.to_u64() >= to.len() { return .None }
+        let p = Proof { user, used, line, file: e.text(raw), name: e.text(raw), want: e.text(raw), have: e.text(raw), dev: e.flag(raw) }
+        let (a, b) = (to[user.to_u64()], to[used.to_u64()])
+        if a != NOWHERE && b != NOWHERE { p.user = a.to_u32(); p.used = b.to_u32(); out.proofs.push(move p) }
     }
-    out.vectors = e.vectors(raw)
+    out.vectors = e.vectors(raw).only(to)
     if !e.ok || e.at != raw.len() || out.list.len() == 0 { return .None }
     out.packages = group_packages(asked_for(out.list))
     .Some(move out)

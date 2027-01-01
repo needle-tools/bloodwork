@@ -536,8 +536,14 @@ priv fn kind_names(kinds: u32) -> str {
     out
 }
 
+/// Where everything was the last time, so the next list changes only what it has to.
+pub struct Ground { at: Map<str, u64> = Map.new<str, u64>(), groups: Vec<Group> = [], radii: Vec<f64> = [] }
+
 /// Finds the clusters, lays them out and routes the wires.
-pub fn place_projects(mut all: Projects, root: str, size: f64) {
+pub fn place_projects(mut all: Projects, root: str, size: f64) { let ground = Ground {}; place_again(mut all, root, size, mut ground) }
+
+/// The same, with everything near where it was.
+pub fn place_again(mut all: Projects, root: str, size: f64, mut ground: Ground) {
     let n = all.list.len()
     if n == 0 { return }
     let facts: Vec<Facts> = []
@@ -557,7 +563,12 @@ pub fn place_projects(mut all: Projects, root: str, size: f64) {
     let ties: Vec<Tie> = []
     for l in all.links { ties.push(Tie { a: l.user.to_u64(), b: l.used.to_u64(), weight: l.weight, cost: l.cost }) }
     all.clusters = find_clusters(facts, ties, kindred(all.vectors))
-    all.groups = arrange_clusters(all.clusters, radii, ties)
+    let was: Vec<u64> = all.list.map({ p => ground.at.get(p.path) ?? NOWHERE })
+    let kept = settle_groups(all.clusters, radii, ties, ground.groups, ground.radii, was)
+    all.groups = if kept is .Some(g) { g.clone() } else { arrange_clusters(all.clusters, radii, ties) }
+    ground.at.clear()
+    for i in 0..n { ground.at.insert(all.list[i].path.clone(), i) }
+    ground.groups = all.groups.clone(); ground.radii = radii.clone()
     all.lay_out()
     all.tissue = land_of(.Tissue, all.spots.map({ k => k.spot }), all.spots.map({ k => k.weight.to_f64() }), all.clans(), all.half)
 }

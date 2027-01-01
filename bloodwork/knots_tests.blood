@@ -1,0 +1,55 @@
+namespace bloodwork
+
+priv fn level(y: f64) -> Vec<Pt> { [Pt { x: k.to_f64() * 20.0, y } for k in 0..41] }
+
+test "both buttons are beside the line, one towards each end, and read from left to right" {
+    for turned in [false, true] {
+        let line = level(300.0)
+        if turned { line.reverse() }
+        let two = knob_tracks(line, 400.0, (90.0, 120.0), 800.0, 600.0)
+        for k in two {
+            for p in k.0 { assert std.f64.abs(p.y - 283.0) < 0.01 }
+            assert k.0[0].x < k.0[k.0.len() - 1].x
+        }
+        // The first is on the side where the line starts, and its arrow points there.
+        assert two[0].1 == turned && two[1].1 == !turned
+        let (left, right) = if turned { (1u64, 0u64) } else { (0u64, 1u64) }
+        assert two[left].0[two[left].0.len() - 1].x < 400.0 - KNOB_H / 2.0 && two[right].0[0].x > 400.0 + KNOB_H / 2.0
+    }
+}
+
+test "buttons follow a bend, and stay inside the window" {
+    let arc: Vec<Pt> = [Pt { x: 400.0 + 200.0 * std.f64.cos(k.to_f64() * 0.05), y: 300.0 + 200.0 * std.f64.sin(k.to_f64() * 0.05) } for k in 0..60]
+    let two = knob_tracks(arc, 300.0, (90.0, 90.0), 800.0, 600.0)
+    for k in two { for p in k.0 { let off = std.f64.abs(std.f64.hypot(p.x - 400.0, p.y - 300.0) - 200.0); assert off > 15.0 && off < 19.0 } }
+    for k in knob_tracks(level(4.0), 10.0, (140.0, 140.0), 800.0, 600.0) { for p in k.0 { assert p.x >= 9.0 && p.y >= 9.0 } }
+}
+
+test "a path that's too long keeps its start and its name" {
+    assert short_path("a/b.json", 20) == "a/b.json"
+    let s = short_path("made-up/projects/one/Packages/manifest.json:13", 30)
+    assert s.char_count() == 30 && s.starts_with("made-up") && s.ends_with("manifest.json:13")
+    assert short_path("ä".repeat(40), 11).char_count() == 11
+}
+
+test "the pointer on a connection brings two buttons, and can go over to them" {
+    let s = busy_map(3)
+    s.headless = true
+    let _first = s.tie_up(1.0e9)
+    let (x, y) = (0.0f64, 0.0f64)
+    for a in 0..120 { for b in 0..120 { if x == 0.0 && s.wire_at(a.to_f64() * 10.0, b.to_f64() * 10.0) == .Some(1) { x = a.to_f64() * 10.0; y = b.to_f64() * 10.0 } } }
+    assert x > 0.0
+    s.point(x.to_f32(), y.to_f32())
+    assert s.wire == .Some(1) && s.knots.list.len() == 2 && s.knots.over == NOWHERE
+    let goes: Vec<u32> = []
+    for i in 0..2 {
+        let p = s.knots.list[i].track[s.knots.list[i].track.len() / 2]
+        s.point(p.x.to_f32(), p.y.to_f32())
+        assert s.wire == .Some(1) && s.knots.over == i
+        if s.knots.list[i].go is .GoTo(id) { goes.push(id) }
+    }
+    goes.sort()
+    assert goes == [1u32, 3u32]
+    s.point(2.0, 2.0)
+    assert s.wire is .None && s.knots.list.len() == 0
+}

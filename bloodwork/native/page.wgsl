@@ -48,6 +48,10 @@ struct PlateOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @locatio
 @vertex fn plate_v(@builtin(vertex_index) v: u32) -> PlateOut {
   let k = 512u + v / 6u * 2u; let q = corner(v % 6u);
   let box = nums[k]; let half_ = (box.zw - box.xy) * 0.5;
+  if (nums[k + 1u].w > 7.5) {
+    // A letter that's turned: its middle, the way it goes and how high it is.
+    let o = q * box.w * vec2f(0.25, 0.5); let c = cos(box.z); let s = sin(box.z);
+    return PlateOut(clip(box.xy + vec2f(o.x * c - o.y * s, o.x * s + o.y * c)), q, k); }
   return PlateOut(clip((box.xy + box.zw) * 0.5 + q * half_), q * half_, k); }
 @fragment fn plate_f(in: PlateOut) -> @location(0) vec4f { return plate_ink(in); }
 @fragment fn plate_card_f(in: PlateOut) -> @location(0) vec4f { return on_screen(plate_ink(in)); }
@@ -55,20 +59,24 @@ fn plate_ink(in: PlateOut) -> vec4f {
   let box = nums[in.k]; let about = nums[in.k + 1u]; let half_ = (box.zw - box.xy) * 0.5;
   let uv = in.p / (half_ * 2.0) + 0.5;
   let shot = textureSampleBias(picture, flat_, uv, about.z);
+  let slot = u32(about.z); let letter = textureSampleBias(letters, flat_, (vec2f(f32(slot % 32u), f32(slot / 32u)) + in.p * 0.5 + 0.5) / 32.0, -0.35).r;
   let tint = hex(u32(about.x)); let kind = u32(about.w);
-  if (kind == 0u) {
+  if (kind == 8u) { return vec4f(tint, about.y * letter); }
+  // In a rectangle the same goes up to its sides: 0 in the middle, 1 at the nearest side.
+  let inset = min(half_.x - abs(in.p.x), half_.y - abs(in.p.y)) / min(half_.x, half_.y); let boxed = steps(0.025, 0.12, inset);
+  if (kind == 0u || kind == 5u) {
     // A stain that takes in the middle of the cell, with a little of its grain.
-    let far = length(in.p) / half_.x;
+    let far = select(length(in.p) / half_.x, 1.0 - inset, kind == 5u);
     let grain = textureSampleLevel(specimen, round_, uv * 1.7, 1.0).r - 0.502;
-    return vec4f(tint * (1.0 + grain * 0.10 - 0.16 * far * far), about.y * (1.0 - steps(0.845, 0.975, far))); }
-  if (kind == 4u) {
+    return vec4f(tint * (1.0 + grain * 0.10 - 0.16 * far * far), about.y * select(1.0 - steps(0.845, 0.975, far), boxed, kind == 5u)); }
+  if (kind == 4u || kind == 6u) {
     // The picture once more, over all of the cell and far out of focus.
     let size = vec2f(textureDimensions(picture)); let way = size / min(size.x, size.y);
-    let lod = f32(textureNumLevels(picture)) - 4.0; let at = in.p / (half_ * 2.0) / way * 0.9 + 0.5; let step = 0.09 / way;
+    let lod = f32(textureNumLevels(picture)) - 4.0; let at = in.p / (half_ * 2.0) / way * vec2f(0.9) * select(vec2f(1.0), half_ / max(half_.x, half_.y), kind == 6u) + 0.5; let step = 0.09 / way;
     var sum = vec4f(0.0);
     for (var i = 0u; i < 9u; i++) { sum += textureSampleLevel(picture, flat_, at + (vec2f(f32(i % 3u), f32(i / 3u)) - 1.0) * step, max(lod, 0.0)); }
-    let far = length(in.p) / half_.x; let c = sum.rgb / max(sum.a, 0.004);
-    return vec4f(light(min(c, vec3f(1.0))) * (0.42 - 0.14 * far * far), sum.a / 9.0 * about.y * (1.0 - steps(0.86, 0.965, far))); }
+    let far = select(length(in.p) / half_.x, 1.0 - inset, kind == 6u); let c = sum.rgb / max(sum.a, 0.004);
+    return vec4f(light(min(c, vec3f(1.0))) * (0.42 - 0.14 * far * far), sum.a / 9.0 * about.y * select(1.0 - steps(0.86, 0.965, far), boxed, kind == 6u)); }
   if (kind == 1u) {
     let round = min(half_.x, half_.y) * 0.035; let from_c = abs(in.p) - half_ + round;
     let edge = round - length(max(from_c, vec2f(0.0))) - min(max(from_c.x, from_c.y), 0.0);

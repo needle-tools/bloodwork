@@ -20,7 +20,8 @@ pub const WHOLE_PIC: u64 = 2048
 pub struct Sheet { path: str = "", paper: Paper = Paper {}, stamp: i64 = 0, born: u64 = 0, used: u64 = 0, asked: u64 = 0, next: i64 = 0, fine: bool = false }
 
 /// A page in view: where it lies in `App.desk`, its cell, how much of it is there, and its layout.
-pub struct Shown_ { pub at: u64, pub part: f64, pub cx: f64, pub cy: f64, pub r: f64, pub folder: u32, pub name: str, pub lay: Spread }
+/// `clear` is how sharp its picture is, and `wide` and `high` are only there in a rectangle.
+pub struct Shown_ { pub at: u64, pub part: f64, pub clear: f64, pub wide: f64, pub high: f64, pub cx: f64, pub cy: f64, pub r: f64, pub folder: u32, pub name: str, pub lay: Spread }
 
 /// A name on a page, or a note in a cell that has none.
 pub struct NameTag { pub key: u64, pub text: str, pub x: f64, pub y: f64, pub w: f64, pub alpha: f64, pub page: u64, pub row: u64, pub note: bool = false }
@@ -31,7 +32,7 @@ pub const HEADING_H: f64 = 22.0
 pub struct Heading_ { pub path: str = "", pub name: str = "", pub about: str = "", pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub alpha: f64 = 0.0 }
 
 /// The file that's being looked at, and where on the map it was in the last frame.
-pub struct Held { folder: u32 = 0, name: str = "", spot: Spot = Spot {} }
+pub struct Held { on: bool = false, folder: u32 = 0, name: str = "", spot: Spot = Spot {}, near: bool = false }
 
 /// A file the view is on its way to, and a line in it. 0 is all of it.
 pub struct Aim { folder: u32 = 0, name: str = "", path: str = "", line: u64 = 0, near: bool = false }
@@ -130,6 +131,11 @@ pub fn run_pages(study: Gate<Study>) needs { LexSys, DesktopSys, EventSys, std.s
     }
 }
 
+/// Whether cells are rectangles, or nearly.
+pub fn App.boxed(s: App) -> bool { s.map().form < -0.5 }
+/// How big a cell is for a picture: as a circle of the same size, and for a long rectangle less than that.
+priv fn App.size_of(s: App, d: Drawn) -> f64 { if s.boxed() { d.r * std.f64.min(1.6, std.f64.sqrt(d.reach.x * d.reach.y)) } else { d.r } }
+
 pub fn App.span(s: App) -> f64 { std.f64.min(s.map().w, s.map().h) }
 
 /// What the panels leave of the window.
@@ -146,13 +152,14 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Gate<Study>) nee
     let span = s.span()
     let view = view_of(s.map())
     // The map of an old commit has the folders of that day, but what's in the files is from today.
-    if s.reel.what is .Past(_) || !s.settings.contents { s.open.clear(); s.tags.clear(); s.heading_ = Heading_ {}; s.held = Held {}; s.send_pages(); return }
+    if s.reel.what is .Past(_) || !s.settings.contents { s.open.clear(); s.tags.clear(); s.heading_ = Heading_ {}; s.held = s.looked_at(t); s.send_pages(); return }
     let near: Vec<(u64, f64)> = []
     for i in 0..s.map().cells.len() {
         let d = s.map().cells[i]
-        if d.id != LEAF || d.leaf == NONE || d.r <= span * 0.045 || d.alpha <= 0.2 { continue }
+        let big = s.size_of(d)
+        if d.id != LEAF || d.leaf == NONE || big <= span * 0.045 || d.alpha <= 0.2 { continue }
         if d.r <= span * 0.08 { let .Some(f) = s.map().leaf(d) else { continue }; if sort_for(f.name) == .Text { continue } }
-        near.push((i, d.r))
+        near.push((i, big))
     }
     near.sort_by_key({ n => -(n.1 * 16.0).to_i64() })
     s.open.clear()
@@ -174,30 +181,33 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Gate<Study>) nee
         s.desk[at].used = s.clock
         if DesktopSys.page_lost(at.to_u32()) == 1 { s.desk[at].asked = 0; s.desk[at].stamp = 0; s.desk[at].born = 0 }
         // When something changed on the disk, it may have been this file.
-// A picture is read again when its cell got much bigger or smaller, and what's there stays until then.
+        // A picture is read again when its cell got much bigger or smaller, and what's there stays until then.
         let shot = sort_for(path) != .Text
-        let fine = if s.desk[at].fine { d.r > span * 0.11 } else { d.r > span * 0.2 }
+        let big = s.size_of(d)
+        let fine = if s.desk[at].fine { big > span * 0.11 } else { big > span * 0.2 }
         let other = shot && fine != s.desk[at].fine && s.desk[at].asked != 0
         s.desk[at].fine = fine
         if other || s.desk[at].asked != version + 1 { s.desk[at].asked = version + 1; ask.push(PageAsk { path, stamp: if other { 0 } else { s.desk[at].stamp }, most: if shot { if fine { WHOLE_PIC } else { SMALL_PIC } } else if s.settings.wrap { PAGE_WRAP } else { PAGE_WIDE } }) }
         let p = s.desk[at]
         if p.born == 0 { continue }
-        let part = if p.paper.note != "" { 0.0 } else { (if p.paper.pic_w > 0.0 { picture_part(d.r, span) } else { page_part(d.r, span) }) * d.alpha * (if s.headless { 1.0 } else { smooth((s.clock - p.born).to_f64() / FOCUS_NS.to_f64()) }) }
+        let part = if p.paper.note != "" { 0.0 } else { (if p.paper.pic_w > 0.0 { picture_part(big, span) } else { page_part(d.r, span) }) * d.alpha * (if s.headless { 1.0 } else { smooth((s.clock - p.born).to_f64() / FOCUS_NS.to_f64()) }) }
         if !s.headless && s.clock - p.born < FOCUS_NS { s.fading = true }
         // Its name moves up to the outline, as it does for a folder that opens.
         if s.mode == .Disk { s.disk.cells[n.0].open = part } else { s.graph.cells[n.0].open = part }
-        let lay_ = lay(p.paper, d.x, d.y, d.r, span, view)
-        s.open.push(Shown_ { at, part, cx: d.x, cy: d.y, r: d.r, folder: d.up, name: file.name.clone(), lay: lay_ })
+        let (wide, high): (f64, f64) = if s.boxed() { (d.reach.x, d.reach.y) } else { (0.0, 0.0) }
+        let lay_ = lay(p.paper, d.x, d.y, d.r, span, view, wide, high)
+        let clear = if s.headless { 1.0 } else { smooth((s.clock - p.born).to_f64() / FOCUS_NS.to_f64()) }
+        s.open.push(Shown_ { at, part, clear, cx: d.x, cy: d.y, r: d.r, wide, high, folder: d.up, name: file.name.clone(), lay: lay_ })
     }
     // Only the page in the middle has a strip and a title.
     let mid = s.page_at(view.x + view.w / 2.0, view.y + view.h / 2.0) ?? NOWHERE
     for i in 0..s.open.len() { if i != mid { s.open[i].lay.rail = 0.0 } }
-    s.held = Held {}
+    s.held = s.looked_at(t)
     if mid != NOWHERE {
         if s.open[mid].r > span * 0.24 {
             let (folder, name) = (s.open[mid].folder, s.open[mid].name.clone())
             let there = s.spot_of(t, folder, name)
-            if there is .Some(spot) { s.held = Held { folder, name, spot } }
+            if there is .Some(spot) { s.held = Held { on: true, folder, name, spot, near: true } }
         }
     }
     if ask.len() > 0 {
@@ -216,14 +226,40 @@ pub fn App.open_pages(mut s: App, t: Tree, version: u64, study: Gate<Study>) nee
     s.name_pages(view, mid)
 }
 
-/// Keeps the open file where it is on screen while the map around it is arranged again.
+/// What the view stays on while everything around it moves: what's selected, or what's in the middle. Nothing while all of it is in view.
+pub fn App.looked_at(mut s: App, t: Tree) -> Held {
+    let m = s.map()
+    if s.flying || s.reel.what != .Nothing || m.at_home() { return Held {} }
+    let found: Option<u64> = .None
+    if s.selected != 0u32 && s.selected != NONE {
+        for i in 0..m.cells.len() {
+            let d = m.cells[i]
+            let mine = if s.has_file() { d.id == LEAF && d.up == s.selected && (if m.leaf(d) is .Some(f) { f.name == s.file } else { false }) } else { d.id == s.selected }
+            if mine && d.x > m.left && d.x < m.w - m.right && d.y > m.top && d.y < m.h - m.bottom { found = .Some(i); break }
+        }
+    }
+    if found is .None { found = m.hit(m.cx() + (m.left - m.right) / 2.0, m.cy() + (m.top - m.bottom) / 2.0) }
+    let .Some(i) = found else { return Held {} }
+    let d = m.cells[i]
+    let name = if d.id == LEAF { if m.leaf(d) is .Some(f) { f.name } else { "" } } else { "" }
+    let folder = if d.id == LEAF || d.id == FILES || d.id == REST { d.up } else { d.id }
+    if folder == NONE || folder == 0u32 { return Held {} }
+    let near = d.r > s.span() * 0.5
+    let there = s.spot_of(t, folder, name)
+    let .Some(spot) = there else { return Held {} }
+    Held { on: true, folder, name, spot, near }
+}
+
+/// Keeps what someone looks at where it is on screen while the map around it is arranged again.
 pub fn App.hold_page(mut s: App, t: Tree, version: u64) {
-    if s.held.name == "" || s.flying || s.reel.what != .Nothing { return }
+    if !s.held.on || s.flying || s.reel.what != .Nothing { return }
     let (folder, name, was) = (s.held.folder, s.held.name.clone(), s.held.spot)
     let there = s.spot_of(t, folder, name)
     let .Some(now) = there else { s.held = Held {}; return }
     if now.x == was.x && now.y == was.y && now.r == was.r { return }
     s.held.spot = now
+    // What's smaller than the view may change its size there.
+    if !s.held.near { was.r = now.r }
     if s.mode == .Disk { s.disk.keep_hold(was, now); s.disk.layout(t, version) } else { s.graph.keep_hold(was, now); s.graph.layout(t, version) }
 }
 
@@ -231,7 +267,7 @@ pub fn App.hold_page(mut s: App, t: Tree, version: u64) {
 pub fn App.put_page(mut s: App, mut g: PageRead) needs { DesktopSys } {
     let at = if g.card { NOWHERE } else { s.desk.find_index({ p => p.path == g.path }) ?? NOWHERE }
     if at == NOWHERE && !(g.card && s.flown.path == g.path) { DesktopSys.drop_picture(g.paper.picture); return }
-    if !s.lettered { s.lettered = true; DesktopSys.page_letters(96u32, []) }
+    s.letter()
     DesktopSys.put_page(if g.card { CARD_SLOT } else { at.to_u32() }, g.paper.strokes, g.paper.picture)
     g.paper.picture = 0
     // The GPU has them now.
@@ -241,6 +277,9 @@ pub fn App.put_page(mut s: App, mut g: PageRead) needs { DesktopSys } {
     s.desk[at].stamp = g.stamp
     if s.desk[at].born == 0 { s.desk[at].born = if s.clock > 0 { s.clock } else { 1 } }
 }
+
+/// Draws the letters every page needs, and those only buttons have.
+priv fn App.letter(mut s: App) needs { DesktopSys } { if !s.lettered { s.lettered = true; DesktopSys.page_letters(96u32, [0x2190u32, 0x2192u32, 0x2026u32]) } }
 
 /// Gives a place's memory back.
 pub fn App.settle_page(mut s: App, at: u64) needs { DesktopSys } { DesktopSys.put_page(at.to_u32(), [], 0) }
@@ -262,7 +301,8 @@ pub fn Drawing.lane(mut d: Drawing, l: Lane, letter: f64, rows: u64, step: f64, 
     at
 }
 
-pub fn App.send_pages(s: App) needs { DesktopSys } {
+pub fn App.send_pages(mut s: App) needs { DesktopSys } {
+    if s.knots.list.len() > 0 { s.letter(); if DesktopSys.page_lost(KNOB_SLOT) == 1 { DesktopSys.put_page(KNOB_SLOT, [], 0) } }
     let d = Drawing {}
     for n in 0..s.open.len() {
         // The biggest is on top.
@@ -273,9 +313,12 @@ pub fn App.send_pages(s: App) needs { DesktopSys } {
         let l = o.lay
         // It comes into focus as it gets closer.
         let blur = (1.0 - o.part) * 3.0
-        d.plate(slot, Pane { x: o.cx - o.r, y: o.cy - o.r, w: o.r * 2.0, h: o.r * 2.0 }, PAPER_TINT, o.part * 0.94, 0.0, 0.0)
+        let boxed = o.wide > 0.0
+        let (half_w, half_h) = if boxed { (o.r * o.wide, o.r * o.high) } else { (o.r, o.r) }
+        let whole = Pane { x: o.cx - half_w, y: o.cy - half_h, w: half_w * 2.0, h: half_h * 2.0 }
+        d.plate(slot, whole, PAPER_TINT, o.part * 0.94, 0.0, if boxed { 5.0 } else { 0.0 })
         // Around a picture its own colours go on, out of focus.
-        if p.pic_w > 0.0 { d.plate(slot, Pane { x: o.cx - o.r, y: o.cy - o.r, w: o.r * 2.0, h: o.r * 2.0 }, 0u32, o.part, 0.0, 4.0); d.plate(slot, l.pic, 0u32, o.part * s.pictured(s.desk[o.at].path), blur, 1.0); continue }
+        if p.pic_w > 0.0 { d.plate(slot, whole, 0u32, o.part, 0.0, if boxed { 6.0 } else { 4.0 }); d.plate(slot, l.pic, 0u32, o.part * s.pictured(s.desk[o.at].path), (1.0 - o.clear) * 3.0, 1.0); continue }
         if p.rows == 0 { continue }
         let sheet = d.lane(l.sheet, l.sheet.pitch * LETTER, l.grid.rows, l.grid.step * l.sheet.pitch, l.letters, o.part, blur)
         for run in l.parts(p.rows) {
@@ -297,6 +340,7 @@ pub fn App.send_pages(s: App) needs { DesktopSys } {
         }
     }
     s.send_card(mut d)
+    s.knot_letters(mut d)
     DesktopSys.set_pages(d.lanes, d.plates, d.steps)
 }
 
@@ -372,10 +416,18 @@ pub fn App.go_row(mut s: App, i: u64, row: u64, fly: bool) {
     s.set_cam(to)
 }
 
+/// How big a file's cell is on screen when all of the file is in view. A picture fills its rectangle, so that has to fit.
+pub fn App.whole_r(s: App, name: str, reach: Pt) -> f64 {
+    let r = s.span() * PAGE_FIT
+    if !s.boxed() || sort_for(name) == .Text { return r }
+    let view = view_of(s.map())
+    std.f64.min(r, std.f64.min(view.w * 0.47 / reach.x, view.h * 0.47 / reach.y))
+}
+
 /// Shows an open page whole.
-pub fn App.frame_page(mut s: App, cx: f64, cy: f64, r: f64) {
+pub fn App.frame_page(mut s: App, cx: f64, cy: f64, r: f64, whole: f64) {
     let m = s.map()
-    let zoom = m.cam.zoom * s.span() * PAGE_FIT / r
+    let zoom = m.cam.zoom * whole / r
     let to = m.centred(m.cam.x + (cx - m.cx()) / m.cam.zoom, m.cam.y + (cy - m.cy()) / m.cam.zoom, zoom)
     s.fly_to(to)
 }
@@ -385,13 +437,13 @@ pub fn App.step_in(mut s: App, x: f64, y: f64) -> bool {
     let m = s.map()
     let .Some(i) = s.cell_at(x, y) else { return false }
     let d = m.cells[i]
-    if m.leaf(d) is .None { return false }
-    let whole = s.span() * PAGE_FIT
-    if d.r < whole * 0.9 { s.frame_page(d.x, d.y, d.r); return true }
+    let .Some(file) = m.leaf(d) else { return false }
+    let whole = s.whole_r(file.name, d.reach)
+    if d.r < whole * 0.9 { s.frame_page(d.x, d.y, d.r, whole); return true }
     let .Some(k) = s.page_at(x, y) else { return true }
     let l = s.open[k].lay
     let p = s.desk[s.open[k].at].paper
-    if p.rows == 0 || l.letters >= 1.0 { s.frame_page(d.x, d.y, d.r); return true }
+    if p.rows == 0 || l.letters >= 1.0 { s.frame_page(d.x, d.y, d.r, whole); return true }
     let col = whole_part((x - l.sheet.x) / (l.grid.step * l.sheet.pitch), l.grid.cols)
     let row = col * l.grid.rows + whole_part((y - l.sheet.y) / l.sheet.pitch, l.grid.rows)
     s.go_row(k, if row < p.rows { row } else { p.rows - 1 }, true)
@@ -427,7 +479,7 @@ pub fn App.show_file(mut s: App, t: Tree, name: str) -> bool {
     let at = s.selected
     let there = s.spot_of(t, at, name)
     let .Some(p) = there else { return false }
-    let to = s.map().centred(p.x, p.y, s.span() * PAGE_FIT / p.r)
+    let to = s.map().centred(p.x, p.y, s.whole_r(name, s.map().found) / p.r)
     s.fly_to(to)
     s.arrive()
     s.file = name.clone(); s.file_of = at
@@ -482,7 +534,7 @@ pub fn App.take_aim(mut s: App, t: Tree) -> bool {
         if s.map().leaves_of(a.folder) is .None { return false }
         let there = s.spot_of(t, a.folder, a.name)
         let .Some(p) = there else { s.aim = Aim {}; return true }
-        let to = s.map().centred(p.x, p.y, s.span() * PAGE_FIT / p.r)
+        let to = s.map().centred(p.x, p.y, s.whole_r(a.name, s.map().found) / p.r)
         s.fly_to(to)
         s.aim.near = true
         if a.line == 0 { s.aim = Aim {} }

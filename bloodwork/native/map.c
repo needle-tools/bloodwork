@@ -26,14 +26,14 @@ typedef struct { float v[4]; } Quad;
 _Static_assert(sizeof(Cell) == 96 && sizeof(Wire) == 80 && sizeof(Mark) == 32 && sizeof(Tile) == 48, "layout shared with Blood and the shader");
 
 enum { TURN_NS = 620000000 };      // from one specimen to the next, and into focus again
-enum { FRAME = 64 };              // bytes of `Frame` in the shader
+enum { FRAME = 80 };              // bytes of `Frame` in the shader
 enum { CELLS, WIRES, MARKS, SHAPES, KERNELS, TILES, IDS, LISTS };
 static const uint32_t SIZE[LISTS] = { sizeof(Cell), sizeof(Wire), sizeof(Mark), sizeof(Quad), sizeof(Quad), sizeof(Tile), 4 };
 typedef struct { void *data; uint64_t count, room; WGPUBuffer buf; uint64_t buf_bytes; } List;
 
 static struct {
     List list[LISTS];
-    float map_w, map_h, zoom, detail, optics, rims, grown, form;
+    float map_w, map_h, zoom, detail, optics, rims, grown, form, probe[3];
     uint64_t under;
     WGPUDevice device;
     WGPUTextureFormat format;
@@ -592,6 +592,7 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         fit_prior(left > 0.0f);
         M.panes[0] = M.turned; M.panes[1] = M.away;
         frame[2] = scale; frame[11] = 0; frame[14] = left; frame[15] = M.form;
+        memcpy(frame + 16, M.probe, sizeof M.probe);
         wgpuQueueWriteBuffer(queue, M.frame, 0, frame, sizeof frame);
         frame[2] = scale * 0.5f; frame[11] = 1;
         wgpuQueueWriteBuffer(queue, M.below, 0, frame, sizeof frame);
@@ -728,6 +729,11 @@ void bloodwork_map_set(const Cell *cells, uint64_t cell_count, const Wire *wires
     ui_gpu_set_layer_hook(layer, NULL);
 }
 
+// Where the line under the pointer swells, and how much.
+void bloodwork_map_probe(float x, float y, float much) {
+    if (M.probe[0] != x || M.probe[1] != y || M.probe[2] != much) M.dirty = true;
+    M.probe[0] = x; M.probe[1] = y; M.probe[2] = much;
+}
 void bloodwork_map_look(float optics, float rims, float grown, float form) { M.optics = optics; M.rims = rims; M.grown = grown; M.form = form; M.dirty = true; }
 
 // Sockets, bumps and nuclei. They stay until the projects change.

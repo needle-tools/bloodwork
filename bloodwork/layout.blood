@@ -320,6 +320,75 @@ pub fn group_of(which: u64, c: Cluster, radii: Vec<f64>, ties: Vec<Tie>) -> Grou
     Group { cluster: which, x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0, w: x1 - x0, h: y1 - y0, nodes }
 }
 
+/// Clusters that are still the same stay where they are, and the others go as near to their old place as they fit.
+/// `was` says which project each one was in `radii_before`. `.None` when so much changed that it's better to start over.
+pub fn settle_groups(clusters: Vec<Cluster>, radii: Vec<f64>, ties: Vec<Tie>, before: Vec<Group>, radii_before: Vec<f64>, was: Vec<u64>) -> Option<Vec<Group>> {
+    if before.len() == 0 { return .None }
+    let (home, now): (Vec<u64>, Vec<u64>) = (Vec.filled(radii_before.len(), NOWHERE), Vec.filled(radii_before.len(), NOWHERE))
+    for g in 0..before.len() { for n in before[g].nodes { home[n.ix] = g } }
+    for i in 0..was.len() { if was[i] != NOWHERE { now[was[i]] = i } }
+    let taken: Vec<bool> = Vec.filled(before.len(), false)
+    let out: Vec<Group> = []
+    // Those that need a new place, and where they'd like to be.
+    let loose: Vec<(u64, Pt)> = []
+    for k in 0..clusters.len() {
+        let c = clusters[k]
+        let votes: Map<u64, u64> = Map.new<u64, u64>()
+        let (best, most) = (NOWHERE, 0u64)
+        for i in c.members {
+            if was[i] == NOWHERE { continue }
+            let g = home[was[i]]
+            if g == NOWHERE || taken[g] { continue }
+            let many = (votes.get(g) ?? 0) + 1
+            votes.insert(g, many)
+            if many > most { most = many; best = g }
+        }
+        if best == NOWHERE || most * 2 < before[best].nodes.len() { loose.push((k, Pt {})); out.push(group_of(k, c, radii, ties)); continue }
+        taken[best] = true
+        let same = most == c.members.len() && most == before[best].nodes.len()
+        if same { for i in c.members { if std.f64.abs(radii[i] / radii_before[was[i]] - 1.0) > 0.12 { same = false; break } } }
+        if same {
+            let g = before[best].clone()
+            g.cluster = k
+            for n in mut g.nodes { n.ix = now[n.ix] }
+            out.push(move g)
+        } else {
+            loose.push((k, Pt { x: before[best].x, y: before[best].y }))
+            out.push(group_of(k, c, radii, ties))
+        }
+    }
+    if loose.len() * 3 > clusters.len() { return .None }
+    loose.sort_by_key({ l => -(out[l.0].w * out[l.0].h).to_i64() })
+    let placed: Vec<u64> = []
+    for k in 0..out.len() { if !loose.any({ l => l.0 == k }) { placed.push(k) } }
+    for l in loose {
+        let (w, h) = (out[l.0].w, out[l.0].h)
+        let spots: Vec<Pt> = [l.1]
+        for p in placed {
+            let o = out[p]
+            let (dx, dy) = ((o.w + w) / 2.0 + GUT, (o.h + h) / 2.0 + GUT)
+            for sign in [-1.0f64, 1.0f64] { for align in [-1.0f64, 0.0f64, 1.0f64] {
+                spots.push(Pt { x: o.x + sign * dx, y: o.y + align * (o.h - h) / 2.0 })
+                spots.push(Pt { x: o.x + align * (o.w - w) / 2.0, y: o.y + sign * dy })
+            } }
+        }
+        let (least, to) = (std.f64.INFINITY, l.1)
+        for p in spots {
+            let far = std.f64.hypot(p.x - l.1.x, p.y - l.1.y)
+            if far >= least { continue }
+            if placed.any({ q => std.f64.abs(p.x - out[q].x) < (w + out[q].w) / 2.0 + GUT - 0.001 && std.f64.abs(p.y - out[q].y) < (h + out[q].h) / 2.0 + GUT - 0.001 }) { continue }
+            least = far; to = p
+        }
+        let (sx, sy) = (to.x - out[l.0].x, to.y - out[l.0].y)
+        out[l.0].x = to.x; out[l.0].y = to.y
+        for n in mut out[l.0].nodes { n.x += sx; n.y += sy }
+        placed.push(l.0)
+    }
+    .Some(out)
+}
+/// How far clusters that were put in later are from the others. Some of the first are closer together.
+priv const GUT: f64 = 24.0
+
 /// Lays out every cluster, then puts clusters that are linked next to each other.
 pub fn arrange_clusters(clusters: Vec<Cluster>, radii: Vec<f64>, ties: Vec<Tie>) -> Vec<Group> {
     let groups: Vec<Group> = []
@@ -427,6 +496,9 @@ pub struct Curve {
     pub to: u64
     pub p: [Pt; 4]
     pub bow: Pt = Pt {}
+    /// The ports it goes from and to.
+    pub start: u64 = 0
+    pub end: u64 = 0
 }
 
 pub struct Wiring {
@@ -454,6 +526,9 @@ pub fn port_depth(r: f64, out: bool, gap: f64) -> f64 {
     let k = std.f64.min(1.0, gap / port_gap(r, out))
     deep * std.f64.max(0.55, k * k)
 }
+
+/// How far inside the outline a connection ends. In a very small cell that's half of its radius at most.
+pub fn port_dot(r: f64) -> f64 { std.f64.min(r * 0.5, std.f64.min(5.5, std.f64.max(2.2, r * 0.12))) }
 
 pub fn along(p: Pt, angle: f64, by: f64) -> Pt { Pt { x: p.x + std.f64.cos(angle) * by, y: p.y + std.f64.sin(angle) * by } }
 
@@ -611,7 +686,7 @@ pub fn wire_on(nodes: Vec<Node>, phases: Vec<f64>, ties: Vec<Tie>, forms: Vec<Fo
                 p.hull = along(along(Pt { x: node.x, y: node.y }, p.angle, far * node.r), way, -port_depth(node.r, p.out, p.gap))
                 p.angle = way
             }
-            p.dot = along(p.hull, p.angle, -std.f64.min(5.5, std.f64.max(2.2, node.r * 0.12)))
+            p.dot = along(p.hull, p.angle, -port_dot(node.r))
             for t in ties_of[order[(s + seam) % order.len()].0] { if p.out { from[t] = w.ports.len() } else { to[t] = w.ports.len() } }
             w.ports.push(p)
         }
@@ -627,6 +702,7 @@ pub fn wire_on(nodes: Vec<Node>, phases: Vec<f64>, ties: Vec<Tie>, forms: Vec<Fo
     }
     for t in 0..ties.len() {
         let c = curve(w.ports[from[t]], w.ports[to[t]], t)
+        c.start = from[t]; c.end = to[t]
         // Wires that share a port run together before they part.
         for k in w.trunks {
             if k.0 != from[t] { continue }

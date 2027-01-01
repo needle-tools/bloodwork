@@ -173,3 +173,33 @@ test "projects are drawn however small they are, since their group has room for 
         assert m.cells.len() == 1 && m.cells[0].id == id && m.cells[0].alpha == 1.0
     }
 }
+
+priv fn drawn_at(m: DiskMap, id: u32) -> Spot { for c in m.cells { if c.id == id { return Spot { x: c.x, y: c.y, r: c.r } } }; Spot {} }
+
+test "a small change in a folder moves nothing in it" {
+    let t = Tree.new("/r")
+    let more: Vec<u32> = []
+    let names = ["a", "b", "c", "d", "e", "f"]
+    let _ = t.merge(listing(0u32, true, 0, 0u32, names), mut more)
+    let sizes: [i64; 6] = [90_000, 70_000, 50_000, 30_000, 28_000, 200]
+    for i in 0..6 { let _ = t.merge(listing(t.child(0u32, names[i]), true, sizes[i], 1u32, []), mut more) }
+    let m = DiskMap {}
+    m.layout(t, 1)
+    let was = [drawn_at(m, t.child(0u32, n)) for n in names]
+    // One that's tiny is five times as big, and another passes its neighbour by a little.
+    let _ = t.merge(listing(t.child(0u32, "f"), false, 1_000, 1u32, []), mut more)
+    let _ = t.merge(listing(t.child(0u32, "e"), false, 31_000, 1u32, []), mut more)
+    m.layout(t, 2)
+    for i in 0..6 { assert drawn_at(m, t.child(0u32, names[i])) == was[i] }
+    // The sizes that are shown are still the ones of now.
+    assert m.cells.any({ c => c.weight == 1_000 }) && m.cells.any({ c => c.weight == 31_000 })
+    // A new one that's small goes in without moving the bigger ones from their neighbours.
+    let _ = t.merge(listing(0u32, false, 0, 0u32, ["a", "b", "c", "d", "e", "f", "g"]), mut more)
+    let _ = t.merge(listing(t.child(0u32, "g"), true, 400, 1u32, []), mut more)
+    m.layout(t, 3)
+    for i in 1..5 {
+        let (a, b) = (drawn_at(m, t.child(0u32, "a")), drawn_at(m, t.child(0u32, names[i])))
+        let (c, d) = (was[0], was[i])
+        assert near((b.x - a.x) / a.r, (d.x - c.x) / c.r, 0.02) && near((b.y - a.y) / a.r, (d.y - c.y) / c.r, 0.02)
+    }
+}

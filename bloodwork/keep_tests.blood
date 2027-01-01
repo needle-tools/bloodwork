@@ -19,7 +19,7 @@ test "projects come back the way they were kept, with sizes from the index" {
     for n in 0..raw.len() { assert Projects.unpack(raw.view_of()[0..n], t) is .None }
 }
 
-test "projects that are gone make the kept ones useless" {
+test "when all projects are gone, the kept ones are useless" {
     let t = sample()
     let all = Projects { list: [Project { id: 0u32, path: "/not/here", name: "x" }] }
     assert Projects.unpack(all.pack().view_of(), t) is .None
@@ -47,4 +47,20 @@ test "sessions come back as they were, and a damaged file gives none" {
     assert back.len() == 1 && back[0].title == "One" && back[0].steps.len() == 1 && back[0].place(back[0].steps.at(0)) == "/work"
     assert back[0].done == raw.len() && back[0].began == s.began && back[0].teller == .Claude
     assert unpack_sessions(kept.view_of()[0..(kept.len() - 3)]).len() == 0
+}
+
+test "a project that's gone doesn't take the others along" {
+    let t = sample()
+    let (a, b) = (path_str(t, t.child(0u32, "a")), path_str(t, t.child(0u32, "b")))
+    let all = Projects {
+        list: [Project { id: 0u32, path: "/not/here", name: "x" }, Project { id: 0u32, path: a, name: "a" }, Project { id: 0u32, path: b, name: "b" }]
+        links: [Link { user: 1u32, used: 0u32 }, Link { user: 1u32, used: 2u32 }]
+        proofs: [Proof { user: 1u32, used: 0u32, file: "gone" }, Proof { user: 1u32, used: 2u32, file: "kept" }]
+    }
+    for i in 0..3 { all.vectors.add(Vector { cells: std.bytes.Bytes.zeroed(16), scale: i.to_f64() }) }
+    let .Some(back) = Projects.unpack(all.pack().view_of(), t) else { assert false }
+    assert back.list.len() == 2 && back.list[0].name == "a" && back.list[1].name == "b"
+    assert back.links.len() == 1 && back.links[0].user == 0u32 && back.links[0].used == 1u32
+    assert back.why(0, 1)[0].file == "kept" && back.proofs.len() == 1
+    assert back.vectors.scales == [1.0, 2.0] && back.vectors.cells.len() == 32
 }

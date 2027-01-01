@@ -565,6 +565,10 @@ pub struct App {
     signs: Vec<(f64, f64, f64)> = []
     /// Per link: how visible it is, how much it's one of the selected project's own, and its colour then.
     link_on: Vec<f64> = []
+    knots: Knots = Knots {}
+    /// Where the button went down.
+    from_x: f32 = 0.0
+    from_y: f32 = 0.0
     link_own: Vec<f64> = []
     /// The line under the pointer, and the one whose details show, as both ends in the full list.
     wire: Option<u64> = .None
@@ -891,10 +895,14 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     let wires: Vec<Wire> = []
     let under: u64 = 0
     let whose: Vec<u64> = []
-    if s.mode == .Projects { under = s.wires(m, mut wires, mut whose) }
-    let _ends: Vec<u64> = []
-    s.rope_wires(m, mut wires, mut _ends)
+    if s.mode == .Projects { under = s.wires(m, mut wires, mut whose); s.swell(mut wires, whose, false) }
+    let (ropes, ends): (Vec<Wire>, Vec<u64>) = ([], [])
+    s.rope_wires(m, mut ropes, mut ends)
+    s.swell(mut ropes, ends, true)
+    for w in ropes { wires.push(w) }
     for w in play.wires { wires.push(w) }
+    s.knot_wires(mut wires)
+    DesktopSys.set_probe(s.knots.at.x.to_f32(), s.knots.at.y.to_f32(), s.knots.much.to_f32())
     s.skin(m)
     DesktopSys.set_look((s.settings.optics / 100.0).to_f32(), if s.settings.rims { 1.0 } else { 0.0 }, s.grown.to_f32(), m.form.to_f32())
     DesktopSys.set_map(cells, wires, under, marks, m.w.to_f32(), m.h.to_f32())
@@ -999,8 +1007,11 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) ->
     let other = s.other_wires()
     let clear = s.wired_()
     let wiring = if other { all.other } else { all.wiring }
+    // How much of a connection is shown at each port, so nothing leads to one that's hidden.
+    let used: Vec<f64> = Vec.filled(wiring.ports.len(), 0.0f64)
     for c in wiring.curves {
         let link = all.wired[c.tie]
+        used[c.start] = std.f64.max(used[c.start], s.link_on[link])
         let there = s.link_on[link] * std.f64.min(s.light_of(all.order[c.from]), s.light_of(all.order[c.to])) * clear
         if there < 0.01 { continue }
         let (from, to, lit) = (all.spots[c.from].look.tint, all.spots[c.to].look.tint, s.link_tint[link])
@@ -1021,7 +1032,7 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) ->
     let seen = std.f64.min(1.0, (k - 0.45) / 0.35) * clear
     for t in wiring.trunks {
         let p = wiring.ports[t.0]
-        let there = s.light_of(all.order[p.node])
+        let there = s.light_of(all.order[p.node]) * used[t.0]
         if there < 0.01 { continue }
         push_line(mut out, s.carried(m, p.node, p.hull), s.carried(m, p.node, t.1), 1.2, seen * 0.5 * there, 0xbdeafbu32 | top_byte(s.sunk(all.order[p.node])), m)
     }
@@ -1359,6 +1370,10 @@ pub fn App.sentence(mut s: App, l: Live) needs { DiskSys } {
         .Scanning => {
             s.status = "Scanning: ${count_text(l.index.listed)} folders"
             if l.expect > 0 { s.progress = share(l.index.listed.to_i64(), l.expect.to_i64()) }
+            // The first time nobody knows how many folders there are, but for a whole disk how full it is.
+            else if !t.many() && is_disk(std.text.from_utf8_lossy(t.root)) && s.fits > s.free && t.total(0u32) < s.fits - s.free { s.progress = share(t.total(0u32), s.fits - s.free) }
+            let left = time_left(s.progress.to_f64(), (std.perf.now_ns() - s.behind).to_i64() / 1_000_000_000)
+            if s.progress > 0.0 { s.status = "Scanning, ${(s.progress * 100.0).to_u64()}%: ${count_text(l.index.listed)} folders${left_text(left)}" }
         }
         // It usually takes a moment, and nobody needs to know about that.
         .CatchingUp => s.status = if s.behind != 0 && std.perf.now_ns() - s.behind > 2_500_000_000 { "Catching up" } else { "Up to date" }
@@ -1370,6 +1385,11 @@ pub fn App.sentence(mut s: App, l: Live) needs { DiskSys } {
     let g = t.total(0u32) - t.base(0u32)
     s.detail = if t.base(0u32) > 0 && g != 0 { "$total, ${since_text(g, s.based, s.now_s)}" } else { total }
 }
+
+/// The seconds something still takes that's done to `part` after `took` seconds. 0 while that's too early to say.
+pub fn time_left(part: f64, took: i64) -> i64 { if part < 0.03 || part >= 1.0 || took < 5 { 0 } else { std.num.max(1i64, (took.to_f64() * (1.0 - part) / part).to_i64()) } }
+pub fn left_text(left: i64) -> str { if left <= 0 { "" } else if left < 60 { ", less than a minute left" } else { ", about ${span_text(left)} left" } }
+priv fn is_disk(path: str) -> bool { path == "/" || (on_drive(path) && path.len() <= 3) }
 
 /// Growth, and in what time. It counts from when the folder was first looked at, or from a reset.
 pub fn since_text(g: i64, from: i64, now: i64) -> str {
@@ -1473,7 +1493,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Gate<Study>) needs { LexSys, std
         EventSys.ring()
         let group = if s.cluster is .Some(c) { if c < s.projects.clusters.len() { s.projects.clusters[c].name.clone() } else { "" } } else { "" }
         let around = s.scope_
-        s.rescope(around, home)
+        s.rescope(around, home, true)
         if group != "" { s.cluster = s.projects.clusters.find_index({ c => c.name == group }) }
     }
     s.weigh(l.index.tree, l.version)
@@ -1509,7 +1529,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Gate<Study>) needs { LexSys, std
     if s.mode == .Disk { s.disk.layout(l.index.tree, l.version) }
     else if s.graph.tops.len() > 0 { s.arrange_now(s.now_s, ms); s.graph.layout(l.index.tree, l.version) }
     else { s.graph.cells.clear() }
-    if s.held_by != NONE { s.keep_middle(l.index.tree); if s.mode == .Disk { s.disk.layout(l.index.tree, l.version) } else if s.graph.tops.len() > 0 { s.graph.layout(l.index.tree, l.version) } }
+    if s.held_by != NONE { s.held = Held {}; s.keep_middle(l.index.tree); if s.mode == .Disk { s.disk.layout(l.index.tree, l.version) } else if s.graph.tops.len() > 0 { s.graph.layout(l.index.tree, l.version) } }
     s.lap("layout")
     s.hold_page(l.index.tree, l.version)
     if s.map().moving { s.fading = true }
@@ -1547,6 +1567,7 @@ pub fn App.look(mut s: App, mut l: Live, study: Gate<Study>) needs { LexSys, std
     s.lap("paint")
     // Letters stay in the plane that's in focus.
     for l in mut s.labels { l.alpha *= (1.0 - l.sunk) * leaves(if s.reel.what != .Nothing { s.chase.tags } else { s.watch.tags }, l.x, l.y, l.w, if l.sub != "" { 29.0 } else { 16.0 }) }
+    for l in mut s.labels { l.alpha *= s.knots.leaves(l.x.to_f64(), l.y.to_f64(), l.w.to_f64(), if l.sub != "" { 29.0 } else { 16.0 }).to_f32() }
     // Nor are they behind the steps of a session, or what it did.
     if s.viewed() != 0 && s.reel.what == .Nothing {
         let (left, _) = s.ruler_at()
@@ -1631,7 +1652,7 @@ priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
         let .Some(k) = s.wire else { return Card {} }
         let (title, signs) = wire_words(s.full, s.ends_of(k))
         if s.lane_of() is .Some(n) { signs.push(Sign { text: "↑↓ ${n.0}/${n.1}", color: FOLDER_TINT }) }
-        return s.set_down(Card { title, icon: "uses", tint: USES, signs })
+        return s.beside_knots(s.set_down(Card { title, icon: "uses", tint: USES, signs }))
     }
     let .Some(i) = s.cell_at(s.px.to_f64(), s.py.to_f64()) else { return Card {} }
     let d = m.cells[i]
@@ -1651,6 +1672,18 @@ priv fn App.card_for(s: App, t: Tree) -> Card needs { DesktopSys } {
     let known = d.id != LEAF && d.id != FILES && d.id != REST && t.base(0u32) > 0
     c.signs = place_signs(d.weight, if known { growth_of(t, d.id) } else { 0 })
     s.set_down(move c)
+}
+
+/// Puts a card on the other side of the line from its buttons.
+priv fn App.beside_knots(s: App, move c: Card) -> Card {
+    if s.knots.list.len() == 0 { return c }
+    let (x, y, n) = (0.0f64, 0.0f64, 0.0f64)
+    for k in s.knots.list { for p in k.track { x += p.x; y += p.y; n += 1.0 } }
+    let way = std.f64.atan2(s.knots.at.y - y / n, s.knots.at.x - x / n)
+    let (dx, dy) = (std.f64.cos(way).to_f32(), std.f64.sin(way).to_f32())
+    c.x = std.f32.max(8.0, std.f32.min(s.w - c.w - 8.0, s.knots.at.x.to_f32() + dx * (c.w / 2.0 + 16.0) - c.w / 2.0))
+    c.y = std.f32.max(8.0, std.f32.min(s.h - CARD_H - 8.0, s.knots.at.y.to_f32() + dy * (CARD_H / 2.0 + 16.0) - CARD_H / 2.0))
+    c
 }
 
 /// Whether the glass is the card of a step. That one is a panel itself, so it isn't over any.
@@ -1777,6 +1810,9 @@ priv fn App.light(mut s: App, ms: f64) {
     s.wire_glow.begin()
     if s.wire is .Some(k) { s.wire_glow.ask(k) }
     if s.tied is .Some(ends) { if s.link_of(ends) is .Some(k) { s.wire_glow.ask(k) } }
+    // They belong to a line that's still there.
+    if s.knots.list.len() > 0 && (s.flying || s.zoom_left != 0.0 || s.pressed && s.moved > 4.0 || (s.wire is .None && s.strand is .None)) { s.untie_knots(); s.wire = .None; s.strand = .None }
+    if s.knots.list.len() > 0 { let was = s.knots.much; s.knots.much = glide(was, 1.0, ms, 55.0); if s.knots.much != 1.0 { moving = true } }
     if s.wire_glow.step(ms, 70.0) { moving = true }
     if s.hot.step(ms, 60.0) { moving = true }
     if s.chosen_.step(ms, 80.0) { moving = true }
@@ -1923,6 +1959,8 @@ pub fn App.follow(mut s: App, t: Tree) {
     let picked = s.locate_at(t, s.selected)
     if (s.selected == NONE || s.selected == 0u32) && s.watch.at != NONE { let _ = s.locate_at(t, s.watch.at) }
     let n = s.projects.links.len()
+    // While one of its connections is open, a project keeps the others.
+    if picked is .None && s.links_on.len() == n && s.mode == .Projects { if s.tied is .Some(ends) { if s.focus is .Some(p) { if p < s.projects.list.len() { let me = s.projects.list[p].of; if me == ends.0 || me == ends.1 { picked = .Some(p) } } } } }
     if s.links_on.len() == n && picked == s.focus && s.levels == s.settings.deep { return }
     s.levels = s.settings.deep
     let weights: Vec<f64> = []
@@ -2293,12 +2331,17 @@ pub fn App.point(mut s: App, x: f32, y: f32) {
     s.hover = NONE
     s.hover_up = NONE
     s.hover_leaf = 0u32
+    if s.stays_on_knot(x.to_f64(), y.to_f64()) { return }
     let m = s.map()
     let hit = s.cell_at(x.to_f64(), y.to_f64())
     if hit is .Some(i) { let d = m.cells[i]; s.hover = d.id; s.hover_up = d.up; s.hover_leaf = d.leaf }
     s.tie = s.tie_near(x.to_f64(), y.to_f64())
     s.strand = if s.tie == 0 { s.strand_at(x.to_f64(), y.to_f64()) } else { .None }
-    s.wire = if s.hover == NONE && s.strand is .None && s.tie == 0 { s.wire_at(x.to_f64(), y.to_f64()) } else { .None }
+    // Cells with straight sides leave no gaps, and there the lines are above them.
+    let above = s.mode == .Projects && s.other_wires()
+    s.wire = if (s.hover == NONE || above) && s.strand is .None && s.tie == 0 { s.wire_at(x.to_f64(), y.to_f64()) } else { .None }
+    if s.wire is .Some(_) { s.hover = NONE; s.hover_up = NONE; s.hover_leaf = 0u32 }
+    s.tie_knots(x.to_f64(), y.to_f64())
 }
 
 /// Selects the file or folder at a point.
@@ -2408,7 +2451,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Gate<Live>, study: Gate<Study>, model:
             s.living.left = closed
             s.theme = false; s.filters_open = false; s.shape_open = false; s.past_open = false; s.mix.open = false; s.density_open = false
             s.aim = Aim {}
-            s.pressed = true; s.moved = 0.0; s.px = x; s.py = y; s.flying = false; s.zoom_left = 0.0
+            s.pressed = true; s.moved = 0.0; s.from_x = x; s.from_y = y; s.px = x; s.py = y; s.flying = false; s.zoom_left = 0.0
             if s.tag_at(x.to_f64(), y.to_f64()) is .None && s.skim(x.to_f64(), y.to_f64()) { s.skimming = true; s.pressed = false; return }
             if clicks >= 2u32 && s.tag_at(x.to_f64(), y.to_f64()) is .None && s.step_in(x.to_f64(), y.to_f64()) { return }
             // Along a line, to the end that's further away.
@@ -2433,12 +2476,14 @@ pub fn App.on(mut s: App, msg: Msg, live: Gate<Live>, study: Gate<Study>, model:
         .Up { x: _, y: _ } if s.skimming => s.skimming = false
         .Move { x, y } => {
             if s.pressed {
-                s.moved += std.f32.abs(x - s.px) + std.f32.abs(y - s.py)
+                // How far it got from where it was pressed. A hand that trembles a little still clicks.
+                s.moved = std.f32.max(s.moved, std.f32.max(std.f32.abs(x - s.from_x), std.f32.abs(y - s.from_y)))
                 // A file that's dragged out leaves the map where it is.
                 if s.moved > 4.0 && s.held_file == "" {
                     s.reel.follow = false; s.watch.view = false
                     let dx = (x - s.px).to_f64()
                     let dy = (y - s.py).to_f64()
+                    s.untie_knots(); s.wire = .None
                     s.pan_by(dx, dy)
                 }
                 s.px = x; s.py = y
@@ -2449,7 +2494,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Gate<Live>, study: Gate<Study>, model:
                 s.px = x; s.py = y
                 let over = if s.on_ruler(x, y) { x } else { -1.0 }
                 if over != s.over_ruler { s.over_ruler = over; return }
-                if a == s.hover && b == s.hover_up && c == s.hover_leaf && wire == s.wire && strand == s.strand && tie == s.tie && s.card.title == "" { return }
+                if a == s.hover && b == s.hover_up && c == s.hover_leaf && wire == s.wire && strand == s.strand && tie == s.tie && s.card.title == "" && s.knots.list.len() == 0 { return }
             }
         }
         .Up { x, y } => {
@@ -2459,6 +2504,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Gate<Live>, study: Gate<Study>, model:
             s.living.left = false
             if s.moved <= 4.0 && !s.flying && (closed || (!on_windows() && s.live_take(x.to_f64(), y.to_f64()))) { return }
             if s.moved <= 4.0 && !s.flying { let k = s.mark_at(x.to_f64(), y.to_f64()); if k != 0 { s.watch_mark(k, study); return } }
+            if s.moved <= 4.0 && !s.flying && s.knots.over < s.knots.list.len() { let go = s.knots.list[s.knots.over].go.clone(); s.untie_knots(); s.wire = .None; s.strand = .None; s.on(go, live, study, model); return }
             if s.moved <= 4.0 && !s.flying && s.follow_tag(x.to_f64(), y.to_f64()) { return }
             if s.moved <= 4.0 && !s.flying && s.tie != 0 { s.open_tie(); return }
             if s.moved <= 4.0 && !s.flying { if s.strand is .Some(n) { s.on(s.ties[s.strands[n].tie].go(), live, study, model); return } }

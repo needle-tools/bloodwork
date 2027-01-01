@@ -39,8 +39,9 @@ pub fn App.places_now(s: App) -> Vec<u64> {
     out
 }
 
-/// Shows `all` instead of what's there. Projects on both maps move over, the others grow.
-pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool) needs { DesktopSys } {
+/// Shows `all` instead of what's there. Projects on both maps move over, the others grow. With `calm`, nobody asked for it,
+/// so the picture stays sharp.
+pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool, calm: bool = false) needs { DesktopSys } {
     let old: Vec<Spot> = Vec.filled(s.full.list.len(), Spot {})
     let any = false
     // Connections go by place in the list.
@@ -58,7 +59,7 @@ pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool) need
             old[of] = Spot { x: s.graph.cx() + (k.x - s.graph.cam.x) * s.graph.cam.zoom, y: s.graph.cy() + (k.y - s.graph.cam.y) * s.graph.cam.zoom, r: k.r * s.graph.cam.zoom }
         }
     }
-    if any { s.linger() }
+    if any && !calm { s.linger() }
     let was: Vec<Spot> = Vec.filled(s.full.list.len(), Spot {})
     let now: Vec<Spot> = Vec.filled(s.full.list.len(), Spot {})
     for i in 0..s.projects.spots.len() { let of = placed[s.projects.order[i]]; if of < was.len() { was[of] = s.projects.spots[i].spot } }
@@ -68,7 +69,7 @@ pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool) need
     s.scope_ = scope_
     s.graph.half = s.projects.half
     if home { s.graph.cam = s.stay ?? s.graph.home(); s.flying = false }
-    else {
+    else if !s.held.on {
         s.graph.cam = stay_with(s.graph.cam, was, now)
         if s.flying && s.mode == .Projects { s.to = stay_with(s.to, was, now) }
     }
@@ -107,18 +108,18 @@ pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool) need
 }
 
 /// Works out the map for a scope again, after the projects themselves changed or another was picked.
-pub fn App.rescope(mut s: App, scope_: Scope_, home: bool) needs { DesktopSys } {
+pub fn App.rescope(mut s: App, scope_: Scope_, home: bool, calm: bool = false) needs { DesktopSys } {
     match scope_ {
-        .Around(i) => { if i < s.full.list.len() { s.show(isolated(s.full, i), scope_, home); return } }
-        .Package(i) => { if i < s.full.packages.len() { s.show(by_version(s.full, s.full.packages[i]), scope_, home); return } }
+        .Around(i) => { if i < s.full.list.len() { s.show(isolated(s.full, i), scope_, home, calm); return } }
+        .Package(i) => { if i < s.full.packages.len() { s.show(by_version(s.full, s.full.packages[i]), scope_, home, calm); return } }
         .Crew => {
             let who = s.crew_projects()
-            if who.len() > 0 { s.show(only_these(s.full, who, s.crew_name()), scope_, home); return }
+            if who.len() > 0 { s.show(only_these(s.full, who, s.crew_name()), scope_, home, calm); return }
         }
         .All => {}
     }
     let folders = s.folders_of(s.on_graph)
-    s.show(if folders.len() > 0 { only_within(s.full, projects_in(s.full, folders)) } else { s.full.clone_map() }, .All, home)
+    s.show(if folders.len() > 0 { only_within(s.full, projects_in(s.full, folders)) } else { s.full.clone_map() }, .All, home, calm)
 }
 
 /// Everything the map needs. The texts and vectors stay with the full list.

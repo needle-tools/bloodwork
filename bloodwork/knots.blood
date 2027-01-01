@@ -1,0 +1,270 @@
+/// The two buttons on the connection under the pointer. They lie along its curve, and each goes to one of its ends.
+namespace bloodwork
+
+/// How high a button is, and how big its letters are: a row of the page's letters, and how far apart they are.
+pub const KNOB_H: f64 = 18.0
+priv const KNOB_ROW: f64 = 15.0
+priv const KNOB_LETTER: f64 = 6.0
+/// How thick a connection gets below the pointer.
+pub const BULGE: f64 = 10.0
+/// The page place the letters of buttons are drawn with, behind those for files and the one for the card.
+pub const KNOB_SLOT: u32 = 41
+
+pub struct Knob { pub track: Vec<Pt>, pub text: Vec<u32>, pub tint: u32, go: Msg }
+
+pub struct Knots {
+    /// Which line they belong to: a connection of projects or of files.
+    wire: Option<u64> = .None
+    strand: Option<u64> = .None
+    pub at: Pt = Pt {}
+    pub list: Vec<Knob> = []
+    /// The one under the pointer.
+    pub over: u64 = NOWHERE
+    pub much: f64 = 0.0
+}
+
+/// A line of points that can be asked for places on it. Before its start and after its end it goes on straight.
+struct Rail { at: Vec<Pt>, from: Vec<f64> }
+
+fn rail_of(all: Vec<Pt>) -> Rail {
+    let t = Rail { at: [], from: [] }
+    let long: f64 = 0.0
+    for p in all {
+        let n = t.at.len()
+        if n > 0 { let d = std.f64.hypot(p.x - t.at[n - 1].x, p.y - t.at[n - 1].y); if d < 0.0001 { continue }; long += d }
+        t.at.push(p); t.from.push(long)
+    }
+    t
+}
+
+fn Rail.on(t: Rail, far: f64) -> Pt {
+    if t.at.len() < 2 { return if t.at.len() == 1 { t.at[0] } else { Pt {} } }
+    let i: u64 = 0
+    while i + 2 < t.at.len() && far > t.from[i + 1] { i += 1 }
+    let part = (far - t.from[i]) / (t.from[i + 1] - t.from[i])
+    Pt { x: t.at[i].x + (t.at[i + 1].x - t.at[i].x) * part, y: t.at[i].y + (t.at[i + 1].y - t.at[i].y) * part }
+}
+
+fn Rail.way(t: Rail, far: f64) -> f64 { let (a, b) = (t.on(far - 8.0), t.on(far + 8.0)); std.f64.atan2(b.y - a.y, b.x - a.x) }
+
+/// Where on the line the nearest place to `p` is.
+pub fn nearest_on(all: Vec<Pt>, p: Pt) -> f64 {
+    let t = rail_of(all)
+    let (least, best) = (std.f64.INFINITY, 0.0f64)
+    for i in 1..t.at.len() {
+        let (a, b) = (t.at[i - 1], t.at[i])
+        let long = t.from[i] - t.from[i - 1]
+        let part = std.f64.max(0.0, std.f64.min(1.0, ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / (long * long)))
+        let d = std.f64.hypot(p.x - a.x - (b.x - a.x) * part, p.y - a.y - (b.y - a.y) * part)
+        if d < least { least = d; best = t.from[i - 1] + long * part }
+    }
+    best
+}
+
+/// Where the two buttons go on a line, seen from the place `far` on it: the middle line of each, in reading direction, and
+/// whether it points to the right. They're beside the line, on the side with room for them.
+pub fn knob_tracks(line: Vec<Pt>, far: f64, wide: (f64, f64), w: f64, h: f64) -> Vec<(Vec<Pt>, bool)> {
+    let t = rail_of(line)
+    let way = t.way(far)
+    let (flat, steep) = (std.f64.cos(way), std.f64.sin(way))
+    // On a steep line both read upwards, and on any other from left to right.
+    let back = if std.f64.abs(flat) < std.f64.abs(steep) * 0.35 { steep > 0.0 } else { flat < 0.0 }
+    let first: f64 = if flat < 0.0 { 1.0 } else { -1.0 }
+    let best: Vec<(Vec<Pt>, bool)> = []
+    let least = std.f64.INFINITY
+    for side in [first, -first] {
+        let both = both_sides(t, far, side, [wide.0, wide.1], false)
+        // Around a tight bend they'd run into each other.
+        let folds = std.f64.hypot(both[0][0].x - both[1][0].x, both[0][0].y - both[1][0].y) < KNOB_H + 4.0
+        for i in 0..2 { let (a, b) = (both[i][0], both[i][both[i].len() - 1]); let on = (b.x - a.x) * flat + (b.y - a.y) * steep; if (if i == 0 { on > 0.0 } else { on < 0.0 }) { folds = true } }
+        if folds { both = both_sides(t, far, side, [wide.0, wide.1], true) }
+        let (x0, x1, y0, y1) = (std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY)
+        for k in both { for p in k { x0 = std.f64.min(x0, p.x); x1 = std.f64.max(x1, p.x); y0 = std.f64.min(y0, p.y); y1 = std.f64.max(y1, p.y) } }
+        let room = KNOB_H / 2.0 + 6.0
+        let dx = std.f64.max(room - x0, std.f64.min(0.0, w - room - x1))
+        let dy = std.f64.max(room - y0, std.f64.min(0.0, h - room - y1))
+        let off = std.f64.hypot(dx, dy)
+        if off >= least { continue }
+        least = off
+        best.clear()
+        for i in 0..2 {
+            let turned = (i == 0) != back
+            let to: Vec<Pt> = []
+            let n = both[i].len()
+            for k in 0..n { let p = both[i][if turned { n - 1 - k } else { k }]; to.push(Pt { x: p.x + dx, y: p.y + dy }) }
+            best.push((to, !turned))
+        }
+        if off == 0.0 { break }
+    }
+    best
+}
+
+/// Two lines beside `t`, one each way from `far`.
+priv fn both_sides(t: Rail, far: f64, side: f64, wide: [f64; 2], straight: bool) -> Vec<Vec<Pt>> {
+    let (way, mid) = (t.way(far), t.on(far))
+    let lift: f64 = 17.0
+    let start = KNOB_H / 2.0 + 5.0
+    let out: Vec<Vec<Pt>> = []
+    for i in 0..2 {
+        let to: f64 = if i == 0 { -1.0 } else { 1.0 }
+        let long = std.f64.max(1.0, wide[i] - KNOB_H)
+        let raw: Vec<Pt> = []
+        for k in 0..(std.f64.ceil((start + long + 2.0 * lift) / 5.0)).to_u64() + 1 {
+            let d = to * k.to_f64() * 5.0
+            let p = if straight { along(mid, way, d) } else { t.on(far + d) }
+            raw.push(along(p, (if straight { way } else { t.way(far + d) }) + side * PI / 2.0, lift))
+        }
+        let r = rail_of(raw)
+        let n = (std.f64.ceil(long / 5.0)).to_u64()
+        out.push([r.on(start + long * k.to_f64() / n.to_f64()) for k in 0..n + 1])
+    }
+    out
+}
+
+priv fn knob_wide(name: str, most: u64) -> f64 { (std.num.min(name.char_count(), most) + 2).to_f64() * KNOB_LETTER + KNOB_H }
+
+/// The letters of a button, with an arrow to where it goes. 96 to 98 are the arrows and the dots.
+pub fn knob_text(name: str, right: bool, most: u64) -> Vec<u32> {
+    let out: Vec<u32> = if right { [] } else { [96u32, 0u32] }
+    let letters: Vec<u32> = []
+    // What isn't ASCII gets the box that stands for it.
+    for b in std.bytes.of_str(name) { if b < 128 { letters.push(if b >= 32 && b < 127 { b.to_u32() - 32u32 } else { 95u32 }) } else if b >= 192 { letters.push(95u32) } }
+    if letters.len() > most { letters.truncate(most - 1); letters.push(98u32) }
+    for k in letters { out.push(k) }
+    if right { out.push(0u32); out.push(97u32) }
+    out
+}
+
+/// A path that fits into `most` letters: its start and its end stay.
+pub fn short_path(path: str, most: u64) -> str {
+    let raw = std.bytes.of_str(path)
+    // Where each letter starts.
+    let all: Vec<u64> = []
+    for i in 0..raw.len() { if raw[i] & 192 != 128 { all.push(i) } }
+    if all.len() <= most { return path.clone() }
+    let name = name_part(path)
+    let tail = std.num.min(std.num.max(name.char_count() + 1, most / 2), most - 2)
+    let head = most - 1 - tail
+    "${std.text.from_utf8_lossy(raw[0..all[head]])}…${std.text.from_utf8_lossy(raw[all[all.len() - tail]..raw.len()])}"
+}
+
+/// The second point of the curve that goes through four points, one after each third.
+priv fn through(a: f64, b: f64, c: f64, d: f64) -> f64 { (-5.0 * a + 18.0 * b - 9.0 * c + 2.0 * d) / 6.0 }
+
+/// A thick line with round ends along a button.
+priv fn push_knob(mut out: Vec<Wire>, track: Vec<Pt>, width: f64, tint: u32, alpha: f64) {
+    let t = rail_of(track)
+    let long = t.from[t.from.len() - 1]
+    let p = [t.on(0.0), t.on(long / 3.0), t.on(long * 2.0 / 3.0), t.on(long)]
+    let (x1, y1) = (through(p[0].x, p[1].x, p[2].x, p[3].x), through(p[0].y, p[1].y, p[2].y, p[3].y))
+    let (x2, y2) = (through(p[3].x, p[2].x, p[1].x, p[0].x), through(p[3].y, p[2].y, p[1].y, p[0].y))
+    let line = Wire {
+        x0: p[0].x.to_f32(), y0: p[0].y.to_f32(), x1: x1.to_f32(), y1: y1.to_f32(), x2: x2.to_f32(), y2: y2.to_f32(), x3: p[3].x.to_f32(), y3: p[3].y.to_f32()
+        width: width.to_f32(), alpha: alpha.to_f32(), from: tint, to: tint
+    }
+    out.push(line)
+    for q in [p[0], p[3]] { let d = line; d.x0 = q.x.to_f32(); d.y0 = q.y.to_f32(); d.x1 = d.x0; d.y1 = d.y0; d.x2 = d.x0; d.y2 = d.y0; d.x3 = d.x0; d.y3 = d.y0; out.push(d) }
+}
+
+/// Draws the buttons above the map, and says which lines swell.
+pub fn App.knot_wires(s: App, mut out: Vec<Wire>) {
+    if s.knots.much < 0.01 { return }
+    for i in 0..s.knots.list.len() {
+        let k = s.knots.list[i]
+        push_knob(mut out, k.track, KNOB_H + 1.0, k.tint, s.knots.much * (if i == s.knots.over { 1.0 } else { 0.62 }))
+        push_knob(mut out, k.track, KNOB_H - 1.0, if i == s.knots.over { blend(0x0d1519u32, k.tint, 0.22, 1.0) } else { 0x0d1519u32 }, s.knots.much)
+    }
+}
+
+/// The lines under the pointer get thicker there.
+pub fn App.swell(s: App, mut wires: Vec<Wire>, whose: Vec<u64>, files: bool) {
+    let key = if files { s.knots.strand } else { s.knots.wire }
+    let .Some(k) = key else { return }
+    for i in 0..whose.len() { if whose[i] == k { wires[i].pad = -1.0 } }
+}
+
+/// Puts their letters behind everything else on pages.
+pub fn App.knot_letters(s: App, mut d: Drawing) {
+    if s.knots.much < 0.01 { return }
+    for k in s.knots.list {
+        let t = rail_of(k.track)
+        let start = (t.from[t.from.len() - 1] - k.text.len().to_f64() * KNOB_LETTER) / 2.0
+        for i in 0..k.text.len() {
+            if k.text[i] == 0u32 { continue }
+            let far = start + (i.to_f64() + 0.5) * KNOB_LETTER
+            let p = t.on(far)
+            d.plate(KNOB_SLOT, Pane { x: p.x, y: p.y, w: t.way(far) - p.x, h: KNOB_ROW - p.y }, 0xf2f8ffu32, s.knots.much, k.text[i].to_f64(), 8.0)
+        }
+    }
+}
+
+/// The button at a point.
+pub fn Knots.hit(k: Knots, x: f64, y: f64) -> u64 {
+    for i in 0..k.list.len() {
+        for n in 1..k.list[i].track.len() { if off_piece(x, y, k.list[i].track[n - 1], k.list[i].track[n]) <= KNOB_H / 2.0 + 1.0 { return i } }
+    }
+    NOWHERE
+}
+
+/// Whether the pointer is on the way to a button, and the line it was on is still the one that's meant.
+pub fn App.stays_on_knot(mut s: App, x: f64, y: f64) -> bool {
+    if s.knots.list.len() == 0 { return false }
+    s.knots.over = s.knots.hit(x, y)
+    if s.knots.over == NOWHERE {
+        // Between the line and its buttons.
+        let near = std.f64.hypot(x - s.knots.at.x, y - s.knots.at.y) < 30.0
+        for k in s.knots.list { for p in k.track { if std.f64.hypot(x - p.x, y - p.y) < KNOB_H / 2.0 + 5.0 { near = true } } }
+        if !near { return false }
+        // Another line there is another connection.
+        if s.knots.wire is .Some(a) { if s.wire_at(x, y) is .Some(b) { if a != b { return false } } }
+        if s.knots.strand is .Some(a) { if s.strand_at(x, y) is .Some(b) { if a != b { return false } } }
+    }
+    s.wire = s.knots.wire; s.strand = s.knots.strand; s.tie = 0
+    true
+}
+
+/// Gives the connection under the pointer its buttons, or takes them away.
+pub fn App.tie_knots(mut s: App, x: f64, y: f64) {
+    if s.wire is .None && s.strand is .None { s.untie_knots(); return }
+    // They stay where they were while the pointer goes along the line, as long as it's near.
+    if s.knots.list.len() > 0 && s.knots.wire == s.wire && s.knots.strand == s.strand && std.f64.hypot(x - s.knots.at.x, y - s.knots.at.y) < 90.0 { return }
+    let m = s.map()
+    let (wires, whose): (Vec<Wire>, Vec<u64>) = ([], [])
+    let key: u64 = 0
+    if s.wire is .Some(k) { key = k; let _under = s.wires(m, mut wires, mut whose) }
+    if s.strand is .Some(k) { key = k; s.rope_wires(m, mut wires, mut whose) }
+    let line: Vec<Pt> = []
+    for i in 0..whose.len() { if whose[i] == key { for n in 0..25 { line.push(wires[i].at(n.to_f64() / 24.0)) } } }
+    if line.len() < 2 { s.untie_knots(); return }
+    let (names, goes): (Vec<str>, Vec<Msg>) = ([], [])
+    let turned = false
+    if s.wire is .Some(k) {
+        let l = s.projects.links[k]
+        for p in [l.user.to_u64(), l.used.to_u64()] { names.push(s.projects.list[p].name.clone()); goes.push(.GoTo(s.projects.list[p].id)) }
+        let a = m.tops[s.seat[l.user.to_u64()]].spot
+        let from = Pt { x: m.cx() + (a.x - m.cam.x) * m.cam.zoom, y: m.cy() + (a.y - m.cam.y) * m.cam.zoom }
+        let (p, q) = (line[0], line[line.len() - 1])
+        turned = std.f64.hypot(p.x - from.x, p.y - from.y) > std.f64.hypot(q.x - from.x, q.y - from.y)
+    }
+    if s.strand is .Some(k) {
+        let e = s.ties[s.strands[k].tie].clone()
+        let me = s.project_at(s.tied_to) ?? NOWHERE
+        let own = if me != NOWHERE { std.text.from_utf8_lossy(std.bytes.of_str(s.tied_to)[std.num.min(s.full.list[me].path.len() + 1, s.tied_to.len())..s.tied_to.len()]) } else { "" }
+        names.push(s.file.clone()); goes.push(if me != NOWHERE { .ReadLine(me, own, if e.uses { e.line } else { 0 }) } else { .GoTo(s.selected) })
+        names.push(name_part(e.path)); goes.push(e.go())
+    }
+    if turned { names.reverse(); goes.reverse() }
+    let most = std.num.max(8u64, std.num.min(30u64, ((m.w - 80.0) / 2.0 / KNOB_LETTER).to_u64()))
+    let tracks = knob_tracks(line, nearest_on(line, Pt { x, y }), (knob_wide(names[0], most), knob_wide(names[1], most)), m.w, m.h)
+    let tints: [u32; 2] = if turned { [USES, USED_BY] } else { [USED_BY, USES] }
+    s.knots = Knots { wire: s.wire, strand: s.strand, at: Pt { x, y }, much: if s.headless { 1.0 } else { s.knots.much } }
+    for i in 0..2 { s.knots.list.push(Knob { track: tracks[i].0.clone(), text: knob_text(names[i], tracks[i].1, most), tint: tints[i], go: goes[i].clone() }) }
+}
+
+pub fn App.untie_knots(mut s: App) { s.knots = Knots {} }
+
+/// How much of a name is left beside the buttons.
+pub fn Knots.leaves(k: Knots, x: f64, y: f64, w: f64, h: f64) -> f64 {
+    for b in k.list { for p in b.track { if std.f64.abs(p.x - x - w / 2.0) < w / 2.0 + 12.0 && std.f64.abs(p.y - y - h / 2.0) < h / 2.0 + 11.0 { return 1.0 - k.much } } }
+    1.0
+}

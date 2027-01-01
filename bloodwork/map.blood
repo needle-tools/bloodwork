@@ -49,6 +49,8 @@ pub struct Kid {
     pub there: f64 = 1.0
     /// Where it was before its folder was arranged again.
     pub was: Spot = Spot {}
+    /// The size its place was made for. It may have changed a bit since.
+    pub laid: i64 = 0
 }
 
 /// How one folder's contents are arranged.
@@ -222,6 +224,8 @@ pub struct DiskMap {
     pub guests: Vec<Kid> = []
     /// There's nothing but the outermost cells, even when there are none.
     pub bounded: bool = false
+    /// How far the cell of the file that `where_is` last found goes to the sides and up, in radii.
+    pub found: Pt = Pt { x: 1.0, y: 1.0 }
     /// Half the width and height of everything, and what that's on its way from and to on the disk.
     pub half: Pt = Pt { x: 1.0, y: 1.0 }
     half_was: Pt = Pt { x: 1.0, y: 1.0 }
@@ -344,7 +348,27 @@ pub fn contents(t: Tree, id: u32, only: Vec<i64>) -> (Vec<(u32, i64)>, u64) {
     (top, rest)
 }
 
-/// Whether an arrangement still looks right: same cells, and none has changed by a tenth of the whole.
+/// Whether a cell can keep its size: it didn't change by a tenth of the whole, and didn't double or halve unless it's tiny.
+priv fn keeps_size(laid: i64, now: i64, sum: i64) -> bool {
+    let change = if now > laid { now - laid } else { laid - now }
+    change * 10 <= sum && (change * 2 <= laid || change * 100 <= sum)
+}
+
+/// The sizes to arrange by: those from before where they still fit, so a small change doesn't move everything.
+priv fn steady(nest: Nest, now: Vec<(u32, i64)>) -> Vec<(u32, i64, i64)> {
+    let sum: i64 = 0
+    for k in now { sum += k.1 }
+    let out: Vec<(u32, i64, i64)> = []
+    for n in now {
+        let old = nest.kids.find_index({ k => k.id == n.0 })
+        out.push((n.0, n.1, if old is .Some(i) && keeps_size(nest.kids[i].laid, n.1, sum) { nest.kids[i].laid } else { n.1 }))
+    }
+    // What was before something else stays before it.
+    out.sort_by_key({ k => (-k.2, nest.kids.find_index({ o => o.id == k.0 }) ?? NOWHERE) })
+    out
+}
+
+/// Whether an arrangement still looks right: same cells, and all can keep their size.
 priv fn still_fits(nest: Nest, now: Vec<(u32, i64)>) -> bool {
     if nest.kids.len() != now.len() { return false }
     let sum: i64 = 0
@@ -353,9 +377,7 @@ priv fn still_fits(nest: Nest, now: Vec<(u32, i64)>) -> bool {
         let found = false
         for n in now {
             if n.0 != k.id { continue }
-            let change = if n.1 > k.weight { n.1 - k.weight } else { k.weight - n.1 }
-            // A cell that itself doubled or halved is out of place even when it's small.
-            if change * 10 > sum || change * 2 > k.weight { return false }
+            if !keeps_size(k.laid, n.1, sum) { return false }
             found = true
         }
         if !found { return false }
@@ -363,13 +385,13 @@ priv fn still_fits(nest: Nest, now: Vec<(u32, i64)>) -> bool {
     true
 }
 
-priv fn arrange(t: Tree, id: u32, page: u64, now: Vec<(u32, i64)>, rest: u64, version: u64) -> Nest {
+priv fn arrange(t: Tree, id: u32, page: u64, now: Vec<(u32, i64, i64)>, rest: u64, version: u64) -> Nest {
     let bytes: Vec<i64> = []
-    for k in now { bytes.push(k.1) }
+    for k in now { bytes.push(k.2) }
     // Nothing is around the folders of the disk itself.
     let spots = if id == 0u32 && page == 0 { side_by_side(folder_radii(bytes)) } else { pack(folder_radii(bytes)) }
     let kids: Vec<Kid> = []
-    for i in 0..now.len() { kids.push(Kid { id: now[i].0, weight: now[i].1, spot: spots[i], look: folder_look(t, id, now[i].0) }) }
+    for i in 0..now.len() { kids.push(Kid { id: now[i].0, weight: now[i].1, laid: now[i].2, spot: spots[i], look: folder_look(t, id, now[i].0) }) }
     Nest { kids, rest, checked: version }
 }
 
@@ -434,9 +456,12 @@ priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, page: u64, version: u64
     if known is .Some(k) {
         m.nests[k].checked = version
         m.nests[k].rest = rest
-        if still_fits(m.nests[k], now) { return true }
+        if still_fits(m.nests[k], now) {
+            for o in mut m.nests[k].kids { for n in now { if n.0 == o.id { o.weight = n.1; break } } }
+            return true
+        }
         m.packs += 1 + now.len() / MAX_KIDS
-        let next = arrange(t, id, page, now, rest, version)
+        let next = arrange(t, id, page, steady(m.nests[k], now), rest, version)
         let part = m.along_(m.nests[k].turned, TURN_NS)
         for n in mut next.kids {
             // New ones grow where they'll be.
@@ -453,7 +478,7 @@ priv fn DiskMap.ensure(mut m: DiskMap, t: Tree, id: u32, page: u64, version: u64
     }
     m.packs += 1 + now.len() / MAX_KIDS
     m.at.insert((page << 32) | id.to_u64(), m.nests.len())
-    let fresh = arrange(t, id, page, now, rest, version)
+    let fresh = arrange(t, id, page, [(k.0, k.1, k.1) for k in now], rest, version)
     fresh.born = m.now
     m.nests.push(move fresh)
     if id == 0u32 && page == 0 { m.measure() }
@@ -821,7 +846,7 @@ pub fn DiskMap.where_is(mut m: DiskMap, t: Tree, folder: u32, name: str) -> Opti
             if n.id != NONE { if m.shelf[k].files[n.id.to_u64()].name != name { continue } }
             let p = m.shelf[k].shapes[page].seat(m.form, between(n.was, n.spot, turn), i, turn)
             let there = Spot { x: here.x + p.x * here.r, y: here.y + p.y * here.r, r: p.r * here.r }
-            if n.id != NONE { return .Some(there) }
+            if n.id != NONE { m.found = m.shelf[k].shapes[page].sizes(m.form, i).1; return .Some(there) }
             next = .Some(there)
             inner = m.shelf[k].shapes[page].sides_at(m.form, i)
         }

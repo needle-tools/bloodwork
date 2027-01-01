@@ -75,3 +75,33 @@ test "wires start in a socket, end on a bump, and ports never overlap" {
         }
     }
 }
+
+priv fn teams(many: u64) -> Projects {
+    let all = Projects {}
+    for i in 0..many { all.list.push(Project { id: (i + 1).to_u32(), path: "/r/team${i / 6}/p$i", name: "team${i / 6}-p$i", owner: "team${i / 6}", host: "h", bytes: 1_000_000 * (1 + (i % 6).to_i64()) }) }
+    for i in 0..many { if i % 6 != 0 { all.links.push(Link { user: i.to_u32(), used: (i - i % 6).to_u32(), weight: 5.0, cost: 1.0 }) } }
+    all
+}
+
+test "a new list leaves every group that didn't change where it is" {
+    let ground = Ground {}
+    let first = teams(48)
+    place_again(mut first, "/r", 0.5, mut ground)
+    let was: Map<str, Pt> = Map.new<str, Pt>()
+    for g in first.groups { for n in g.nodes { was.insert(first.list[n.ix].path.clone(), Pt { x: n.x, y: n.y }) } }
+    // A bit bigger, in another order, and one more.
+    let next = teams(49)
+    next.list[5].bytes += 30_000
+    place_again(mut next, "/r", 0.5, mut ground)
+    let (same, seen) = (0u64, 0u64)
+    for g in next.groups { seen += g.nodes.len(); for n in g.nodes { let p = was.get(next.list[n.ix].path) ?? Pt { x: 1.0e9, y: 0.0 }; if std.f64.hypot(p.x - n.x, p.y - n.y) < 0.001 { same += 1 } } }
+    assert seen == 49 && same >= 42
+    for i in 0..next.groups.len() { for k in (i + 1)..next.groups.len() {
+        let (a, b) = (next.groups[i].clone(), next.groups[k].clone())
+        assert std.f64.abs(a.x - b.x) >= (a.w + b.w) / 2.0 || std.f64.abs(a.y - b.y) >= (a.h + b.h) / 2.0
+    } }
+}
+
+test "a connection ends inside its cell, however small that is" {
+    for r in [0.5f64, 2.0, 4.0, 12.0, 60.0] { assert port_dot(r) <= r * 0.5 && port_dot(r) > 0.0 }
+}

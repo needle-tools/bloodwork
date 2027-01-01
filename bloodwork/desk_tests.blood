@@ -26,7 +26,7 @@ priv fn App.see(mut s: App, t: Tree) {
     let .Some(at) = s.disk.where_is(t, s.selected, "one.md") else { assert false }
     let m = s.disk
     let (x, y, r) = (m.cx() + (at.x - m.cam.x) * m.cam.zoom, m.cy() + (at.y - m.cam.y) * m.cam.zoom, at.r * m.cam.zoom)
-    s.open = [Shown_ { at: 0, part: 1.0, cx: x, cy: y, r, folder: s.selected, name: "one.md", lay: lay(s.desk[0].paper, x, y, r, s.span(), view_of(m)) }]
+    s.open = [Shown_ { at: 0, part: 1.0, clear: 1.0, wide: 0.0, high: 0.0, cx: x, cy: y, r, folder: s.selected, name: "one.md", lay: lay(s.desk[0].paper, x, y, r, s.span(), view_of(m)) }]
     s.name_pages(view_of(m), 0)
 }
 
@@ -117,4 +117,54 @@ test "a right click is about what's under the pointer, whatever was selected" {
     assert c.any({ q => q.go == .OpenWith("/r/a/deep/two.ts") }) && !c.any({ q => q.go == .OpenWith("/r/a/deep/one.md") })
     provide { DesktopSys } { s.choose_at(x.to_f32(), y.to_f32()) }
     assert s.file == "two.ts" && s.has_file() && s.takes_along(x.to_f32(), y.to_f32())
+}
+
+test "what's selected stays where it is on screen when its neighbours change" {
+    let t = sample()
+    let s = App { mode: .Disk }
+    let deep = t.child(t.child(0u32, "a"), "deep")
+    s.disk.w = 1240.0; s.disk.h = 800.0
+    s.disk.cam = s.disk.frame(t, t.child(0u32, "a"), 1)
+    s.disk.cam.zoom *= 1.3
+    s.disk.layout(t, 1)
+    s.selected = deep
+    s.held = s.looked_at(t)
+    assert s.held.on && s.held.folder == deep
+    let was = drawn_at(s.disk, deep)
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(t.child(0u32, "b"), false, 900, 1u32, []), mut more)
+    s.disk.layout(t, 2)
+    let moved = drawn_at(s.disk, deep)
+    assert std.f64.hypot(moved.x - was.x, moved.y - was.y) > 5.0
+    s.hold_page(t, 2)
+    let now = drawn_at(s.disk, deep)
+    assert std.f64.hypot(now.x - was.x, now.y - was.y) < 0.5
+    // With everything in view, nothing is held.
+    s.disk.cam = s.disk.home()
+    assert !s.looked_at(t).on
+}
+
+test "a picture in a rectangle is opened so that all of it is in view" {
+    let t = sample()
+    let s = App { mode: .Disk }
+    let deep = t.child(t.child(0u32, "a"), "deep")
+    s.disk.form = -1.0
+    s.disk.w = 1240.0; s.disk.h = 800.0
+    s.disk.put_leaves(t, deep, [Leaf { name: "one.png", bytes: 500 }, Leaf { name: "two.png", bytes: 90 }, Leaf { name: "three.md", bytes: 70 }])
+    s.disk.layout(t, 1)
+    s.selected = deep
+    for name in ["one.png", "two.png"] {
+        assert s.show_file(t, name)
+        s.disk.layout(t, 1)
+        let m = s.disk.clone()
+        let seen: u64 = 0
+        for d in m.cells {
+            let .Some(f) = m.leaf(d) else { continue }
+            if f.name != name { continue }
+            seen += 1
+            assert d.x - d.r * d.reach.x >= 0.0 && d.x + d.r * d.reach.x <= m.w
+            assert d.y - d.r * d.reach.y >= 0.0 && d.y + d.r * d.reach.y <= m.h
+        }
+        assert seen == 1
+    }
 }

@@ -101,3 +101,69 @@ test "words under the card fade as it comes closer" {
     let near = beside_card(card, 285.0, 110.0, 40.0, 16.0)
     assert near > 0.0 && near < 1.0
 }
+
+test "how long a scan still takes is only said once that's known" {
+    assert time_left(0.01, 60) == 0 && time_left(0.5, 2) == 0
+    assert time_left(0.25, 60) == 180
+    assert left_text(0) == "" && left_text(20) == ", less than a minute left" && left_text(180) == ", about 3 min left"
+}
+
+test "the first scan of a whole disk says how far it is" {
+    provide { DiskSys } {
+        let s = App {}
+        let t = Tree.new("/")
+        let more: Vec<u32> = []
+        let _ = t.merge(listing(0u32, true, 250, 1u32, []), mut more)
+        let l = Live { index: Index { tree: move t, dev: 0u32 }, place: Place {}, phase: .Scanning }
+        l.growth.size = 2_000
+        l.growth.add(1_700_000_000, 1_000)
+        s.sentence(l)
+        assert s.progress == 0.25 && s.status.starts_with("Scanning, 25%")
+        // When more was counted than is used, as with copies that share their space, a share would be wrong.
+        l.growth.size = 1_200; l.growth.samples.clear(); l.growth.add(1_700_000_000, 200)
+        s.sentence(l)
+        assert s.progress == 0.0 && s.status.starts_with("Scanning: ")
+    }
+}
+
+test "a hand that trembles still clicks a connection, and one that drags doesn't" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiskSys, LexSys, DesktopSys, EventSys } {
+        let live = Gate.new(Live { index: Index { tree: sample(), dev: 0u32 }, place: Place {}, phase: .Live })
+        let study = Gate.new(Study {})
+        let out: Vec<bool> = []
+        for far in [1.0f32, 9.0] {
+            let s = busy_map(3)
+            s.headless = true
+            s.w = 1200.0; s.h = 1200.0
+            for k in s.graph.tops { s.came_from.push(k.spot) }
+            s.near = Vec.filled(4, true); s.links_dip = Vec.filled(3, false)
+            let _first = s.tie_up(1.0e9)
+            let (x, y) = (0.0f32, 0.0f32)
+            for a in 10..110 { for b in 10..110 { if x == 0.0 && s.wire_at(a.to_f64() * 10.0, b.to_f64() * 10.0) is .Some(_) && s.on_map(a.to_f32() * 10.0, b.to_f32() * 10.0) { x = a.to_f32() * 10.0; y = b.to_f32() * 10.0 } } }
+            s.on(.Move { x, y }, live, study, Model {})
+            s.on(.Down { x, y, clicks: 1u32 }, live, study, Model {})
+            for _i in 0..6 { s.on(.Move { x: x + far, y }, live, study, Model {}); s.on(.Move { x, y }, live, study, Model {}) }
+            s.on(.Up { x, y }, live, study, Model {})
+            out.push(s.tied is .Some(_))
+        }
+        let _ = Gate.into_inner(move live)
+        let _ = Gate.into_inner(move study)
+        assert out == [true, false]
+    }
+}
+
+test "a project keeps its connections while one of them is open" {
+    let t = sample()
+    let s = busy_map(3)
+    for i in 0..4u64 { s.projects.list[i].of = i }
+    s.selected = 1u32
+    s.links_on = Vec.filled(3, true)
+    s.focus = .Some(0)
+    s.selected = 0u32; s.tied = .Some((2, 0))
+    s.follow(t)
+    assert s.focus == .Some(0)
+    // Once that's closed, nothing is selected any more.
+    s.tied = .None
+    s.follow(t)
+    assert s.focus is .None
+}

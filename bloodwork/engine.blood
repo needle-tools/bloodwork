@@ -259,8 +259,8 @@ priv fn write_kept(path: str, raw: Vec<u8>) needs { std.sys.Fs } {
 }
 
 /// Hands projects to the window.
-priv fn show_projects(live: Gate<Live>, move all: Projects, root: str, size: f64) {
-    place_projects(mut all, root, size)
+priv fn show_projects(live: Gate<Live>, move all: Projects, root: str, size: f64, mut ground: Ground) {
+    place_again(mut all, root, size, mut ground)
     let answer: Option<Projects> = .Some(move all)
     live.with { mut l => std.mem.swap(mut l.projects, mut answer); l.version += 1 }
 }
@@ -324,6 +324,7 @@ pub fn run_engine(live: Gate<Live>, path: str, keep: str, model: Model, from: u6
     // Projects on other disks go by their whole path.
     let root_ = std.text.from_utf8_lossy(root)
     let size: f64 = 0.5
+    let ground = Ground {}
     // What's in the file of the projects. They take megabytes, and only whether they're the same matters.
     let mark = mark_of([])
     let (check, checked) = (false, false)
@@ -357,7 +358,7 @@ pub fn run_engine(live: Gate<Live>, path: str, keep: str, model: Model, from: u6
             if old is .None { repos = live.with { mut l => l.index.tree.repos } }
             let all = if old is .Some(p) { p.clone() } else { look_for_projects(live, model) }
             if old is .None { let now = all.packed(); mark = mark_of(now); checked = true; write_kept(keep, now) }
-            show_projects(live, move all, root_, size)
+            show_projects(live, move all, root_, size, mut ground)
         }
         let n = EventSys.take(mut raw.slice_mut(0, EVENT_BYTES))
         if n == EVENTS_LOST { live.with { mut l => if on_windows() { l.scan_again() } else { l.miss_all() } } }
@@ -420,7 +421,7 @@ pub fn run_engine(live: Gate<Live>, path: str, keep: str, model: Model, from: u6
             let all = look_for_projects(live, model)
             look_took = std.perf.now_ns() - looked
             let now = all.packed()
-            if mark_of(now) != mark { mark = mark_of(now); write_kept(keep, now); show_projects(live, move all, root_, size); continue }
+            if mark_of(now) != mark { mark = mark_of(now); write_kept(keep, now); show_projects(live, move all, root_, size, mut ground); continue }
         }
         let due = live.with { mut l =>
             if !l.index.busy() && l.index.again.len() == 0 && n == 0 { l.settled(std.time.wall_ns() / 1_000_000_000, now_ms()) }

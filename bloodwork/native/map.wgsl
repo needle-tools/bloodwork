@@ -7,7 +7,9 @@ struct Frame { size: vec2f, scale: f32, srgb: f32, map: vec2f, zoom: f32, detail
   // How far the lamp's iris is still shut, and how much of the picture from before is left.
   shut: f32, left: f32,
   // The shape of the cells: round at 0, rectangles at -1 and a tissue at 1.
-  form: f32 }
+  form: f32,
+  // Where the line under the pointer swells, and how much.
+  probe: vec4f }
 struct Cell { at: vec2f, r: f32, open: f32, phase: f32, turn: f32, base: f32, alpha: f32, fill: u32, flags: u32,
   port: u32, ports: u32, blob: u32, blobs: u32, heat: f32, git: u32,
   // Light in its wall: colour and strength, where it is, how much is done, and how many go around.
@@ -316,7 +318,7 @@ fn on_curve(w: Wire, t: f32) -> vec2f {
   let w = wires[i];
   if (w.pad > 1.5) { return WireOut(vec4f(2.0, 2.0, 0.0, 1.0), vec2f(0.0), 0.0, i); }
   if (w.pad > 0.5) { return WireOut(clip(mix(w.a, w.d, vec2f(f32(min(v / 2u, 1u)), f32(v & 1u)))), vec2f(0.0), 0.0, i); }
-  let half_ = (w.width * 0.5 + 2.0) * select(0.0, 1.0, plane(1.0, top(w.tint0), top(w.tint0), top(w.tint1) * frame.below) > 0.003);
+  let half_ = (w.width * 0.5 + 2.0 + select(0.0, 6.0, w.pad < -0.5)) * select(0.0, 1.0, plane(1.0, top(w.tint0), top(w.tint0), top(w.tint1) * frame.below) > 0.003);
   if (all(w.a == w.d)) {
     // A dot: the strip's first four corners, then nothing.
     let q = vec2f(f32(min(v / 2u, 1u)) * 2.0 - 1.0, f32(v & 1u) * 2.0 - 1.0) * half_;
@@ -363,13 +365,14 @@ fn drops(w: Wire, first: u32, p: vec2f) -> vec4f {
     tip = there * (1.0 - steps(2.0, 13.0, left)) * (1.0 - steps(0.8, 1.0, travel));
     there *= mix(0.52, 1.0, steps(0.08, 0.7, part));
   }
-  let a = clamp((w.width * 0.5 + tip * 0.95 - length(in.side)) * frame.scale + 0.5, 0.0, 1.0);
+  let swell = select(0.0, (1.0 - steps(0.0, 34.0, distance(in.pos.xy / frame.scale, frame.probe.xy))) * frame.probe.z, w.pad < -0.5);
+  let a = clamp((mix(w.width * 0.5, 5.0, swell) + tip * 0.95 - length(in.side)) * frame.scale + 0.5, 0.0, 1.0);
   // Away from its ends it may hang below the plane that's in focus.
   let here = in.pos.xy / frame.scale;
   let ends = select(min(distance(here, w.a), distance(here, w.d)), min(at, 1.0 - at) * w.whole, w.whole > 0.0);
   let dip = steps(10.0, 46.0, ends) * top(w.tint1) * 0.94;
   let c = mix(mix(hex(w.tint0), hex(w.tint1), in.t), hex(0xbdeafbu), w.glow);
-  return vec4f(mix(c, vec3f(1.0), tip * 0.55) + vec3f(0.16, 0.61, 0.76) * frame.optics * tip, plane(a * w.alpha * there, top(w.tint0), top(w.tint0), dip)); }
+  return vec4f(mix(c, vec3f(1.0), tip * 0.55) + vec3f(0.16, 0.61, 0.76) * frame.optics * max(tip, swell), plane(a * mix(w.alpha, 1.0, swell) * there, top(w.tint0), top(w.tint0), dip)); }
 
 struct MarkOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) i: u32 }
 @vertex fn mark_v(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> MarkOut {
