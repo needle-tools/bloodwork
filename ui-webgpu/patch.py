@@ -24,7 +24,9 @@ edit("package.blood",
       'include_dirs: ["mac", "linux", "wgpu/include"]\n            c_flags: ["-std=c23", "-fobjc-arc"]\n'
       '            libs: ["wgpu_native"]\n            lib_dirs: ["wgpu/lib"]'))
 # Sliders in Bloodwork's green instead of Blood's red.
-edit("kit/slider.blood", ("let fill_color = t.accent", "let fill_color = ui.Color.from_rgb(0xc9d6dau32, 1.0)"))
+edit("kit/slider.blood",
+     ("(ratio * 100.0).to_u64()\n    let track_color = t.subtle.with_alpha(0.32)\n    let fill_color = t.accent",
+      "(ratio * 100.0).to_u64()\n    let track_color = t.subtle.with_alpha(0.32)\n    let fill_color = ui.Color.from_rgb(0xc9d6dau32, 1.0)"))
 # A shortcut for the whole window never takes a key from the text field one types in, or Enter and Space
 # from a button that was reached with Tab.
 edit("step.blood",
@@ -130,13 +132,13 @@ edit("linux/wgpu_linux.c",
 # full frost it's no glass: the app draws something of its own there. Layers begin at fixed bands, 64, 160 and 192, which
 # is how the renderer knows them.
 edit("gpu/encode.blood",
-     ("        let at_rot_end = shown.rotation_end > 0u64 && i == shown.rotation_end\n        if bands.focus_end",
+     ("        let at_card_end = bands.card_open < card_n\n",
       "        if i < n && shown.style[i].frost > 0.0 && !shown.style[i].overlay {\n"
       "            emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb, mut trace)\n"
       "            bands.base.band = std.num.max<u32>(std.num.min<u32>(bands.base.band + 1u32, ui.engine.MAX_DRAW_BAND), if bands.base.band < 64u32 { 64u32 } else if shown.style[i].frost < 1.0 { 160u32 } else { 192u32 })\n"
       "            bands.base.count = 0u32\n"
       "        }\n"
-      "        let at_rot_end = shown.rotation_end > 0u64 && i == shown.rotation_end\n        if bands.focus_end"))
+      "        let at_card_end = bands.card_open < card_n\n"))
 # wgpu makes its own DirectComposition target for the window, so the shell leaves that to it. And a file
 # descriptor to wait for is on Windows a call of ui_win_ready from any thread.
 edit("win/shell_win.c",
@@ -177,6 +179,9 @@ edit("win/shell_win.c",
      ("// 46. blood_ui_unwatch_fd (unsupported on Windows; returns 0 cleanly)\nuint64_t blood_ui_unwatch_fd(uint64_t watch) {\n    (void)watch;\n    return 0uLL;\n",
       "uint64_t blood_ui_unwatch_fd(uint64_t watch) {\n"
       "    AcquireSRWLockExclusive(&g_watch.mu);\n    bool ok = watch == g_watch.id && g_watch.host;\n    if (ok) g_watch.host = 0;\n    ReleaseSRWLockExclusive(&g_watch.mu);\n    return ok;\n"))
+# Like ui_text_begin_frame, and says whether the atlas starts over.
+edit("win/text_win.c",
+     ("void ui_text_begin_frame(UiText *t) {\n", "bool ui_text_start_frame(UiText *t) {\n    if (!t || !t->atlas_full) return false;\n    forget_glyphs(t);\n    return true;\n}\n\nvoid ui_text_begin_frame(UiText *t) {\n"))
 # Symbols with names of the app come from a font of the app.
 edit("win/shell_win.c",
      ("static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, const UiText *txt, bool has_icon_face, uint8_t *out_face) {\n",

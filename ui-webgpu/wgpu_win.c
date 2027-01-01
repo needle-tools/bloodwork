@@ -41,7 +41,9 @@ static int nanosleep(const struct timespec *t, void *rest) { (void)rest; Sleep((
 #define ui_gpu_save_png draw_save_png
 #define ui_gpu_read_pixels draw_read_pixels
 #define ui_gpu_destroy draw_destroy
+#define ui_gpu_set_theme draw_set_theme
 #define ui_gpu_set_icon_run_prefix draw_set_icon_run_prefix
+#define ui_text_begin_frame ui_text_start_frame
 // The same with its arguments in another order.
 #define ui_text_shape_band draw_shape_band
 // Which of the two that Windows has is being tried.
@@ -88,7 +90,9 @@ static bool has_vulkan(void) {
 #undef ui_gpu_save_png
 #undef ui_gpu_read_pixels
 #undef ui_gpu_destroy
+#undef ui_gpu_set_theme
 #undef ui_gpu_set_icon_run_prefix
+#undef ui_text_begin_frame
 #undef ui_text_shape_band
 
 uint32_t ui_text_shape_band(UiText *t, const TextRun *runs, uint32_t run_count, const uint8_t *text, uint64_t text_len, bool overlay, uint32_t want_band,
@@ -100,7 +104,7 @@ uint32_t draw_shape_band(UiText *t, const TextRun *runs, uint32_t run_count, con
 }
 
 // As in ui_win.h, which can't be included next to the other renderer's header.
-typedef struct { int kind; void *hwnd; bool prefer_warp; } UiWinSurface;
+typedef struct { int kind; void *hwnd; bool prefer_warp, is_overlay, theme_light; } UiWinSurface;
 typedef struct UiGpu { DrawGpu *draw; } UiGpu;
 
 extern const char *ui_win_icon_font(void);
@@ -139,6 +143,7 @@ UiText *ui_gpu_text(UiGpu *g) { return g ? draw_text(g->draw) : NULL; }
 bool ui_gpu_save_png(UiGpu *g, const char *path) { return g && draw_save_png(g->draw, path); }
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *out, uint64_t cap) { return g ? draw_read_pixels(g->draw, out, cap) : 0; }
 
+void ui_gpu_set_theme(UiGpu *g, bool light) { if (g) draw_set_theme(g->draw, light); }
 void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) { if (g) draw_set_icon_run_prefix(g->draw, count); }
 // wgpu paces frames itself, and puts its picture into the window itself.
 uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token) { (void)g; (void)token; return 0; }
@@ -153,6 +158,9 @@ void ui_gpu_set_shader_ready_cb(UiGpu *g, void (*cb)(void *), void *ctx) { (void
 bool ui_gpu_reload_shaders_async(UiGpu *g, const uint8_t *src, uint64_t len) { (void)g; (void)src; (void)len; return false; }
 uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *said, uint64_t cap) { (void)g; (void)said; (void)cap; return 0; }
 void ui_gpu_refresh_cleartype(void) {}
+// Emojis in color aren't drawn.
+bool ui_text_take_color_dirty(UiText *t, uint32_t *y0, uint32_t *y1) { (void)t; (void)y0; (void)y1; return false; }
+const uint8_t *ui_text_color_atlas(const UiText *t) { (void)t; return NULL; }
 bool ui_gpu_is_warp(const UiGpu *g) { (void)g; return false; }
 uint64_t ui_gpu_device_removed_count(const UiGpu *g) { (void)g; return 0; }
 uint64_t ui_gpu_recover_backoff_us(const UiGpu *g) { (void)g; return 0; }

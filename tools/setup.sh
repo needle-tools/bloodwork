@@ -5,8 +5,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-BLOOD_TAG=v0.0.25
-BLOOD_COMMIT=427981f4d5a53da52eaa1f70b75170bd23c2de46
+BLOOD_TAG=v0.0.30
+BLOOD_COMMIT=c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
 case "$(uname -s)" in MINGW* | MSYS*) windows=1 ;; *) windows= ;; esac
 python=python3
 [ "$windows" ] && python=python
@@ -149,6 +149,8 @@ fi
 rm -rf pkg
 mkdir pkg
 cp -R .deps/blood/pkg/abi .deps/blood/pkg/ui .deps/blood/pkg/verify .deps/blood/pkg/syntax .deps/blood/pkg/color .deps/blood/pkg/gpu .deps/blood/pkg/motion pkg/
+# Has programs of its own, which a package that others depend on can't have.
+rm "$ui/app/guide_tests.blood"
 mkdir -p "$ui/wgpu"
 cp -R .deps/wgpu/include .deps/wgpu/lib "$ui/wgpu/"
 rm -f "$ui/wgpu/lib/"*.dylib "$ui/wgpu/lib/"*.dll "$ui/wgpu/lib/"*.dll.lib "$ui/wgpu/lib/"*.pdb

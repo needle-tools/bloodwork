@@ -3,7 +3,7 @@
 # Bloodwork
 
 [![Latest release](https://img.shields.io/github/v/release/needle-tools/bloodwork?color=d7263d&label=release)](https://github.com/needle-tools/bloodwork/releases/latest)
-[![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-8b0000)](https://github.com/anomalyco/blood)
+[![Blood 0.0.30](https://img.shields.io/badge/Blood-0.0.30-8b0000)](https://github.com/anomalyco/blood)
 [![WebGPU](https://img.shields.io/badge/WebGPU-wgpu--native-005a9c?logo=webgpu&logoColor=white)](https://github.com/gfx-rs/wgpu-native)
 
 **Get your disk's bloodwork done.** Bloodwork is a native Mac app that maps all your git repositories: how big they are, what depends on what, what's filling your disk, and what your coding agents are up to. Written in [Blood](https://github.com/anomalyco/blood), drawn with WebGPU, MIT licensed.
@@ -216,14 +216,14 @@ The "Mine" filter uses the owners you set with `git config bloodwork.owners NAME
 
 ## Build it yourself
 
-Requires [Blood](https://github.com/anomalyco/blood) 0.0.25, Xcode's command line tools, CMake and Python 3.
+Requires [Blood](https://github.com/anomalyco/blood) 0.0.30, Xcode's command line tools, CMake and Python 3.
 
 ```sh
 ./app.sh          # builds and installs to ~/Applications
 blood test bloodwork
 ```
 
-On Windows it requires Blood 0.0.25, LLVM, Visual Studio's C++ tools, CMake, Git and Python 3.
+On Windows it requires Blood 0.0.30, LLVM, Visual Studio's C++ tools, CMake, Git and Python 3.
 
 ```powershell
 .\app.ps1         # builds, installs and adds it to the Start menu

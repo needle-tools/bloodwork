@@ -55,8 +55,8 @@ static float srgb_to_lin(uint8_t c) {
 
 static uint16_t size_milli_of(float pt) {
     if (!(pt > 0.0f) || !isfinite(pt)) return 0u;
-    if (pt >= 4095.9375f) return 65535u;
-    long long sm = llround((double)pt * 16.0);
+    if (pt >= 1023.984375f) return 65535u;
+    long long sm = llround((double)pt * 64.0);
     return (uint16_t)(sm < 1 ? 1 : sm);
 }
 
@@ -130,6 +130,9 @@ bool ui_text_begin_frame(UiText *t) {
     os_unfair_lock_unlock(&t->mu);
     return full;
 }
+// Emojis in color aren't drawn.
+bool ui_text_take_color_dirty(UiText *t, uint32_t *y0, uint32_t *y1) { (void)t; (void)y0; (void)y1; return false; }
+const uint8_t *ui_text_color_atlas(const UiText *t) { (void)t; return NULL; }
 
 static CTFontDescriptorRef find_face(const uint8_t *spec, uint64_t len, uint32_t weight) {
     static const CGFloat weights[4] = { 0.0, 0.23, 0.3, 0.4 };
@@ -189,7 +192,7 @@ static CTFontRef get_font(UiText *t, uint32_t face, uint16_t size_milli) {
         if (!f->font) { cold = i; break; }
         if (f->used < t->fonts[cold].used) cold = i;
     }
-    CGFloat pt = fmax((CGFloat)size_milli / 16.0, 6.0);
+    CGFloat pt = fmax((CGFloat)size_milli / 64.0, 6.0);
     CTFontRef made = make_font(t, face, pt);
     if (!made) return NULL;
     SizedFont *f = &t->fonts[cold];
@@ -318,8 +321,8 @@ static const GlyphEntry *raster_symbol(UiText *t, const TextRun *tr, const uint8
     *e = (GlyphEntry){ .key = key, .used = true };
     NSString *name = [[NSString alloc] initWithBytes:s length:len encoding:NSUTF8StringEncoding];
     NSImage *img = name && ui_named_icon ? ui_named_icon(name) : nil;
-    if (img) img.size = NSMakeSize(tr->size_milli / 16.0, tr->size_milli / 16.0);
-    else img = [(name ? [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil] : nil) imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:tr->size_milli / 16.0 weight:weights[(tr->face - FACE_SYMBOL) & 3u]]];
+    if (img) img.size = NSMakeSize(tr->size_milli / 64.0, tr->size_milli / 64.0);
+    else img = [(name ? [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil] : nil) imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:tr->size_milli / 64.0 weight:weights[(tr->face - FACE_SYMBOL) & 3u]]];
     if (!img) return e;
     uint32_t w = (uint32_t)ceil(img.size.width * t->scale), h = (uint32_t)ceil(img.size.height * t->scale), ax, ay;
     if (!w || !h || w > GLYPH_MAX_PX || h > GLYPH_MAX_PX) return e;
@@ -501,7 +504,7 @@ uint32_t ui_text_shape_band(UiText *t, const TextRun *runs, uint32_t run_count, 
             }
             CTFontRef font = get_font(t, tr->face, tr->size_milli);
             if (!font) continue;
-            if (!(tr->align & UI_RUN_TRIM_CAP) && tr->rect[3] > (float)tr->size_milli / 16.0f * 2.2f) emit_wrapped(t, &em, font, s, tr);
+            if (!(tr->align & UI_RUN_TRIM_CAP) && tr->rect[3] > (float)tr->size_milli / 64.0f * 2.2f) emit_wrapped(t, &em, font, s, tr);
             else emit_single(t, &em, font, s, tr);
         }
     }
@@ -528,7 +531,7 @@ float ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t len,
         CTFontRef own = NULL;
         if (family && family_len && family_len <= 4096u) {
             CTFontDescriptorRef d = find_face(family, family_len, weight);
-            if (d) { own = CTFontCreateWithFontDescriptor(d, fmax(sm / 16.0, 6.0), NULL); CFRelease(d); }
+            if (d) { own = CTFontCreateWithFontDescriptor(d, fmax(sm / 64.0, 6.0), NULL); CFRelease(d); }
         }
         os_unfair_lock_lock(&t->mu);
         float w = 0.0f;
