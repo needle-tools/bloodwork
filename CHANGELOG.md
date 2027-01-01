@@ -20,6 +20,8 @@
 - The map now stays put while you look at it: when files or projects change, what you selected or zoomed into keeps its place on screen.
 - The first scan of a whole disk now shows its percentage and the remaining time.
 - Images now fill their cell in the treemap layout.
+- Connections now end right at the edge of a project, no matter how far you zoom in.
+- Files without a preview now only show their name and size.
 
 ### Fixed
 

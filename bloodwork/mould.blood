@@ -19,7 +19,7 @@ pub struct Shaped {
 pub fn packing_of(form: f64) -> Packing { if form < 0.0 { .Grid } else if form > 0.0 { .Tissue } else { .Round } }
 pub fn softness(form: f64) -> f64 { if form < 0.0 { GRID_SOFT } else { TISSUE_SOFT } }
 /// An open cell has tighter corners, so what's in it doesn't stick out. The shader has the same.
-priv fn softness_in(form: f64, open: f64) -> f64 { softness(form) + ((if form < 0.0 { 0.10 } else { 0.19 }) - softness(form)) * open }
+pub fn softness_in(form: f64, open: f64) -> f64 { softness(form) + ((if form < 0.0 { 0.10 } else { 0.19 }) - softness(form)) * open }
 
 priv fn stirred_in(h: u64, n: u64) -> u64 { (h ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15u64).rotate_left(23) }
 priv fn key_of(way: Packing, sides: Vec<Quad>) -> u64 {
@@ -102,6 +102,9 @@ pub fn Shaped.sizes(s: Shaped, form: f64, i: u64) -> (Pt, Pt) {
     (s.forms[i].ext, Pt { x: 1.0 + (to.x - 1.0) * t, y: 1.0 + (to.y - 1.0) * t })
 }
 
+/// How far the outline can be from the middle while a cell is still partly round, in radii. A very thin one only gets long at the end.
+pub fn far_on_the_way(t: f64) -> f64 { if t >= 1.0 { std.f64.INFINITY } else { 1.0 / (1.0 - t) } }
+
 /// Adds the sides of cell `i`, and says how many those are.
 pub fn Shaped.add_sides(s: Shaped, form: f64, i: u64, mut out: Vec<Quad>) -> u32 {
     if form == 0.0 || i >= s.forms.len() { return 0u32 }
@@ -121,7 +124,7 @@ pub fn DiskMap.is_on(m: DiskMap, d: Drawn, x: f64, y: f64) -> bool {
 }
 
 /// Works out the other shape of the outermost cells: `rounds` are their usual places, and those not `kept` aren't there.
-/// `ready` is the tissue when it's known. A big one takes a few frames. True when they changed.
+/// `ready` is that shape when it's known. A big tissue takes a few frames. True when they changed.
 pub fn DiskMap.mould_tops(mut m: DiskMap, way: Packing, rounds: Vec<Spot>, clans: Vec<u64>, kept: Vec<bool>, ready: Land) -> bool {
     if way == .Round || rounds.len() != m.tops.len() || rounds.len() == 0 { return false }
     let n = rounds.len()
@@ -132,7 +135,7 @@ pub fn DiskMap.mould_tops(mut m: DiskMap, way: Packing, rounds: Vec<Spot>, clans
     let some: Vec<u64> = []
     for i in 0..n { if i >= kept.len() || kept[i] { some.push(i) } }
     let made = Land {}
-    if way == .Tissue && all && ready.forms.len() == n { made = ready.clone() }
+    if all && ready.forms.len() == n { made = ready.clone() }
     else {
         if m.kneading != key || m.kneaded is .None {
             m.kneading = key
@@ -155,7 +158,6 @@ pub fn DiskMap.mould_tops(mut m: DiskMap, way: Packing, rounds: Vec<Spot>, clans
         if next.forms[i].sides.len() == 0 { next.forms[i] = m.tops_shape.forms[i].clone() }
     } }
     m.tops_shape = move next
-    m.isles = made.isles.clone()
     m.tops_way = way
     m.tops_turned = if old && same { m.now } else { 0 }
     true
@@ -169,6 +171,20 @@ pub fn DiskMap.top_seat(mut m: DiskMap, i: u64, round: Spot) -> Spot {
     m.tops_shape.seat(m.form, round, i, part)
 }
 pub fn DiskMap.top_sides(m: DiskMap, i: u64) -> Vec<Quad> { if i < m.tops_shape.forms.len() { m.tops_shape.forms[i].sides.clone() } else { [] } }
+
+/// An open cell has tighter corners, so its outline is further out than where its wires were laid to. Says how far that is,
+/// straight out from a point of the closed outline, in the cell's own units with y up.
+pub fn DiskMap.opened_by(m: DiskMap, i: u64, at: Pt, angle: f64) -> f64 {
+    if i >= m.opens.len() || i >= m.tops_shape.forms.len() || m.opens[i] <= 0.0 || m.tops_shape.forms[i].sides.len() == 0 { return 0.0 }
+    let (x, y, soft) = (std.f64.cos(angle), -std.f64.sin(angle), softness_in(m.form, m.opens[i]))
+    let out: f64 = 0.0
+    for _i in 0..12 {
+        let left = inside_by(m.tops_shape.forms[i].sides, soft, at.x + x * out, y * out - at.y)
+        out += left
+        if std.f64.abs(left) < 0.0005 { break }
+    }
+    std.f64.max(0.0, std.f64.min(0.5, out))
+}
 
 /// Half the width and height of everything in the shape it has now.
 pub fn DiskMap.half_now(m: DiskMap) -> Pt {

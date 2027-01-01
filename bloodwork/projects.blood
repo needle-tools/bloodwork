@@ -83,14 +83,25 @@ pub struct Projects {
     /// What each project is about, for finding similar ones and for search.
     pub vectors: Vectors = Vectors {}
     pub packages: Vec<Package> = []
-    /// The cells as a tissue, by place in `spots`. Empty when nobody worked that out yet.
-    pub tissue: Land = Land {}
-    /// The wires for cells with straight sides, where those cells are, and the sockets and bumps of each: two shapes for
-    /// every one, from the first on, with how many there are in the top byte. Everyone's usual shapes come before them.
-    pub other: Wiring = Wiring {}
-    pub other_at: Vec<Spot> = []
+    /// The cells as rectangles and as a tissue, by place in `spots`. Empty when nobody worked those out yet.
+    pub grid: Ready = Ready {}
+    pub tissue: Ready = Ready {}
+    /// The wires for the one that's shown.
+    pub other: Other = Other {}
+}
+
+/// Everything about cells with straight sides that's worked out ahead: where they are, and their wires.
+pub struct Ready { pub land: Land = Land {}, pub wires: Other = Other {} }
+
+/// Wires between cells with straight sides, and the sockets in those.
+pub struct Other {
+    /// Where each cell was for that.
+    pub at: Vec<Spot> = []
+    pub wiring: Wiring = Wiring {}
+    /// For each cell its first socket in `dented`, and how many it has in the top byte. Each has two entries there: where it
+    /// is in the outline, how wide and how deep, and which way it faces.
     pub dents: Vec<u32> = []
-    pub plain: u64 = 0
+    pub dented: Vec<Quad> = []
 }
 
 /// A square of membrane, `PART` wide.
@@ -570,7 +581,12 @@ pub fn place_again(mut all: Projects, root: str, size: f64, mut ground: Ground) 
     for i in 0..n { ground.at.insert(all.list[i].path.clone(), i) }
     ground.groups = all.groups.clone(); ground.radii = radii.clone()
     all.lay_out()
-    all.tissue = land_of(.Tissue, all.spots.map({ k => k.spot }), all.spots.map({ k => k.weight.to_f64() }), all.clans(), all.half)
+    let (round, weights, clans) = (all.spots.map({ k => k.spot }), all.spots.map({ k => k.weight.to_f64() }), all.clans())
+    for way in [Packing.Grid, .Tissue] {
+        let land = land_of(way, round, weights, clans, all.half)
+        let made = Ready { wires: all.wires_for(land.forms, softness(if way == .Grid { -1.0 } else { 1.0 })), land: move land }
+        if way == .Grid { all.grid = move made } else { all.tissue = move made }
+    }
 }
 
 /// The smallest cells with sockets.
@@ -584,39 +600,41 @@ pub fn Projects.clans(all: Projects) -> Vec<u64> {
 }
 
 /// Routes the wires between cells with straight sides.
-pub fn Projects.wire_other(mut all: Projects, forms: Vec<Form>, soft: f64) {
+pub fn Projects.wires_for(all: Projects, forms: Vec<Form>, soft: f64) -> Other {
     let n = all.order.len()
-    if forms.len() != n { return }
+    let out = Other {}
+    if forms.len() != n { return out }
     let (nodes, phases): (Vec<Node>, Vec<f64>) = ([], [])
     let seat: Vec<u64> = Vec.filled(all.list.len(), 0u64)
-    all.other_at.clear()
     for i in 0..n {
         // One that isn't there has no sides.
         let at = if forms[i].sides.len() > 0 { forms[i].at } else { all.spots[i].spot }
         seat[all.order[i]] = i
-        all.other_at.push(at)
+        out.at.push(at)
         nodes.push(Node { ix: all.order[i], x: at.x / all.scale + all.mid.x, y: all.mid.y - at.y / all.scale, r: at.r / all.scale })
         phases.push(all.list[all.order[i]].phase)
     }
     let ties: Vec<Tie> = []
     for i in all.wired { let l = all.links[i]; ties.push(Tie { a: seat[l.user.to_u64()], b: seat[l.used.to_u64()], weight: l.weight, cost: l.cost }) }
-    all.other = wire_on(nodes, phases, ties, forms, soft)
-    all.shapes.truncate(all.plain)
-    all.dents.clear()
+    out.wiring = wire_on(nodes, phases, ties, forms, soft)
     for i in 0..n {
-        let (first, count, _turn) = all.other.at[i]
+        let (first, count, _turn) = out.wiring.at[i]
         // What's as thin as a hair is smaller than any socket.
         let many = if forms[i].sides.len() > 0 && nodes[i].r >= THIN { count } else { 0 }
-        all.dents.push(all.shapes.len().to_u32() | (many.to_u32() << 24u32))
+        out.dents.push(out.dented.len().to_u32() | (many.to_u32() << 24u32))
         for k in first..first + many {
-            let p = all.other.ports[k]
+            let p = out.wiring.ports[k]
             let (r, deep) = (nodes[i].r, port_depth(nodes[i].r, p.out, p.gap))
-            let at = along(p.hull, p.angle, deep)
-            all.shapes.push(Quad { a: ((at.x - nodes[i].x) / r).to_f32(), b: ((at.y - nodes[i].y) / r).to_f32(), c: p.gap.to_f32(), d: (deep / r).to_f32() })
-            all.shapes.push(Quad { a: std.f64.cos(p.angle).to_f32(), b: std.f64.sin(p.angle).to_f32(), c: if p.out { 1.0 } else { 0.0 } })
+            let at = p.rim(r)
+            out.dented.push(Quad { a: ((at.x - nodes[i].x) / r).to_f32(), b: ((at.y - nodes[i].y) / r).to_f32(), c: p.gap.to_f32(), d: (deep / r).to_f32() })
+            out.dented.push(Quad { a: std.f64.cos(p.angle).to_f32(), b: std.f64.sin(p.angle).to_f32(), c: if p.out { 1.0 } else { 0.0 } })
         }
     }
+    out
 }
+
+/// Where the outline of a cell of this size would be without the socket.
+pub fn Port.rim(p: Port, r: f64) -> Pt { along(p.hull, p.angle, port_depth(r, p.out, p.gap)) }
 
 /// Routes the wires between the cells of `groups`, and works out all the map needs to draw them.
 pub fn Projects.lay_out(mut all: Projects) {
@@ -678,7 +696,6 @@ pub fn Projects.lay_out(mut all: Projects) {
             }
         })
     }
-    all.plain = all.shapes.len()
 }
 
 /// Cuts the membranes into squares, so every pixel only looks at the projects near it.
@@ -694,14 +711,17 @@ pub fn cut_skin(groups: Vec<Group>) -> (Vec<Part>, Vec<u32>) {
         for m in 0..groups[g].nodes.len() {
             let n = groups[g].nodes[m]
             let r = n.r + SKIN + REACH
-            let (i0, i1) = (std.f64.max(0.0, std.f64.floor((n.x - r - left) / PART)), std.f64.min(wide - 1.0, std.f64.floor((n.x + r - left) / PART)))
-            let (k0, k1) = (std.f64.max(0.0, std.f64.floor((n.y - r - low) / PART)), std.f64.min(high - 1.0, std.f64.floor((n.y + r - low) / PART)))
+            // How much longer and higher than round it is. One with corners reaches further into those of its box.
+            let (long, tall) = (n.r * (n.ext.x - 1.0), n.r * (n.ext.y - 1.0))
+            if n.ext.x != 1.0 || n.ext.y != 1.0 { r += n.r * 0.42 }
+            let (i0, i1) = (std.f64.max(0.0, std.f64.floor((n.x - r - long - left) / PART)), std.f64.min(wide - 1.0, std.f64.floor((n.x + r + long - left) / PART)))
+            let (k0, k1) = (std.f64.max(0.0, std.f64.floor((n.y - r - tall - low) / PART)), std.f64.min(high - 1.0, std.f64.floor((n.y + r + tall - low) / PART)))
             if i1 < i0 || k1 < k0 { continue }
             for i in i0.to_u64()..=i1.to_u64() { for k in k0.to_u64()..=k1.to_u64() {
                 let (x, y) = (left + i.to_f64() * PART, low + k.to_f64() * PART)
                 let dx = n.x - std.f64.max(x, std.f64.min(x + PART, n.x))
                 let dy = n.y - std.f64.max(y, std.f64.min(y + PART, n.y))
-                if std.f64.hypot(dx, dy) < r { near.push((i, k, (base + m).to_u32())) }
+                if std.f64.hypot(std.f64.max(0.0, std.f64.abs(dx) - long), std.f64.max(0.0, std.f64.abs(dy) - tall)) < r { near.push((i, k, (base + m).to_u32())) }
             } }
         }
         near.sort_by_key({ e => (e.0, e.1, e.2) })

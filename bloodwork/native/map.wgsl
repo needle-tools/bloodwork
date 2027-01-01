@@ -14,7 +14,7 @@ struct Cell { at: vec2f, r: f32, open: f32, phase: f32, turn: f32, base: f32, al
   port: u32, ports: u32, blob: u32, blobs: u32, heat: f32, git: u32,
   // Light in its wall: colour and strength, where it is, how much is done, and how many go around.
   work: u32, turned: f32, part: f32, many: f32,
-  // Its straight sides in `kernels`, and its sockets and bumps there in `shapes`, with how many in the top byte. Then half of
+  // Its straight sides in `kernels`, and its sockets and bumps after those, each with how many in the top byte. Then half of
   // how wide and high it is.
   side: u32, dents: u32, ext: vec2f }
 struct Wire { a: vec2f, b: vec2f, c: vec2f, d: vec2f, bow: vec2f, width: f32, alpha: f32, tint0: u32, tint1: u32, glow: f32, grow: f32,
@@ -78,18 +78,33 @@ fn pool(under: vec3f, q: vec2f, at: vec2f, near: vec4f, far: vec4f, end: f32) ->
   c = pool(c, q, vec2f(0.36, 0.24), vec4f(vec3f(56.0, 100.0, 108.0) / 255.0, 0.12), vec4f(0.0), 0.56);
   return vec4f(light(c), 1.0); }
 
-// The membrane around a cluster: every project adds to a field, and the skin is where it reaches one.
+// The membrane around a cluster: every project adds to a field by how far away it is, in the shape it has now, and the
+// skin is where that reaches one.
 struct TileOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) i: u32 }
 @vertex fn tile_v(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> TileOut {
   let t = tiles[i]; let p = mix(t.low, t.high, corner(v) * 0.5 + 0.5);
   return TileOut(clip(p), p, i); }
 @fragment fn tile_f(in: TileOut) -> @location(0) vec4f {
   let t = tiles[in.i]; let reach = 18.0 * frame.zoom;
-  var field = 0.0; var sunk = 0.0;
+  var field = 0.0; var sunk = 0.0; let form = abs(frame.form);
   for (var k = 0u; k < t.count; k++) {
-    let n = kernels[t.pad + ids[t.first + k]];
-    let d = max(0.0, 1.0 - (length(in.p - n.xy) - n.z) / reach);
-    field += d * d * d; sunk += d * d * d * n.w;
+    let at = t.pad + ids[t.first + k] * 2u;
+    let n = kernels[at]; let more = kernels[at + 1u]; let p = in.p - n.xy; let wide = n.z * more.w + max(more.z, 0.0) + reach;
+    if (abs(p.x) > wide || abs(p.y) > wide) { continue; }
+    let sides = u32(n.w); let own = (n.w - f32(sides)) / 0.999; var off = length(p) - n.z;
+    if (sides > 0u && form > 0.0) {
+      // How far beyond its sides. Round corners don't have to be exact this far out, but without any kink.
+      let first = u32(more.x); let soft = more.y * n.z; var most = -1.0e6; var sum = 0.0;
+      for (var i = 0u; i < sides; i++) {
+        let s = kernels[first + i]; let d = dot(p, s.xy) - s.z * n.z + soft; most = max(most, d);
+        let part = max(d, 0.0) / wide; sum += part * part * part * part;
+      }
+      off = mix(off, select(most, sqrt(sqrt(sum)) * wide, most > 0.0) - soft, form);
+    }
+    // This deep inside one, no other changes anything any more. That's most of the picture.
+    if (more.z - off > 20.0) { field = pow(1.0 + 20.0 / reach, 3.0); sunk = field * own; break; }
+    let d = max(0.0, 1.0 - (off - more.z) / reach);
+    field += d * d * d; sunk += d * d * d * own;
   }
   sunk = sunk / max(field, 0.0001);
   let inset = (pow(field, 1.0 / 3.0) - 1.0) * reach;
@@ -115,25 +130,50 @@ struct TileOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
   return vec4f(c / max(a, 0.0001), plane(clamp(a, 0.0, 1.0), sunk, sunk, 0.0)); }
 
 // How far inside a cell with straight sides a point is, in units of its radius. `inside_by` in form.blood is the same.
-fn sided(c: Cell, p: vec2f, soft: f32) -> f32 {
-  let first = c.side & 0xffffffu; let n = c.side >> 24u; var most = -1.0e6;
-  for (var k = 0u; k < n; k++) { let s = kernels[first + k]; most = max(most, dot(p, vec2f(s.x, -s.y)) - s.z + soft); }
-  if (most <= 0.0) { return soft - most; }
+// Further out than `beyond` nobody sees the corners, and then it's only about right.
+fn sided(first: u32, n: u32, p: vec2f, soft: f32, beyond: f32) -> f32 {
+  var most = -1.0e6; var o = vec2f(0.0);
+  for (var k = 0u; k < n; k++) { let s = kernels[first + k]; let d = dot(p, vec2f(s.x, -s.y)) - s.z + soft; if (d > most) { most = d; o = s.xy; } }
+  if (most <= 0.0 || most - soft > beyond) { return soft - most; }
+  // The side it's furthest beyond is the nearest one, so what counts is how far along that it is from there.
+  var low = -1.0e6; var high = 1.0e6;
+  for (var k = 0u; k < n; k++) {
+    let s = kernels[first + k]; let d = dot(p, vec2f(s.x, -s.y)) - s.z + soft;
+    let across = s.y * o.x - s.x * o.y; let to = (most * dot(o, s.xy) - d) / select(across, 1.0, abs(across) < 0.0001);
+    if (across > 0.0001) { high = min(high, to); } else if (across < -0.0001) { low = max(low, to); }
+  }
+  if (low <= high) { return soft - length(vec2f(most, clamp(0.0, low, high))); }
+  // It's one that round corners leave out, which is rare. Then any two can have the corner that counts.
   var far = most;
   for (var i = 0u; i < n; i++) {
-    let o = kernels[first + i]; let one = dot(p, vec2f(o.x, -o.y)) - o.z + soft;
+    let q = kernels[first + i]; let one = dot(p, vec2f(q.x, -q.y)) - q.z + soft;
     if (one <= 0.0) { continue; }
     for (var k = 0u; k < n; k++) {
-      let s = kernels[first + k]; let d = dot(p, vec2f(s.x, -s.y)) - s.z + soft; let turn = dot(o.xy, s.xy);
+      let s = kernels[first + k]; let d = dot(p, vec2f(s.x, -s.y)) - s.z + soft; let turn = dot(q.xy, s.xy);
       if (d > one * turn && one > d * turn && abs(turn) < 0.9999) { far = max(far, sqrt((one * one + d * d - 2.0 * one * d * turn) / (1.0 - turn * turn))); }
     }
   }
   return soft - far; }
 
+// How many corners a cell is drawn with, and how far outside of it there can still be something of its line.
+const CORNERS = 30u;
+const OUTSIDE = 8.0;
 struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) i: u32 }
 @vertex fn cell_v(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> CellOut {
   // Nothing to draw where it isn't in this plane at all.
-  let c = cells[i]; let q = corner(v) * (max(vec2f(c.r), c.ext) * 1.16 + 3.0) * select(0.0, 1.0, cell_plane(c) > 0.003);
+  let c = cells[i]; let there = select(0.0, 1.0, cell_plane(c) > 0.003); let n = c.side >> 24u;
+  // One with straight sides is drawn as what it is. At an angle, most of the box around it would be empty.
+  if (abs(frame.form) >= 1.0 && n >= 3u && n <= CORNERS / 3u + 2u) {
+    let t = v / 3u; if (t + 2u >= n) { return CellOut(vec4f(0.0), vec2f(0.0), i); }
+    let k = select(0u, t + v % 3u, v % 3u > 0u); let first = c.side & 0xffffffu;
+    let a = kernels[first + k]; let b = kernels[first + (k + 1u) % n];
+    // With room for its line, and for bumps.
+    let room = OUTSIDE + select(0.0, 0.1 * c.r, (c.dents >> 24u) > 0u);
+    let far = vec2f(a.z, b.z) * c.r + room; let across = a.x * b.y - b.x * a.y;
+    let q = vec2f(far.x * b.y - far.y * a.y, a.x * far.y - b.x * far.x) / select(across, 1.0, abs(across) < 0.00001) * there;
+    return CellOut(clip(c.at + q), vec2f(q.x, -q.y), i);
+  }
+  let q = corner(min(v, 5u)) * (max(vec2f(c.r), c.ext) * 1.16 + 3.0) * there;
   return CellOut(clip(c.at + q), vec2f(q.x, -q.y), i); }
 @fragment fn cell_f(in: CellOut) -> @location(0) vec4f {
   let c = cells[in.i]; let r = c.r; let p = in.p; let far = length(p); let seed = c.phase / 6.2831853;
@@ -159,11 +199,13 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
   var d = hull - far;
   if (much > 0.0) {
     let u = p / max(r, 0.001);
-    var flat = sided(c, u, select(mix(0.55, 0.19, c.open), mix(0.16, 0.10, c.open), frame.form < 0.0)) * r;
+    var flat = sided(c.side & 0xffffffu, c.side >> 24u, u, select(mix(0.55, 0.19, c.open), mix(0.16, 0.10, c.open), frame.form < 0.0), OUTSIDE / max(r, 0.001) + select(0.0, 0.1, (c.dents >> 24u) > 0u)) * r;
     if (much > 0.5) { gate = 0.0; mouth = 1.0; }
     var cut = 0.0; let first = c.dents & 0xffffffu;
     for (var k = 0u; k < (c.dents >> 24u); k++) {
-      let s = shapes[first + k * 2u]; let n = shapes[first + k * 2u + 1u]; let o = u - s.xy;
+      // Further in than that it changes nothing, and that's most of a cell.
+      let s = kernels[first + k * 2u]; if (abs(flat) > s.z * r * 3.0) { continue; }
+      let n = kernels[first + k * 2u + 1u]; let o = u - s.xy;
       let t = abs(dot(o, vec2f(-n.y, n.x))) / (s.z * 1.05);
       // Only right at the edge, so nothing else changes further in. Ones that overlap add up, as anything else has a step.
       let here = 1.0 - steps(1.5, 3.0, abs(dot(o, n.xy)) / s.z);
@@ -182,6 +224,9 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
   let g = vec2f(dpdx(d), -dpdy(d)); let steep = max(length(g) * frame.scale, 0.5);
   let near = d / steep;
   let cover = clamp(near * frame.scale + 0.5, 0.0, 1.0);
+  let soft = clamp(fwidth(d) * 0.58, 0.26, 0.9);
+  // No line is wider than that, so further out there's nothing to see.
+  if (d < 1.0 - OUTSIDE) { return vec4f(0.0); }
   // Pigment is thin in a real specimen.
   let full = hex(c.fill); let tint_ = mix(vec3f(dot(full, vec3f(0.2126, 0.7152, 0.0722))) * vec3f(0.94, 1.02, 1.10), full, 0.66);
   let picked = f32((c.flags >> 16u) & 255u) / 255.0; let hot = f32((c.flags >> 8u) & 255u) / 255.0; let mine = f32((c.flags >> 2u) & 1u);
@@ -207,7 +252,6 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
     }
   }
   let detail = frame.detail * frame.rims;
-  let soft = clamp(fwidth(d) * 0.58, 0.26, 0.9);
   let lit = steps(-34.0, 34.0, dot(whole * 32.0, vec2f(-0.56, 0.83)));
   let fall = (1.0 - steps(0.0, 18.0, d)) * detail;
   let surface = mix(tint * mix(0.81, 1.15, lit), pale, fall * (lit * 0.07 + 0.026));

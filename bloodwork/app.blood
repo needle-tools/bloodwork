@@ -406,7 +406,8 @@ pub struct App {
     held_by: u32 = NONE
     held_was: Option<Spot> = .None
     /// The GPU doesn't have the newest sockets yet, and how many levels the links were picked for.
-    reshaped: bool = false
+    /// How fast `formed` changes.
+    forming: f64 = 0.0
     levels: u64 = 0
     /// Where the two filter sliders are.
     days_at: f64 = 1000.0
@@ -852,6 +853,8 @@ pub fn App.has_file(s: App) -> bool { s.file != "" && s.file_of == s.selected }
 /// Works out how the cells look and sends everything to the GPU.
 pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     let cells: Vec<Cell> = Vec.with_capacity(m.cells.len())
+    // Sockets in straight sides, for the cells in view. They come after the sides.
+    let (dented, outs): (Vec<Quad>, Vec<f64>) = ([], s.ports_out(m))
     // While the first scan runs there's nothing to compare sizes with.
     let compare = t.base(0u32) > 0 && m.only.len() == 0
     let marks: Vec<Mark> = []
@@ -881,7 +884,7 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
             fill: d.look.tint, flags: flags | top_byte(sunk), port: d.look.port, ports: d.look.ports, blob: d.look.blob, blobs: d.look.blobs
             work: if at < play.walls.len() { play.walls[at].packed() } else { 0u32 }, turned: if at < play.walls.len() { play.walls[at].turn.to_f32() } else { 0.0 }
             part: if at < play.walls.len() { play.walls[at].part.to_f32() } else { -1.0 }, many: if at < play.walls.len() { play.walls[at].many.to_f32() } else { 0.0 }
-            side: d.side | (d.sides << 24u32), dents: if project && d.top < m.dents.len() { m.dents[d.top] } else { 0u32 }
+            side: d.side | (d.sides << 24u32), dents: if project && d.sides > 0u32 && s.other_wires() { s.dents_of(d.top, outs, m.sides.len(), mut dented) } else { 0u32 }
             wide: (if d.sides > 0u32 { d.r * std.f64.max(1.0, d.ext.x) } else { 0.0 }).to_f32(), high: (if d.sides > 0u32 { d.r * std.f64.max(1.0, d.ext.y) } else { 0.0 }).to_f32()
             heat: (if at < play.heat.len() { if play.heat[at] != 0.0 { play.heat[at] * told } else { usual } } else { usual }).to_f32()
         })
@@ -895,7 +898,16 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     let wires: Vec<Wire> = []
     let under: u64 = 0
     let whose: Vec<u64> = []
-    if s.mode == .Projects { under = s.wires(m, mut wires, mut whose); s.swell(mut wires, whose, false) }
+    if s.mode == .Projects { under = s.wires(m, outs, mut wires, mut whose); s.swell(mut wires, whose, false) }
+    if s.mode == .Projects && s.other_wires() {
+        // Cells with straight sides are all over the place, so there the wires go above them. Once one opens, they'd run
+        // across what's in it, and go below.
+        let most: f64 = 0.0
+        for o in m.opens { most = std.f64.max(most, o) }
+        let above = 1.0 - smooth(most * 1.6)
+        if above >= 1.0 { under = 0 }
+        else if above > 0.01 { for i in 0..under { let w = wires[i]; w.alpha *= above.to_f32(); wires.push(w) } }
+    }
     let (ropes, ends): (Vec<Wire>, Vec<u64>) = ([], [])
     s.rope_wires(m, mut ropes, mut ends)
     s.swell(mut ropes, ends, true)
@@ -903,7 +915,7 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     for w in play.wires { wires.push(w) }
     s.knot_wires(mut wires)
     DesktopSys.set_probe(s.knots.at.x.to_f32(), s.knots.at.y.to_f32(), s.knots.much.to_f32())
-    s.skin(m)
+    s.skin(m, dented)
     DesktopSys.set_look((s.settings.optics / 100.0).to_f32(), if s.settings.rims { 1.0 } else { 0.0 }, s.grown.to_f32(), m.form.to_f32())
     DesktopSys.set_map(cells, wires, under, marks, m.w.to_f32(), m.h.to_f32())
 }
@@ -946,7 +958,7 @@ pub fn App.light_of(s: App, i: u64) -> f64 { smooth(s.presence_of(i) * 2.0 - 1.0
 /// Where a point of the layout is on screen that belongs to the cell at `place`, wherever that is now.
 priv fn App.carried(s: App, m: DiskMap, place: u64, p: Pt) -> Pt {
     let all = s.projects
-    let (was, now) = (if s.other_wires() { all.other_at[place] } else { all.spots[place].spot }, m.tops[place].spot)
+    let (was, now) = (if s.other_wires() { all.other.at[place] } else { all.spots[place].spot }, m.tops[place].spot)
     // What's thin in the other shape isn't when it's round. Its wires stay as far from it as they belong.
     let k = if s.other_wires() { std.f64.min(1.0, now.r / was.r) } else { now.r / was.r }
     Pt {
@@ -964,22 +976,37 @@ pub fn on_screen(all: Projects, m: DiskMap, p: Pt) -> Pt {
 }
 
 /// Sends the membranes that are in view.
-pub fn App.skin(s: App, m: DiskMap) needs { DesktopSys } {
-    // The sides of the cells come first in the same list.
+pub fn App.skin(s: App, m: DiskMap, dented: Vec<Quad>) needs { DesktopSys } {
+    // The sides of the cells come first in the same list, then their sockets.
     let circles = m.sides.clone()
+    for q in dented { circles.push(q) }
     let base = circles.len()
-    let left = 1.0 - std.f64.abs(m.form)
     let tiles: Vec<Tile> = []
     let k = s.projects.scale * m.cam.zoom
     let all = s.projects
     // Inside a project there's no skin left to see.
-    if s.mode == .Projects && k < 400.0 && left > 0.0 {
+    if s.mode == .Projects && k < 400.0 {
+        // Each has two entries: where it is, how big and how sunk, and then its sides and how far around those the skin goes.
+        let many: u64 = 0
+        for g in s.groups_now { many += g.nodes.len() }
+        let (sides, at_): (Vec<Quad>, u64) = ([], 0)
         for g in s.groups_now { for n in g.nodes {
             let at = on_screen(all, m, Pt { x: n.x, y: n.y })
             // Where a filter hides a project, its part of the membrane draws back.
-            let part = s.presence_of(n.ix) * (if n.ix < s.seen.len() { s.seen[n.ix] } else { 1.0 }) * left
-            circles.push(Quad { a: at.x.to_f32(), b: at.y.to_f32(), c: ((n.r * (0.1 + 0.9 * part) * part + SKIN * part - 18.0 * (1.0 - part)) * k).to_f32(), d: s.sunk(n.ix).to_f32() })
+            let part = s.presence_of(n.ix) * (if n.ix < s.seen.len() { s.seen[n.ix] } else { 1.0 })
+            let (first, count, far) = (base + many * 2 + sides.len(), 0u64, 1.0f64)
+            let (wide, high) = ((n.r * n.ext.x + 40.0) * k, (n.r * n.ext.y + 40.0) * k)
+            if m.form != 0.0 && at_ < m.tops_shape.forms.len() && at.x + wide > 0.0 && at.y + high > 0.0 && at.x - wide < m.w && at.y - high < m.h {
+                for q in m.tops_shape.forms[at_].sides { sides.push(q) }
+                count = m.tops_shape.forms[at_].sides.len()
+                far = std.f64.hypot(n.ext.x, n.ext.y)
+            }
+            let soft = softness_in(m.form, if at_ < m.opens.len() { m.opens[at_] } else { 0.0 })
+            circles.push(Quad { a: at.x.to_f32(), b: at.y.to_f32(), c: (n.r * (0.1 + 0.9 * part) * part * k).to_f32(), d: (s.sunk(n.ix) * 0.999 + count.to_f64()).to_f32() })
+            circles.push(Quad { a: first.to_f64().to_f32(), b: soft.to_f32(), c: ((SKIN * part - 18.0 * (1.0 - part)) * k).to_f32(), d: far.to_f32() })
+            at_ += 1
         } }
+        for q in sides { circles.push(q) }
         for p in s.skin_now {
             let a = on_screen(all, m, Pt { x: p.x, y: p.y + PART })
             let b = on_screen(all, m, Pt { x: p.x + PART, y: p.y })
@@ -997,7 +1024,7 @@ pub fn App.skin(s: App, m: DiskMap) needs { DesktopSys } {
 
 /// The wires inside every cluster, and all of the selected project's. Returns how many go under the
 /// cells. The first ones are links, and `whose` says which.
-pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) -> u64 {
+pub fn App.wires(s: App, m: DiskMap, outs: Vec<f64>, mut out: Vec<Wire>, mut whose: Vec<u64>) -> u64 {
     let all = s.projects
     if all.spots.len() == 0 { return 0 }
     let k = all.scale * m.cam.zoom
@@ -1006,7 +1033,7 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) ->
     if s.link_on.len() != all.links.len() { return 0 }
     let other = s.other_wires()
     let clear = s.wired_()
-    let wiring = if other { all.other } else { all.wiring }
+    let wiring = if other { all.other.wiring } else { all.wiring }
     // How much of a connection is shown at each port, so nothing leads to one that's hidden.
     let used: Vec<f64> = Vec.filled(wiring.ports.len(), 0.0f64)
     for c in wiring.curves {
@@ -1019,34 +1046,83 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) ->
         let (one, two) = (all.order[c.from], all.order[c.to])
         let near = s.wire_glow.of(link)
         let f = std.f64.max(near, f * std.f64.min(s.focus_of(one), s.focus_of(two)))
-        let p: [Pt; 4] = [s.carried(m, c.from, c.p[0]), s.carried(m, c.from, c.p[1]), s.carried(m, c.to, c.p[2]), s.carried(m, c.to, c.p[3])]
+        let (a, b) = (moved_out(wiring, outs, c.start), moved_out(wiring, outs, c.end))
+        let p: [Pt; 4] = [s.carried(m, c.from, sum_of(c.p[0], a)), s.carried(m, c.from, sum_of(c.p[1], a)), s.carried(m, c.to, sum_of(c.p[2], b)), s.carried(m, c.to, sum_of(c.p[3], b))]
         push_wire(mut out, p, c.bow, k, m, if f <= 0.0 { from } else if f >= 1.0 { lit } else { blend(from, lit, f, 1.0) }, if f <= 0.0 { to } else if f >= 1.0 { lit } else { blend(to, lit, f, 1.0) }, std.f64.max(near, s.link_own[link]), f, plain, there, s.grow[link], std.f64.max(s.sunk(one), s.sunk(two)), s.link_dip[link])
         if out.len() > whose.len() { whose.push(link) }
     }
     // Wires to other clusters only show for a selected project. They run from skin to skin.
     s.cable_wires(m, mut out, mut whose)
     s.cable_bands(m, mut out)
-    // Cells with straight sides are all over the place, so there the wires go above them.
-    let under = if other { 0 } else { out.len() }
+    let under = out.len()
     if k < 0.45 { return under }
     let seen = std.f64.min(1.0, (k - 0.45) / 0.35) * clear
     for t in wiring.trunks {
         let p = wiring.ports[t.0]
         let there = s.light_of(all.order[p.node]) * used[t.0]
         if there < 0.01 { continue }
-        push_line(mut out, s.carried(m, p.node, p.hull), s.carried(m, p.node, t.1), 1.2, seen * 0.5 * there, 0xbdeafbu32 | top_byte(s.sunk(all.order[p.node])), m)
+        let by = moved_out(wiring, outs, t.0)
+        push_line(mut out, s.carried(m, p.node, sum_of(p.hull, by)), s.carried(m, p.node, sum_of(t.1, by)), 1.2, seen * 0.5 * there, 0xbdeafbu32 | top_byte(s.sunk(all.order[p.node])), m)
     }
-    under = if other { 0 } else { out.len() }
-    for p in wiring.ports {
+    under = out.len()
+    for i in 0..wiring.ports.len() {
+        let p = wiring.ports[i]
         let there = seen * s.light_of(all.order[p.node])
         if there < 0.01 { continue }
-        let dot = s.carried(m, p.node, p.dot)
+        let end = s.carried(m, p.node, sum_of(p.hull, moved_out(wiring, outs, i)))
+        // Just inside the outline, however big the cell is on screen.
+        let dot = s.carried(m, p.node, sum_of(p.dot, moved_out(wiring, outs, i)))
+        let deep = std.f64.hypot(dot.x - end.x, dot.y - end.y)
+        if deep > DEEPEST_DOT { dot = Pt { x: end.x + (dot.x - end.x) * DEEPEST_DOT / deep, y: end.y + (dot.y - end.y) * DEEPEST_DOT / deep } }
         if dot.x < -9.0 || dot.y < -9.0 || dot.x > m.w + 9.0 || dot.y > m.h + 9.0 { continue }
         let tint = (if p.out { USES } else { USED_BY }) | top_byte(s.sunk(all.order[p.node]))
-        push_line(mut out, dot, s.carried(m, p.node, p.hull), 1.2, there, tint, m)
+        push_line(mut out, dot, end, 1.2, there, tint, m)
         push_line(mut out, dot, dot, std.f64.min(5.0, 3.2 * k + 1.0), there, tint, m)
     }
     under
+}
+
+/// How far inside the outline a connection ends at most, on screen.
+priv const DEEPEST_DOT: f64 = 12.0
+
+priv fn sum_of(a: Pt, b: Pt) -> Pt { Pt { x: a.x + b.x, y: a.y + b.y } }
+
+/// How much further out the ports of opened cells are, in layout units.
+pub fn App.ports_out(s: App, m: DiskMap) -> Vec<f64> {
+    if s.mode != .Projects || !s.other_wires() { return [] }
+    let other = s.projects.other
+    let out: Vec<f64> = Vec.filled(other.wiring.ports.len(), 0.0f64)
+    for i in 0..std.num.min(m.opens.len(), other.at.len()) {
+        if m.opens[i] <= 0.0 { continue }
+        let (first, count, _turn) = other.wiring.at[i]
+        let r = other.at[i].r / s.projects.scale
+        let (x, y) = (other.at[i].x / s.projects.scale + s.projects.mid.x, s.projects.mid.y - other.at[i].y / s.projects.scale)
+        for k in first..first + count {
+            let p = other.wiring.ports[k]
+            let at = p.rim(r)
+            out[k] = m.opened_by(i, Pt { x: (at.x - x) / r, y: (at.y - y) / r }, p.angle) * r
+        }
+    }
+    out
+}
+priv fn moved_out(wiring: Wiring, outs: Vec<f64>, port: u64) -> Pt {
+    if port >= outs.len() || outs[port] == 0.0 { Pt {} } else { along(Pt {}, wiring.ports[port].angle, outs[port]) }
+}
+
+/// Adds the sockets of a cell that isn't round, and says where they are and how many. `from` comes before all of them.
+priv fn App.dents_of(s: App, i: u64, outs: Vec<f64>, from: u64, mut out: Vec<Quad>) -> u32 {
+    let other = s.projects.other
+    let (first, many) = ((other.dents[i] & 0xffffffu32).to_u64(), (other.dents[i] >> 24u32).to_u64())
+    if many == 0 { return 0u32 }
+    let at = (from + out.len()).to_u32()
+    let (port, r) = (other.wiring.at[i].0, other.at[i].r / s.projects.scale)
+    for k in 0..many {
+        let (q, way) = (other.dented[first + k * 2], other.dented[first + k * 2 + 1])
+        let by = if port + k < outs.len() { (outs[port + k] / r).to_f32() } else { 0.0f32 }
+        q.a += way.a * by; q.b += way.b * by
+        out.push(q); out.push(way)
+    }
+    at | (many.to_u32() << 24u32)
 }
 
 /// A place on the skin of `me` that faces `other`.
@@ -1055,7 +1131,7 @@ pub fn rim_port(all: Projects, m: DiskMap, me: u64, other: u64, out: bool) -> Po
     let angle = std.f64.atan2(a.spot.y - b.spot.y, b.spot.x - a.spot.x)
     let at = Pt { x: a.spot.x / all.scale + all.mid.x, y: all.mid.y - a.spot.y / all.scale }
     if std.f64.abs(m.form) > 0.5 && me < m.tops_shape.forms.len() {
-        if m.tops_shape.forms[me].sides.len() > 0 { return Port { node: me, out, angle, gap: 0.1, hull: along(at, angle, a.spot.r / all.scale * rim_at(m.tops_shape.forms[me].sides, softness(m.form), -angle)) } }
+        if m.tops_shape.forms[me].sides.len() > 0 { return Port { node: me, out, angle, gap: 0.1, hull: along(at, angle, a.spot.r / all.scale * rim_at(m.tops_shape.forms[me].sides, softness_in(m.form, if me < m.opens.len() { m.opens[me] } else { 0.0 }), -angle)) } }
     }
     let r = hull_radius(a.spot.r / all.scale, angle - a.look.turn.to_f64(), a.look.phase.to_f64())
     Port { node: me, out, angle, gap: 0.1, hull: along(at, angle, r) }
@@ -1147,15 +1223,13 @@ pub fn App.labels_for(s: App, t: Tree, m: DiskMap, mut names: Fader) -> Vec<Labe
     out
 }
 
-/// Where a cluster is on screen, in the shape its cells have now.
+/// Where a cluster is on screen.
 priv fn App.isle_now(s: App, m: DiskMap, i: u64) -> Isle {
     let g = s.groups_now[i]
     let (a, b) = (on_screen(s.projects, m, Pt { x: g.x - g.w / 2.0, y: g.y + g.h / 2.0 }), on_screen(s.projects, m, Pt { x: g.x + g.w / 2.0, y: g.y - g.h / 2.0 }))
-    let t = std.f64.abs(m.form)
-    if t == 0.0 || i >= m.isles.len() { return Isle { low: a, high: b } }
-    let o = m.isles[i]
-    let (c, d) = (Pt { x: m.cx() + (o.low.x - m.cam.x) * m.cam.zoom, y: m.cy() + (o.low.y - m.cam.y) * m.cam.zoom }, Pt { x: m.cx() + (o.high.x - m.cam.x) * m.cam.zoom, y: m.cy() + (o.high.y - m.cam.y) * m.cam.zoom })
-    Isle { low: Pt { x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t }, high: Pt { x: b.x + (d.x - b.x) * t, y: b.y + (d.y - b.y) * t } }
+    // Round cells leave gaps at the edge, and the names go there. With straight sides there are none.
+    let less = 22.0 * std.f64.abs(m.form) * s.projects.scale * m.cam.zoom
+    Isle { low: Pt { x: a.x + less, y: a.y + less }, high: Pt { x: b.x - less, y: b.y - less } }
 }
 
 /// Names above the clusters, as long as they're small enough to see several of.

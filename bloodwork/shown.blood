@@ -76,7 +76,7 @@ pub fn App.show(mut s: App, move all: Projects, scope_: Scope_, home: bool, calm
     s.graph.tops.clear()
     s.came_from.clear()
     for k in s.projects.spots { s.graph.tops.push(k) }
-    s.graph.tops_shape = Shaped {}; s.graph.isles = []; s.graph.kneaded = .None; s.graph.dents = []
+    s.graph.tops_shape = Shaped {}; s.graph.kneaded = .None; s.projects.other = Other {}
     let c = s.graph.cam
     for i in 0..s.projects.order.len() {
         let was = old[s.projects.list[s.projects.order[i]].of]
@@ -127,7 +127,7 @@ priv fn Projects.clone_map(p: Projects) -> Projects {
     Projects {
         list: p.list.clone(), links: p.links.clone(), spots: p.spots.clone(), clusters: p.clusters.clone(), groups: p.groups.clone()
         wiring: p.wiring.clone(), wired: p.wired.clone(), order: p.order.clone(), shapes: p.shapes.clone(), skin: p.skin.clone(), skin_ids: p.skin_ids.clone()
-        mid: p.mid, scale: p.scale, half: p.half, tissue: p.tissue.clone(), plain: p.plain
+        mid: p.mid, scale: p.scale, half: p.half, grid: p.grid.clone(), tissue: p.tissue.clone()
     }
 }
 
@@ -179,7 +179,7 @@ pub fn App.arrange_now(mut s: App, now_s: i64, ms: f64) {
         if s.there[i] != want { s.fading = true }
     }
     let stirred = s.close_gaps(move keeps, ms) || s.fading || s.turn < 1.0
-    s.mould_projects()
+    if s.mould_projects() { stirred = true }
     let still_in = s.clear_.len() == s.projects.list.len()
     if !still_in { for _p in s.projects.list { s.clear_.push(1.0); s.crisp.push(1.0); s.seen.push(1.0) } }
     if s.stop_at >= 0.0 { s.welcome = true; s.turn = s.stop_at }
@@ -212,15 +212,17 @@ pub fn App.arrange_now(mut s: App, now_s: i64, ms: f64) {
 }
 
 /// Keeps the other shape of the projects' cells up to date, and their wires.
-priv fn App.mould_projects(mut s: App) {
+priv fn App.mould_projects(mut s: App) -> bool {
     let way = packing_of(if s.settings.form != 0.0 { s.settings.form } else { s.graph.form })
-    if way == .Round { return }
+    if way == .Round { return false }
     let (usual, kept): (Vec<Spot>, Vec<bool>) = ([], [])
     for i in 0..s.projects.spots.len() { usual.push(s.projects.spots[i].spot); let me = s.projects.order[i]; kept.push(me >= s.keeps.len() || s.keeps[me]) }
-    if !s.graph.mould_tops(way, usual, s.projects.clans(), kept, s.projects.tissue) { return }
-    s.projects.wire_other(s.graph.tops_shape.forms, if way == .Grid { GRID_SOFT } else { TISSUE_SOFT })
-    s.graph.dents = s.projects.dents.clone()
-    s.reshaped = true
+    let clans = s.projects.clans()
+    if !(if way == .Grid { s.graph.mould_tops(way, usual, clans, kept, s.projects.grid.land) } else { s.graph.mould_tops(way, usual, clans, kept, s.projects.tissue.land) }) { return false }
+    let known = (if way == .Grid { s.projects.grid.land.forms.len() } else { s.projects.tissue.land.forms.len() }) == usual.len() && !kept.any({ k => !k })
+    s.projects.other = if !known { s.projects.wires_for(s.graph.tops_shape.forms, softness(if way == .Grid { -1.0 } else { 1.0 })) }
+        else if way == .Grid { s.projects.grid.wires.clone() } else { s.projects.tissue.wires.clone() }
+    true
 }
 
 /// Where project cell `i` is between its round place and the other one, which is there by `size`.
@@ -232,14 +234,16 @@ priv fn App.seat_other(mut s: App, i: u64, round: Spot, size: f64) -> Spot {
     between(round, to, std.f64.abs(s.graph.form))
 }
 
+/// How fast that is.
+priv const FORM_MS: f64 = 95.0
+
 /// Goes over to the shape the settings ask for. What's in the middle stays there.
-pub fn App.reshape(mut s: App, t: Tree, ms: f64) needs { DesktopSys } {
-    if s.reshaped { s.reshaped = false; DesktopSys.set_shapes(s.projects.shapes) }
+pub fn App.reshape(mut s: App, t: Tree, ms: f64) {
     s.graph.form_to = s.settings.form; s.disk.form_to = s.settings.form
     let to = s.settings.form
     // The projects' tissue may still be on its way.
     if s.mode == .Projects && to != 0.0 && packing_of(to) != s.graph.tops_way && (s.formed == 0.0 || packing_of(s.formed) == packing_of(to)) && s.graph.tops.len() > 0 { s.fading = true; return }
-    if s.formed == to { s.held_by = NONE; return }
+    if s.formed == to { s.held_by = NONE; s.forming = 0.0; return }
     let m = s.map()
     if s.held_by == NONE && !m.at_home() && !s.flying {
         s.held_by = if s.selected != 0u32 && s.selected != NONE { s.selected } else {
@@ -249,11 +253,15 @@ pub fn App.reshape(mut s: App, t: Tree, ms: f64) needs { DesktopSys } {
         }
         if s.held_by != NONE { s.held_was = s.spot_of(t, s.held_by, "") }
     }
-    let next = glide(s.formed * 10.0, to * 10.0, ms, 150.0) / 10.0
+    let moved = spring(s.formed * 10.0, s.forming, to * 10.0, ms, FORM_MS)
+    let next = moved.0 / 10.0
+    s.forming = moved.1
     // From one side to the other it goes through the middle.
     if (s.formed < 0.0 && next > 0.0) || (s.formed > 0.0 && next < 0.0) { next = 0.0 }
     s.formed = if s.headless { to } else { next }
-    s.graph.to_form(s.formed); s.disk.to_form(s.formed)
+    // Cells turn off in another direction at the middle, so they come to rest there first.
+    let form = if s.formed < 0.0 { -smooth(-s.formed) } else { smooth(s.formed) }
+    s.graph.to_form(form); s.disk.to_form(form)
     s.fading = true
 }
 
@@ -268,7 +276,7 @@ pub fn App.keep_middle(mut s: App, t: Tree) {
 }
 
 /// Whether wires go by the straight sides, and how much of them is there. They fade while cells change their shape.
-pub fn App.other_wires(s: App) -> bool { std.f64.abs(s.graph.form) > 0.5 && s.projects.other_at.len() == s.projects.order.len() && s.graph.tops.len() == s.projects.order.len() }
+pub fn App.other_wires(s: App) -> bool { std.f64.abs(s.graph.form) > 0.5 && s.projects.other.at.len() == s.projects.order.len() && s.graph.tops.len() == s.projects.order.len() }
 pub fn App.wired_(s: App) -> f64 { smooth(std.f64.abs(2.0 * std.f64.abs(s.graph.form) - 1.0) * 1.25 - 0.25) }
 
 /// The cells of the projects where they'll be once nothing moves any more.
@@ -355,14 +363,20 @@ priv fn App.show_kept(mut s: App) {
 
 /// Cuts the membranes again after their cells moved.
 priv fn App.recut(mut s: App) {
+    let part = s.graph.along_(s.graph.tops_turned, TURN_NS)
+    let sizes: Vec<(f64, Pt)> = []
     let at: Vec<Pt> = []
     let there: Vec<f64> = []
     for i in 0..s.graph.tops.len() {
         let p = s.graph.tops[i].spot
         at.push(Pt { x: p.x / s.projects.scale + s.projects.mid.x, y: s.projects.mid.y - p.y / s.projects.scale })
         there.push(s.there[s.projects.order[i]])
+        let (r, t) = (s.projects.spots[i].spot.r, std.f64.abs(s.graph.form))
+        let to = if t > 0.0 && i < s.graph.tops_shape.forms.len() { s.graph.tops_shape.at(i, part).r } else { r }
+        let (ext, most) = (s.graph.tops_shape.sizes(s.graph.form, i).0, far_on_the_way(t))
+        sizes.push(((r + (to - r) * t) / s.projects.scale, Pt { x: std.f64.min(ext.x, most), y: std.f64.min(ext.y, most) }))
     }
-    s.groups_now = moved_groups(s.projects.groups, at, there)
+    s.groups_now = moved_groups(s.projects.groups, at, sizes, there)
     let cut = cut_skin(s.groups_now)
     s.skin_now = cut.0.clone()
     s.skin_ids = cut.1.clone()

@@ -139,3 +139,48 @@ test "a tissue that's worked out bit by bit is the same as in one go" {
     assert two.forms.len() == 80
     for i in 0..80 { assert two.forms[i].at == one.forms[i].at && two.forms[i].sides.len() == one.forms[i].sides.len() && two.forms[i].full == one.forms[i].full }
 }
+
+test "on the way from one shape to another, no cell ever jerks" {
+    let (usual, other) = (Spot { x: 0.1, y: 0.2, r: 0.1 }, [Spot { x: 0.9, y: -0.3, r: 0.1 }, Spot { x: -0.7, y: 0.8, r: 0.1 }])
+    // Right through the middle, 120 times a second.
+    let (at, pace, was, last) = (-10.0f64, 0.0f64, Option<f64>.None, usual)
+    let (jolt, fastest) = (0.0f64, 0.0f64)
+    for i in 0..240 {
+        let next = spring(at, pace, 10.0, 1000.0 / 120.0, 95.0)
+        pace = next.1
+        at = if at < 0.0 && next.0 > 0.0 { 0.0 } else { next.0 }
+        let t = smooth(std.f64.abs(at / 10.0))
+        let now = between(usual, other[if at < 0.0 { 0 } else { 1 }], t)
+        if i > 0 {
+            let step = now.x - last.x
+            if was is .Some(w) { jolt = std.f64.max(jolt, std.f64.abs(step - w)) }
+            was = .Some(step); fastest = std.f64.max(fastest, std.f64.abs(step))
+        }
+        last = now
+    }
+    assert at == 10.0
+    assert jolt < fastest * 0.25
+}
+
+test "where a wire ends moves along with the outline of a cell that opens" {
+    let m = DiskMap { form: 1.0, form_to: 1.0 }
+    m.tops_shape = Shaped { forms: [Form { at: Spot { r: 1.0 }, sides: box_sides(1.0, 1.0) }] }
+    for open in [0.0f64, 0.5, 1.0] {
+        m.opens = [open]
+        for i in 0..32u64 {
+            let angle = i.to_f64() / 32.0 * 6.283185307179586
+            let (far, way) = rim_of(m.top_sides(0), TISSUE_SOFT, angle)
+            let at = along(Pt {}, angle, far)
+            let to = along(at, way, m.opened_by(0, at, way))
+            assert std.f64.abs(inside_by(m.top_sides(0), softness_in(1.0, open), to.x, -to.y)) < 0.005
+        }
+    }
+}
+
+test "a thin cell reaches no further than that while it changes its shape" {
+    let sides = box_sides(40.0, 1.0)
+    for t in [0.0f64, 0.3, 0.6, 0.9, 0.97] {
+        let far = far_on_the_way(t)
+        for x in [far * 1.001, far * 1.5, far * 4.0] { assert (1.0 - x) * (1.0 - t) + inside_by(sides, GRID_SOFT, x, 0.0) * t < 0.0 }
+    }
+}

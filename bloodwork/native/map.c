@@ -535,13 +535,16 @@ static void trace_frame(bool fresh) {
     since = now; frames = made = 0; worst = 0;
 }
 
-// With BLOODWORK_GPU set, makes the first picture 60 times, waiting for each, and says how long one takes
-// from start to finish. True while it should be made again.
+// With BLOODWORK_GPU set, makes a picture 60 times, waiting for each, and says how long one takes from start
+// to finish. That happens whenever the number of cells has changed since. True while it should be made again.
 static bool time_gpu(uint64_t since) {
     static int on = -1;
     static uint32_t took[256], count;
+    static uint64_t cells;
     if (on < 0) on = getenv("BLOODWORK_GPU") != NULL;
-    if (!on || count >= 60) return false;
+    if (!on) return false;
+    if (M.list[CELLS].count != cells) { cells = M.list[CELLS].count; count = 0; }
+    if (count >= 60) return false;
     wgpuDevicePoll(M.device, true, NULL);
     took[count++ % 256] = (uint32_t)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - since) / 1000);
     if (count < 60) return true;
@@ -612,7 +615,7 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         const Step ground = { M.ground, 3, 1, 0 }, compose = { M.compose, 3, 1, 0 };
         const Step things[] = {
             { M.tile, 6, (uint32_t)M.list[TILES].count, 0 }, { M.wire, 82, under, 0 },
-            { M.cell, 6, (uint32_t)M.list[CELLS].count, 0 }, { M.wire, 82, wires - under, under }, { M.mark, 6, (uint32_t)M.list[MARKS].count, 0 },
+            { M.cell, 30, (uint32_t)M.list[CELLS].count, 0 }, { M.wire, 82, wires - under, under }, { M.mark, 6, (uint32_t)M.list[MARKS].count, 0 },
         };
         const size_t many = sizeof things / sizeof *things;
         WGPURenderPassEncoder p;
