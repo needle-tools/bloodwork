@@ -247,7 +247,7 @@ priv fn FlyPage.take_out(mut p: FlyPage, out: str) {
 pub struct TintAsk { pub of: u64, pub code: Reader, pub out: Reader }
 
 /// Colours what the card has, if anyone waits for that.
-pub fn tint_card(study: Mutex<Study>) needs { LexSys, DesktopSys } {
+pub fn tint_card(study: Gate<Study>) needs { LexSys, DesktopSys } {
     if LexSys.lexer_ready() == 0 { return }
     let ask: Vec<TintAsk> = study.with { mut u => std.mem.take(mut u.to_tint) }
     for t in ask { let t = t.clone(); tint_one(mut t); study.with { mut u => u.tinted.push(t.clone()) }; DesktopSys.send('l') }
@@ -265,12 +265,12 @@ priv fn tint_one(mut t: TintAsk) needs { LexSys } {
 pub fn Reader.wear(mut r: Reader, by: Reader) { if r.lines == by.lines && by.starts.len() == r.lines.len() + 1 { r.inks = by.inks.clone(); r.starts = by.starts.clone() } }
 
 /// Sends the texts of the card to be coloured, and takes them when they are.
-pub fn App.tint_fly(mut s: App, study: Mutex<Study>) needs { LexSys, EventSys } {
+pub fn App.tint_fly(mut s: App, study: Gate<Study>) needs { LexSys, EventSys } {
     // Several cards can be open, one from another, and each has its own.
     let shown = [ d.fly.page.of for d in s.inlays ]
     let here = s.deck.fly.page.of
     shown.push(here)
-    let got: Vec<TintAsk> = study.with { mut u =>
+    let got: Vec<TintAsk> = study.first { mut u =>
         if u.tinted.len() == 0 { [] } else {
             let mine = u.tinted.filter({ t => t.of == here })
             u.tinted.retain({ t => t.of != here && shown.contains(t.of) })
@@ -282,7 +282,7 @@ pub fn App.tint_fly(mut s: App, study: Mutex<Study>) needs { LexSys, EventSys } 
     s.deck.fly.page.plain = false
     let none = Reader {}
     let t = TintAsk { of: s.deck.fly.page.of, code: if s.deck.fly.page.said { move none } else { s.deck.fly.page.code.clone() }, out: s.deck.fly.page.out.clone() }
-    study.with { mut u => u.to_tint.retain({ q => q.of != here && shown.contains(q.of) }); u.to_tint.push(t.clone()) }
+    study.first { mut u => u.to_tint.retain({ q => q.of != here && shown.contains(q.of) }); u.to_tint.push(t.clone()) }
     EventSys.rouse()
 }
 
@@ -472,7 +472,7 @@ fn App.fly_edge(s: App, dk: Deck) -> f32 {
     if dk.flip { if dk.fly.from_map { s.map_x_in(dk) } else { 0.0 } } else if dk.fly.from_map { MAP_W } else { s.map_w_in(dk) + s.log_w_in(dk) }
 }
 
-pub fn App.fly_on(mut s: App, ms: f64, high: f64, study: Mutex<Study>) needs { LexSys, DesktopSys, EventSys } {
+pub fn App.fly_on(mut s: App, ms: f64, high: f64, study: Gate<Study>) needs { LexSys, DesktopSys, EventSys } {
     let ask = s.fly_ask(high)
     let tall = s.fly_h().to_f64()
     s.deck.fly.up = s.deck.at_y
@@ -647,7 +647,7 @@ priv fn App.fit_file(mut s: App, high: f64) {
 }
 
 /// Asks for the file that the card is about, the way files on the map are asked for.
-pub fn App.ask_card(mut s: App, version: u64, study: Mutex<Study>) needs { DesktopSys, EventSys } {
+pub fn App.ask_card(mut s: App, version: u64, study: Gate<Study>) needs { DesktopSys, EventSys } {
     let n = s.filed()
     s.swap_deck(n)
     s.ask_file(version, study)
@@ -656,8 +656,8 @@ pub fn App.ask_card(mut s: App, version: u64, study: Mutex<Study>) needs { Deskt
 priv const ASK_AGAIN_MS: i64 = 400
 /// Which list has the card with a file. Only the last one can, as the others are about helpers.
 fn App.filed(s: App) -> u64 { s.inlays.len() }
-priv fn App.ask_file(mut s: App, version: u64, study: Mutex<Study>) needs { DesktopSys, EventSys } {
-    if s.deck.fly.page.plain && !s.deck.fly.page.asked { s.deck.fly.page.asked = true; study.with { mut u => u.colours = true }; EventSys.rouse() }
+priv fn App.ask_file(mut s: App, version: u64, study: Gate<Study>) needs { DesktopSys, EventSys } {
+    if s.deck.fly.page.plain && !s.deck.fly.page.asked { s.deck.fly.page.asked = true; study.first { mut u => u.colours = true }; EventSys.rouse() }
     let path = s.deck.fly.page.file.clone()
     if path != s.flown.path { DesktopSys.put_page(CARD_SLOT, [], 0); s.flown = Sheet { path: path.clone() } }
     if path == "" { return }
@@ -669,7 +669,7 @@ priv fn App.ask_file(mut s: App, version: u64, study: Mutex<Study>) needs { Desk
     s.flown.next = s.now_ms + ASK_AGAIN_MS
     let stamp = s.flown.stamp
     let (seen_in, seen) = (s.deck.fly.page.seen_in.clone(), s.deck.fly.page.seen)
-    study.with { mut u => u.pages.push(PageAsk { path: path.clone(), stamp, most: if sort_for(path) == .Text { PAGE_WRAP } else { WHOLE_PIC }, card: true, seen_in: seen_in.clone(), seen }) }
+    study.first { mut u => u.pages.push(PageAsk { path: path.clone(), stamp, most: if sort_for(path) == .Text { PAGE_WRAP } else { WHOLE_PIC }, card: true, seen_in: seen_in.clone(), seen }) }
     EventSys.rouse()
 }
 

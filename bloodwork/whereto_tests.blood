@@ -209,9 +209,9 @@ test "looking around leaves out what macOS would ask about" {
 priv fn whole_path(given: str) -> str { if given.starts_with("/var/") { "/private$given" } else { tidy_path(given) } }
 
 priv fn look_at(mut near: Nearby, path: str) -> u64 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
-    let study = Mutex.new(Study {})
+    let study = Gate.new(Study {})
     let k = near.catch_up(path, 60_000, study)
-    let _ = Mutex.into_inner(move study)
+    let _ = Gate.into_inner(move study)
     k
 }
 
@@ -413,14 +413,14 @@ test "a place that takes too long is read on later" {
             std.sys.Fs.write("$dir/tmp/a/one", Vec.filled(100_000, 7u8))?
             let near = Nearby {}
             near.keep(["$dir/tmp"])
-            let study = Mutex.new(Study {})
+            let study = Gate.new(Study {})
             let k = near.catch_up("$dir/tmp", 0, study)
             assert k == 0 && !near.places[0].whole && near.behind()
             assert near.go_on(60_000, study) && near.places[0].whole && !near.behind()
             assert near.places[0].ix.tree.total(0u32) >= 100_000
             // Nothing is left to do.
             assert !near.go_on(60_000, study)
-            let _ = Mutex.into_inner(move study)
+            let _ = Gate.into_inner(move study)
             near.keep([])
         })?
     }
@@ -560,7 +560,7 @@ test "places beside the map hear again what macOS couldn't deliver, without read
             let near = Nearby {}
             near.keep(["$dir/tmp"])
             near.hear(true)
-            let study = Mutex.new(Study {})
+            let study = Gate.new(Study {})
             let _ = near.catch_up("$dir/tmp", 5000, study)
             near.note_done()
             let read = near.places[0].ix.listed
@@ -575,7 +575,7 @@ test "places beside the map hear again what macOS couldn't deliver, without read
             assert near.told() && near.places[0].ix.again.len() == 0
             let _ = near.catch_up("$dir/tmp", 5000, study)
             assert near.places[0].ix.tree.total(0u32) >= 300_000 && near.places[0].ix.listed - read < 4
-            let _ = Mutex.into_inner(move study)
+            let _ = Gate.into_inner(move study)
         })?
     }
 }

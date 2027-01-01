@@ -722,7 +722,7 @@ priv fn Library.note(l: Library, mut out: Vec<FileTie>, i: u64, line: u64, uses:
 pub fn Library.find(l: Library, path: str) -> Option<u64> { held(l.at, path) }
 
 /// Answers what a file has to do with the ones in its project and in the projects around it.
-pub fn ties_of(study: Mutex<Study>, path: str, around: Vec<u64>, ask: Ask, git: str) -> Answer needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+pub fn ties_of(study: Gate<Study>, path: str, around: Vec<u64>, ask: Ask, git: str) -> Answer needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let l = Library {}
     for i in around {
         let got: Option<(str, FileList)> = study.with { mut s => s.listed_in(i) }
@@ -742,13 +742,13 @@ pub struct Strand { folder: u32, name: str, tie: u64, spot: Spot = Spot {}, seen
 priv const MOST_STRANDS: u64 = 80
 
 /// Asks for the connections of the selected file, once.
-pub fn App.ask_ties(mut s: App, t: Tree, study: Mutex<Study>) needs { EventSys } {
+pub fn App.ask_ties(mut s: App, t: Tree, study: Gate<Study>) needs { EventSys } {
     let path = if s.has_file() { "${path_str(t, s.selected)}/${s.file}" } else { "" }
     if path == s.tied_to || (path != "" && s.full.list.len() == 0) { return }
     s.tied_to = path.clone(); s.ties = []; s.strands = []; s.strand = .None; s.strung = 0.0; s.ties_known = false; s.wrote = []; s.listed += 1
     if path == "" { return }
     let me = s.project_at(path) ?? NOWHERE
-    study.with { mut u => u.ask.push(.Wrote { path: path.clone(), root: if me == NOWHERE { parent_path(path) } else { s.full.list[me].path.clone() } }) }
+    study.first { mut u => u.ask.push(.Wrote { path: path.clone(), root: if me == NOWHERE { parent_path(path) } else { s.full.list[me].path.clone() } }) }
     EventSys.nudge()
     if me == NOWHERE || !can_tie(path) { return }
     let around: Vec<u64> = [me]
@@ -756,7 +756,7 @@ pub fn App.ask_ties(mut s: App, t: Tree, study: Mutex<Study>) needs { EventSys }
         let other = if l.user.to_u64() == me { l.used.to_u64() } else if l.used.to_u64() == me { l.user.to_u64() } else { continue }
         if !around.contains(other) && around.len() < 24 { around.push(other) }
     }
-    study.with { mut u => u.ask.push(.Ties { path: path.clone(), around: around.clone() }) }
+    study.first { mut u => u.ask.push(.Ties { path: path.clone(), around: around.clone() }) }
     EventSys.nudge()
 }
 

@@ -371,6 +371,8 @@ pub struct App {
     leaving: Vec<Label> = []
     swapped_at: u64 = 0
     by_id: Map<u32, u64> = Map.new<u32, u64>()
+    /// What the study knew when the engine was last told which projects have no files.
+    bare_of: u64 = NOWHERE
     /// Where cells were before the map changed, how far they've moved, and what filters leave.
     came_from: Vec<Spot> = []
     turn: f64 = 1.0
@@ -1377,7 +1379,7 @@ pub fn folder_text(path: str, home: str) -> str {
 }
 
 /// Works out everything on screen again.
-pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.refresh(mut s: App, live: Gate<Live>, study: Gate<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     s.laps = Laps { from: std.perf.now_ns(), last: std.perf.now_ns() }
     s.learn(study)
     s.lap("learn")
@@ -1386,50 +1388,40 @@ pub fn App.refresh(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { s
     s.renew_files(study)
     // The GPU gets ready while the first file may be open already.
     if s.reader.open { let _new = s.reader.learn_colours() }
-    if s.jumped && !s.jump { study.with { mut t => t.sought_out = true }; EventSys.beckon() }
+    if s.jumped && !s.jump { study.first { mut t => t.sought_out = true }; EventSys.ask_anew(); EventSys.beckon() }
     s.jumped = s.jump
     s.now_s = std.time.wall_ns() / 1_000_000_000
     s.now_ms = std.time.wall_ns() / 1_000_000
     s.lap("answers")
-    s.mind = study.with { mut u => u.mind }
+    s.mind = study.first { mut u => u.mind }
     s.lap("study")
     s.zone_s = DesktopSys.zone()
     s.follow_edit()
     // What's left to review changes with every commit.
-    if s.reviewing && s.tales && s.rounds_of != s.learned { s.rounds_of = s.learned; s.rounds = study.with { mut u => u.rounds() } }
-    // The search for files has the index until it's done. What's behind the list can wait for that, the list can't.
-    if s.jump && !s.headless { if live.try_with({ mut l => s.look_over(mut l, study) }) is .None { s.due = std.perf.now_ns() + 8_000_000 } }
-    else { live.with { mut l => s.look_over(mut l, study) } }
+    if s.reviewing && s.tales && s.rounds_of != s.learned { s.rounds_of = s.learned; s.rounds = study.first { mut u => u.rounds() } }
+    // Whoever has the index right now may need a while, as the search for files does. The window goes on with what it knows, and it's next.
+    if !s.headless && (s.jump || s.looked != 0) { if live.try_first({ mut l => s.look_over(mut l, study) }) is .None { s.due = std.perf.now_ns() + 8_000_000 } }
+    else { live.first { mut l => s.look_over(mut l, study) } }
     if s.laps.last - s.laps.from > SLOW_NS { s.slow = s.laps.text() }
 }
 
 /// The part of that for which it needs the index.
-priv fn App.look_over(mut s: App, mut l: Live, study: Mutex<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+priv fn App.look_over(mut s: App, mut l: Live, study: Gate<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     s.lap("index")
     s.due = 0
     s.looked = std.perf.now_ns()
     l.told = false
     s.sentence(l)
     DesktopSys.set_status(std.bytes.of_str(s.menu_line(l.measuring)), if s.busy { 1 } else { 0 })
-    // Finding what grew most takes a moment, and the menu isn't open most of the time.
+    // The menu isn't open most of the time.
     if !s.headless && l.growth.samples.len() > 0 && (s.menu_at == 0 || s.looked - s.menu_at > 10_000_000_000) {
         s.menu_at = s.looked
-        let told_ = l.moved.clone()
-        // Until it's known where else to look, there's what the index knows.
-        if !told_.any({ m => m.rows.len() > 0 }) {
-            let own = Moved { since: l.place.based, inside: if l.seats.len() > 1 { "" } else { place_name(l.main_path()) } }
-            own.rows = l.grew_first.clone()
-            told_ = [own.clone(), own.clone(), own]
-        }
-        for m in mut told_ { m.explain(l.index.tree, s.home) }
         DesktopSys.set_growth(l.growth.points().view_of(), l.growth.size, l.growth.alarm(), l.growth.shortage(), std.bytes.of_str(l.growth.text()))
-        DesktopSys.set_movers(std.bytes.of_str(moved_text(told_)))
-        if l.stepped {
-            l.stepped = false
-            locate_all(mut l.steps, l.index.tree, s.home)
-            DesktopSys.set_steps(std.bytes.of_str(steps_text(l.steps)))
-        }
     }
+    if !s.headless { if std.mem.take(mut l.menu) is .Some(m) {
+        DesktopSys.set_movers(std.bytes.of_str(m.moved))
+        if m.steps is .Some(t) { DesktopSys.set_steps(std.bytes.of_str(t)) }
+    } }
     s.lap("menu")
     if s.shown && !s.covered { s.look(mut l, study) } else { s.tell_study(mut l, study) }
     s.lap("rest")
@@ -1446,22 +1438,28 @@ pub fn Laps.text(l: Laps) -> str {
 }
 
 /// Moves everything on by `after` milliseconds in small steps, and stops time there.
-pub fn App.part_way(mut s: App, after: f64, live: Mutex<Live>, study: Mutex<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.part_way(mut s: App, after: f64, live: Gate<Live>, study: Gate<Study>) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     s.frame_ms = 8.0
     for _i in 0..(after / 8.0).to_u64() { s.refresh(live, study) }
     s.frame_ms = 0.0
 }
 
-pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, std.sys.Fs, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.look(mut s: App, mut l: Live, study: Gate<Study>) needs { LexSys, std.sys.Fs, DesktopSys, EventSys, std.sys.Clock } {
     if l.projects is .Some(_) {
         let home = s.graph.at_home() || !s.framed
+        // What changed so far goes by their numbers until now.
+        s.tell_study(mut l, study)
         s.new_projects(Option.unwrap_or(std.mem.replace(mut l.projects, .None), Projects {}))
         s.by_id = Map.new<u32, u64>()
         // Connections go by place in the list.
         s.tied_to = ""; s.ties = []; s.strands = []; s.strand = .None
         for i in 0..s.full.list.len() { s.by_id.insert(s.full.list[i].id, i) }
+        let looking = l.plots.next != NOWHERE
+        l.plots = Plots.of(s.full.list)
+        if looking { l.plots.next = 0 }
+        s.bare_of = NOWHERE
         s.who_works()
-        study.with { mut t => t.set_roots(s.full) }
+        study.first { mut t => t.set_roots(s.full) }
         EventSys.ring()
         let group = if s.cluster is .Some(c) { if c < s.projects.clusters.len() { s.projects.clusters[c].name.clone() } else { "" } } else { "" }
         let around = s.scope_
@@ -1583,13 +1581,13 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
 }
 
 /// Takes the files that were read since last time, and asks for the ones the map is missing.
-priv fn App.fetch_files(mut s: App, t: Tree, study: Mutex<Study>) needs { EventSys } {
+priv fn App.fetch_files(mut s: App, t: Tree, study: Gate<Study>) needs { EventSys } {
     let wanted = std.mem.take(mut s.disk.wanted)
     for id in std.mem.take(mut s.graph.wanted) { if !wanted.contains(id) { wanted.push(id) } }
     if wanted.len() == 0 && s.reading.len() == 0 { return }
     let ask: Vec<(u32, str)> = []
     for id in wanted { if !s.reading.contains(id) { s.reading.push(id); ask.push((id, path_str(t, id))) } }
-    let got = study.with { mut u =>
+    let got = study.first { mut u =>
         for a in ask { u.folders.push((a.0, a.1.clone())) }
         std.mem.take(mut u.leaves)
     }
@@ -1974,7 +1972,7 @@ pub fn App.offer_named(mut s: App, head: str, more: str, names: Vec<str>, query:
 }
 
 /// Fills in what Jump to can go to: by name first, then what's about the same thing.
-pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks.Tasks, EventSys, std.sys.Clock } {
+pub fn App.seek(mut s: App, study: Gate<Study>, model: Model) needs { std.tasks.Tasks, EventSys, std.sys.Clock } {
     let was = s.found.clone()
     let new = s.next is .None
     s.next = .None
@@ -1984,7 +1982,7 @@ pub fn App.seek(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks
     if new { s.held_at = std.perf.now_ns() }
     s.stay_with(was)
 }
-priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.tasks.Tasks, EventSys } {
+priv fn App.gather(mut s: App, study: Gate<Study>, model: Model) needs { std.tasks.Tasks, EventSys } {
     let orders: Vec<Goal> = []
     let here = s.whole_of(s.selected)
     if here is .Some(i) {
@@ -2013,8 +2011,8 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     let folders = s.seeks_in()
     let ours: Vec<bool> = Vec.filled(s.full.list.len(), folders.len() == 0)
     if folders.len() > 0 { for i in projects_in(s.full, folders) { ours[i] = true } }
-    study.with { mut u => u.within = folders.clone() }
-    let used = study.with { mut u => u.uses() }.map({ u => u.1 })
+    study.first { mut u => u.within = folders.clone() }
+    let used = study.first { mut u => u.uses() }.map({ u => u.1 })
     let packages: Vec<u64> = []
     for i in 0..s.full.packages.len() {
         let k = s.full.packages[i]
@@ -2035,7 +2033,7 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     s.offer("Clusters", clusters, query, 2)
     s.offer("Commands", orders, query, 2)
     let ask = model.encode(spaced(query))
-    let alike = study.with { mut t =>
+    let alike = study.first { mut t =>
         t.wanted = query.clone(); t.light = false
         let b: Vec<Goal> = []
         for h in t.mean(ask, here, if folders.len() == 0 { 5 } else { 40 }) { if b.len() < 5 && ours[h.project.to_u64()] { b.push(file_goal(s.full, t.files, h)) } }
@@ -2047,7 +2045,7 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     let about = s.projects_about(ask, ours, used, 4)
     s.append("Projects about this", "kind:project", about)
     s.append("Files about this", "kind:file", alike)
-    if query.len() < 3 { s.quotes.clear() } else { study.with { mut t => t.ask.push(.Said(query.clone())) }; EventSys.nudge() }
+    if query.len() < 3 { s.quotes.clear() } else { study.first { mut t => t.ask.push(.Said(query.clone())) }; EventSys.nudge() }
     s.show_quotes()
     s.rank_found()
     if s.chosen >= s.found.len() { s.chosen = 0 }
@@ -2207,7 +2205,7 @@ pub fn App.arrive(mut s: App) { s.clock += 900_000_000; s.flying = false; s.glid
 
 /// Zooms in and back out again and says how long the work for one frame takes, in microseconds:
 /// typical, and the slowest of a hundred.
-pub fn App.measure(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> (u64, u64) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.measure(mut s: App, live: Gate<Live>, study: Gate<Study>) -> (u64, u64) needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     let times: Vec<u64> = []
     for i in 0..400 {
         s.closer(if i < 200 { 1.03 } else { 1.0 / 1.03 })
@@ -2220,7 +2218,7 @@ pub fn App.measure(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> (u64, 
 }
 
 /// Plays the reel from the start and says how long the work for a frame usually takes, and at worst.
-pub fn App.measure_reel(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> str needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.measure_reel(mut s: App, live: Gate<Live>, study: Gate<Study>) -> str needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     // The quickest of three rounds, so that other programs don't count.
     let times: Vec<(u64, u64)> = []
     for i in 0..300 { times.push((u64.MAX, i)) }
@@ -2240,7 +2238,7 @@ pub fn App.measure_reel(mut s: App, live: Mutex<Live>, study: Mutex<Study>) -> s
 
 /// How long the bigger steps take, in microseconds, the quickest of a few tries: a search, a map of
 /// one project, and going back to all of them.
-pub fn App.measure_steps(mut s: App, live: Mutex<Live>, study: Mutex<Study>, model: Model) -> [u64; 3] needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn App.measure_steps(mut s: App, live: Gate<Live>, study: Gate<Study>, model: Model) -> [u64; 3] needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let best: [u64; 3] = [u64.MAX, u64.MAX, u64.MAX]
     let many = s.full.list.len()
     // The project with the most connections is the slowest one.
@@ -2353,16 +2351,16 @@ pub fn App.folder_at(s: App, x: f32, y: f32) -> u32 {
 pub fn App.gaze(s: App) -> Gaze { if (!s.shown || s.covered) && !s.prefs.open { .Away } else if !s.shown || s.covered { .Beside } else if s.beside { .Beside } else { .Here } }
 
 /// Tells everyone who works for the window whether someone looks at it.
-priv fn App.attend(s: App, live: Mutex<Live>, study: Mutex<Study>) needs { DesktopSys, EventSys } {
+priv fn App.attend(s: App, live: Gate<Live>, study: Gate<Study>) needs { DesktopSys, EventSys } {
     let gaze = s.gaze()
-    if study.with({ mut t => let new = t.gaze != gaze; t.gaze = gaze; new }) {
-        live.with { mut l => l.away = gaze == .Away; l.beside = gaze == .Beside }
+    if study.first({ mut t => let new = t.gaze != gaze; t.gaze = gaze; new }) {
+        live.first { mut l => l.away = gaze == .Away; l.beside = gaze == .Beside }
         DesktopSys.hush(if gaze == .Away { 1 } else { 0 })
         EventSys.stir()
     }
 }
 
-pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, model: Model) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn App.on(mut s: App, msg: Msg, live: Gate<Live>, study: Gate<Study>, model: Model) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match msg {
         .Wake => {
             let raw: [u8; 64] = [0u8; 64]
@@ -2409,13 +2407,13 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             // Along a line, to the end that's further away.
             if clicks >= 2u32 && s.hover == NONE { if s.wire is .Some(k) {
                 let id = s.far_end(k, x.to_f64(), y.to_f64())
-                live.with { mut l => s.go(l.index.tree, id, l.version) }
+                live.first { mut l => s.go(l.index.tree, id, l.version) }
                 return
             } }
             if clicks >= 2u32 {
                 if s.dive_in(x, y, true) { return }
                 let id = s.folder_at(x, y)
-                live.with { mut l => s.go(l.index.tree, id, l.version) }
+                live.first { mut l => s.go(l.index.tree, id, l.version) }
             }
         }
         .Move { x, y: _ } if s.scrubbing => { s.scrub(x); s.over_ruler = x }
@@ -2562,8 +2560,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             // Found by a search, it has nothing to do with what was played.
             if s.jump && s.reel.what != .Nothing { s.untell() }
             s.jump = false; s.reader.open = false; s.listed += 1
-            live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.live_leave() {} else if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.density_open { s.density_open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.shape_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
+            live.first { mut l => s.go(l.index.tree, id, l.version) } }
+        .Out => if s.live_leave() {} else if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.density_open { s.density_open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.shape_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.first { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.up(s.selected) }
             // Leaving an outermost cell goes back to all of them.
             let top = s.is_top(s.selected)
@@ -2588,13 +2586,13 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Theme => { s.set(if s.prefs.open { .Shut } else { .Open }, live); return }
         .Set(t) => { s.set(t, live); return }
         .Optics(v) => { s.settings.optics = v.to_f64(); s.changed() }
-        .EditHere(path) => { live.with { mut l =>
+        .EditHere(path) => { live.first { mut l =>
             // Without a path it's the selected file.
             let which = if path != "" { path.clone() } else if s.has_file() && sort_for(s.file) == .Text { "${path_str(l.index.tree, s.file_of)}/${s.file}" } else { "" }
             if which != "" { s.start_edit(which, l.index.tree, l.version) }
         } }
         .EditSave(anyway) => s.save_edit(anyway)
-        .EditDrop => { live.with { mut l => s.drop_edit(l.index.tree, l.version) } }
+        .EditDrop => { live.first { mut l => s.drop_edit(l.index.tree, l.version) } }
         .EditClose => s.stop_edit()
         .Heap_(kind) => { s.heap = kind.clone(); s.listed += 1 }
         .Contents => { s.settings.contents = !s.settings.contents; s.changed() }
@@ -2621,7 +2619,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Grab(clicks) => { DesktopSys.grab(clicks.to_u64()); return }
         .FoundWheel(dy) => { s.found_at += dy.to_f64(); s.keep_found(); s.want_more(study) }
         .ShowFull(path) => { s.turn_to(.Disk); s.show_there(path, 0, live, study) }
-        .GoThere(id) => { s.jump = false; s.reader.open = false; s.turn_to(.Disk); s.listed += 1; live.with { mut l => s.go(l.index.tree, id, l.version) } }
+        .GoThere(id) => { s.jump = false; s.reader.open = false; s.turn_to(.Disk); s.listed += 1; live.first { mut l => s.go(l.index.tree, id, l.version) } }
         .LightUp => { s.jump = false; s.turn_to(.Disk); s.ask_light(std.text.trim(s.query).clone(), study) }
         .Light(q) => s.ask_light(q.clone(), study)
         .AllowAll => DesktopSys.browse(std.bytes.of_str("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"))
@@ -2671,9 +2669,9 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .ReadLine(i, path, line) => { if i < s.full.list.len() { s.show_there("${s.full.list[i].path}/$path", line, live, study) } }
         .Baseline_ => { s.baseline = if s.baseline is .Some(_) { .None } else { .Some(s.reel.now()) }; s.listed += 1 }
         .SortChurn => { s.churn_sort = s.churn_sort.next(); s.listed += 1 }
-        .PatchOf(path) => { if s.reel.what is .Past(i) { let c = s.compared(); let root = s.full.list[i].path.clone(); study.with { mut u => u.ask.push(.Patch { root: root.clone(), id: c.1.clone(), base: c.0.clone(), path: path.clone() }) }; EventSys.nudge() } }
+        .PatchOf(path) => { if s.reel.what is .Past(i) { let c = s.compared(); let root = s.full.list[i].path.clone(); study.first { mut u => u.ask.push(.Patch { root: root.clone(), id: c.1.clone(), base: c.0.clone(), path: path.clone() }) }; EventSys.nudge() } }
         .OnlyKind(k) => { s.reel.only = if s.reel.only == k { 255u8 } else { k }; s.listed += 1 }
-        .CommitOf(i, at) => { if i < s.full.list.len() { let root = s.full.list[i].path.clone(); study.with { mut u => u.ask.push(.CommitAt { root: root.clone(), at }) }; EventSys.nudge() } }
+        .CommitOf(i, at) => { if i < s.full.list.len() { let root = s.full.list[i].path.clone(); study.first { mut u => u.ask.push(.CommitAt { root: root.clone(), at }) }; EventSys.nudge() } }
         .Lately_(d) => { s.untell(); s.jump = false; s.selected = 0u32; s.file = ""; s.turn_to(.Projects); s.tales = true; s.packs = false; s.browse = true; s.map_only = false; s.reviewing = false; s.leaky = false; s.only_live = false; s.sift = ""; s.since_days = d; s.peek = true; s.cluster = .None; s.listed += 1; s.make_room(); s.fly_to(s.graph.home()) }
         .SinceDays(d) => { s.since_days = d; s.reviewing = false; s.leaky = false; s.listed += 1 }
         .OnlyLive => { s.only_live = !s.only_live; s.reviewing = false; s.listed += 1 }
@@ -2687,8 +2685,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Unplace => s.widen()
         .WatchPicked => { let keys: Vec<u64> = []; for i in s.crew_members() { if s.is_live(s.briefs[i]) { keys.push(s.briefs[i].key) } }; if keys.len() > 0 { s.start_watch(keys, study); s.watch.whole = true } }
         .Leaky => { s.leaky = !s.leaky; s.reviewing = false; s.listed += 1 }
-        .Review => { s.leaky = false;  s.reviewing = !s.reviewing; if s.reviewing { s.rounds = study.with { mut u => u.rounds() } }; s.listed += 1 }
-        .Round_(k) => { if k < s.rounds.len() { let (root, files) = (s.rounds[k].root.clone(), s.rounds[k].files.clone()); study.with { mut u => u.ask.push(.Work { root: root.clone(), files: files.clone() }) }; EventSys.nudge() } }
+        .Review => { s.leaky = false;  s.reviewing = !s.reviewing; if s.reviewing { s.rounds = study.first { mut u => u.rounds() } }; s.listed += 1 }
+        .Round_(k) => { if k < s.rounds.len() { let (root, files) = (s.rounds[k].root.clone(), s.rounds[k].files.clone()); study.first { mut u => u.ask.push(.Work { root: root.clone(), files: files.clone() }) }; EventSys.nudge() } }
         .Copy(words) => { DesktopSys.copy_text(std.bytes.of_str(words)); return }
         .OpenWith(path) => { DesktopSys.open_file(std.bytes.of_str(path)); return }
         .RevealAt(path) => { DesktopSys.show_in_finder(std.bytes.of_str(path)); return }
@@ -2746,7 +2744,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .PickFile(p) => s.reel.picked = if s.reel.picked == .Some(p) { .None } else { .Some(p) }
         .GoBeat(i) => { s.past_open = false; if s.reel.what == .Nothing { s.rewind(i, live, study); s.reel.playing = !s.headless } else { s.seek_beat(i) } }
         .BackLive => s.back_live(study)
-        .Mind(get) => { study.with { mut t => if get { t.mind.get = true } else { t.mind.drop = true } }; EventSys.ring(); s.mind.state = if get { .Loading } else { .Missing }; s.mind.part = 0.0 }
+        .Mind(get) => { study.first { mut t => if get { t.mind.get = true } else { t.mind.drop = true } }; EventSys.ring(); s.mind.state = if get { .Loading } else { .Missing }; s.mind.part = 0.0 }
         .MindTerms => DesktopSys.browse(std.bytes.of_str("https://ai.google.dev/gemma/terms"))
         .OutTo(n) => { s.out_to(n); s.listed += 1 }
         .WatchView => { s.watch.view = !s.watch.view; s.watch.fresh = s.watch.view }
@@ -2762,14 +2760,14 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Walk(way) if s.reel.what != .Nothing && (way == .In || way == .Out) => s.reel.hop(if way == .In { 1 } else { -1 })
         .Walk(_) if s.reader.open => return
         // The lines of a bundle are too close to point at each.
-        .Walk(way) => { if way == .Next || way == .Back { if s.step_lane(if way == .Next { 1 } else { -1 }) { return } }; s.reel.follow = false; live.with { mut l => s.walk(l.index.tree, l.version, way) } }
+        .Walk(way) => { if way == .Next || way == .Back { if s.step_lane(if way == .Next { 1 } else { -1 }) { return } }; s.reel.follow = false; live.first { mut l => s.walk(l.index.tree, l.version, way) } }
         // With nothing selected, what's in focus are the ones that are followed.
         .Focus if s.watch.on && !s.reader.open && s.selected == 0u32 && s.tied is .None && s.cluster is .None => { s.watch.view = true; s.watch.fresh = true }
         .Focus if s.reader.open => { if s.reader.on_dir { let p = s.reader.on.clone(); s.reader.turn_branch(p) } }
-        .Focus => { s.reel.follow = false; live.with { mut l => s.focus_on(l.index.tree, l.version) } }
+        .Focus => { s.reel.follow = false; live.first { mut l => s.focus_on(l.index.tree, l.version) } }
         .Closer(by) => {
             if s.reader.open { return }
-            live.with { mut l => let at = s.zoom_spot(l.index.tree, l.version); s.zoom_x = at.x; s.zoom_y = at.y }
+            live.first { mut l => let at = s.zoom_spot(l.index.tree, l.version); s.zoom_x = at.x; s.zoom_y = at.y }
             s.flying = false; s.reel.follow = false; s.watch.view = false; s.aim = Aim {}
             s.zoom_left = std.f64.max(-3.0, std.f64.min(3.0, s.zoom_left + by))
         }
@@ -2831,25 +2829,25 @@ priv fn App.lay_reader(mut s: App) needs { DesktopSys, DiskSys } {
 pub fn App.reader_h(s: App) -> f64 { std.f64.max(60.0, s.h.to_f64() - (TOP_H.to_f64() + 10.0) - 12.0 - 46.0) }
 
 /// Shows a file on the map, or in the viewer when the map doesn't have it.
-pub fn App.show_there(mut s: App, full: str, line: u64, live: Mutex<Live>, study: Mutex<Study>) needs { LexSys, DesktopSys, std.sys.Fs } {
+pub fn App.show_there(mut s: App, full: str, line: u64, live: Gate<Live>, study: Gate<Study>) needs { LexSys, DesktopSys, std.sys.Fs } {
     s.jump = false; s.theme = false; s.filters_open = false; s.shape_open = false; s.reader.open = false
     // Whoever opens something else is done with what was played.
     if s.reel.what != .Nothing { s.untell() }
-    if !live.with({ mut l => s.uncover(l.index.tree, full); s.aim_at(l.index.tree, l.version, full, line) }) { s.read_full(full, false, study) }
+    if !live.first({ mut l => s.uncover(l.index.tree, full); s.aim_at(l.index.tree, l.version, full, line) }) { s.read_full(full, false, study) }
 }
 
 /// Opens the viewer on a file, with the rest of its project beside it if it's in one. With `picked` it's the selected
 /// file, and gets the others of its folder.
-pub fn App.read_full(mut s: App, full: str, picked: bool, study: Mutex<Study>) needs { LexSys, std.sys.Fs } {
+pub fn App.read_full(mut s: App, full: str, picked: bool, study: Gate<Study>) needs { LexSys, std.sys.Fs } {
     if s.project_at(full) is .Some(i) { s.read_in(i, full[std.num.min(s.full.list[i].path.len() + 1, full.len())..full.len()].clone(), study) } else { s.read_beside(full, picked) }
 }
 
 /// Opens the viewer on a file of a project, or on what introduces it.
-pub fn App.read_in(mut s: App, i: u64, path: str, study: Mutex<Study>) needs { LexSys, std.sys.Fs } {
+pub fn App.read_in(mut s: App, i: u64, path: str, study: Gate<Study>) needs { LexSys, std.sys.Fs } {
     if i >= s.full.list.len() { return }
     s.jump = false; s.theme = false; s.filters_open = false; s.shape_open = false
     if !s.reader.open || s.reader.project != i || s.reader.root == "" {
-        s.reader = Reader { project: i, title: s.full.list[i].name.clone(), root: s.full.list[i].path.clone(), files: study.with({ mut t => t.files_of(s.full.list[i].path) }) ?? FileList {} }
+        s.reader = Reader { project: i, title: s.full.list[i].name.clone(), root: s.full.list[i].path.clone(), files: study.first({ mut t => t.files_of(s.full.list[i].path) }) ?? FileList {} }
         s.reader.narrow_to("")
     }
     s.reader.open = true
@@ -2871,7 +2869,7 @@ priv fn App.read_beside(mut s: App, full: str, picked: bool) needs { LexSys, std
     s.reader.reveal(s.reader_h() - 40.0)
 }
 
-pub fn App.pick(mut s: App, i: u64, live: Mutex<Live>, study: Mutex<Study>, model: Model) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn App.pick(mut s: App, i: u64, live: Gate<Live>, study: Gate<Study>, model: Model) needs { DiskSys, LexSys, DesktopSys, EventSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if i >= s.found.len() { return }
     let go = s.found[i].go.clone()
     s.jump = false; s.next = .None; s.entered = false
@@ -2883,8 +2881,8 @@ pub fn App.pick(mut s: App, i: u64, live: Mutex<Live>, study: Mutex<Study>, mode
 /// Settings are saved once they stop changing.
 pub fn App.changed(mut s: App) { s.save_at = std.perf.now_ns() + 350_000_000 }
 
-pub fn App.order(mut s: App, live: Mutex<Live>, what: u8) needs { EventSys } {
-    live.with { mut l => if what == 'b' { l.orders.rebase = true } else { l.orders.rescan = true } }
+pub fn App.order(mut s: App, live: Gate<Live>, what: u8) needs { EventSys } {
+    live.first { mut l => if what == 'b' { l.orders.rebase = true } else { l.orders.rescan = true } }
     s.due = 0
     EventSys.poke()
 }
@@ -2906,14 +2904,14 @@ priv fn App.last_project(s: App, t: Tree) -> u32 {
 }
 
 /// Shows the session that was picked in the menu.
-priv fn App.open_picked(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { DesktopSys, EventSys, LexSys, std.sys.Clock } {
+priv fn App.open_picked(mut s: App, live: Gate<Live>, study: Gate<Study>) needs { DesktopSys, EventSys, LexSys, std.sys.Clock } {
     let raw = std.bytes.Bytes.zeroed(4096)
     let n = DesktopSys.picked_session(mut raw.slice_mut(0, 4096))
     let file = std.text.from_utf8_lossy(raw.view_of()[0..n])
     s.menu('o', live)
     // The menu may know of it before the window does.
     s.take_answers(live, study)
-    let k = study.with { mut u => u.sessions.find_index({ q => q.file == file }) ?? NOWHERE }
+    let k = study.first { mut u => u.sessions.find_index({ q => q.file == file }) ?? NOWHERE }
     s.branch = ""
     if k == NOWHERE { return }
     s.tell(.One(k), 0, live, study)
@@ -2921,14 +2919,14 @@ priv fn App.open_picked(mut s: App, live: Mutex<Live>, study: Mutex<Study>) need
     if s.reel.what != .One(k) { return }
     s.seek_beat(s.reel.last())
     s.reel.cursor = s.reel.aim
-    live.with { mut l =>
+    live.first { mut l =>
         let id = s.last_project(l.index.tree)
         if id != NONE { s.fly_to(s.view_on(l.index.tree, id, l.version)) }
     }
 }
 
 /// A choice from the menu-bar item.
-pub fn App.menu(mut s: App, what: u8, live: Mutex<Live>) needs { DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.menu(mut s: App, what: u8, live: Gate<Live>) needs { DesktopSys, EventSys, std.sys.Clock } {
     match what {
         'o' => { if !s.shown { s.shown = true; s.looked = 0; s.redraw = true }; DesktopSys.come_forward() }
         'q' => s.quit = true
@@ -2962,13 +2960,13 @@ pub fn App.menu(mut s: App, what: u8, live: Mutex<Live>) needs { DesktopSys, Eve
             let raw = std.bytes.Bytes.zeroed(4096)
             let n = DesktopSys.picked_session(mut raw.slice_mut(0, 4096))
             let path = std.text.from_utf8_lossy(raw.view_of()[0..n])
-            let at = live.with { mut l => l.index.tree.on_map(std.bytes.of_str(path)) }
+            let at = live.first { mut l => l.index.tree.on_map(std.bytes.of_str(path)) }
             // The map only has what's in its folder. The Finder has everything.
             if !at.1 { DesktopSys.show_in_finder(std.bytes.of_str(path)); return }
             s.menu('o', live)
             // It may be outside every project, so the whole disk is the map to show it on.
             s.turn_to(.Disk)
-            live.with { mut l => if !l.index.tree.is_free(at.0) { s.go(l.index.tree, at.0, l.version) } }
+            live.first { mut l => if !l.index.tree.is_free(at.0) { s.go(l.index.tree, at.0, l.version) } }
         }
         _ => {}
     }

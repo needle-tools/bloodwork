@@ -76,6 +76,8 @@ pub struct Study {
     /// Something to read that the window asked for, and what was found.
     pub ask: Vec<Ask> = []
     pub answers: Vec<Answer> = []
+    /// What the commands of the session that was read last found.
+    pub finds: Vec<Session> = []
     /// What a snapshot knew about its projects, until they're here.
     past: Vec<Known> = []
     /// Files that the window looks for, and what was found. Only the last words matter.
@@ -234,7 +236,7 @@ pub fn Study.unread(mut s: Study, which: Vec<u64>) -> Vec<u64> {
 /// Takes the projects to read once more.
 pub fn Study.reread(mut s: Study) -> Vec<u64> { std.mem.take(mut s.worn) }
 
-priv fn note(study: Mutex<Study>, doing: str) needs { DesktopSys } {
+priv fn note(study: Gate<Study>, doing: str) needs { DesktopSys } {
     study.with { mut s => s.doing = doing.clone(); s.version += 1 }
     DesktopSys.send('c')
 }
@@ -255,7 +257,7 @@ priv fn hold(place: Trust, roots: Vec<str>, keep: str, git: str, home: str) need
 }
 
 /// Writes what's known to its file, if there's anything new, and then which of git's answers hold.
-priv fn save_known(study: Mutex<Study>, keep: str, trust: Trust, git: str, home: str) needs { std.sys.Fs, DesktopSys, EventSys, std.sys.Process } {
+priv fn save_known(study: Gate<Study>, keep: str, trust: Trust, git: str, home: str) needs { std.sys.Fs, DesktopSys, EventSys, std.sys.Process } {
     let sure: Vec<str> = []
     // How far everything was heard comes first: what's heard from now on is told again at the next start.
     let (n, round, heard, held_) = study.with { mut s =>
@@ -293,7 +295,7 @@ priv enum Task { AskGit, List, Read }
 
 /// `keep` is the file that holds what's known between launches. `trust` says which of git's answers in
 /// it still hold, and in which event log. Everything since then has to be told with `Study.touch`.
-pub fn run_study(study: Mutex<Study>, model: Model, keep: str, trust: Trust, home: str) needs { EventSys, DesktopSys, LexSys, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+pub fn run_study(study: Gate<Study>, model: Model, keep: str, trust: Trust, home: str) needs { EventSys, DesktopSys, LexSys, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     let git = find_git()
     let listed: u64 = 0
     let old = read_known(keep)
@@ -307,7 +309,7 @@ pub fn run_study(study: Mutex<Study>, model: Model, keep: str, trust: Trust, hom
         let before: Vec<Known> = if study.with({ mut s => s.round != listed }) { std.mem.replace(mut old, []) } else { [] }
         let (stop, round, roots, again) = study.with { mut s =>
             // Before the first question, or it would be about all of them.
-            if before.len() > 0 { s.adopt(move before) }
+            if before.len() > 0 { s.adopt(std.mem.take(mut before)) }
             let a = s.due(std.perf.now_ns())
             (s.stop, s.round, if a.len() > 0 || s.round != listed { s.roots.clone() } else { [] }, a)
         }
@@ -365,7 +367,7 @@ pub fn run_study(study: Mutex<Study>, model: Model, keep: str, trust: Trust, hom
 }
 
 /// Does one task for each of `which`, several at a time, until told to stop.
-priv fn work(task: Task, which: Vec<u64>, roots: Vec<str>, round: u64, git: str, study: Mutex<Study>, model: Model)
+priv fn work(task: Task, which: Vec<u64>, roots: Vec<str>, round: u64, git: str, study: Gate<Study>, model: Model)
     needs { DesktopSys, std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let next = std.sync.Atomic.new(0u64)
     let _ = std.tasks.run_workers<u64>(if which.len() < HELPERS { which.len() } else { HELPERS }, { _lane =>
@@ -375,7 +377,7 @@ priv fn work(task: Task, which: Vec<u64>, roots: Vec<str>, round: u64, git: str,
 }
 
 /// Does task number `k`. False when there's nothing left to do.
-priv fn one_task(task: Task, which: Vec<u64>, k: u64, roots: Vec<str>, round: u64, git: str, study: Mutex<Study>, model: Model) -> bool
+priv fn one_task(task: Task, which: Vec<u64>, k: u64, roots: Vec<str>, round: u64, git: str, study: Gate<Study>, model: Model) -> bool
     needs { DesktopSys, std.sys.Process, std.sys.Fs } {
     let over = study.with { mut s => s.stop || s.round != round }
     if over || k >= which.len() { return false }
@@ -439,7 +441,7 @@ pub fn reading_list(f: FileList) -> Vec<u64> {
     out
 }
 
-priv fn read_about(study: Mutex<Study>, round: u64, root: str, i: u64, model: Model) needs { std.sys.Fs } {
+priv fn read_about(study: Gate<Study>, round: u64, root: str, i: u64, model: Model) needs { std.sys.Fs } {
     let files = study.with { mut s => if i < s.files.len() { s.files[i].clone() } else { FileList {} } }
     if model.dim == 0 { return }
     let found = Vectors {}

@@ -126,6 +126,8 @@ pub struct Watch {
     pub line: Reel = Reel {}
     line_of: u64 = 0
     line_told: u64 = 0
+    /// Which news of the sessions it was asked for.
+    line_asked: u64 = 0
     /// The folder that the top says.
     at: u32 = NONE
     /// Per project on the map, whether someone's there.
@@ -341,7 +343,7 @@ pub fn patience(seen: Area, need: Area) -> Option<f64> {
 }
 
 /// Starts to follow all sessions that are going on, or only one.
-pub fn App.start_watch(mut s: App, only: Vec<u64>, study: Mutex<Study>) needs { EventSys } {
+pub fn App.start_watch(mut s: App, only: Vec<u64>, study: Gate<Study>) needs { EventSys } {
     if s.shot != "" { s.say("Not available in a snapshot"); return }
     if s.reel.what != .Nothing { s.untell() }
     s.jump = false; s.theme = false; s.filters_open = false; s.shape_open = false; s.reader.open = false
@@ -349,7 +351,7 @@ pub fn App.start_watch(mut s: App, only: Vec<u64>, study: Mutex<Study>) needs { 
     s.watch.on = true; s.watch.whole = only.len() == 0; s.watch.only = only.clone()
     s.crew.off = false
     s.listed += 1
-    study.with { mut u => u.watched = Watched { on: true } }
+    study.first { mut u => u.watched = Watched { on: true } }
     EventSys.stir()
     s.rearrange()
 }
@@ -360,15 +362,15 @@ priv fn App.clean_watch(mut s: App) {
     s.deck.scroll = Scroll {}; s.deck.fly = Flyout {}; s.deck.live = []; s.inlays = []
 }
 
-pub fn App.stop_watch(mut s: App, study: Mutex<Study>) {
+pub fn App.stop_watch(mut s: App, study: Gate<Study>) {
     if !s.watch.on { return }
     s.watch.on = false
     s.listed += 1
-    study.with { mut u => u.watched = Watched {} }
+    study.first { mut u => u.watched = Watched {} }
 }
 
 /// Follows a session too, or no longer. Without any left it's all of them again, or nobody if it began with one.
-pub fn App.watch_only(mut s: App, key: u64, study: Mutex<Study>) needs { EventSys } {
+pub fn App.watch_only(mut s: App, key: u64, study: Gate<Study>) needs { EventSys } {
     if !s.watch.on { s.start_watch([key], study); return }
     if s.watch.only.contains(key) { s.watch.only.retain({ k => k != key }) } else { s.watch.only.push(key) }
     if s.watch.only.len() == 0 && !s.watch.whole { s.stop_watch(study); s.rearrange(); return }
@@ -376,7 +378,7 @@ pub fn App.watch_only(mut s: App, key: u64, study: Mutex<Study>) needs { EventSy
 }
 
 /// Follows only this one, or all of them again when it's the only one already.
-pub fn App.watch_this(mut s: App, key: u64, study: Mutex<Study>) needs { EventSys } {
+pub fn App.watch_this(mut s: App, key: u64, study: Gate<Study>) needs { EventSys } {
     if !s.watch.on { s.start_watch([key], study); return }
     s.watch.only = if s.one_key() == key { [] } else { [key] }
     s.watch.whole = true; s.past_open = false; s.crew.off = false
@@ -384,7 +386,7 @@ pub fn App.watch_this(mut s: App, key: u64, study: Mutex<Study>) needs { EventSy
 }
 
 /// A click on a mark follows its session. On a subagent of the one that's followed already, the list goes into it.
-pub fn App.watch_mark(mut s: App, key: u64, study: Mutex<Study>) needs { EventSys } {
+pub fn App.watch_mark(mut s: App, key: u64, study: Gate<Study>) needs { EventSys } {
     let root = key
     for k in s.watch.tracks { if k.r.key == key { root = k.r.root } }
     if root == key || s.one_key() != root { s.watch_this(root, study); return }
@@ -415,14 +417,14 @@ pub fn App.home_of(s: App, t: Tree, folder: u32) -> u32 {
 }
 
 /// Moves everyone on by a frame, and the view with them.
-pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Study>) needs { LexSys, DesktopSys, EventSys } {
+pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Gate<Study>) needs { LexSys, DesktopSys, EventSys } {
     let on: f64 = if s.watch.on { 1.0 } else { 0.0 }
     if on == 0.0 && s.watch.much == 0.0 { return }
     s.watch.much = glide(s.watch.much, on, ms, 150.0)
     if s.watch.much != on { s.fading = true }
     if s.watch.much == 0.0 { s.clean_watch(); return }
     let known = s.watch.version
-    let news: Option<(u64, Vec<Runner>)> = if !s.watch.on { .None } else { study.with { mut u =>
+    let news: Option<(u64, Vec<Runner>)> = if !s.watch.on { .None } else { study.first { mut u =>
         if u.watched.version == known { return .None }
         let all = u.watched.all.clone()
         for r in mut u.watched.all { r.hops = [] }
@@ -1000,7 +1002,7 @@ pub fn App.at_work(s: App) -> u64 { let n: u64 = 0; for b in s.briefs { if s.cou
 
 /// Follows for `lasts` milliseconds as a window does, and says how long the work for a frame takes and how
 /// old what's shown is when it arrives. For images of it, and for measuring.
-pub fn App.measure_watch(mut s: App, live: Mutex<Live>, study: Mutex<Study>, lasts: u64) -> str needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
+pub fn App.measure_watch(mut s: App, live: Gate<Live>, study: Gate<Study>, lasts: u64) -> str needs { std.sys.Fs, DiskSys, LexSys, DesktopSys, EventSys, std.sys.Clock } {
     let (times, late): (Vec<u64>, Vec<i64>) = ([], [])
     s.refresh(live, study)
     s.arrive()

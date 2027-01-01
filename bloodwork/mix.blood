@@ -221,7 +221,7 @@ pub fn App.mix_open(mut s: App) {
 }
 
 /// Adds something to what's played, or leaves it out, at the same moment as before.
-pub fn App.mix_with(mut s: App, one: Source, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys, DesktopSys } {
+pub fn App.mix_with(mut s: App, one: Source, live: Gate<Live>, study: Gate<Study>) needs { EventSys, DesktopSys } {
     if s.reel.what == .Nothing || s.reel.beats.len() == 0 { return }
     let all = with_source(s.sources_now(), one)
     // Something has to play.
@@ -234,7 +234,7 @@ pub fn App.mix_with(mut s: App, one: Source, live: Mutex<Live>, study: Mutex<Stu
 }
 
 /// Plays all of `sources` in a time.
-pub fn App.play_mix(mut s: App, sources: Vec<Source>, time: When, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys, DesktopSys } {
+pub fn App.play_mix(mut s: App, sources: Vec<Source>, time: When, live: Gate<Live>, study: Gate<Study>) needs { EventSys, DesktopSys } {
     s.jump = false; s.theme = false; s.filters_open = false; s.shape_open = false; s.reader.open = false; s.past_open = false
     // Of one alone there's more to tell.
     if sources.len() == 1 && s.mix.at != 0 && (time == .Always || (time is .Between(_, _) && sources[0] is .Session(_))) {
@@ -260,20 +260,20 @@ pub fn App.play_mix(mut s: App, sources: Vec<Source>, time: When, live: Mutex<Li
     if s.mix.early { s.build_mix(live, study); s.mix.early = s.reel.what == .Mix }
     s.awaited = .Mix
     s.doing = "Reading history"
-    study.with { mut u => u.ask.push(.Pasts { wants: wants.clone(), disk }) }
+    study.first { mut u => u.ask.push(.Pasts { wants: wants.clone(), disk }) }
     EventSys.nudge()
 }
 
 priv fn Mix.has(x: Mix, p: Past_, now: i64) -> bool { x.pasts.any({ q => q.root == p.root && q.branch == p.branch && q.read >= 0 && now - q.read < FRESH_S && (q.since == 0 || (p.since != 0 && q.since <= p.since)) }) }
 
 /// The repositories that are played, and from when on.
-priv fn App.mix_repos(s: App, from: i64, study: Mutex<Study>) -> Vec<Past_> {
+priv fn App.mix_repos(s: App, from: i64, study: Gate<Study>) -> Vec<Past_> {
     let out: Vec<Past_> = []
     for a in s.mix.sources { if a is .Repo(p) { out.push(Past_ { root: p.clone(), branch: if s.mix.pasts.find_index({ q => q.root == p && q.branch != "" }) is .Some(i) { s.mix.pasts[i].branch.clone() } else { "" } }) } }
     if !s.mix.sources.contains(.Everywhere) { return out }
     // All of the past of all of them would be too much of it.
     let since = std.num.max(from, s.now_s - YEAR_S)
-    let all: Vec<(str, i64)> = study.with { mut u =>
+    let all: Vec<(str, i64)> = study.first { mut u =>
         let some: Vec<(str, i64)> = []
         for i in 0..std.num.min(u.roots.len(), u.git.len()) { if u.git[i].last() >= since { some.push((u.roots[i].clone(), u.git[i].last())) } }
         some
@@ -286,8 +286,8 @@ priv fn App.mix_repos(s: App, from: i64, study: Mutex<Study>) -> Vec<Past_> {
 }
 
 /// Takes what was read.
-pub fn App.take_pasts(mut s: App, move all: Vec<Past_>, move moves: Option<Vec<Moved>>, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys, DesktopSys } {
-    if moves is .Some(m) { let all = m.clone(); study.with { mut u => name_hands(mut all, u.sessions, u.briefs) }; s.mix.moves = move all; s.mix.moves_at = s.now_s }
+pub fn App.take_pasts(mut s: App, move all: Vec<Past_>, move moves: Option<Vec<Moved>>, live: Gate<Live>, study: Gate<Study>) needs { EventSys, DesktopSys } {
+    if moves is .Some(m) { let all = m.clone(); study.first { mut u => name_hands(mut all, u.sessions, u.briefs) }; s.mix.moves = move all; s.mix.moves_at = s.now_s }
     for p in all {
         s.mix.pasts.retain({ q => q.root != p.root || (q.branch != p.branch && q.read >= 0) })
         s.mix.pasts.push(p.clone())
@@ -305,13 +305,13 @@ pub fn App.take_pasts(mut s: App, move all: Vec<Past_>, move moves: Option<Vec<M
 }
 
 /// Puts everything together, now that it's here.
-priv fn App.build_mix(mut s: App, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys, DesktopSys } {
+priv fn App.build_mix(mut s: App, live: Gate<Live>, study: Gate<Study>) needs { EventSys, DesktopSys } {
     let r = Reel { what: .Mix, title: s.mix_name() }
-    let (root, level) = live.with { mut l => (std.text.from_utf8_lossy(l.index.tree.root), l.growth.samples.clone()) }
+    let (root, level) = live.first { mut l => (std.text.from_utf8_lossy(l.index.tree.root), l.growth.samples.clone()) }
     let all = s.mix.sources.contains(.Everyone)
     let (from, until) = s.mix.time.span(s.now_s)
     if s.mix.time != .Always { r.from = from * 1000; if until < i64.MAX / 1000 { r.until = until * 1000 } }
-    study.with { mut u =>
+    study.first { mut u =>
         let n = std.num.min(u.sessions.len(), u.briefs.len())
         let seen: Vec<bool> = Vec.filled(n, false)
         for i in 0..n {

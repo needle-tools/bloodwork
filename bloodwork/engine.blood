@@ -44,6 +44,11 @@ pub struct Live {
     /// Folders something changed in since the window last looked, or everything once there are too many.
     pub changed: Vec<u32> = []
     pub all_changed: bool = false
+    /// The projects those folders are in.
+    pub plots: Plots = Plots {}
+    /// Changed folders for the window to show, while it follows sessions.
+    pub follows: bool = false
+    pub stirred: Vec<u32> = []
     /// The window has been told about changes and hasn't looked yet.
     pub told: bool = false
     /// How full the disk was over time.
@@ -55,6 +60,8 @@ pub struct Live {
     /// The same from look to look, and whether the menu hasn't got it yet.
     pub steps: Vec<Vec<Moved>> = []
     pub stepped: bool = false
+    /// What the menu says about all of that, until the window hands it over.
+    pub menu: Option<Menu_> = .None
     /// How many of the places beside the map are known, of how many, while that's being found out.
     pub measuring: Reach = Reach {}
     /// Nobody sees the window.
@@ -173,7 +180,7 @@ pub fn Live.settled(mut l: Live, now_s: i64, now: u64) {
 }
 
 /// Wakes the window, once until it looks.
-priv fn tell(live: Mutex<Live>, seen: u64) -> u64 needs { DesktopSys } {
+priv fn tell(live: Gate<Live>, seen: u64) -> u64 needs { DesktopSys } {
     let (version, wake) = live.with { mut l =>
         let wake = l.version != seen && !l.told
         if wake { l.told = true }
@@ -184,7 +191,7 @@ priv fn tell(live: Mutex<Live>, seen: u64) -> u64 needs { DesktopSys } {
 }
 
 /// Puts what was read into the index. After a while without anyone looking that can be a lot, so the window gets its turn in between.
-fn take_in(live: Mutex<Live>, pieces: Vec<Vec<Piece>>) needs { FileSys, std.sys.Clock } {
+fn take_in(live: Gate<Live>, pieces: Vec<Vec<Piece>>) needs { FileSys, std.sys.Clock } {
     let (lane, at, file): (u64, u64, u64) = (0, 0, 0)
     while lane < pieces.len() {
         let scans = live.with { mut l =>
@@ -208,14 +215,14 @@ priv const SETTLED_NS: u64 = 2_000_000_000
 
 /// Does something with the whole index a bit at a time, so nobody waits long for it. `step` says whether there's more. Only for the
 /// thread that changes it, or for what doesn't mind that it changes in between.
-pub fn by_turns(live: Mutex<Live>, step: |mut Live| -> bool) needs { std.sys.Clock } {
+pub fn by_turns(live: Gate<Live>, step: |mut Live| -> bool) needs { std.sys.Clock } {
     // Without a break, whoever waits would never get it.
     while live.with({ mut l => step(mut l) }) { std.time.sleep(std.time.nanos(50_000)) }
 }
 
 /// Takes in a batch of events. After being away it's megabytes, so the window gets its turn in between. Only this thread saves,
 /// so nothing is written down with half a batch.
-pub fn hear_out(live: Mutex<Live>, raw: [u8], root: [u8]) needs { EventSys, std.sys.Clock } {
+pub fn hear_out(live: Gate<Live>, raw: [u8], root: [u8]) needs { EventSys, std.sys.Clock } {
     let (at, heard) = (0u64, Heard {})
     if live.with({ mut l => l.seats.len() > 0 }) { by_turns(live, { mut l => l.hear_seats_on(raw, mut at, std.perf.now_ns() + HOLD_NS) }); return }
     by_turns(live, { mut l => l.index.hear_on(raw, mut at, mut heard, std.perf.now_ns() + HOLD_NS) })
@@ -224,7 +231,7 @@ pub fn hear_out(live: Mutex<Live>, raw: [u8], root: [u8]) needs { EventSys, std.
 
 /// Finds the projects and how they use each other. Finding them reads the index, so that part needs
 /// the lock. Reading their files doesn't, and the window can go on.
-priv fn look_for_projects(live: Mutex<Live>, model: Model) -> Projects needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+priv fn look_for_projects(live: Gate<Live>, model: Model) -> Projects needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let walk = Walk {}
     by_turns(live, { mut l => l.index.tree.walk_on(mut walk) })
     let all = Projects { list: std.mem.take(mut walk.found) }
@@ -252,14 +259,14 @@ priv fn write_kept(path: str, raw: Vec<u8>) needs { std.sys.Fs } {
 }
 
 /// Hands projects to the window.
-priv fn show_projects(live: Mutex<Live>, move all: Projects, root: str, size: f64) {
+priv fn show_projects(live: Gate<Live>, move all: Projects, root: str, size: f64) {
     place_projects(mut all, root, size)
     let answer: Option<Projects> = .Some(move all)
     live.with { mut l => std.mem.swap(mut l.projects, mut answer); l.version += 1 }
 }
 
 /// Looks at how full the disk is, and keeps that for the next start. `kept` is where, once it's known.
-priv fn look_at_disk(live: Mutex<Live>, root: [u8], dir: str, mut kept: str) needs { DesktopSys, std.sys.Fs, std.sys.Clock } {
+priv fn look_at_disk(live: Gate<Live>, root: [u8], dir: str, mut kept: str) needs { DesktopSys, std.sys.Fs, std.sys.Clock } {
     let raw = std.bytes.Bytes.zeroed(16)
     if DesktopSys.room(root, mut raw.slice_mut(0, 16)) == 0 { return }
     let (size, free) = (std.bytes.load_u64_le(raw.view_of(), 0).to_i64(), std.bytes.load_u64_le(raw.view_of(), 8).to_i64())
@@ -289,7 +296,7 @@ pub fn Live.renew(mut l: Live, now_s: i64) -> bool {
 }
 
 /// Saves the index, and goes over to the packed copy that was made for it.
-fn save_whole(live: Mutex<Live>, path: str) -> bool needs { std.sys.Fs } {
+fn save_whole(live: Gate<Live>, path: str) -> bool needs { std.sys.Fs } {
     let (tree, place) = copy_tree(live)
     let fine = tree.save_to(place, path)
     // Names have other numbers now, so a diary for the last one wouldn't make sense.
@@ -301,7 +308,7 @@ fn save_whole(live: Mutex<Live>, path: str) -> bool needs { std.sys.Fs } {
 
 /// Runs until told to stop. `path` is where the snapshot goes, and `keep` the projects. Somebody who
 /// needs to hear about more than what the snapshot misses says from where on.
-pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u64) needs { FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run_engine(live: Gate<Live>, path: str, keep: str, model: Model, from: u64) needs { FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let (root, since, dev) = live.with { mut l => (std.slice.to_vec(std.bytes.of_str(l.main_path())), if from != 0 && from < l.place.event && l.phase == .CatchingUp { from } else { l.place.event }, l.index.dev) }
     let many = live.with { mut l => if l.seats.len() > 0 { l.listen_all(from) }; l.seats.len() > 0 }
     if !many {
@@ -371,7 +378,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
         let drive = live.with { mut l => if !l.index.hasty && !orders.stop { l.index.drive() } else { Option<u8>.None } }
         if drive is .Some(letter) {
             let read = read_drive(letter, 0u32, TABLE_LANES)
-            live.with { mut l => l.index.take_drive(move read); l.version += 1; l.changed.clear(); l.all_changed = true }
+            live.with { mut l => l.index.take_drive(std.mem.take(mut read)); l.version += 1; l.changed.clear(); l.all_changed = true }
         }
 
         name_all(live)
@@ -383,6 +390,7 @@ pub fn run_engine(live: Mutex<Live>, path: str, keep: str, model: Model, from: u
             else { for j in out { if !l.new_to(j.id) { l.changed.push(j.id) } } }
             (out, lanes, l.index.sieve.clone())
         }
+        by_turns(live, { mut l => l.sort_changes(std.perf.now_ns() + HOLD_NS) })
         if jobs.len() > 0 && !orders.stop {
             let began = std.perf.now_ns()
             // Nobody waits for it, and nobody looks.

@@ -1,0 +1,54 @@
+namespace bloodwork
+
+/// A mutex that gives the window priority over background threads.
+///
+/// `Mutex` isn't fair: a background thread that locks it in a loop can keep the window waiting for seconds. Here, background
+/// threads don't take the lock while the window is waiting for it, so the window waits for one holder at most.
+pub struct Gate<T> {
+    inner: Mutex<T>
+    /// Number of window calls that wait for the lock or hold it.
+    ahead: std.sync.Atomic<u32>
+    /// 1 after `try_first` failed: the lock is reserved for the window until it retries.
+    due: std.sync.Atomic<u32>
+    bell: std.sync.WaitFlag
+}
+pub fn Gate.new<T: ?Discard + std.Portable>(move v: T) -> Gate<T> { Gate { inner: Mutex.new(move v), ahead: std.sync.Atomic.new(0u32), due: std.sync.Atomic.new(0u32), bell: std.sync.WaitFlag.new() } }
+pub fn Gate.into_inner<T: ?Discard + std.Portable>(move g: Gate<T>) -> T {
+    let Gate { inner, ahead, due, bell } = move g
+    let _ = std.sync.Atomic.into_inner(move ahead)
+    let _ = std.sync.Atomic.into_inner(move due)
+    std.sync.WaitFlag.close(move bell)
+    Mutex.into_inner(move inner)
+}
+/// Blocks a background thread while the window waits for the lock or has it reserved.
+fn Gate.step_aside<T: ?Discard + std.Portable>(g: Gate<T>) {
+    while g.ahead.load(std.sync.Ordering.Acquire) != 0u32 { let _ = g.bell.wait_timeout(ASIDE_NS) }
+    // The reservation expires, since a hidden window may never retry.
+    for _i in 0..KEPT_FOR { if g.due.load(std.sync.Ordering.Acquire) == 0u32 { return }; let _ = g.bell.wait_timeout(ASIDE_NS) }
+    g.due.store(0u32, std.sync.Ordering.Release)
+}
+/// Polling interval of `step_aside`.
+priv const ASIDE_NS: u64 = 100_000
+/// How many intervals a reservation lasts.
+priv const KEPT_FOR: u64 = 400
+/// Locks from a background thread.
+@inline
+pub fn Gate.with<T: ?Discard + std.Portable, R: ?Discard>(g: Gate<T>, body: (mut T) -> R from { body } fails E) -> R fails E {
+    g.step_aside()
+    g.inner.with(body)?
+}
+/// Locks from the window's thread.
+@inline
+pub fn Gate.first<T: ?Discard + std.Portable, R: ?Discard>(g: Gate<T>, body: (mut T) -> R from { body } fails E) -> R fails E {
+    let _ = g.ahead.fetch_add(1u32, std.sync.Ordering.AcqRel)
+    defer { let _ = g.ahead.fetch_sub(1u32, std.sync.Ordering.AcqRel) }
+    g.inner.with(body)?
+}
+/// Locks from the window's thread without waiting. If that fails, the lock is reserved for the next try.
+@inline
+pub fn Gate.try_first<T: ?Discard + std.Portable, R: ?Discard>(g: Gate<T>, body: (mut T) -> R from { body } fails E) -> Option<R> fails E {
+    g.due.store(1u32, std.sync.Ordering.Release)
+    let got = g.inner.try_with(body)?
+    if got is .Some(_) { g.due.store(0u32, std.sync.Ordering.Release) }
+    move got
+}

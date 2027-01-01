@@ -140,19 +140,19 @@ test "projects where nobody is lose light only while someone follows" {
 
 test "following starts and stops with the same button, and nobody watches afterwards" {
     provide { EventSys } {
-        let study = Mutex.new(Study {})
+        let study = Gate.new(Study {})
         let s = App { mode: .Disk }
         s.start_watch([], study)
         assert s.watch.on && s.watch.view && study.with({ mut u => u.watched.on })
         s.stop_watch(study)
         assert !s.watch.on && !study.with({ mut u => u.watched.on })
-        let _ = Mutex.into_inner(move study)
+        let _ = Gate.into_inner(move study)
     }
 }
 
 test "picking the last one again stops when it began with one, and goes back to all otherwise" {
     provide { EventSys } {
-        let study = Mutex.new(Study {})
+        let study = Gate.new(Study {})
         let s = App { mode: .Disk }
         s.watch_only(7, study)
         s.watch_only(8, study)
@@ -164,28 +164,28 @@ test "picking the last one again stops when it began with one, and goes back to 
         s.watch_only(7, study)
         s.watch_only(7, study)
         assert s.watch.on && s.watch.only.len() == 0
-        let _ = Mutex.into_inner(move study)
+        let _ = Gate.into_inner(move study)
     }
 }
 
 test "going somewhere else leaves the view there" {
     provide { EventSys } {
-        let study = Mutex.new(Study {})
+        let study = Gate.new(Study {})
         let s = App { mode: .Disk }
         s.start_watch([], study)
         s.fly_to(Camera { x: 3.0, y: 0.0, zoom: 2.0 })
         assert s.watch.on && !s.watch.view
-        let _ = Mutex.into_inner(move study)
+        let _ = Gate.into_inner(move study)
     }
 }
 
 test "a snapshot has nothing to follow" {
     provide { EventSys } {
-        let study = Mutex.new(Study {})
+        let study = Gate.new(Study {})
         let s = App { mode: .Disk, shot: "made-up.shot" }
         s.start_watch([], study)
         assert !s.watch.on
-        let _ = Mutex.into_inner(move study)
+        let _ = Gate.into_inner(move study)
     }
 }
 
@@ -246,7 +246,7 @@ test "a step that changes a file it also read is about that change" {
 
 test "whoever follows someone else has no rows of the last one's steps" {
     provide { EventSys } {
-        let study = Mutex.new(Study {})
+        let study = Gate.new(Study {})
         let s = App {}
         s.start_watch([7], study)
         let _ = s.watch.log.hear([Deed { id: 1, act: .Read, what: "a.ts", began: 1, ended: 2 }], true)
@@ -254,7 +254,7 @@ test "whoever follows someone else has no rows of the last one's steps" {
         assert s.deck.scroll.in_sight(300.0).len() == 1
         s.start_watch([8], study)
         assert s.watch.log.all.len() == 0 && s.deck.scroll.in_sight(300.0).len() == 0
-        let _ = Mutex.into_inner(move study)
+        let _ = Gate.into_inner(move study)
     }
 }
 
@@ -262,12 +262,12 @@ test "a mark whose places are all gone stays where it is" {
     provide { DesktopSys, LexSys, EventSys } {
         let s = App { mode: .Disk }
         s.resize(1200.0, 800.0)
-        let study = Mutex.new(Study {})
+        let study = Gate.new(Study {})
         s.watch.on = true
         s.watch.tracks = [Track { been: [Stay { path: "/gone/a", kind: READ }], part: 0.5 }]
         for _i in 0..200 { s.watch_on(Tree.new("/w"), 1, 16.0, study) }
         assert s.watch.tracks[0].been.len() == 0 && s.watch.tracks[0].ripples.len() == 0
-        let _ = Mutex.into_inner(move study)
+        let _ = Gate.into_inner(move study)
     }
 }
 
@@ -315,25 +315,30 @@ priv fn wide_tree(many: u64) -> Tree {
 
 test "folders that changed while nobody looked aren't shown as being written now" {
     provide { DesktopSys, LexSys, EventSys } {
-        let (s, study) = (App {}, Mutex.new(Study {}))
+        let (s, study) = (App {}, Gate.new(Study {}))
         let l = Live { index: Index { tree: wide_tree(3), dev: 0u32 }, place: Place { event: 1 }, phase: .Live }
         s.full.list.push(Project { id: l.index.tree.child(0u32, "shop"), name: "shop", path: "/w/shop" })
         s.start_watch([], study)
-        l.changed = [2u32, 3u32]
+        l.plots = Plots.of(s.full.list)
         s.shown = false
         s.tell_study(mut l, study)
-        assert s.watch.stirred.len() == 0
         l.changed = [2u32, 3u32]
+        assert !l.sort_changes(u64.MAX)
+        s.tell_study(mut l, study)
+        assert s.watch.stirred.len() == 0
         s.shown = true
         s.tell_study(mut l, study)
+        l.changed = [2u32, 3u32]
+        assert !l.sort_changes(u64.MAX)
+        s.tell_study(mut l, study)
         assert s.watch.stirred.len() == 2
-        let _ = Mutex.into_inner(move study)
+        let _ = Gate.into_inner(move study)
     }
 }
 
 test "a build that changes very many folders doesn't hold up the window" {
     provide { DesktopSys, LexSys, EventSys } {
-        let (s, study) = (App {}, Mutex.new(Study {}))
+        let (s, study) = (App {}, Gate.new(Study {}))
         let t = wide_tree(150_000)
         s.start_watch([], study)
         // Someone runs a command in the folder all of that is in.
@@ -347,13 +352,13 @@ test "a build that changes very many folders doesn't hold up the window" {
         // Checking each against all the others took seconds.
         assert std.perf.now_ns() - from < 400_000_000
         assert s.watch.stirred.len() == 0
-        let _ = Mutex.into_inner(move study)
+        let _ = Gate.into_inner(move study)
     }
 }
 
 test "a folder that's written where a command runs lights up once" {
     provide { DesktopSys, LexSys, EventSys } {
-        let (s, study) = (App { mode: .Projects }, Mutex.new(Study {}))
+        let (s, study) = (App { mode: .Projects }, Gate.new(Study {}))
         let t = wide_tree(3)
         let shop = t.child(0u32, "shop")
         s.full.list.push(Project { id: shop, name: "shop", path: "/w/shop" }); s.by_id.insert(shop, 0)
@@ -364,6 +369,6 @@ test "a folder that's written where a command runs lights up once" {
         s.watch.stirred = [3u32, 2u32, 3u32, 3u32]
         s.watch_on(t, 1, 16.0, study)
         assert [ g.at.folder for g in s.watch.tracks[0].glints ] == [3u32, 2u32]
-        let _ = Mutex.into_inner(move study)
+        let _ = Gate.into_inner(move study)
     }
 }

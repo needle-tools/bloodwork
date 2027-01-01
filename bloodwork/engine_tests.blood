@@ -211,12 +211,12 @@ test "wherever saving stops, the next start has the names of all files" {
         l.settled(5, 0)
         // 0: all of it, 1: stopped before the index was there, 2: right after it.
         for round in [0u64, 1, 2, 1, 0, 2, 2] {
-            let live = Mutex.new(move l)
+            let live = Gate.new(move l)
             let files = save_files(live, index)
             assert files.len() == 1
             if round != 1 { assert live.with { mut m => m.index.tree.save_to(m.place, index) } }
             if round == 0 { files_saved(files) }
-            let _ = Mutex.into_inner(move live)
+            let _ = Gate.into_inner(move live)
             let .Some(next) = Live.open(std.bytes.of_str(root), std.sys.Fs.read(index)?, 6) else { assert false; return }
             next.take_files(index)
             assert next.phase == .CatchingUp && !next.naming && next.index.tree.nameless() == 0
@@ -235,9 +235,9 @@ test "a long batch of events is taken in with the index free in between, and not
         event(mut raw, 9, 0x10u32, "/r")
         let (once, l) = (live_with(.CatchingUp), live_with(.CatchingUp))
         once.take_events(raw.view_of(), 100)
-        let live = Mutex.new(move l)
+        let live = Gate.new(move l)
         hear_out(live, raw.view_of(), "/r")
-        let l2 = Mutex.into_inner(move live)
+        let l2 = Gate.into_inner(move live)
         assert l2.index.shallow == once.index.shallow && l2.index.shallow.len() == 2
         once.settled(0, 1000); l2.settled(0, 1000)
         assert l2.phase == .Live && once.phase == .Live && l2.place == once.place && l2.place.event == 9

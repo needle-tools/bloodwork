@@ -45,7 +45,7 @@ test "an index from a snapshot and its diary is the one that was saved last" {
             let l = Live { index: Index { tree: Tree.new("/r"), dev: 0u32 }, place: Place { event: 1 }, phase: .Live }
             l.index.tree.keep_files()
             live_on(mut l, mut d, 80)
-            let live = Mutex.new(move l)
+            let live = Gate.new(move l)
             // There's nothing it could go on from yet.
             assert !write_entry(live, index)
             for round in 0..14 {
@@ -54,7 +54,7 @@ test "an index from a snapshot and its diary is the one that was saved last" {
                     if round == 5 { assert live.with({ mut l => l.index.tree.tidy(0u32, index, seed) is .Some }); assert live.with({ mut l => l.index.tree.shelf.bases.len() }) == 1 }
                     let files = save_files(live, index); assert save_whole(live, index); files_saved(files)
                 } else { assert write_entry(live, index) }
-                let l = Mutex.into_inner(move live)
+                let l = Gate.into_inner(move live)
                 let (t, place, diary) = come_back(index)
                 assert diary.fits && place == l.place && same_folders(t, l.index.tree)
                 assert all_files(t) == all_files(l.index.tree) && t.total(0u32) == l.index.tree.total(0u32)
@@ -64,9 +64,9 @@ test "an index from a snapshot and its diary is the one that was saved last" {
                 // Every third time it goes on with what was loaded.
                 if round % 3 == 2 { l.index.tree = t.clone(); l.diary = diary }
                 live_on(mut l, mut d, 25)
-                live = Mutex.new(move l)
+                live = Gate.new(move l)
             }
-            let _ = Mutex.into_inner(move live)
+            let _ = Gate.into_inner(move live)
         }
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
@@ -80,7 +80,7 @@ test "a diary that's cut off or damaged ends at the last entry that's whole" {
         live_on(mut l, mut d, 60)
         // Where each entry ends, and the index as it was then.
         let ends: Vec<(u64, Tree, Place)> = []
-        let live = Mutex.new(move l)
+        let live = Gate.new(move l)
         let files = save_files(live, index)
         assert save_whole(live, index)
         files_saved(files)
@@ -88,7 +88,7 @@ test "a diary that's cut off or damaged ends at the last entry that's whole" {
             live.with { mut l => ends.push((l.diary.bytes, l.index.tree.clone(), l.place)); live_on(mut l, mut d, 6) }
             assert write_entry(live, index)
         }
-        let l = Mutex.into_inner(move live)
+        let l = Gate.into_inner(move live)
         ends.push((l.diary.bytes, l.index.tree.clone(), l.place))
         let good = std.sys.Fs.read(diary_path(index))?
         assert good.len() == l.diary.bytes
@@ -119,13 +119,13 @@ test "an index with a diary can be taken on as one of several places" {
         let l = Live { index: Index { tree: Tree.new("/r"), dev: 0u32 }, place: Place { event: 1 }, phase: .Live }
         l.index.tree.keep_files()
         live_on(mut l, mut d, 60)
-        let live = Mutex.new(move l)
+        let live = Gate.new(move l)
         let files = save_files(live, index)
         assert save_whole(live, index)
         files_saved(files)
         live.with { mut l => live_on(mut l, mut d, 30) }
         assert write_entry(live, index)
-        let l = Mutex.into_inner(move live)
+        let l = Gate.into_inner(move live)
         settle_diary(index)
         let there = try { std.sys.Fs.exists(diary_path(index))? } catch { std.sys.IoError { .. } => true }
         let (t, place, _d) = come_back(index)
@@ -147,7 +147,7 @@ test "when most of the index changed, it's packed again and takes as little as b
         let t = Tree.new("/r")
         for k in 0..200_000u64 { let id = add_dir(mut t, 0u32, "n$k"); t.set_total(id, 5) }
         let l = Live { index: Index { tree: move t, dev: 0u32 }, place: Place { event: 4 }, phase: .Live }
-        let live = Mutex.new(move l)
+        let live = Gate.new(move l)
         let index = "$dir/index-1.bin"
         assert save_whole(live, index)
         // A big folder was read again.
@@ -156,7 +156,7 @@ test "when most of the index changed, it's packed again and takes as little as b
         assert write_entry(live, index) && live.with({ mut x => x.index.tree.bulky() })
         assert save_whole(live, index)
         live.with { mut x => assert !x.index.tree.bulky() && x.index.tree.rows.len() == 0 && x.index.tree.total(7u32) == 6 && x.index.tree.total(160_000u32) == 5 }
-        let _ = Mutex.into_inner(move live)
+        let _ = Gate.into_inner(move live)
     })? } catch { std.sys.IoError { .. } => assert false } }
 }
 
@@ -165,7 +165,7 @@ test "a saved index is read with what was written down after it" {
         let t = Tree.new("/r")
         let id = add_dir(mut t, 0u32, "ovens")
         t.set_total(id, 5)
-        let live = Mutex.new(Live { index: Index { tree: move t, dev: 0u32 }, place: Place { event: 4 }, phase: .Live })
+        let live = Gate.new(Live { index: Index { tree: move t, dev: 0u32 }, place: Place { event: 4 }, phase: .Live })
         let index = "$dir/index-1.bin"
         assert save_whole(live, index)
         live.with { mut x => x.index.tree.set_total(id, 60); x.place.event = 9 }
@@ -173,6 +173,6 @@ test "a saved index is read with what was written down after it" {
         let .Some((got, place)) = open_kept(index) else { assert false; return }
         assert got.total(id) == 60 && place.event == 9
         assert open_kept("$dir/nothing.bin") is .None
-        let _ = Mutex.into_inner(move live)
+        let _ = Gate.into_inner(move live)
     })? } catch { std.sys.IoError { .. } => assert false } }
 }

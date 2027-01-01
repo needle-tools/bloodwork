@@ -49,7 +49,7 @@ pub fn Reel.name_chapters(mut r: Reel, file: str, lines: Vec<u64>, texts: Vec<st
     for i in 0..std.num.min(lines.len(), texts.len()) { for c in mut r.chapters { if c.lane.to_u64() == lane && c.line == lines[i] { c.text = texts[i].clone() } } }
 }
 
-pub fn Reel.ask_chapters(r: Reel, study: Mutex<Study>) needs { EventSys } {
+pub fn Reel.ask_chapters(r: Reel, study: Gate<Study>) needs { EventSys } {
     let any = false
     for i in 0..r.lanes.len() {
         let lines: Vec<u64> = []
@@ -69,49 +69,82 @@ pub fn App.has_line(s: App) -> bool { s.viewed() != 0 && s.watch.line.beats.len(
 /// The room below the map for the sessions.
 pub fn App.watch_h(s: App) -> f32 { if s.has_line() { WATCH_H + 42.0 } else { WATCH_H } }
 
-/// Keeps the ruler up with the session.
-pub fn App.load_line(mut s: App, root: str, study: Mutex<Study>) needs { EventSys } {
+/// Keeps the ruler up with the session. A long one takes a while to put together, so that's done in the background, and until
+/// then the last one stays.
+pub fn App.load_line(mut s: App, root: str, study: Gate<Study>) needs { EventSys } {
     let key = s.viewed()
-    if s.watch.line_of == key && s.watch.line_told == s.told_of { return }
-    s.watch.line_told = s.told_of
-    let old = std.mem.replace(mut s.watch.line, Reel {})
-    let same = s.watch.line_of == key
-    s.watch.line_of = key
+    if s.watch.line_of == key && s.watch.line_asked == s.told_of { return }
+    s.watch.line_asked = s.told_of
+    if s.watch.line_of != key { s.watch.line_of = key; s.watch.line = Reel {} }
     if key == 0 { return }
-    let .Some(i) = s.briefs.find_index({ b => b.key == key }) else { if same { s.watch.line = move old }; return }
-    let r = s.reel_of_one(i, root, study)
-    r.order()
-    r.rule()
-    r.find_chapters()
-    if same { for c in mut r.chapters { for o in old.chapters { if o.line == c.line { c.text = o.text.clone() } } } }
+    study.first { mut u => u.ask.push(.Line { key, root: root.clone() }) }
+    EventSys.nudge()
+}
+
+/// Takes over the ruler of a session, if that's still the one that's shown.
+pub fn App.take_line(mut s: App, key: u64, move r: Reel, study: Gate<Study>) needs { EventSys } {
+    if key == 0 || s.watch.line_of != key || s.viewed() != key { return }
+    // What was asked is known by its line, so it isn't read again.
+    for c in mut r.chapters { for o in s.watch.line.chapters { if o.line == c.line && o.lane == c.lane { c.text = o.text.clone() } } }
     s.watch.line = move r
+    s.watch.line_told += 1
+    s.listed += 1
     if s.watch.line.chapters.len() > 0 { s.watch.line.ask_chapters(study) }
 }
 
-/// Adds a session with what its commands found, once that's known.
-priv fn App.add_whole(s: App, mut r: Reel, one: Session, up: u32, root: str) -> u32 {
-    if s.finds.find_index({ f => f.file == one.file }) is .Some(k) { return r.add_session(one.with_finds(s.finds[k]), up, root) }
-    r.add_session(one, up, root)
+/// Everything that happened in the session with this key. Only the copies of its steps need the lock, and that one at a time: a
+/// session can have hundreds of subagents, and the window waits for whoever has the study.
+pub fn line_of(study: Gate<Study>, key: u64, root: str) -> Option<Reel> {
+    let (at, some, finds, files): (u64, Vec<Session>, Vec<Session>, Vec<str>) = (NOWHERE, [], [], [])
+    study.with { mut u =>
+        at = u.briefs.find_index({ b => b.key == key }) ?? NOWHERE
+        if at >= u.sessions.len() { at = NOWHERE; return () }
+        files.push(u.sessions[at].file.clone())
+        for k in u.briefs[at].kids { files.push(u.sessions[k].file.clone()) }
+    }
+    if at != NOWHERE { study.with { mut u => finds = u.finds.clone() } }
+    // The list may change in between, so they go by their files.
+    for n in 0..files.len() {
+        study.with { mut u => if u.sessions.find_index({ q => q.file == files[n] }) is .Some(i) { if n == 0 { at = i }; some.push(u.sessions[i].clone()) } }
+        if some.len() == 0 { return .None }
+    }
+    if some.len() == 0 { return .None }
+    if at == NOWHERE { return .None }
+    let r = whole_reel(at, some, finds, root)
+    r.order()
+    r.rule()
+    r.find_chapters()
+    .Some(move r)
 }
 
-pub fn App.reel_of_one(s: App, i: u64, root: str, study: Mutex<Study>) -> Reel {
+/// The reel of a session and those it started, with what their commands found where that's known.
+priv fn whole_reel(i: u64, all: [Session], finds: [Session], root: str) -> Reel {
     let r = Reel { what: .One(i) }
-    study.with { mut u => if i < u.sessions.len() && i < u.briefs.len() {
-        r.title = u.sessions[i].title.clone()
-        let lane = s.add_whole(mut r, u.sessions[i], NONE, root)
-        for k in u.briefs[i].kids { let _ = s.add_whole(mut r, u.sessions[k], lane, root) }
-    } }
+    for k in 0..all.len() {
+        if k == 0 { r.title = all[k].title.clone() }
+        let up = if k == 0 { NONE } else { 0u32 }
+        if finds.find_index({ f => f.file == all[k].file }) is .Some(q) { let _ = r.add_session(all[k].with_finds(finds[q]), up, root) } else { let _ = r.add_session(all[k], up, root) }
+    }
     r
+}
+
+pub fn App.reel_of_one(s: App, i: u64, study: Gate<Study>, root: str) -> Reel {
+    let all: Vec<Session> = []
+    study.first { mut u => if i < u.sessions.len() && i < u.briefs.len() {
+        all.push(u.sessions[i].clone())
+        for k in u.briefs[i].kids { all.push(u.sessions[k].clone()) }
+    } }
+    whole_reel(i, all, s.finds, root)
 }
 
 /// Puts what commands found into the replay that's shown. That's part of the steps that found it, so everything else
 /// stays as it is.
-pub fn App.reel_again(mut s: App, live: Mutex<Live>, study: Mutex<Study>) {
+pub fn App.reel_again(mut s: App, live: Gate<Live>, study: Gate<Study>) {
     let .One(i) = s.reel.what else { return }
-    let root = live.with { mut l => std.text.from_utf8_lossy(l.index.tree.root) }
-    let r = s.reel_of_one(i, root, study)
+    let root = live.first { mut l => std.text.from_utf8_lossy(l.index.tree.root) }
+    let r = s.reel_of_one(i, study, root)
     r.order()
-    if s.reel.take_places(move r) { live.with { mut l => s.reel.settle(l.index.tree) } }
+    if s.reel.take_places(move r) { live.first { mut l => s.reel.settle(l.index.tree) } }
 }
 
 /// Takes the places of the same steps from `r`. False when those aren't the same.
@@ -125,7 +158,7 @@ pub fn Reel.take_places(mut q: Reel, move r: Reel) -> bool {
 }
 
 /// Leaves what's going on now, and plays from a beat of the one that's followed.
-pub fn App.rewind(mut s: App, beat: u64, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys } {
+pub fn App.rewind(mut s: App, beat: u64, live: Gate<Live>, study: Gate<Study>) needs { EventSys } {
     let key = s.viewed()
     let .Some(i) = s.briefs.find_index({ b => b.key == key }) else { return }
     if key == 0 { return }
@@ -136,13 +169,13 @@ pub fn App.rewind(mut s: App, beat: u64, live: Mutex<Live>, study: Mutex<Study>)
 }
 
 /// Shows a session with all its steps, at a line of its transcript, or at its end.
-pub fn App.open_told(mut s: App, i: u64, line: u64, study: Mutex<Study>) needs { EventSys } {
+pub fn App.open_told(mut s: App, i: u64, line: u64, study: Gate<Study>) needs { EventSys } {
     if i >= s.briefs.len() { return }
     s.start_watch([s.briefs[i].key], study)
     s.watch.recap.choice = .Some(false)
     if line == NOWHERE { return }
     s.watch.land = .Some((line, 0))
-    study.with { mut u => if i < u.sessions.len() { u.ask.push(.When { file: u.sessions[i].file.clone(), line }) } }
+    study.first { mut u => if i < u.sessions.len() { u.ask.push(.When { file: u.sessions[i].file.clone(), line }) } }
     EventSys.nudge()
 }
 
@@ -165,7 +198,7 @@ pub fn App.land(mut s: App) {
 }
 
 /// Goes on with what's going on now.
-pub fn App.back_live(mut s: App, study: Mutex<Study>) needs { EventSys } {
+pub fn App.back_live(mut s: App, study: Gate<Study>) needs { EventSys } {
     let key = s.reel.live
     if key == 0 { return }
     let whole = s.reel.whole
@@ -175,7 +208,7 @@ pub fn App.back_live(mut s: App, study: Mutex<Study>) needs { EventSys } {
 }
 
 /// Another round, of what's played or of what's followed.
-pub fn App.go_round(mut s: App, back: bool, live: Mutex<Live>, study: Mutex<Study>) needs { EventSys } {
+pub fn App.go_round(mut s: App, back: bool, live: Gate<Live>, study: Gate<Study>) needs { EventSys } {
     if s.reel.what != .Nothing {
         let r = s.reel
         // With a file picked, it goes from change to change.

@@ -273,11 +273,13 @@ pub enum Ask {
     Chapters { file: str, lines: Vec<u64>, teller: Teller }
     /// What a session took, with the ones it started.
     Took { file: str, helpers: Vec<str> }
+    /// Everything that happened in the session with this key, on a ruler, with what its commands found.
+    Line { key: u64, root: str }
     /// All that was done in it.
     Steps { file: str, helpers: Vec<str>, teller: Teller, wide: f32 }
 }
 
-pub struct Answer { pub to: Ask, pub finds: Vec<Session> = [], pub wrote: Vec<Wrote_> = [], pub history: History = History {}, pub text: str = "", pub at: i64 = 0, pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [], pub texts: Vec<str> = [], pub pasts: Vec<Past_> = [], pub moves: Option<Vec<Moved>> = .None, pub took: Took = Took {}, pub steps: Vec<Done_> = [], pub kids: Vec<Kid_> = [] }
+pub struct Answer { pub to: Ask, pub finds: Vec<Session> = [], pub wrote: Vec<Wrote_> = [], pub history: History = History {}, pub text: str = "", pub at: i64 = 0, pub goals: Vec<Goal> = [], pub ties: Vec<FileTie> = [], pub churn: Vec<Churn> = [], pub texts: Vec<str> = [], pub pasts: Vec<Past_> = [], pub moves: Option<Vec<Moved>> = .None, pub took: Took = Took {}, pub steps: Vec<Done_> = [], pub kids: Vec<Kid_> = [], pub line: Option<Reel> = .None }
 
 priv const MOST_HISTORY: u64 = 268_435_456
 priv const MOST_LINE: u64 = 8_388_608
@@ -293,7 +295,7 @@ pub fn answer_to(a: Ask, git: str) -> Answer needs { std.tasks.Tasks, UnpackSys,
             if git_up_to(git, root, args, MOST_HISTORY) is .Some(raw) { out.history = History.read(raw) }
             if git_in(git, root, BRANCH_ARGS) is .Some(raw) { out.history.branches = read_branches(raw) }
         }
-        .Said(_) | .Pasts { .. } => {}
+        .Said(_) | .Pasts { .. } | .Line { .. } => {}
         .Took { file, helpers } => { out.took = took_of(hear_session(file, helpers)) }
         .Steps { file, helpers, teller, wide: _ } => { let r = read_log(file, helpers, teller); out.finds = std.mem.take(mut r.2); out.steps = std.mem.take(mut r.0); out.kids = r.1.clone() }
         .Ties { path: _, around: _ } => {}
@@ -382,7 +384,7 @@ priv const LOOK_EVERY_NS: u64 = 12_000_000_000
 priv const LOOK_AWAY_NS: u64 = 1_200_000_000_000
 
 /// Keeps the sessions up to date until told to stop. `keep` holds them between launches.
-pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) needs { EventSys, UnpackSys, std.sys.Stdio, std.sys.Process, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+pub fn run_sessions(study: Gate<Study>, model: Model, homes: Homes, keep: str) needs { EventSys, UnpackSys, std.sys.Stdio, std.sys.Process, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let kept = map_file(keep)
     let list = unpack_sessions(kept.view_of())
     unmap(move kept)
@@ -413,7 +415,7 @@ pub fn run_sessions(study: Mutex<Study>, model: Model, homes: Homes, keep: str) 
         let roots = study.with { mut s => s.roots.clone() }
         let briefs = brief(list, roots)
         flag(mut briefs, checked)
-        study.with { mut s => s.briefs = move briefs; s.sessions = move list; s.told_of += 1; s.version += 1 }
+        study.with { mut s => std.mem.swap(mut s.briefs, mut briefs); std.mem.swap(mut s.sessions, mut list); s.told_of += 1; s.version += 1 }
         tell_menu(study)
     }
     loop {
@@ -491,7 +493,7 @@ pub fn save_checked(all: Vec<Checked>, file: str) needs { std.sys.Fs } {
 
 /// Reads what's new in the transcripts. The sessions that didn't change stay where they are: a copy of all of them would
 /// leave holes everywhere that nothing else fits into. Returns whether the projects changed meanwhile.
-priv fn take_news(study: Mutex<Study>, model: Model, homes: Homes, now: Vec<Transcript>, words: str, mut checkouts: Map<str, str>) -> bool needs { UnpackSys, std.tasks.Tasks, std.sys.Fs } {
+priv fn take_news(study: Gate<Study>, model: Model, homes: Homes, now: Vec<Transcript>, words: str, mut checkouts: Map<str, str>) -> bool needs { UnpackSys, std.tasks.Tasks, std.sys.Fs } {
     // Only the one who asks changes the list.
     let old = study.with { mut s => let news = changed_files(s.sessions, now); let out: Vec<Session> = []; for q in s.sessions { if q.old || news.contains(q.file) { out.push(q.clone()) } }; out }
     let known: Map<str, bool> = Map.new<str, bool>()
@@ -511,7 +513,7 @@ priv fn take_news(study: Mutex<Study>, model: Model, homes: Homes, now: Vec<Tran
     for s in news { its.push(brief_one(s, at, roots)) }
     // The window waits for whoever has the study, so only what's finished goes in, and what's old comes out.
     let (changed, _gone) = study.with { mut s =>
-        let gone = join_sessions(mut s.sessions, mut s.briefs, move news, move its, there)
+        let gone = join_sessions(mut s.sessions, mut s.briefs, std.mem.take(mut news), std.mem.take(mut its), there)
         for i in 0..s.sessions.len() {
             if s.sessions[i].teller != .Codex { continue }
             let n = names.get(s.sessions[i].id) ?? ""
@@ -525,7 +527,7 @@ priv fn take_news(study: Mutex<Study>, model: Model, homes: Homes, now: Vec<Tran
 }
 
 /// What there's to say about each session, one at a time, or the window would wait for all of them.
-priv fn briefs_of(study: Mutex<Study>, roots: Vec<str>) -> Vec<Brief> {
+priv fn briefs_of(study: Gate<Study>, roots: Vec<str>) -> Vec<Brief> {
     let at = places_of(roots)
     let out: Vec<Brief> = []
     for i in 0..study.with({ mut s => s.sessions.len() }) { out.push(study.with { mut s => brief_one(s.sessions[i], at, roots) }) }
@@ -533,7 +535,7 @@ priv fn briefs_of(study: Mutex<Study>, roots: Vec<str>) -> Vec<Brief> {
     out
 }
 
-priv fn save_sessions(study: Mutex<Study>, keep: str) needs { std.sys.Fs } {
+priv fn save_sessions(study: Gate<Study>, keep: str) needs { std.sys.Fs } {
     let .Some(f) = Saver.open(keep) else { return }
     // Nobody else changes the list.
     let n = study.with { mut s => s.sessions.len() }
@@ -545,7 +547,7 @@ priv fn save_sessions(study: Mutex<Study>, keep: str) needs { std.sys.Fs } {
 }
 
 /// The menu lists the last few. It's told from here, because the window's own thread waits while a menu is open.
-priv fn tell_menu(study: Mutex<Study>) needs { DesktopSys, std.sys.Fs } {
+priv fn tell_menu(study: Gate<Study>) needs { DesktopSys, std.sys.Fs } {
     let few = study.with { mut s => recent(s.sessions, s.briefs, 3) }
     for r in mut few { r.locate() }
     DesktopSys.set_recent(std.bytes.of_str(recent_text(few)))

@@ -216,3 +216,36 @@ test "whenever git's answer about a project changes, the project counts as touch
 test "it counts as touched after stashing, merging and what else comes later, too" {
     provide { FileSys, DiskSys, std.sys.Host, std.tasks.PoolTasks } { follow_git(true)? }
 }
+
+test "sorting very many changes never holds up the window, and says the same as in one go" {
+    let (names, all): (Vec<str>, Vec<Project>) = ([ "p$i" for i in 0..900 ], [])
+    let t = Tree.new("/w")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 10, 1u32, names), mut more)
+    for n in names {
+        let id = t.child(0u32, n)
+        all.push(Project { id, name: n.clone(), path: "/w/$n" })
+        let _ = t.merge(listing(id, true, 10, 1u32, ["f$i" for i in 0..100]), mut more)
+    }
+    // One of them isn't where it was any more.
+    all[7].path = "/w/elsewhere"
+    let l = Live { index: Index { tree: move t, dev: 0u32 }, place: Place { event: 1 }, phase: .Live, plots: Plots.of(all), follows: true }
+    for i in 0..l.index.tree.size() { let id = i.to_u32(); if id != 0u32 && l.index.tree.up(id) != 0u32 && l.index.tree.up(id) != all[3].id { l.changed.push(id) } }
+    let many = l.changed.len()
+    assert many > 80_000
+    let (longest, turns) = (0u64, 0u64)
+    loop {
+        let from = std.perf.now_ns()
+        let left = l.sort_changes(from + 2_000_000)
+        longest = std.num.max(longest, std.perf.now_ns() - from)
+        turns += 1
+        assert left == !l.is_sorted()
+        if !left { break }
+    }
+    assert turns > 1 && longest < 60_000_000
+    assert l.stirred.len() == many
+    assert l.plots.take_hits() == [ i for i in 0..900u64 if i != 3 ] && l.plots.take_hits().len() == 0
+    // Something outside of all projects, and only the one that's gone is asked about.
+    l.changed.push(0u32)
+    assert !l.sort_changes(u64.MAX) && l.plots.take_hits() == [7u64]
+}

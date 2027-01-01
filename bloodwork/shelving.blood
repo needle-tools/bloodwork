@@ -15,7 +15,7 @@ pub fn Live.take_files(mut l: Live, path: str) needs { FileSys, std.sys.Fs } {
 }
 
 /// Has folders read again whose files have no names. It's everything if that's most of them, or if folders can't be told apart.
-pub fn name_all(live: Mutex<Live>) needs { std.sys.Clock } {
+pub fn name_all(live: Gate<Live>) needs { std.sys.Clock } {
     if !live.with({ mut l => l.naming_due() }) { return }
     let u = Unnamed {}
     by_turns(live, { mut l => l.index.tree.look_unnamed(mut u) })
@@ -47,7 +47,7 @@ pub fn Live.ask_names(mut l: Live, u: Unnamed) {
 
 /// Writes the mapped files of a place again when much has changed. Returns the number of the ones that aren't needed
 /// once the note is written, or 0.
-priv fn tidy_up(live: Mutex<Live>, top: u32, order: Vec<u32>, file: str) -> u64 needs { FileSys, std.sys.Fs, std.sys.Clock } {
+priv fn tidy_up(live: Gate<Live>, top: u32, order: Vec<u32>, file: str) -> u64 needs { FileSys, std.sys.Fs, std.sys.Clock } {
     let chore: Option<Chore> = live.with { mut l => if l.index.tree.shelf.untidy() { .Some(l.index.tree.chore(top, order)) } else { .None } }
     let .Some(c) = chore else { return 0 }
     by_turns(live, { mut l => l.index.tree.fill_names_of(mut c) })
@@ -65,7 +65,7 @@ priv fn tidy_up(live: Mutex<Live>, top: u32, order: Vec<u32>, file: str) -> u64 
 
 /// Writes what's new about files beside the index, which is saved right after this. Not having it costs a reading at the
 /// next start. Returns the indexes it's for, each with the number of the mapped files that aren't needed after that.
-pub fn save_files(live: Mutex<Live>, path: str) -> Vec<(str, u64)> needs { FileSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn save_files(live: Gate<Live>, path: str) -> Vec<(str, u64)> needs { FileSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let out: Vec<(str, u64)> = []
     let all = live.with { mut l => l.shelves(path) }
     for (top, file) in all {
@@ -80,7 +80,7 @@ pub fn save_files(live: Mutex<Live>, path: str) -> Vec<(str, u64)> needs { FileS
 }
 
 /// The state that a place will be saved in, or 0 when it won't be.
-priv fn stamp_now(live: Mutex<Live>, top: u32, order: Vec<u32>) -> u64 needs { std.sys.Clock } {
+priv fn stamp_now(live: Gate<Live>, top: u32, order: Vec<u32>) -> u64 needs { std.sys.Clock } {
     let known: Option<u64> = live.with { mut l =>
         if l.seats.len() == 0 { return .Some(l.index.tree.stamp(l.place)) }
         let .Some(k) = l.seats.find_index({ s => s.id == top }) else { return .Some(0) }

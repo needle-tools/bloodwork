@@ -155,6 +155,60 @@ pub fn touched_by(t: Tree, at: Map<u32, u64>, roots: Vec<u32>, bare: Vec<bool>, 
     (out, outside)
 }
 
+/// What the index has to know about the projects to say which of them something changed in.
+pub struct Plots {
+    ids: Vec<u32> = []
+    paths: Vec<str> = []
+    at: Map<u32, u64> = Map.new<u32, u64>()
+    /// Those that are only a git folder, without files.
+    pub bare: Vec<bool> = []
+    /// Where something changed since the window last asked.
+    hit: Vec<bool> = []
+    /// The next project to look for where it was, or nobody has to.
+    next: u64 = NOWHERE
+}
+pub fn Plots.of(all: Vec<Project>) -> Plots {
+    let h = Plots { ids: all.map({ p => p.id }), paths: all.map({ p => p.path.clone() }), hit: Vec.filled(all.len(), false) }
+    for i in 0..all.len() { h.at.insert(all[i].id, i) }
+    h
+}
+/// The projects something changed in, by number. Each is only told once.
+pub fn Plots.take_hits(mut h: Plots) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..h.hit.len() { if h.hit[i] { out.push(i); h.hit[i] = false } }
+    out
+}
+
+/// Finds the projects that changed folders belong to, until `until`. Says whether there's more to do.
+pub fn Live.sort_changes(mut l: Live, until: u64) -> bool {
+    if l.phase == .Scanning || l.plots.ids.len() == 0 { return false }
+    if l.all_changed { l.all_changed = false; l.changed.clear(); l.plots.next = NOWHERE; for h in mut l.plots.hit { h = true }; return false }
+    while l.changed.len() > 0 {
+        let from = l.changed.len() - std.num.min(l.changed.len(), SORTED_AT_ONCE)
+        let some = l.changed[from..l.changed.len()].to_vec()
+        l.changed.truncate(from)
+        let (which, outside) = touched_by(l.index.tree, l.plots.at, l.plots.ids, l.plots.bare, some)
+        for i in which { l.plots.hit[i] = true }
+        if l.follows { for id in some { l.stirred.push(id) } }
+        // One that was moved or replaced has another number now, so what happens in it isn't heard.
+        if outside { l.plots.next = 0 }
+        if std.perf.now_ns() > until { return true }
+    }
+    while l.plots.next < l.plots.ids.len() {
+        let i = l.plots.next
+        if !l.plots.hit[i] && !l.index.tree.is_at(l.plots.ids[i], l.plots.paths[i]) { l.plots.hit[i] = true }
+        l.plots.next += 1
+        if std.perf.now_ns() > until { return true }
+    }
+    l.plots.next = NOWHERE
+    false
+}
+/// So many changed folders go by between two looks at the clock.
+priv const SORTED_AT_ONCE: u64 = 200
+
+/// Everything that changed has been told to the projects it's in.
+pub fn Live.is_sorted(l: Live) -> bool { !l.all_changed && l.changed.len() == 0 && l.plots.next == NOWHERE }
+
 priv fn Tree.within(t: Tree, id: u32, top: u32) -> bool {
     let at = id
     while at != NONE && at.to_u64() < t.size() && !t.is_free(at) {

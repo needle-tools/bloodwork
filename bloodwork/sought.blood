@@ -115,7 +115,7 @@ priv const LINE_CHARS: u64 = 92
 priv fn short_place(dir: str, home: str) -> str { if home != "" && dir.starts_with(home) { "~${std.text.from_utf8_lossy(std.bytes.of_str(dir)[home.len()..dir.len()])}" } else { dir.clone() } }
 
 /// Waits for words and looks for them, until told to stop.
-pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { FileSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Clock } {
+pub fn run_seeker(live: Gate<Live>, study: Gate<Study>, home: str) needs { FileSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Clock } {
     let lay = Lay {}
     let known: Vec<(str, i64)> = []
     let calm_at: u64 = 0
@@ -144,7 +144,7 @@ pub fn run_seeker(live: Mutex<Live>, study: Mutex<Study>, home: str) needs { Fil
             if words == "" { .None } else { .Some(l.index.tree.seek_files_on(words, lay, today, home, light, most, l.naming, mut desk)) }
         }
         if found is .Some && !is_late(lay.turn) {
-            study.with { mut s => s.sought = move found }
+            study.with { mut s => std.mem.swap(mut s.sought, mut found) }
             DesktopSys.send('l')
         }
         if over { lay = Lay {}; desk = Desk {}; calm_at = 0; continue }
@@ -214,7 +214,7 @@ pub fn App.told_in(s: App, w: Wish) -> Vec<u64> {
 }
 
 /// Only sessions: those whose title fits, then those in which it was said. With nothing but filters all of them, the last ones first.
-pub fn App.gather_sessions(mut s: App, w: Wish, query: str, study: Mutex<Study>) needs { EventSys } {
+pub fn App.gather_sessions(mut s: App, w: Wish, query: str, study: Gate<Study>) needs { EventSys } {
     let told = s.told_in(w)
     if w.words.len() == 0 {
         s.quotes.clear()
@@ -222,7 +222,7 @@ pub fn App.gather_sessions(mut s: App, w: Wish, query: str, study: Mutex<Study>)
         s.put_group("Sessions", "", told.map({ i => s.session_goal(i) }))
     } else {
         s.offer_sessions("", told, w.said(), told.len())
-        study.with { mut t => t.ask.push(.Said(query.clone())) }
+        study.first { mut t => t.ask.push(.Said(query.clone())) }
         EventSys.nudge()
         s.show_quotes()
     }
@@ -257,13 +257,13 @@ pub fn App.show_chosen(mut s: App) {
 }
 
 /// Asks for more files once someone gets near the end of the ones that are there.
-pub fn App.want_more(mut s: App, study: Mutex<Study>) needs { EventSys } {
+pub fn App.want_more(mut s: App, study: Gate<Study>) needs { EventSys } {
     let q = std.text.trim(s.query).clone()
     if s.sought.query != q || s.found_at + s.found_h().to_f64() * 3.0 < s.found_all() { return }
     let (files, dirs) = (s.sought.files.len(), s.sought.dirs.len())
     if !(files >= s.listing && files < s.sought.count) && !(dirs >= s.listing && dirs < s.sought.dir_count) { return }
     s.listing *= 4
-    study.with { mut t => t.wanted = q.clone(); t.light = false; t.listing = s.listing }
+    study.first { mut t => t.wanted = q.clone(); t.light = false; t.listing = s.listing }
     EventSys.beckon()
 }
 
@@ -304,8 +304,8 @@ pub fn App.show_sought(mut s: App) {
 }
 
 /// Takes what the seeker found.
-pub fn App.take_sought(mut s: App, study: Mutex<Study>) needs { std.sys.Clock } {
-    let .Some(got) = study.with({ mut u => std.mem.replace(mut u.sought, .None) }) else { return }
+pub fn App.take_sought(mut s: App, study: Gate<Study>) needs { std.sys.Clock } {
+    let .Some(got) = study.first({ mut u => std.mem.replace(mut u.sought, .None) }) else { return }
     // Only for what's still asked for.
     if got.sifter is .Some(f) { if f.by == s.lit_by { s.sift(got.sifter.clone()); s.listed += 1 }; return }
     s.sought = got.clone()
@@ -354,12 +354,12 @@ pub fn App.unhold(mut s: App) -> Option<Vec<Goal>> {
 pub fn App.settles_at(s: App) -> u64 { if s.next is .None { 0 } else { s.held_at + (if s.sought.query == std.text.trim(s.query) { SAID_WAIT } else { FILES_WAIT }) } }
 
 /// Looks for what these filters leave, to show only that on the map. Without any it shows everything again.
-pub fn App.ask_light(mut s: App, words: str, study: Mutex<Study>) needs { EventSys } {
+pub fn App.ask_light(mut s: App, words: str, study: Gate<Study>) needs { EventSys } {
     let by = std.text.trim(words).clone()
     s.lit_by = by.clone()
     s.listed += 1
     if by == "" { s.sift(.None); return }
-    study.with { mut u => u.wanted = by.clone(); u.light = true }
+    study.first { mut u => u.wanted = by.clone(); u.light = true }
     EventSys.beckon()
 }
 

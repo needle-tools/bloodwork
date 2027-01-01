@@ -21,12 +21,12 @@ priv fn presses(mut s: App, x: f32, y: f32, typed: str) -> Vec<Msg> needs { Desk
 }
 
 /// A window at work: the app, and the index that would be another thread's.
-priv struct Desk_ { app: App, live: Mutex<Live>, study: Mutex<Study>, model: Model }
+priv struct Desk_ { app: App, live: Gate<Live>, study: Gate<Study>, model: Model }
 
 priv fn put_away(move d: Desk_) {
     let Desk_ { app: _app, live, study, model: _model } = move d
-    let _ = Mutex.into_inner(move live)
-    let _ = Mutex.into_inner(move study)
+    let _ = Gate.into_inner(move live)
+    let _ = Gate.into_inner(move study)
 }
 
 /// Does what presses say, then what the index has to do for that, and draws again.
@@ -86,7 +86,7 @@ test "hiding, showing and taking a rule away, by clicking" {
         s.prefs.cover.spots.push(Site { path: dir.clone() })
         s.prefs.open = true
         s.prefs.pane = .Rules
-        let d = Desk_ { app: move s, live: Mutex.new(Live { index: move ix, place: Place {}, phase: .Live }), study: Mutex.new(Study {}), model: Model {} }
+        let d = Desk_ { app: move s, live: Gate.new(Live { index: move ix, place: Place {}, phase: .Live }), study: Gate.new(Study {}), model: Model {} }
         d.app.disk.w = 1200.0; d.app.disk.h = 800.0
         d.obey([])
         d.app.disk.cam = d.app.disk.home()
@@ -131,7 +131,7 @@ test "a project with hidden packages keeps its size and says so" {
         s.prefs.cover.spots.push(Site { path: dir.clone() })
         s.prefs.open = true
         s.prefs.pane = .Rules
-        let d = Desk_ { app: move s, live: Mutex.new(Live { index: move ix, place: Place {}, phase: .Live }), study: Mutex.new(Study {}), model: Model {} }
+        let d = Desk_ { app: move s, live: Gate.new(Live { index: move ix, place: Place {}, phase: .Live }), study: Gate.new(Study {}), model: Model {} }
         d.app.disk.w = 1200.0; d.app.disk.h = 800.0
         d.obey([])
         d.app.disk.cam = d.app.disk.home()
@@ -167,7 +167,7 @@ test "a project with hidden packages keeps its size and says so" {
 }
 
 /// Waits until the running engine says so, for a few seconds.
-priv fn wait_for(live: Mutex<Live>, so: |Live| -> bool) -> bool needs { std.sys.Clock } {
+priv fn wait_for(live: Gate<Live>, so: |Live| -> bool) -> bool needs { std.sys.Clock } {
     for _i in 0..400 { if live.with({ mut l => so(l) }) { return true }; std.time.sleep(std.time.millis(20)) }
     false
 }
@@ -182,7 +182,7 @@ test "the engine hears about hidden folders while it runs" {
         let ok: Vec<bool> = []
         if Live.open(std.bytes.of_str(dir), [], 1_800_000_000) is .Some(l) {
             l.sift(rules_of([("node_modules", false)]))
-            let live = Mutex.new(l)
+            let live = Gate.new(l)
             scope {
                 let engine = fork { run_engine(live, "$dir_/kept/index.bin", "", Model {}, 0) }
                 ok.push(wait_for(live, { l => l.phase == .Live && l.index.tree.hidden > 0 }))
@@ -197,7 +197,7 @@ test "the engine hears about hidden folders while it runs" {
                 EventSys.poke()
                 std.tasks.Task.join_ok(move engine)
             }
-            let _ = Mutex.into_inner(move live)
+            let _ = Gate.into_inner(move live)
         }
         assert ok == [true, true, true]
     })? } catch { std.sys.IoError { .. } => assert false } }
@@ -209,7 +209,7 @@ test "projects show up, move and go away while the engine runs" {
         for d in ["$dir_/kept", "$dir", "$dir/one", "$dir/one/.git"] { std.sys.Fs.create_dir(d)? }
         let ok: Vec<bool> = []
         if Live.open(std.bytes.of_str(dir), [], 1_800_000_000) is .Some(l) {
-            let live = Mutex.new(l)
+            let live = Gate.new(l)
             scope {
                 let engine = fork { run_engine(live, "$dir_/kept/index.bin", "", Model {}, 0) }
                 ok.push(wait_for(live, { l => l.phase == .Live }))
@@ -226,7 +226,7 @@ test "projects show up, move and go away while the engine runs" {
                 EventSys.poke()
                 std.tasks.Task.join_ok(move engine)
             }
-            let _ = Mutex.into_inner(move live)
+            let _ = Gate.into_inner(move live)
         }
         assert ok == [true, true, true, true, true]
     })? } catch { std.sys.IoError { .. } => assert false } }

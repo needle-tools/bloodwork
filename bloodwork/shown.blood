@@ -387,8 +387,8 @@ pub fn App.weigh(mut s: App, t: Tree, version: u64) {
 }
 
 /// Takes over what the study found out since last time.
-pub fn App.learn(mut s: App, study: Mutex<Study>) {
-    let news = study.with { mut t =>
+pub fn App.learn(mut s: App, study: Gate<Study>) {
+    let news = study.first { mut t =>
         if t.version == s.learned { return false }
         s.learned = t.version
         let n = t.git.len()
@@ -415,26 +415,17 @@ pub fn App.who_works(mut s: App) {
     for b in s.briefs { for a in b.at { if held(at, a.0) is .Some(i) { s.worked[i] = std.num.max(s.worked[i], b.ended / 1000) } } }
 }
 
-/// Asks git again about the projects something changed in.
-pub fn App.tell_study(mut s: App, mut l: Live, study: Mutex<Study>) needs { EventSys } {
+/// Asks git again about the projects something changed in. The engine finds out which those are.
+pub fn App.tell_study(mut s: App, mut l: Live, study: Gate<Study>) needs { EventSys } {
     // Until the projects are here, what changed has to wait for them.
     if l.phase == .Scanning || s.full.list.len() == 0 { return }
-    let (all, ids) = (l.all_changed, std.mem.take(mut l.changed))
-    l.all_changed = false
+    if s.bare_of != s.learned { s.bare_of = s.learned; l.plots.bare = s.git.map({ g => g.known && g.head == "" }) }
     // That's for what's written right now, so nothing piles up while nobody looks.
-    if s.watch.on && s.shown && !s.covered { for id in ids { s.watch.stirred.push(id) } }
-    let which: Vec<u64> = []
-    if all { for i in 0..s.full.list.len() { which.push(i) } }
-    else if ids.len() > 0 {
-        let t = l.index.tree
-        let bare = study.with { mut st => st.git.map({ g => g.known && g.head == "" }) }
-        let (some, outside) = touched_by(t, s.by_id, s.full.list.map({ p => p.id }), bare, ids)
-        which = some.clone()
-        // One that was moved or replaced has another number now, so what happens in it isn't heard.
-        if outside { for i in 0..s.full.list.len() { if !t.is_at(s.full.list[i].id, s.full.list[i].path) && !which.contains(i) { which.push(i) } } }
-    }
+    l.follows = s.watch.on && s.shown && !s.covered
+    if l.follows { s.watch.stirred.append_move(std.mem.take(mut l.stirred)) } else { l.stirred.clear() }
+    let which = l.plots.take_hits()
     // Everything up to there has been passed on now.
-    let heard = if l.phase == .Live { l.place.event } else { 0u64 }
+    let heard = if l.phase == .Live && l.is_sorted() { l.place.event } else { 0u64 }
     // What they need may be something else now.
-    if study.with({ mut st => for i in which { st.touch(i) }; if heard != 0 { st.heard = heard }; std.mem.take(mut st.relink) }) { l.seek = true; EventSys.poke() }
+    if study.first({ mut st => for i in which { st.touch(i) }; if heard != 0 { st.heard = heard }; std.mem.take(mut st.relink) }) { l.seek = true; EventSys.poke() }
 }

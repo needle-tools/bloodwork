@@ -1,0 +1,127 @@
+namespace bloodwork
+
+/// How long the window waited at most, in nanoseconds, while a background thread took the same thing again and again.
+priv fn longest_wait(nap: u64) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let g = Gate.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let most: u64 = 0
+    scope {
+        let busy = fork {
+            while !stop.load(std.sync.Ordering.Acquire) {
+                g.with { mut v => v += 1; let to = std.perf.now_ns() + 1_000_000; while std.perf.now_ns() < to {} }
+                if nap > 0 { std.time.sleep(std.time.nanos(nap)) }
+            }
+        }
+        for _i in 0..60 {
+            let from = std.perf.now_ns()
+            g.first { mut v => v += 1 }
+            most = std.num.max(most, std.perf.now_ns() - from)
+            std.time.sleep(std.time.millis(4))
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move busy)
+    }
+    let _ = Gate.into_inner(move g)
+    most
+}
+
+test "the window gets what it shares with the background right after the step that has it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // With a plain lock this took seconds, as whoever lets go of it has it again before anyone else wakes up.
+        assert longest_wait(0) < 100_000_000
+        assert longest_wait(50_000) < 100_000_000
+    }
+}
+
+test "what's changed through a gate is there for the other side" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first: Vec<u64> = [1]
+        let g = Gate.new(move first)
+        g.with { mut v => v.push(2) }
+        g.first { mut v => v.push(3) }
+        assert g.try_first({ mut v => v.len() }) == .Some(3u64)
+        assert g.with({ mut v => v.clone() }) == [1u64, 2, 3]
+        let all = Gate.into_inner(move g)
+        assert all.len() == 3
+    }
+}
+
+test "a window that doesn't wait has the next turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = Gate.new(0u64)
+        let over = std.sync.Atomic.new(0u32)
+        let (tries, worst) = (0u64, 0u64)
+        scope {
+            // Someone in the background who wants it all the time.
+            let busy = fork { while over.load(std.sync.Ordering.Acquire) == 0u32 { g.with { mut v => let until = std.perf.now_ns() + 3_000_000; while std.perf.now_ns() < until { v += 1 } } } }
+            for _i in 0..20 {
+                let (n, from) = (0u64, std.perf.now_ns())
+                while g.try_first({ mut v => v += 1 }) is .None { n += 1; std.time.sleep(std.time.millis(8)) }
+                tries = std.num.max(tries, n); worst = std.num.max(worst, std.perf.now_ns() - from)
+                std.time.sleep(std.time.millis(2))
+            }
+            over.store(1u32, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move busy)
+        }
+        // Once it had to come back, and then it was free.
+        assert tries <= 3 && worst < 200_000_000
+        let _ = Gate.into_inner(move g)
+    }
+}
+
+/// How long the window waited at most for `g` while `work` ran in the background, in nanoseconds.
+@inline
+priv fn waits_during<T: ?Discard + std.Portable>(g: Gate<T>, over: std.sync.Atomic<u32>) -> u64 needs { std.sys.Clock } {
+    let most: u64 = 0
+    while over.load(std.sync.Ordering.Acquire) == 0u32 {
+        let from = std.perf.now_ns()
+        g.first { mut _v => () }
+        most = std.num.max(most, std.perf.now_ns() - from)
+        std.time.sleep(std.time.millis(1))
+    }
+    most
+}
+
+test "a session with hundreds of busy subagents is made ready without holding up the window" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let u = Study {}
+        for k in 0..300u64 {
+            let steps: Vec<Step> = [ Step { at: (k * 1000 + i).to_i64() * 1000, line: i * 90, place: (i % 50).to_u32(), kind: if i % 9 == 0 { EDIT } else { READ } } for i in 0..(if k == 0 { 60_000u64 } else { 3_000 }) ]
+            u.sessions.push(Session { file: "/t/$k", id: "$k", parent: if k == 0 { "" } else { "0" }, title: "Bake $k", places: Paths.of([ "/w/shop/f$i.ts" for i in 0..50 ]), steps: Strides.of(move steps) })
+            u.briefs.push(Brief { key: k + 1, title: "Bake $k", inner: k > 0 })
+        }
+        for k in 1..300u64 { u.briefs[0].kids.push(k) }
+        let (study, over, made) = (Gate.new(move u), std.sync.Atomic.new(0u32), std.sync.Atomic.new(0u32))
+        let most: u64 = 0
+        scope {
+            let back = fork { if line_of(study, 1, "/w/shop") is .Some(_) { made.store(1u32, std.sync.Ordering.Release) }; over.store(1u32, std.sync.Ordering.Release) }
+            most = waits_during(study, over)
+            std.tasks.Task.join_ok(move back)
+        }
+        assert made.load(std.sync.Ordering.Acquire) == 1u32 && most < 100_000_000
+        let _ = Gate.into_inner(move study)
+    }
+}
+
+test "coming back after a very large build doesn't hold up the window" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (names, all): (Vec<str>, Vec<Project>) = ([ "p$i" for i in 0..500 ], [])
+        let t = Tree.new("/w")
+        let more: Vec<u32> = []
+        let _ = t.merge(listing(0u32, true, 10, 1u32, names), mut more)
+        for n in names { let id = t.child(0u32, n); all.push(Project { id, name: n.clone(), path: "/w/$n" }); let _ = t.merge(listing(id, true, 10, 1u32, ["f$i" for i in 0..600]), mut more) }
+        let l = Live { index: Index { tree: move t, dev: 0u32 }, place: Place { event: 1 }, phase: .Live, plots: Plots.of(all) }
+        for i in 1..l.index.tree.size() { l.changed.push(i.to_u32()) }
+        assert l.changed.len() > 300_000
+        let (live, over) = (Gate.new(move l), std.sync.Atomic.new(0u32))
+        let most: u64 = 0
+        scope {
+            let back = fork { by_turns(live, { mut l => l.sort_changes(std.perf.now_ns() + 4_000_000) }); over.store(1u32, std.sync.Ordering.Release) }
+            most = waits_during(live, over)
+            std.tasks.Task.join_ok(move back)
+        }
+        assert most < 100_000_000
+        assert live.first({ mut l => l.is_sorted() && l.plots.take_hits().len() == 500 })
+        let _ = Gate.into_inner(move live)
+    }
+}

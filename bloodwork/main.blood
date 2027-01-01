@@ -52,7 +52,7 @@ priv fn watch_command(root: str, path: str, seconds: u64) -> u8
     }
     opened.take_files(path)
     std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: open, folders=${opened.index.tree.live} bytes=${opened.index.tree.total(0u32)} nameless=${opened.index.tree.nameless()} unmarked=${opened.index.tree.unmarked()}")
-    let live = Mutex.new(move opened)
+    let live = Gate.new(move opened)
     scope {
         let engine = fork { run_engine(live, path, "", Model {}, 0) }
         let seen: u64 = 0
@@ -76,7 +76,7 @@ priv fn watch_command(root: str, path: str, seconds: u64) -> u8
         EventSys.poke()
         std.tasks.Task.join_ok(move engine)
     }
-    let _ = Mutex.into_inner(move live)
+    let _ = Gate.into_inner(move live)
     std.sys.Stdio.eprintln("${timer.elapsed_ms()} ms: stopped")
     0u8
 }
@@ -150,7 +150,7 @@ priv fn study_command(saved: str, model: str, seconds: u64, keep: str) -> u8 nee
     let .Some((tree, _place)) = open_kept(saved) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
     let all = Projects { list: find_projects(tree) }
     let m = read_model(model)
-    let study = Mutex.new(Study {})
+    let study = Gate.new(Study {})
     study.with { mut t => t.set_roots(all) }
     let timer = std.time.Timer.start()
     scope {
@@ -173,7 +173,7 @@ priv fn study_command(saved: str, model: str, seconds: u64, keep: str) -> u8 nee
         study.with { mut t => t.stop = true }
         std.tasks.Task.join_ok(move student)
     }
-    let t = Mutex.into_inner(move study)
+    let t = Gate.into_inner(move study)
     for i in 0..all.list.len() { if !t.git[i].known { std.sys.Stdio.eprintln("no git: ${all.list[i].path}") } }
     for ask in ["gaussian splat viewer", "parse usd files", "terminal session restore", "dependency graph layout"] {
         let began = timer.elapsed_ns()
@@ -224,8 +224,8 @@ priv fn menu_command(out: str, used: i64, daily: i64, days: i64, saved: str, loo
 /// long that takes and how big they are. With DIR they're kept there, for the next time.
 priv fn places_command(saved: str, slow: bool, dir: str) -> u8 needs { DesktopSys, FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let .Some((tree, place)) = open_kept(saved) else { std.sys.Stdio.eprintln("Not an index: $saved"); return 1u8 }
-    let live = Mutex.new(Live { index: Index { tree, dev: 0u32 }, place, phase: .Live })
-    let study = Mutex.new(Study {})
+    let live = Gate.new(Live { index: Index { tree, dev: 0u32 }, place, phase: .Live })
+    let study = Gate.new(Study {})
     let timer = std.time.Timer.start()
     let beside = Nearby { dir: dir.clone() }
     let _ = look_around(live, home_path(), temp_path(), slow, true, mut beside, study)
@@ -237,8 +237,8 @@ priv fn places_command(saved: str, slow: bool, dir: str) -> u8 needs { DesktopSy
     timer = std.time.Timer.start()
     let looked = look_around(live, home_path(), temp_path(), slow, true, mut beside, study)
     beside.save()
-    let _ = Mutex.into_inner(move study)
-    let _ = Mutex.into_inner(move live)
+    let _ = Gate.into_inner(move study)
+    let _ = Gate.into_inner(move live)
     let .Some(found) = looked else { return 1u8 }
     let took = timer.elapsed_ms()
     let list = found.sizes.clone()
@@ -250,7 +250,7 @@ priv fn places_command(saved: str, slow: bool, dir: str) -> u8 needs { DesktopSy
 
 /// `bloodwork learn FOLDER SECONDS` gets the language model if it isn't there, and learns from the sessions kept in FOLDER.
 priv fn learn_command(dir: str, seconds: u64) -> u8 needs { EventSys, UnpackSys, DesktopSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    let study = Mutex.new(Study {})
+    let study = Gate.new(Study {})
     study.with { mut u => u.sessions = try { unpack_sessions(std.sys.Fs.read("$dir/sessions.bin")?) } catch { std.sys.IoError { .. } => [] }; u.mind.get = true }
     let timer = std.time.Timer.start()
     let helper = helper_path()
@@ -267,14 +267,14 @@ priv fn learn_command(dir: str, seconds: u64) -> u8 needs { EventSys, UnpackSys,
         study.with { mut t => t.stop = true }
         std.tasks.Task.join_ok(move scholar)
     }
-    let _ = Mutex.into_inner(move study)
+    let _ = Gate.into_inner(move study)
     0u8
 }
 
 /// `bloodwork said KEPT WORDS` looks for words in everything that was said, and says how long that takes.
 priv fn said_command(keep: str, query: str) -> u8 needs { UnpackSys, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let model = read_model(std.sys.Env.var("BLOODWORK_MODEL") ?? ".deps/model.bin")
-    let study = Mutex.new(Study {})
+    let study = Gate.new(Study {})
     study.with { mut u => u.sessions = try { unpack_sessions(std.sys.Fs.read(keep)?) } catch { std.sys.IoError { .. } => [] } }
     let known = Memory {}
     for i in 0..3 {
@@ -284,7 +284,7 @@ priv fn said_command(keep: str, query: str) -> u8 needs { UnpackSys, std.tasks.T
         std.sys.Stdio.eprintln("${timer.elapsed_ns() / 1000} us, looks for: ${std.text.join(want_of(query).words, ", ")}")
         for f in found { std.sys.Stdio.eprintln("  ${f.name}  |  ${f.about}") }
     }
-    let _ = Mutex.into_inner(move study)
+    let _ = Gate.into_inner(move study)
     0u8
 }
 

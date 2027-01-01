@@ -649,7 +649,7 @@ pub fn Nearby.save(mut b: Nearby) needs { EventSys, std.sys.Fs } {
 /// Reads what changed in a place, or all of it the first time, for `most_ms` at most: a full disk is
 /// busy, and then a big place can take many minutes. `go_on` does the rest. Says which one it is, unless
 /// it's gone or it's time to stop.
-pub fn Nearby.catch_up(mut b: Nearby, path: str, most_ms: u64, study: Mutex<Study>) -> u64 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
+pub fn Nearby.catch_up(mut b: Nearby, path: str, most_ms: u64, study: Gate<Study>) -> u64 needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
     let i = b.places.find_index({ q => q.path == path }) ?? NOWHERE
     if i == NOWHERE { return NOWHERE }
     if !b.watched && !b.places[i].ix.busy() { b.places[i].ix.deep.push(0u32) }
@@ -660,7 +660,7 @@ pub fn Nearby.catch_up(mut b: Nearby, path: str, most_ms: u64, study: Mutex<Stud
 }
 
 /// Goes on with what looks left unread, for `most_ms` at most. Says whether that finished a place.
-pub fn Nearby.go_on(mut b: Nearby, most_ms: u64, study: Mutex<Study>) -> bool needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
+pub fn Nearby.go_on(mut b: Nearby, most_ms: u64, study: Gate<Study>) -> bool needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
     let until = std.perf.now_ns() / 1_000_000 + most_ms
     let done = false
     for i in 0..b.places.len() {
@@ -681,13 +681,13 @@ pub fn Nearby.known(b: Nearby) -> Reach { let r = Reach { all: b.places.len() };
 pub struct Reach { pub known: u64 = 0, pub all: u64 = 0 }
 
 /// Tells the menu how far it is.
-priv fn Nearby.report(b: Nearby, live: Mutex<Live>) needs { DesktopSys } {
+priv fn Nearby.report(b: Nearby, live: Gate<Live>) needs { DesktopSys } {
     let r = b.known()
     let now = if r.known == r.all { Reach {} } else { r }
     if live.with({ mut l => let new = l.measuring != now; l.measuring = now; new }) { DesktopSys.send('m') }
 }
 
-priv fn Nearby.read_on(mut b: Nearby, i: u64, until: u64, study: Mutex<Study>) needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
+priv fn Nearby.read_on(mut b: Nearby, i: u64, until: u64, study: Gate<Study>) needs { FileSys, DiskSys, std.tasks.Tasks, std.sys.Clock } {
     // Until it's known once, someone may be waiting for it.
     let lanes = if b.places[i].whole { 1 } else { list_lanes() }
     while b.places[i].ix.busy() {
@@ -710,7 +710,7 @@ priv const LEAST_MS: u64 = 100
 
 /// Looks at all places. Those inside the index are known already. With `patient` it waits for all of
 /// them, for when there's no earlier look.
-priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient: bool, mut beside: Nearby, study: Mutex<Study>) -> Option<Found_> needs { DesktopSys, FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+priv fn look_around(live: Gate<Live>, home: str, temp: str, slow: bool, patient: bool, mut beside: Nearby, study: Gate<Study>) -> Option<Found_> needs { DesktopSys, FileSys, DiskSys, EventSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let (parents, sizes): (Vec<str>, Vec<(str, i64)>) = ([], [])
     let (root, tops) = live.with { mut l => (l.main_path(), l.tops()) }
     let below = if root == "/" { root.clone() } else { "$root/" }
@@ -781,7 +781,7 @@ priv fn look_around(live: Mutex<Live>, home: str, temp: str, slow: bool, patient
 }
 
 /// How the disk is right now. It goes into the diagram too. With `fresh`, what programs do counts from here.
-priv fn glimpse_now(live: Mutex<Live>, root: str, fresh: bool) -> Option<Glimpse> needs { DiskSys, EventSys, DesktopSys, std.sys.Clock } {
+priv fn glimpse_now(live: Gate<Live>, root: str, fresh: bool) -> Option<Glimpse> needs { DiskSys, EventSys, DesktopSys, std.sys.Clock } {
     let disk = std.bytes.of_str(root)
     let raw = std.bytes.Bytes.zeroed(16_384)
     let g = Glimpse { at: std.time.wall_ns() / 1_000_000_000, free: EventSys.free_now(disk) }
@@ -797,7 +797,7 @@ priv fn glimpse_now(live: Mutex<Live>, root: str, fresh: bool) -> Option<Glimpse
 }
 
 /// Asks what's free, and takes a glimpse when that fell a lot. Says whether it's time for a look.
-priv fn feel(live: Mutex<Live>, pulse: Mutex<Pulse>, root: str) -> bool needs { DiskSys, EventSys, DesktopSys, std.sys.Clock } {
+priv fn feel(live: Gate<Live>, pulse: Mutex<Pulse>, root: str) -> bool needs { DiskSys, EventSys, DesktopSys, std.sys.Clock } {
     let free = EventSys.free_now(std.bytes.of_str(root))
     if free < 0 { return false }
     let tight = EventSys.tight() == 1
@@ -809,23 +809,60 @@ priv fn feel(live: Mutex<Live>, pulse: Mutex<Pulse>, root: str) -> bool needs { 
 }
 
 /// Gives the menu what's known.
-priv fn tell_grown(live: Mutex<Live>, known: Places) needs { DesktopSys } {
+priv fn tell_grown(live: Gate<Live>, known: Places, home: str) needs { DesktopSys } {
     let m: Vec<Moved> = []
     for span in SPANS { m.push(known.moved(span, 5)) }
     let steps: Vec<Vec<Moved>> = []
     for span in SPANS { steps.push(known.steps(span, 5)) }
     live.with { mut l => l.moved = m.clone(); l.steps = steps.clone(); l.stepped = true; l.version += 1 }
-    // The menu shouldn't wait for it, also when nobody sees the window.
+    write_menu(live, home)
+}
+
+/// What the menu says about what grew: its lists, and when they're new, the pieces of the diagram.
+pub struct Menu_ { pub moved: str, pub steps: Option<str> = .None }
+/// How often that's put together again.
+priv const MENU_S: i64 = 10
+
+/// Puts the words of the menu together. Each place is looked up on its own, so the window never waits for all of them.
+pub fn write_menu(live: Gate<Live>, home: str) needs { DesktopSys } {
+    let (all, first, based, place, steps) = live.with { mut l =>
+        let steps: Option<Vec<Vec<Moved>>> = if l.stepped { .Some(l.steps.clone()) } else { .None }
+        l.stepped = false
+        (l.moved.clone(), l.grew_first.clone(), l.place.based, if l.seats.len() > 1 { "" } else { place_name(l.main_path()) }, steps)
+    }
+    // Until it's known where else to look, there's what the index knows.
+    if !all.any({ m => m.rows.len() > 0 }) {
+        let own = Moved { since: based, inside: place, rows: first }
+        all = [own.clone(), own.clone(), own]
+    }
+    for m in mut all {
+        m.notes = []; m.mapped = []
+        for k in 0..m.rows.len() { live.with { mut l => m.explain_row(l.index.tree, k, home) } }
+    }
+    let out = Menu_ { moved: moved_text(all) }
+    if steps is .Some(s) {
+        let some = s.clone()
+        let seen = grown_places(some)
+        for p in seen.keys() { let there = live.with { mut l => l.index.tree.on_map(std.bytes.of_str(p)).1 }; seen.insert(p.clone(), there) }
+        for span in mut some { for m in mut span { m.note_places(seen, home) } }
+        out.steps = .Some(steps_text(some))
+    }
+    live.with { mut l =>
+        // Pieces nobody has fetched yet stay.
+        if out.steps is .None { if l.menu is .Some(was) { out.steps = was.steps.clone() } }
+        l.menu = .Some(Menu_ { moved: out.moved.clone(), steps: out.steps.clone() })
+    }
+    // The menu shouldn't wait for the next change, also when nobody sees the window.
     DesktopSys.send('m')
 }
 
 /// The same from the index alone, before anything was looked at.
-priv fn tell_first(live: Mutex<Live>) -> bool needs { DiskSys, DesktopSys } {
+priv fn tell_first(live: Gate<Live>, home: str) -> bool needs { DiskSys, DesktopSys } {
     let climbs: Option<Vec<Vec<Rung>>> = live.with { mut l => if l.phase == .Scanning { Option<Vec<Vec<Rung>>>.None } else { .Some(l.index.tree.climbs(CLIMBS, LEAST_MOVE)) } }
     let .Some(all) = climbs else { return false }
     let rows = owners(all, 5, LEAST_MOVE).map({ r => (r.path.clone(), r.grew) })
     live.with { mut l => l.grew_first = rows.clone(); l.version += 1 }
-    DesktopSys.send('m')
+    write_menu(live, home)
     true
 }
 
@@ -861,7 +898,7 @@ pub fn clean_up(dir: str) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// Looks around until told to stop, and keeps what it found at `keep`.
-pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, keep: str) needs { std.sys.Stdio, FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+pub fn run_places(live: Gate<Live>, study: Gate<Study>, home: str, temp: str, keep: str) needs { std.sys.Stdio, FileSys, DiskSys, EventSys, DesktopSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let old: Vec<u8> = try { std.sys.Fs.read(keep)? } catch { std.sys.IoError { .. } => [] }
     let known = Places.unpack(old)
     let told = false
@@ -869,6 +906,7 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
     let heard: u64 = 0
     let beside = Nearby { dir: parent_path(keep) }
     let (look_began, began) = (std.perf.now_ns(), std.perf.now_ns())
+    let menu_at: i64 = 0
     let (lagged, kept_at) = (false, std.time.wall_ns() / 1_000_000_000)
     let pulse = Mutex.new(Pulse {})
     // A place that took long was read to its end since the last look.
@@ -879,7 +917,7 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
     let root = live.with { mut l => l.main_path() }
     loop {
         if study.with({ mut s => s.stop }) { break }
-        if !guessed { guessed = tell_first(live) }
+        if !guessed { guessed = tell_first(live, home) }
         let (ready, used) = live.with { mut l => (l.phase == .Live, l.growth.used()) }
         let now = std.time.wall_ns() / 1_000_000_000
         let jumped = ready && feel(live, pulse, root)
@@ -894,7 +932,7 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
             caught = false
             first = false
             // What programs did is known at once. The look takes its place when it's done.
-            if !patient { known.glimpse(g); tell_grown(live, known); told = true }
+            if !patient { known.glimpse(g); tell_grown(live, known, home); told = true }
             let found: Option<Found_> = .None
             // Looking takes a while when memory runs out, and that's when most happens.
             scope {
@@ -920,7 +958,9 @@ pub fn run_places(live: Mutex<Live>, study: Mutex<Study>, home: str, temp: str, 
                 DesktopSys.trim()
             } else { continue }
         }
-        if (look || !told) && known.looks.len() > 0 { told = true; tell_grown(live, known) }
+        if (look || !told) && known.looks.len() > 0 { told = true; menu_at = now; tell_grown(live, known, home) }
+        // What's in a place changes, and so does what the map has.
+        if now - menu_at >= MENU_S { menu_at = now; write_menu(live, home) }
         beside.hear(false)
         if beside.behind() {
             if !lagged { began = look_began }
@@ -989,34 +1029,43 @@ priv fn Moved.note_of(m: Moved, path: str, home: str) -> str {
 /// Fills in the notes. Only the index knows what's inside of a place, and only since its baseline, so
 /// that's told when most of the growth is from since then.
 pub fn Moved.explain(mut m: Moved, t: Tree, home: str) {
-    m.notes = []
-    m.mapped = []
-    for r in m.rows {
-        let (id, whole) = t.locate(std.bytes.of_str(r.0))
-        m.mapped.push(whole && t.in_sight(id) == id)
-        let said = ""
-        if whole && id != NONE && r.1 > 0 {
-            let d = t.dir(id)
-            if (d.total - d.base) * 2 >= r.1 { said = mostly_text(t.mostly(id)) }
-        }
-        m.notes.push(if said == "" || m.whys.any({ w => w.0 == r.0 }) { m.note_of(r.0, home) } else { said })
+    m.notes = []; m.mapped = []
+    for k in 0..m.rows.len() { m.explain_row(t, k, home) }
+}
+/// The same for the next row.
+priv fn Moved.explain_row(mut m: Moved, t: Tree, k: u64, home: str) {
+    let (path, more) = m.rows[k].clone()
+    let (id, whole) = t.locate(std.bytes.of_str(path))
+    m.mapped.push(whole && t.in_sight(id) == id)
+    let said = ""
+    if whole && id != NONE && more > 0 {
+        let d = t.dir(id)
+        if (d.total - d.base) * 2 >= more { said = mostly_text(t.mostly(id)) }
     }
+    m.notes.push(if said == "" || m.whys.any({ w => w.0 == path }) { m.note_of(path, home) } else { said })
 }
 
 /// Says where the rows are. What fills a place is only known since the baseline, not for a piece of time.
-pub fn Moved.locate(mut m: Moved, t: Tree, home: str) { let seen: Map<str, bool> = Map.new<str, bool>(); m.locate_once(t, home, mut seen) }
-/// The same for all pieces of the diagram. The same places come up in most of them, so each is looked for once.
-pub fn locate_all(mut steps: Vec<Vec<Moved>>, t: Tree, home: str) {
+pub fn Moved.locate(mut m: Moved, t: Tree, home: str) {
     let seen: Map<str, bool> = Map.new<str, bool>()
-    for span in mut steps { for m in mut span { m.locate_once(t, home, mut seen) } }
+    for r in m.rows { seen.insert(r.0.clone(), t.on_map(std.bytes.of_str(r.0)).1) }
+    m.note_places(seen, home)
 }
-priv fn Moved.locate_once(mut m: Moved, t: Tree, home: str, mut seen: Map<str, bool>) {
+/// The same for all pieces of the diagram.
+pub fn locate_all(mut steps: Vec<Vec<Moved>>, t: Tree, home: str) {
+    let seen = grown_places(steps)
+    for p in seen.keys() { seen.insert(p.clone(), t.on_map(std.bytes.of_str(p)).1) }
+    for span in mut steps { for m in mut span { m.note_places(seen, home) } }
+}
+/// The places in them. The same ones come up in most, so each is looked for once.
+priv fn grown_places(steps: Vec<Vec<Moved>>) -> Map<str, bool> {
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for span in steps { for m in span { for r in m.rows { seen.insert(r.0.clone(), false) } } }
+    seen
+}
+priv fn Moved.note_places(mut m: Moved, seen: Map<str, bool>, home: str) {
     m.notes = m.rows.map({ r => m.note_of(r.0, home) })
-    m.mapped = []
-    for r in m.rows {
-        if !seen.contains(r.0) { seen.insert(r.0.clone(), t.on_map(std.bytes.of_str(r.0)).1) }
-        m.mapped.push(seen.get(r.0) ?? false)
-    }
+    m.mapped = m.rows.map({ r => seen.get(r.0) ?? false })
 }
 
 /// How big the dot of a place is in the icon and the menu, from 0 to 100: a bit for the least that's

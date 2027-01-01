@@ -56,9 +56,9 @@ test "each place keeps the snapshot it has on its own" {
         l.index.drain()
         l.settle_seats(200, 0)
         assert l.seats[0].place.based == 100 && l.seats[1].place.based == 200
-        let all = Mutex.new(move l)
+        let all = Gate.new(move l)
         assert save_seats(all)
-        let l2 = Mutex.into_inner(move all)
+        let l2 = Gate.into_inner(move all)
         // Back to one, whichever it is.
         for name in ["one", "two"] {
             let raw: Vec<u8> = try { std.sys.Fs.read("$dir/$name.bin")? } catch { std.sys.IoError { .. } => [] }
@@ -175,14 +175,14 @@ test "what was read goes in piece by piece, and a copy saves the same index" {
         for i in 0..40 { std.sys.Fs.create_dir("$dir/one/new$i")?; std.sys.Fs.write("$dir/one/new$i/f", b"12345")? }
         l.index.queue(l.seats[0].id, false)
         let (version, before) = (l.version, l.index.tree.live)
-        let live = Mutex.new(move l)
+        let live = Gate.new(move l)
         for _i in 0..50 {
             let jobs = live.with { mut m => if m.index.busy() { m.index.deal() } else { [] } }
             if jobs.len() == 0 { break }
             take_in(live, read_round(jobs, Sieve {}, 0u32, 2))
         }
         let (copy, _place) = copy_tree(live)
-        let l = Mutex.into_inner(move live)
+        let l = Gate.into_inner(move live)
         assert l.index.tree.live == before + 40 && l.version > version
         let place = Place { event: 5 }
         assert std.bytes.eq(copy.save(place).view_of().to_vec(), l.index.tree.save(place).view_of().to_vec())
