@@ -155,6 +155,11 @@ pub enum Msg {
     Package(u64)
     ShowAll
     FiltersOpen
+    ShapeOpen
+    /// The shape of the cells, from 0 to 200, and how many more levels of connections show.
+    Form(f32)
+    FormLet
+    Levels(f32)
     DensityOpen
     Keep(Shown)
     Days(f32)
@@ -391,6 +396,16 @@ pub struct App {
     kept: u64 = 0
     filters: Filters = Filters {}
     filters_open: bool = false
+    /// The panel for the shape of the cells and how many connections show.
+    shape_open: bool = false
+    /// The shape the cells have right now, as `Settings.form` counts. And while that changes, the folder that stays
+    /// where it is, and where that was.
+    pub formed: f64 = 0.0
+    held_by: u32 = NONE
+    held_was: Option<Spot> = .None
+    /// The GPU doesn't have the newest sockets yet, and how many levels the links were picked for.
+    reshaped: bool = false
+    levels: u64 = 0
     /// Where the two filter sliders are.
     days_at: f64 = 1000.0
     files_at: f64 = 0.0
@@ -860,6 +875,8 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
             fill: d.look.tint, flags: flags | top_byte(sunk), port: d.look.port, ports: d.look.ports, blob: d.look.blob, blobs: d.look.blobs
             work: if at < play.walls.len() { play.walls[at].packed() } else { 0u32 }, turned: if at < play.walls.len() { play.walls[at].turn.to_f32() } else { 0.0 }
             part: if at < play.walls.len() { play.walls[at].part.to_f32() } else { -1.0 }, many: if at < play.walls.len() { play.walls[at].many.to_f32() } else { 0.0 }
+            side: d.side | (d.sides << 24u32), dents: if project && d.top < m.dents.len() { m.dents[d.top] } else { 0u32 }
+            wide: (if d.sides > 0u32 { d.r * std.f64.max(1.0, d.ext.x) } else { 0.0 }).to_f32(), high: (if d.sides > 0u32 { d.r * std.f64.max(1.0, d.ext.y) } else { 0.0 }).to_f32()
             heat: (if at < play.heat.len() { if play.heat[at] != 0.0 { play.heat[at] * told } else { usual } } else { usual }).to_f32()
         })
         if project && d.r > 12.0 && d.open < 0.99 { mark_project(s.projects.list[me], d, alpha, sunk, mut marks) }
@@ -877,7 +894,7 @@ pub fn App.paint(s: App, t: Tree, m: DiskMap) needs { DesktopSys } {
     s.rope_wires(m, mut wires, mut _ends)
     for w in play.wires { wires.push(w) }
     s.skin(m)
-    DesktopSys.set_look((s.settings.optics / 100.0).to_f32(), if s.settings.rims { 1.0 } else { 0.0 }, s.grown.to_f32())
+    DesktopSys.set_look((s.settings.optics / 100.0).to_f32(), if s.settings.rims { 1.0 } else { 0.0 }, s.grown.to_f32(), m.form.to_f32())
     DesktopSys.set_map(cells, wires, under, marks, m.w.to_f32(), m.h.to_f32())
 }
 
@@ -919,8 +936,9 @@ pub fn App.light_of(s: App, i: u64) -> f64 { smooth(s.presence_of(i) * 2.0 - 1.0
 /// Where a point of the layout is on screen that belongs to the cell at `place`, wherever that is now.
 priv fn App.carried(s: App, m: DiskMap, place: u64, p: Pt) -> Pt {
     let all = s.projects
-    let (was, now) = (all.spots[place].spot, m.tops[place].spot)
-    let k = now.r / was.r
+    let (was, now) = (if s.other_wires() { all.other_at[place] } else { all.spots[place].spot }, m.tops[place].spot)
+    // What's thin in the other shape isn't when it's round. Its wires stay as far from it as they belong.
+    let k = if s.other_wires() { std.f64.min(1.0, now.r / was.r) } else { now.r / was.r }
     Pt {
         x: m.cx() + (now.x + ((p.x - all.mid.x) * all.scale - was.x) * k - m.cam.x) * m.cam.zoom
         y: m.cy() + (now.y + ((all.mid.y - p.y) * all.scale - was.y) * k - m.cam.y) * m.cam.zoom
@@ -937,16 +955,19 @@ pub fn on_screen(all: Projects, m: DiskMap, p: Pt) -> Pt {
 
 /// Sends the membranes that are in view.
 pub fn App.skin(s: App, m: DiskMap) needs { DesktopSys } {
-    let circles: Vec<Quad> = []
+    // The sides of the cells come first in the same list.
+    let circles = m.sides.clone()
+    let base = circles.len()
+    let left = 1.0 - std.f64.abs(m.form)
     let tiles: Vec<Tile> = []
     let k = s.projects.scale * m.cam.zoom
     let all = s.projects
     // Inside a project there's no skin left to see.
-    if s.mode == .Projects && k < 400.0 {
+    if s.mode == .Projects && k < 400.0 && left > 0.0 {
         for g in s.groups_now { for n in g.nodes {
             let at = on_screen(all, m, Pt { x: n.x, y: n.y })
             // Where a filter hides a project, its part of the membrane draws back.
-            let part = s.presence_of(n.ix) * (if n.ix < s.seen.len() { s.seen[n.ix] } else { 1.0 })
+            let part = s.presence_of(n.ix) * (if n.ix < s.seen.len() { s.seen[n.ix] } else { 1.0 }) * left
             circles.push(Quad { a: at.x.to_f32(), b: at.y.to_f32(), c: ((n.r * (0.1 + 0.9 * part) * part + SKIN * part - 18.0 * (1.0 - part)) * k).to_f32(), d: s.sunk(n.ix).to_f32() })
         } }
         for p in s.skin_now {
@@ -956,7 +977,7 @@ pub fn App.skin(s: App, m: DiskMap) needs { DesktopSys } {
             let mid = on_screen(all, m, Pt { x: s.groups_now[p.group].x, y: s.groups_now[p.group].y })
             tiles.push(Tile {
                 low_x: a.x.to_f32(), low_y: a.y.to_f32(), high_x: b.x.to_f32(), high_y: b.y.to_f32(), mid_x: mid.x.to_f32(), mid_y: mid.y.to_f32()
-                span_x: (s.groups_now[p.group].w * k).to_f32(), span_y: (s.groups_now[p.group].h * k).to_f32(), tint: cluster_color(s.groups_now[p.group].cluster), first: p.first.to_u32(), count: p.count.to_u32()
+                span_x: (s.groups_now[p.group].w * k).to_f32(), span_y: (s.groups_now[p.group].h * k).to_f32(), tint: cluster_color(s.groups_now[p.group].cluster), first: p.first.to_u32(), count: p.count.to_u32(), pad: base.to_u32()
             })
         }
     }
@@ -973,9 +994,12 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) ->
     let plain = std.f64.max(0.25, std.f64.min(1.0, k * 1.6))
     let f = s.focused
     if s.link_on.len() != all.links.len() { return 0 }
-    for c in all.wiring.curves {
+    let other = s.other_wires()
+    let clear = s.wired_()
+    let wiring = if other { all.other } else { all.wiring }
+    for c in wiring.curves {
         let link = all.wired[c.tie]
-        let there = s.link_on[link] * std.f64.min(s.light_of(all.order[c.from]), s.light_of(all.order[c.to]))
+        let there = s.link_on[link] * std.f64.min(s.light_of(all.order[c.from]), s.light_of(all.order[c.to])) * clear
         if there < 0.01 { continue }
         let (from, to, lit) = (all.spots[c.from].look.tint, all.spots[c.to].look.tint, s.link_tint[link])
         // One end out of focus takes the whole wire with it, and there it keeps its own colours.
@@ -989,17 +1013,18 @@ pub fn App.wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u64>) ->
     // Wires to other clusters only show for a selected project. They run from skin to skin.
     s.cable_wires(m, mut out, mut whose)
     s.cable_bands(m, mut out)
-    let under = out.len()
+    // Cells with straight sides are all over the place, so there the wires go above them.
+    let under = if other { 0 } else { out.len() }
     if k < 0.45 { return under }
-    let seen = std.f64.min(1.0, (k - 0.45) / 0.35)
-    for t in all.wiring.trunks {
-        let p = all.wiring.ports[t.0]
+    let seen = std.f64.min(1.0, (k - 0.45) / 0.35) * clear
+    for t in wiring.trunks {
+        let p = wiring.ports[t.0]
         let there = s.light_of(all.order[p.node])
         if there < 0.01 { continue }
         push_line(mut out, s.carried(m, p.node, p.hull), s.carried(m, p.node, t.1), 1.2, seen * 0.5 * there, 0xbdeafbu32 | top_byte(s.sunk(all.order[p.node])), m)
     }
-    under = out.len()
-    for p in all.wiring.ports {
+    under = if other { 0 } else { out.len() }
+    for p in wiring.ports {
         let there = seen * s.light_of(all.order[p.node])
         if there < 0.01 { continue }
         let dot = s.carried(m, p.node, p.dot)
@@ -1016,6 +1041,9 @@ pub fn rim_port(all: Projects, m: DiskMap, me: u64, other: u64, out: bool) -> Po
     let (a, b) = (m.tops[me], m.tops[other])
     let angle = std.f64.atan2(a.spot.y - b.spot.y, b.spot.x - a.spot.x)
     let at = Pt { x: a.spot.x / all.scale + all.mid.x, y: all.mid.y - a.spot.y / all.scale }
+    if std.f64.abs(m.form) > 0.5 && me < m.tops_shape.forms.len() {
+        if m.tops_shape.forms[me].sides.len() > 0 { return Port { node: me, out, angle, gap: 0.1, hull: along(at, angle, a.spot.r / all.scale * rim_at(m.tops_shape.forms[me].sides, softness(m.form), -angle)) } }
+    }
     let r = hull_radius(a.spot.r / all.scale, angle - a.look.turn.to_f64(), a.look.phase.to_f64())
     Port { node: me, out, angle, gap: 0.1, hull: along(at, angle, r) }
 }
@@ -1082,7 +1110,7 @@ pub fn App.labels_for(s: App, t: Tree, m: DiskMap, mut names: Fader) -> Vec<Labe
             let name = if seat is .Some(k) { if open && k.1 != "" { "${k.0}, ${k.1}" } else { k.0.clone() } } else { cell_name(t, m, d) }
             let below = if open { 0.0 } else { smooth((d.r - 32.0) / 8.0) }
             let letters = name.char_count().to_f64()
-            let most = if open { d.r * 1.3 } else { d.r * 1.84 }
+            let most = (if open { d.r * 1.3 } else { d.r * 1.84 }) * d.reach.x
             // A long name gets smaller letters before it gets cut.
             let size = std.f64.max(9.5, std.f64.min(11.5, std.f64.floor((most - 6.0) / (letters + 0.5) / 0.55 * 4.0) / 4.0))
             let w = std.f64.min(std.f64.max(letters * size * 0.57 + 10.0, 58.0), most)
@@ -1090,7 +1118,7 @@ pub fn App.labels_for(s: App, t: Tree, m: DiskMap, mut names: Fader) -> Vec<Labe
             let x = d.x - w / 2.0
             // A project's icons take the middle, so its name goes under them.
             let marked = s.mode == .Projects && d.depth == 0u32
-            let y = if open { d.y - d.r * 0.96 } else if marked { d.y - std.f64.max(0.0, std.f64.min(27.0, (d.r - 15.0) * 0.72)) + 10.0 } else { d.y - h / 2.0 }
+            let y = if open { d.y - d.r * 0.96 * d.reach.y } else if marked { d.y - std.f64.max(0.0, std.f64.min(27.0, (d.r - 15.0) * 0.72)) + 10.0 } else { d.y - h / 2.0 }
             if x + w < 0.0 || y + h < 0.0 || x > m.w || y > m.h { continue }
             if want {
                 let fits = x >= m.left + 2.0 && y >= 14.0 && (y >= m.top - 6.0 || (x > m.left + 340.0 && x + w < m.w - m.right - 330.0)) && x + w <= m.w - m.right && y + h <= m.h - std.f64.max(22.0, m.bottom - 8.0)
@@ -1108,6 +1136,8 @@ pub fn App.labels_for(s: App, t: Tree, m: DiskMap, mut names: Fader) -> Vec<Labe
 
 /// Names above the clusters, as long as they're small enough to see several of.
 pub fn App.name_groups(s: App, m: DiskMap, mut names: Fader, mut out: Vec<Label>, mut taken: Vec<(f64, f64, f64, f64)>) {
+    // Above a cluster there's only room between round ones.
+    if std.f64.abs(m.form) > 0.5 { return }
     let k = s.projects.scale * m.cam.zoom
     let order: Vec<(u64, f64)> = []
     for i in 0..s.projects.groups.len() { order.push((i, s.groups_now[i].w * s.groups_now[i].h)) }
@@ -1467,9 +1497,11 @@ pub fn App.look(mut s: App, mut l: Live, study: Mutex<Study>) needs { LexSys, st
     if s.waiting && l.phase != .Scanning { s.waiting = false; s.turn_to(.Projects); s.selected = 0u32; s.listed += 1 }
     if !s.asked && l.phase != .Scanning { s.asked = true; s.sized = s.settings.size; l.orders.projects = true; l.orders.size = s.sized; EventSys.poke() }
     s.seat_sight(l.index.tree, l.version)
+    s.reshape(l.index.tree, ms)
     if s.mode == .Disk { s.disk.layout(l.index.tree, l.version) }
     else if s.graph.tops.len() > 0 { s.arrange_now(s.now_s, ms); s.graph.layout(l.index.tree, l.version) }
     else { s.graph.cells.clear() }
+    if s.held_by != NONE { s.keep_middle(l.index.tree); if s.mode == .Disk { s.disk.layout(l.index.tree, l.version) } else if s.graph.tops.len() > 0 { s.graph.layout(l.index.tree, l.version) } }
     s.lap("layout")
     s.hold_page(l.index.tree, l.version)
     if s.map().moving { s.fading = true }
@@ -1883,7 +1915,10 @@ pub fn App.follow(mut s: App, t: Tree) {
     let picked = s.locate_at(t, s.selected)
     if (s.selected == NONE || s.selected == 0u32) && s.watch.at != NONE { let _ = s.locate_at(t, s.watch.at) }
     let n = s.projects.links.len()
-    if s.links_on.len() == n && picked == s.focus { return }
+    if s.links_on.len() == n && picked == s.focus && s.levels == s.settings.deep { return }
+    s.levels = s.settings.deep
+    let weights: Vec<f64> = []
+    for l in s.projects.links { weights.push(l.weight) }
     let ties: Vec<(u64, u64)> = []
     for l in s.projects.links { ties.push((l.user.to_u64(), l.used.to_u64())) }
     let first = s.links_on.len() != n
@@ -1895,9 +1930,10 @@ pub fn App.follow(mut s: App, t: Tree) {
     let chain: Vec<bool> = []
     if picked is .Some(p) {
         s.near = chain_of(s.projects.list.len(), ties, p)
+        for i in 0..n { chain.push(s.near[ties[i].0] && s.near[ties[i].1]) }
+        deeper(ties, weights, mut chain, mut s.near, s.settings.deep)
         for i in 0..n {
             let own = ties[i].0 == p || ties[i].1 == p
-            chain.push(s.near[ties[i].0] && s.near[ties[i].1])
             s.links_on.push(chain[i] || s.links_in[i])
             s.links_own.push(own)
             // Lines further along the chain run below the ones that matter most.
@@ -1913,7 +1949,10 @@ pub fn App.follow(mut s: App, t: Tree) {
         s.grown = if s.settings.growth_ms > 0.0 && !s.headless { 0.0 } else { 1.0 }
         s.grown_at = 0
     } else {
-        for i in 0..n { s.links_on.push(s.links_in[i]); s.links_own.push(false); s.links_dip.push(false); s.grow.push(-1.0) }
+        let all = s.links_in.clone()
+        let none: Vec<bool> = Vec.filled(s.projects.list.len(), false)
+        deeper(ties, weights, mut all, mut none, s.settings.deep)
+        for i in 0..n { s.links_on.push(all[i]); s.links_own.push(false); s.links_dip.push(false); s.grow.push(-1.0) }
         s.grown = 1.0
         if s.link_tint.len() != n { s.link_tint = Vec.filled(n, USES) }
     }
@@ -1957,7 +1996,7 @@ priv fn App.gather(mut s: App, study: Mutex<Study>, model: Model) needs { std.ta
     for g in s.watch_goals() { orders.push(g.clone()) }
     for g in mix_goals() { orders.push(g.clone()) }
     if s.scope_ != .All { orders.push(Goal { name: "Show all projects", about: "", icon: "overview", go: .ShowAll }) }
-    for (name, icon, go) in [("Projects", "overview", Msg.Show(.Projects)), ("Disk", "disk", Msg.Show(.Disk)), ("Filters", "filter", Msg.FiltersOpen), ("Package versions", "package", Msg.Packages), ("Sessions", "clock", Msg.Tales), ("Replay everything agents did", "play", Msg.Tell(.All)), ("Save a snapshot", "camera", Msg.Export), ("Open a snapshot", "file", Msg.OpenShot), ("Map only", "maponly", Msg.MapOnly), ("Copy a picture of the map", "camera", Msg.Picture), (if s.settings.sound > 0.0 { "Sound off" } else { "Sound on" }, "sound", Msg.Mute), ("Settings", "theme", Msg.Theme)] {
+    for (name, icon, go) in [("Projects", "overview", Msg.Show(.Projects)), ("Disk", "disk", Msg.Show(.Disk)), ("Filters", "filter", Msg.FiltersOpen), ("Layout", "shape", Msg.ShapeOpen), ("Package versions", "package", Msg.Packages), ("Sessions", "clock", Msg.Tales), ("Replay everything agents did", "play", Msg.Tell(.All)), ("Save a snapshot", "camera", Msg.Export), ("Open a snapshot", "file", Msg.OpenShot), ("Map only", "maponly", Msg.MapOnly), ("Copy a picture of the map", "camera", Msg.Picture), (if s.settings.sound > 0.0 { "Sound off" } else { "Sound on" }, "sound", Msg.Mute), ("Settings", "theme", Msg.Theme)] {
         orders.push(Goal { name: name.clone(), about: "", icon: icon.clone(), go: go.clone() })
     }
     orders.push(Goal { name: "Look at another folder", about: "Now: ${s.folder}", icon: "file", go: .ChooseFolder })
@@ -2126,6 +2165,7 @@ pub fn App.on_map(s: App, x: f32, y: f32) -> bool {
     if s.past_open && x > (m.w - m.right).to_f32() - FILTERS_W - 24.0 && y > s.h * 0.3 { return false }
     if s.jump || s.reader.open || x.to_f64() < m.left || x.to_f64() > m.w - m.right { return false }
     if s.filters_open && x > (m.w - m.right).to_f32() - FILTERS_W - 14.0 && y < m.top.to_f32() + 450.0 { return false }
+    if s.shape_open && x > (m.w - m.right).to_f32() - FILTERS_W - 14.0 && y < TOP_H + 150.0 { return false }
     true
 }
 
@@ -2361,7 +2401,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             // Its name can be dragged out while it's open.
             let closed = if s.on_heading(x, y) { false } else { s.live_leave() }
             s.living.left = closed
-            s.theme = false; s.filters_open = false; s.past_open = false; s.mix.open = false; s.density_open = false
+            s.theme = false; s.filters_open = false; s.shape_open = false; s.past_open = false; s.mix.open = false; s.density_open = false
             s.aim = Aim {}
             s.pressed = true; s.moved = 0.0; s.px = x; s.py = y; s.flying = false; s.zoom_left = 0.0
             if s.tag_at(x.to_f64(), y.to_f64()) is .None && s.skim(x.to_f64(), y.to_f64()) { s.skimming = true; s.pressed = false; return }
@@ -2514,8 +2554,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
                 s.pan_by(-dx.to_f64(), -dy.to_f64())
             }
         }
-        .Show(mode) => { s.waiting = false; s.heap = ""; if mode == .Disk { s.filters_open = false }; s.reader.open = false; s.jump = false; s.cluster = .None; s.open_view(0, mode); s.selected = 0u32; s.hover = NONE; s.flying = false }
-        .ShowView(id) => { if s.prefs.sight_at(id) is .Some(i) { let mode = s.prefs.views[i].mode; s.waiting = false; s.heap = ""; if mode == .Disk { s.filters_open = false }; s.reader.open = false; s.jump = false; s.open_view(id, mode) } }
+        .Show(mode) => { s.waiting = false; s.heap = ""; if mode == .Disk { s.filters_open = false; s.shape_open = false }; s.reader.open = false; s.jump = false; s.cluster = .None; s.open_view(0, mode); s.selected = 0u32; s.hover = NONE; s.flying = false }
+        .ShowView(id) => { if s.prefs.sight_at(id) is .Some(i) { let mode = s.prefs.views[i].mode; s.waiting = false; s.heap = ""; if mode == .Disk { s.filters_open = false; s.shape_open = false }; s.reader.open = false; s.jump = false; s.open_view(id, mode) } }
         .ShowTab(i) => { let there = s.prefs.views.filter({ a => !a.gone }); if i < there.len() { s.on(.ShowView(there[i].id), live, study, model); return } }
         .Abroad => { s.abroad = !s.abroad; s.sought = Sought {}; s.chosen = 0; s.seek(study, model) }
         .GoTo(id) => {
@@ -2523,7 +2563,7 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
             if s.jump && s.reel.what != .Nothing { s.untell() }
             s.jump = false; s.reader.open = false; s.listed += 1
             live.with { mut l => s.go(l.index.tree, id, l.version) } }
-        .Out => if s.live_leave() {} else if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.density_open { s.density_open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
+        .Out => if s.live_leave() {} else if s.jump { s.jump = false } else if s.reader.open { s.reader.open = false } else if s.watch.on && !s.terminal && s.go_out() {} else if s.terminal && s.watch.on { s.terminal = false; s.listed += 1 } else if s.mix.open { s.mix.open = false } else if s.density_open { s.density_open = false } else if s.theme || s.filters_open || s.past_open { s.theme = false; s.filters_open = false; s.shape_open = false; s.past_open = false } else if s.bunch.len() > 0 { s.bunch = []; s.listed += 1 } else if s.tied is .Some(_) { s.tied = .None; s.listed += 1; s.rearrange() } else if s.selected == 0u32 && s.heap != "" { s.heap = ""; s.listed += 1 } else if s.selected == 0u32 && s.reel.what != .Nothing { s.untell(); s.rearrange() } else if s.selected == 0u32 && s.watch.on { s.stop_watch(study); s.rearrange() } else if s.selected == 0u32 && s.scope_ != .All && s.mode == .Projects { s.on(.ShowAll, live, study, model) } else { live.with { mut l =>
             let up = if s.selected == 0u32 { 0u32 } else { l.index.tree.up(s.selected) }
             // Leaving an outermost cell goes back to all of them.
             let top = s.is_top(s.selected)
@@ -2543,8 +2583,8 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .AutoInstall => { DesktopSys.toggle_installs(); s.installs = DesktopSys.installs_updates() == 1 }
         .Rescan => { s.jump = false; s.order(live, 'r') }
         .Browse => { s.browse = !s.browse; s.rearrange() }
-        .MapOnly => { s.map_only = !s.map_only; s.filters_open = false; s.theme = false; s.jump = false; s.rearrange() }
-        .Peek => { s.turn_panel(); s.theme = false; s.filters_open = false; s.rearrange() }
+        .MapOnly => { s.map_only = !s.map_only; s.filters_open = false; s.shape_open = false; s.theme = false; s.jump = false; s.rearrange() }
+        .Peek => { s.turn_panel(); s.theme = false; s.filters_open = false; s.shape_open = false; s.rearrange() }
         .Theme => { s.set(if s.prefs.open { .Shut } else { .Open }, live); return }
         .Set(t) => { s.set(t, live); return }
         .Optics(v) => { s.settings.optics = v.to_f64(); s.changed() }
@@ -2604,7 +2644,12 @@ pub fn App.on(mut s: App, msg: Msg, live: Mutex<Live>, study: Mutex<Study>, mode
         .Package(i) => { s.widen(); s.jump = false; s.reader.open = false; s.turn_to(.Projects); s.keep_wide(); s.selected = 0u32; s.rescope(.Package(i), true) }
         .ShowAll => { s.widen(); s.jump = false; s.turn_to(.Projects); s.stay = s.wide; s.wide = .None; s.rescope(.All, true) }
         .DensityOpen => { s.density_open = !s.density_open; s.past_open = false; s.jump = false; s.theme = false }
-        .FiltersOpen => { s.filters_open = !s.filters_open; s.jump = false; s.theme = false }
+        .FiltersOpen => { s.filters_open = !s.filters_open; s.shape_open = false; s.jump = false; s.theme = false }
+        .ShapeOpen => { s.shape_open = !s.shape_open; s.filters_open = false; s.jump = false; s.theme = false }
+        // It stops at one of the three, as wires only fit those.
+        .FormLet => { s.settings.form = std.f64.round(s.settings.form); s.changed() }
+        .Form(v) => { s.settings.form = v.to_f64() / 100.0 - 1.0; s.changed() }
+        .Levels(v) => { s.settings.deep = v.to_u64(); s.changed() }
         .Keep(k) => { s.filters.state = k; s.listed += 1 }
         .Days(x) => { s.days_at = x.to_f64(); s.filters.days = age_at(s.days_at); s.listed += 1 }
         .Files(x) => { s.files_at = x.to_f64(); s.filters.files = if x <= 0.0 { 0.0 } else { files_at(s.files_at) }; s.listed += 1 }
@@ -2787,7 +2832,7 @@ pub fn App.reader_h(s: App) -> f64 { std.f64.max(60.0, s.h.to_f64() - (TOP_H.to_
 
 /// Shows a file on the map, or in the viewer when the map doesn't have it.
 pub fn App.show_there(mut s: App, full: str, line: u64, live: Mutex<Live>, study: Mutex<Study>) needs { LexSys, DesktopSys, std.sys.Fs } {
-    s.jump = false; s.theme = false; s.filters_open = false; s.reader.open = false
+    s.jump = false; s.theme = false; s.filters_open = false; s.shape_open = false; s.reader.open = false
     // Whoever opens something else is done with what was played.
     if s.reel.what != .Nothing { s.untell() }
     if !live.with({ mut l => s.uncover(l.index.tree, full); s.aim_at(l.index.tree, l.version, full, line) }) { s.read_full(full, false, study) }
@@ -2802,7 +2847,7 @@ pub fn App.read_full(mut s: App, full: str, picked: bool, study: Mutex<Study>) n
 /// Opens the viewer on a file of a project, or on what introduces it.
 pub fn App.read_in(mut s: App, i: u64, path: str, study: Mutex<Study>) needs { LexSys, std.sys.Fs } {
     if i >= s.full.list.len() { return }
-    s.jump = false; s.theme = false; s.filters_open = false
+    s.jump = false; s.theme = false; s.filters_open = false; s.shape_open = false
     if !s.reader.open || s.reader.project != i || s.reader.root == "" {
         s.reader = Reader { project: i, title: s.full.list[i].name.clone(), root: s.full.list[i].path.clone(), files: study.with({ mut t => t.files_of(s.full.list[i].path) }) ?? FileList {} }
         s.reader.narrow_to("")

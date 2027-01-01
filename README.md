@@ -114,6 +114,12 @@ For projects: agents at work, uncommitted, unpushed, unpublished, behind main, l
 
 For the disk: kind of file, size, last change.
 
+### Layout
+
+The layout button changes the shape of the cells: rectangles, round or dense. Rectangles are best for comparing sizes, as their area is exactly the size on disk. Dense uses the whole window, so more names fit.
+
+For projects, a second slider shows more connections. Each level adds the next strongest ones, or goes one connection further from the selected project.
+
 ### Keyboard
 
 | Key | |

@@ -18,12 +18,12 @@ void win_together(void (*one)(void *none, size_t i), size_t count);
 #endif
 
 // These match the structs in map.blood and `Quad` in projects.blood.
-typedef struct { float x, y, r, open, phase, turn, base, alpha; uint32_t fill, flags, port, ports, blob, blobs; float heat; uint32_t git, work; float turned, part, many; } Cell;
+typedef struct { float x, y, r, open, phase, turn, base, alpha; uint32_t fill, flags, port, ports, blob, blobs; float heat; uint32_t git, work; float turned, part, many; uint32_t side, dents; float wide, high; } Cell;
 typedef struct { float p[8], bow[2], width, alpha; uint32_t from, to; float glow, grow, begin, span, whole, pad; } Wire;
 typedef struct { float x, y, size, alpha; uint32_t icon, tint; float wide, sunk; } Mark;
 typedef struct { float low[2], high[2], mid[2], span[2]; uint32_t first, count, tint, pad; } Tile;
 typedef struct { float v[4]; } Quad;
-_Static_assert(sizeof(Cell) == 80 && sizeof(Wire) == 80 && sizeof(Mark) == 32 && sizeof(Tile) == 48, "layout shared with Blood and the shader");
+_Static_assert(sizeof(Cell) == 96 && sizeof(Wire) == 80 && sizeof(Mark) == 32 && sizeof(Tile) == 48, "layout shared with Blood and the shader");
 
 enum { TURN_NS = 620000000 };      // from one specimen to the next, and into focus again
 enum { FRAME = 64 };              // bytes of `Frame` in the shader
@@ -33,7 +33,7 @@ typedef struct { void *data; uint64_t count, room; WGPUBuffer buf; uint64_t buf_
 
 static struct {
     List list[LISTS];
-    float map_w, map_h, zoom, detail, optics, rims, grown;
+    float map_w, map_h, zoom, detail, optics, rims, grown, form;
     uint64_t under;
     WGPUDevice device;
     WGPUTextureFormat format;
@@ -591,7 +591,7 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         M.turned = part >= 1.0f ? 0.0f : turned_at(part);
         fit_prior(left > 0.0f);
         M.panes[0] = M.turned; M.panes[1] = M.away;
-        frame[2] = scale; frame[11] = 0; frame[14] = left;
+        frame[2] = scale; frame[11] = 0; frame[14] = left; frame[15] = M.form;
         wgpuQueueWriteBuffer(queue, M.frame, 0, frame, sizeof frame);
         frame[2] = scale * 0.5f; frame[11] = 1;
         wgpuQueueWriteBuffer(queue, M.below, 0, frame, sizeof frame);
@@ -728,7 +728,7 @@ void bloodwork_map_set(const Cell *cells, uint64_t cell_count, const Wire *wires
     ui_gpu_set_layer_hook(layer, NULL);
 }
 
-void bloodwork_map_look(float optics, float rims, float grown) { M.optics = optics; M.rims = rims; M.grown = grown; M.dirty = true; }
+void bloodwork_map_look(float optics, float rims, float grown, float form) { M.optics = optics; M.rims = rims; M.grown = grown; M.form = form; M.dirty = true; }
 
 // Sockets, bumps and nuclei. They stay until the projects change.
 void bloodwork_map_shapes(const Quad *shapes, uint64_t count) { take(SHAPES, shapes, count); M.dirty = true; }

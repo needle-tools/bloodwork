@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Choose how the map looks with the new layout button: rectangles whose area is exactly their size, the round cells from before, or a dense tissue that fills the window. Works for projects and the disk.
+- Show more connections between projects, level by level. With a project selected, each level goes one connection further.
+
 ### Improved
 
 - Subagents at work now have their name on the map, and their marks are easier to see. Click one to see its steps.

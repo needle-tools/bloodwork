@@ -1,0 +1,140 @@
+namespace bloodwork
+
+priv fn little_disk() -> Tree {
+    let t = Tree.new("/disk")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 1_000, 1u32, ["a", "b", "c"]), mut more)
+    let a = t.child(0u32, "a")
+    let _ = t.merge(listing(a, true, 6_000_000, 2u32, ["one", "two"]), mut more)
+    let _ = t.merge(listing(t.child(a, "one"), true, 2_000_000, 3u32, []), mut more)
+    let _ = t.merge(listing(t.child(a, "two"), true, 1_000_000, 3u32, []), mut more)
+    let _ = t.merge(listing(t.child(0u32, "b"), true, 3_000_000, 2u32, []), mut more)
+    let _ = t.merge(listing(t.child(0u32, "c"), true, 500_000, 2u32, []), mut more)
+    t
+}
+priv fn shaped_as(t: Tree, form: f64) -> DiskMap {
+    let m = DiskMap {}
+    m.form = form; m.form_to = form
+    m.layout(t, 1)
+    m.cam = m.home()
+    m.layout(t, 1)
+    m
+}
+priv fn cell_on(m: DiskMap, id: u32) -> Drawn { for d in m.cells { if d.id == id { return d } }; Drawn { id: NONE, up: NONE, weight: 0, depth: 0u32, x: 0.0, y: 0.0, r: 0.0, open: 0.0, alpha: 0.0, look: Look {} } }
+priv fn about(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= 0.001 * std.f64.max(1.0, std.f64.abs(b)) }
+
+test "as rectangles, folders in one folder are exactly as big as what's in them" {
+    let t = little_disk()
+    let m = shaped_as(t, -1.0)
+    let (a, b, c) = (cell_on(m, t.child(0u32, "a")), cell_on(m, t.child(0u32, "b")), cell_on(m, t.child(0u32, "c")))
+    let (pa, pb, pc) = (a.r * a.ext.x * a.r * a.ext.y / a.weight.to_f64(), b.r * b.ext.x * b.r * b.ext.y / b.weight.to_f64(), c.r * c.ext.x * c.r * c.ext.y / c.weight.to_f64())
+    assert about(pa / pb, 1.0) && about(pa / pc, 1.0)
+}
+
+test "a rectangle is hit right up to its edge, and not beside it" {
+    let t = little_disk()
+    let m = shaped_as(t, -1.0)
+    let b = cell_on(m, t.child(0u32, "b"))
+    let .Some(i) = m.hit(b.x + b.r * b.ext.x * 0.98, b.y) else { assert false }
+    assert m.cells[i].id == b.id || m.cells[i].up == b.id
+    if m.hit(b.x + b.r * b.ext.x * 1.02, b.y) is .Some(k) { assert m.cells[k].id != b.id && m.cells[k].up != b.id }
+}
+
+test "in every shape a folder is where the map draws it, and the view can go there" {
+    let t = little_disk()
+    let deep = t.child(t.child(0u32, "a"), "one")
+    for form in [-1.0f64, -0.4, 0.0, 0.3, 1.0] {
+        let m = shaped_as(t, form)
+        let d = cell_on(m, deep)
+        assert d.id == deep
+        let .Some(at) = m.where_is(t, deep, "") else { assert false }
+        assert about(m.cx() + (at.x - m.cam.x) * m.cam.zoom, d.x) && about(m.cy() + (at.y - m.cam.y) * m.cam.zoom, d.y) && about(at.r * m.cam.zoom, d.r)
+        m.cam = m.frame(t, deep, 1)
+        m.layout(t, 1)
+        let now = cell_on(m, deep)
+        assert about(now.x, m.w / 2.0) && about(now.y, m.h / 2.0) && now.r > d.r
+    }
+}
+
+test "what's in a cell with straight sides is inside them" {
+    let t = little_disk()
+    for form in [-1.0f64, 1.0] {
+        let m = shaped_as(t, form)
+        let a = cell_on(m, t.child(0u32, "a"))
+        for d in m.cells {
+            if d.up != a.id { continue }
+            for p in corners_of(m.sides_of(d)) { assert inside_by(m.sides_of(a), 0.0, (d.x + p.x * d.r - a.x) / a.r, (d.y + p.y * d.r - a.y) / a.r) > 0.0 }
+        }
+    }
+}
+
+test "the whole disk is in view in every shape" {
+    let t = little_disk()
+    for form in [-1.0f64, 0.0, 1.0] {
+        let m = shaped_as(t, form)
+        for d in m.cells {
+            if d.depth != 1u32 { continue }
+            let around: Vec<Pt> = if form == 0.0 { [Pt { x: -1.0, y: -1.0 }, Pt { x: 1.0, y: 1.0 }] } else { corners_of(m.sides_of(d)) }
+            for p in around { assert d.x + p.x * d.r >= 0.0 && d.x + p.x * d.r <= m.w && d.y + p.y * d.r >= 0.0 && d.y + p.y * d.r <= m.h }
+        }
+    }
+}
+
+test "each level of connections goes one further from what's selected" {
+    // 0 uses 1, which uses 2. 3 uses 2 as well, and 4 uses 3. 5 and 6 are on their own.
+    let ties: Vec<(u64, u64)> = [(0, 1), (1, 2), (3, 2), (4, 3), (5, 6)]
+    let weights: Vec<f64> = Vec.filled(5, 1.0f64)
+    for want in [(0u64, 2u64), (1, 3), (2, 4), (ALL_LEVELS, 4)] {
+        let (shown, near): (Vec<bool>, Vec<bool>) = ([true, true, false, false, false], [true, true, true, false, false, false, false])
+        deeper(ties, weights, mut shown, mut near, want.0)
+        assert shown.filter({ k => k }).len() == want.1
+        assert near[4] == (want.1 == 4)
+    }
+}
+
+test "without a selection each level adds the strongest connection of every project, and the last one all" {
+    let ties: Vec<(u64, u64)> = [(0, 1), (0, 2), (0, 3), (1, 3)]
+    let weights: Vec<f64> = [1.0, 3.0, 2.0, 1.0]
+    for want in [(0u64, 1u64), (1, 3), (2, 4), (ALL_LEVELS, 4)] {
+        let (shown, near): (Vec<bool>, Vec<bool>) = ([true, false, false, false], Vec.filled(4, false))
+        deeper(ties, weights, mut shown, mut near, want.0)
+        assert shown.filter({ k => k }).len() == want.1
+        if want.0 == 1 { assert shown[1] && shown[3] }
+    }
+}
+
+test "the shape and the levels are kept" {
+    for form in [-1.0f64, 0.0, 1.0] {
+        let s = Settings.parse(Settings { form, deep: 3 }.text())
+        assert s.form == form && s.deep == 3
+    }
+    assert Settings.parse("form 900\nlevels 77\n").form == 0.0 && Settings.parse("levels 77\n").deep == 0
+}
+
+test "wires leave cells with straight sides at their edge" {
+    let forms: Vec<Form> = [box_form((-100.0, -20.0, 80.0, 40.0)), box_form((40.0, -50.0, 60.0, 100.0))]
+    let nodes: Vec<Node> = [Node { ix: i, x: forms[i].at.x, y: -forms[i].at.y, r: forms[i].at.r } for i in 0..2]
+    let w = wire_on(nodes, [0.0, 0.0], [Tie { a: 0, b: 1, weight: 1.0, cost: 1.0 }], forms, 0.1)
+    for p in w.ports {
+        let n = nodes[p.node]
+        let edge = along(p.hull, p.angle, port_depth(n.r, p.out, p.gap))
+        assert std.f64.abs(inside_by(forms[p.node].sides, 0.1, (edge.x - n.x) / n.r, -(edge.y - n.y) / n.r)) < 0.001
+        // They face each other, straight out.
+        assert std.f64.abs(std.f64.cos(p.angle)) > 0.999
+    }
+}
+
+test "a tissue that's worked out bit by bit is the same as in one go" {
+    let kids: Vec<Kid> = []
+    let round = pack([std.f64.sqrt(1.0 + 50.0 / (1.0 + i.to_f64())) for i in 0..80u64])
+    for i in 0..80 { kids.push(Kid { id: i.to_u32(), weight: 1, spot: round[i] }) }
+    let sides = box_sides(1.5, 1.0)
+    let (one, two) = (Shaped {}, Shaped {})
+    one.fit(.Tissue, kids, sides)
+    // With no time at all nothing happens.
+    assert !two.fit_by(.Tissue, kids, sides, 0) && two.forms.len() == 0
+    let tries: u64 = 0
+    while !two.fit_by(.Tissue, kids, sides, std.perf.now_ns() + 200_000) { tries += 1; assert tries < 10000 }
+    assert two.forms.len() == 80
+    for i in 0..80 { assert two.forms[i].at == one.forms[i].at && two.forms[i].sides.len() == one.forms[i].sides.len() && two.forms[i].full == one.forms[i].full }
+}

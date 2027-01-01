@@ -5,11 +5,16 @@ struct Frame { size: vec2f, scale: f32, srgb: f32, map: vec2f, zoom: f32, detail
   // 1 while drawing what's out of focus, and how wide a point gets there.
   below: f32, blur: f32,
   // How far the lamp's iris is still shut, and how much of the picture from before is left.
-  shut: f32, left: f32, pad: f32 }
+  shut: f32, left: f32,
+  // The shape of the cells: round at 0, rectangles at -1 and a tissue at 1.
+  form: f32 }
 struct Cell { at: vec2f, r: f32, open: f32, phase: f32, turn: f32, base: f32, alpha: f32, fill: u32, flags: u32,
   port: u32, ports: u32, blob: u32, blobs: u32, heat: f32, git: u32,
   // Light in its wall: colour and strength, where it is, how much is done, and how many go around.
-  work: u32, turned: f32, part: f32, many: f32 }
+  work: u32, turned: f32, part: f32, many: f32,
+  // Its straight sides in `kernels`, and its sockets and bumps there in `shapes`, with how many in the top byte. Then half of
+  // how wide and high it is.
+  side: u32, dents: u32, ext: vec2f }
 struct Wire { a: vec2f, b: vec2f, c: vec2f, d: vec2f, bow: vec2f, width: f32, alpha: f32, tint0: u32, tint1: u32, glow: f32, grow: f32,
   // For a piece of a longer line: where on it that starts, how much of it that is, and how long all of it is.
   begin: f32, span: f32, whole: f32, pad: f32 }
@@ -80,7 +85,7 @@ struct TileOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
   let t = tiles[in.i]; let reach = 18.0 * frame.zoom;
   var field = 0.0; var sunk = 0.0;
   for (var k = 0u; k < t.count; k++) {
-    let n = kernels[ids[t.first + k]];
+    let n = kernels[t.pad + ids[t.first + k]];
     let d = max(0.0, 1.0 - (length(in.p - n.xy) - n.z) / reach);
     field += d * d * d; sunk += d * d * d * n.w;
   }
@@ -107,10 +112,26 @@ struct TileOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
   let c = rim * (bright + back * 0.64) + hex(0x080d15u) * dark + hex(0x8ba1b6u) * sheen + mix(hex(0x243447u), tint, 0.22) * fill + tint * halo;
   return vec4f(c / max(a, 0.0001), plane(clamp(a, 0.0, 1.0), sunk, sunk, 0.0)); }
 
+// How far inside a cell with straight sides a point is, in units of its radius. `inside_by` in form.blood is the same.
+fn sided(c: Cell, p: vec2f, soft: f32) -> f32 {
+  let first = c.side & 0xffffffu; let n = c.side >> 24u; var most = -1.0e6;
+  for (var k = 0u; k < n; k++) { let s = kernels[first + k]; most = max(most, dot(p, vec2f(s.x, -s.y)) - s.z + soft); }
+  if (most <= 0.0) { return soft - most; }
+  var far = most;
+  for (var i = 0u; i < n; i++) {
+    let o = kernels[first + i]; let one = dot(p, vec2f(o.x, -o.y)) - o.z + soft;
+    if (one <= 0.0) { continue; }
+    for (var k = 0u; k < n; k++) {
+      let s = kernels[first + k]; let d = dot(p, vec2f(s.x, -s.y)) - s.z + soft; let turn = dot(o.xy, s.xy);
+      if (d > one * turn && one > d * turn && abs(turn) < 0.9999) { far = max(far, sqrt((one * one + d * d - 2.0 * one * d * turn) / (1.0 - turn * turn))); }
+    }
+  }
+  return soft - far; }
+
 struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) i: u32 }
 @vertex fn cell_v(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> CellOut {
   // Nothing to draw where it isn't in this plane at all.
-  let c = cells[i]; let q = corner(v) * (c.r * 1.16 + 3.0) * select(0.0, 1.0, cell_plane(c) > 0.003);
+  let c = cells[i]; let q = corner(v) * (max(vec2f(c.r), c.ext) * 1.16 + 3.0) * select(0.0, 1.0, cell_plane(c) > 0.003);
   return CellOut(clip(c.at + q), vec2f(q.x, -q.y), i); }
 @fragment fn cell_f(in: CellOut) -> @location(0) vec4f {
   let c = cells[in.i]; let r = c.r; let p = in.p; let far = length(p); let seed = c.phase / 6.2831853;
@@ -131,7 +152,31 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
     }
   }
   hull -= deep;
-  let d = hull - far;
+  // Between round and straight sides, which have sockets of their own.
+  let much = select(0.0, abs(frame.form), (c.side >> 24u) > 0u);
+  var d = hull - far;
+  if (much > 0.0) {
+    let u = p / max(r, 0.001);
+    var flat = sided(c, u, select(mix(0.55, 0.19, c.open), mix(0.16, 0.10, c.open), frame.form < 0.0)) * r;
+    if (much > 0.5) { gate = 0.0; mouth = 1.0; }
+    var cut = 0.0; let first = c.dents & 0xffffffu;
+    for (var k = 0u; k < (c.dents >> 24u); k++) {
+      let s = shapes[first + k * 2u]; let n = shapes[first + k * 2u + 1u]; let o = u - s.xy;
+      let t = abs(dot(o, vec2f(-n.y, n.x))) / (s.z * 1.05);
+      // Only right at the edge, so nothing else changes further in. Ones that overlap add up, as anything else has a step.
+      let here = 1.0 - steps(1.5, 3.0, abs(dot(o, n.xy)) / s.z);
+      if (t < 1.0 && here > 0.0) {
+        let shoulder = min(1.0, (1.0 - t) / 0.2);
+        cut += s.w * r * here * (sqrt(1.0 - 0.64 * t * t) - 0.6) / 0.4 * shoulder * shoulder * (3.0 - 2.0 * shoulder);
+        if (much > 0.5 && abs(dot(o, n.xy)) < s.z * 2.0) {
+          if (t < 0.86) { gate = 1.0; gate_tint = select(hex(0xa8caffu), hex(0xa4ead2u), n.z > 0.5); }
+          if (t < 0.135) { mouth = 0.0; }
+        }
+      }
+    }
+    flat -= cut * max(0.0, much * 2.0 - 1.0);
+    d = mix(d, flat, much);
+  }
   let g = vec2f(dpdx(d), -dpdy(d)); let steep = max(length(g) * frame.scale, 0.5);
   let near = d / steep;
   let cover = clamp(near * frame.scale + 0.5, 0.0, 1.0);
@@ -142,6 +187,8 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
   let tint = mix(tint_, hex(0xfff0bbu), 0.035 * picked);
   let pale = hex(0xbdeafbu);
   let q = p / max(r, 0.001);
+  // The same for what goes by the whole cell, however long it is.
+  let whole = mix(q, p / max(max(c.ext, vec2f(r)), vec2f(0.001)), much);
 
   // One nucleus per checkout, seen through the body.
   var inner = vec4f(0.0);
@@ -159,7 +206,7 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
   }
   let detail = frame.detail * frame.rims;
   let soft = clamp(fwidth(d) * 0.58, 0.26, 0.9);
-  let lit = steps(-34.0, 34.0, dot(q * 32.0, vec2f(-0.56, 0.83)));
+  let lit = steps(-34.0, 34.0, dot(whole * 32.0, vec2f(-0.56, 0.83)));
   let fall = (1.0 - steps(0.0, 18.0, d)) * detail;
   let surface = mix(tint * mix(0.81, 1.15, lit), pale, fall * (lit * 0.07 + 0.026));
   var col = surface * (1.0 - inner.a) + inner.rgb;
@@ -192,24 +239,26 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
     col = spot(col, q - vec2f(0.54, 0.48), marks_.y, hex(0xf7d17fu), 1.0, r);
     col = spot(col, q - vec2f(0.54, -0.48), marks_.z, hex(0x86cee5u), -1.0, r);
   }
+  // How near the edge it is: 1 right there.
+  let rimward = mix(length(q), 1.0 - d / max(r, 0.001), much);
   // The user's own projects glow green at the bottom.
   if (mine > 0.0) {
-    let limb = steps(0.64, 0.94, length(q));
-    col = mix(col, vec3f(0.46, 0.94, 0.14), steps(0.13, 0.78, -q.y) * (limb * 0.30 + 0.05) * closed);
+    let limb = steps(0.64, 0.94, rimward);
+    col = mix(col, vec3f(0.46, 0.94, 0.14), steps(0.13, 0.78, -whole.y) * (limb * 0.30 + 0.05) * closed);
   }
   // Growth is a colony spreading from one side, shrinking a glow at the rim.
   if (c.heat != 0.0) {
-    let mask = steps(0.0, 2.0, d) * steps(0.22, 0.60, length(q)) * mix(0.8, 0.20, c.open);
+    let mask = steps(0.0, 2.0, d) * steps(0.22, 0.60, length(whole)) * mix(0.8, 0.20, c.open);
     if (c.heat > 0.0) {
       let axis = vec2f(cos(seed * 240.0), sin(seed * 240.0));
-      let u = vec2f(dot(q, axis), dot(q, vec2f(-axis.y, axis.x)));
+      let u = vec2f(dot(whole, axis), dot(whole, vec2f(-axis.y, axis.x)));
       let plate = textureSampleLevel(tissue, flat_, u * 0.5 + 0.5, max(0.0, log2(160.0 / max(r * frame.scale, 1.0))));
       let front = steps(0.2, 0.65, u.x + plate.a * 0.22);
       let pigment = mix(vec3f(0.48, 0.035, 0.029), vec3f(1.0, 0.43, 0.072), plate.a * 0.72 + front * 0.26);
       let stain = mix(pigment, vec3f(0.065, 0.006, 0.046), plate.b * 0.92) + vec3f(0.34, 0.17, 0.088) * plate.g;
       col = mix(col, stain, front * mask * sqrt(c.heat));
     } else {
-      col = mix(col, hex(0x93c7ffu) * (steps(0.38, 1.0, length(q)) * 0.40 + 0.12), mask * -c.heat * 0.82);
+      col = mix(col, hex(0x93c7ffu) * (steps(0.38, 1.0, rimward) * 0.40 + 0.12), mask * -c.heat * 0.82);
     }
   }
   // An open cell is a darker floor for what's in it.

@@ -14,6 +14,20 @@ pub struct Hub {
     pub turn: f64 = 0.0
     /// Down is up, as on screen.
     pub flipped: bool = false
+    /// How far its edge is all around, in units of `r`, when it has straight sides.
+    pub sided: bool = false
+    pub rim: [f64; 72] = [1.0; 72]
+}
+
+/// How far the edge of a hub is from its middle.
+pub fn Hub.edge(h: Hub, angle: f64) -> f64 {
+    if h.sided {
+        let at = positive(angle) / TAU * 72.0
+        let i = std.f64.floor(at)
+        let (a, b) = (h.rim[i.to_u64() % 72], h.rim[(i.to_u64() + 1) % 72])
+        return h.r * (a + (b - a) * (at - i))
+    }
+    if h.waves { hull_radius(h.r, angle - h.turn, h.phase) } else { h.r }
 }
 
 /// A line that isn't bundled yet, from the place it shares to where it goes.
@@ -171,7 +185,7 @@ pub fn zip_up(hub: Hub, lines: Vec<Lead>, px: f64) -> Vec<Run> {
 /// Bundles the lines in `set`, which leave the hub at `angle`, if there's room for it.
 priv fn zip_one(hub: Hub, angle: f64, lines: Vec<Lead>, set: Vec<u64>, px: f64, mut runs: Vec<Run>) {
     let one = hub.unit
-    let hull = along(hub.at, angle, if hub.waves { hull_radius(hub.r, angle - hub.turn, hub.phase) } else { hub.r })
+    let hull = along(hub.at, angle, hub.edge(angle))
     let (nearest, hx, hy) = (std.f64.INFINITY, 0.0f64, 0.0f64)
     for i in set {
         let e = lines[i].p[3]
@@ -491,6 +505,10 @@ pub fn App.tie_up(mut s: App, ms: f64) -> bool {
         let k = s.projects.scale
         let at = Hub { at: s.projects.on_slide(hub), r: std.f64.max(1.0, hub.r / k), waves: true }
         if me < s.seat.len() { let look = s.graph.tops[s.seat[me]].look; at.phase = look.phase.to_f64(); at.turn = look.turn.to_f64() }
+        if s.other_wires() && me < s.seat.len() {
+            let sides = s.graph.top_sides(s.seat[me])
+            if sides.len() > 0 { at.sided = true; for i in 0..72u64 { at.rim[i] = rim_at(sides, softness(s.graph.form), -i.to_f64() / 72.0 * TAU) } }
+        }
         // Between two steps of the zoom bundles keep the width they have.
         let wide = if s.cables.px == 0.0 || s.cables.outgrown(px) { px } else { s.cables.px }
         s.cables.lay(lines, zip_up(at, lines, wide), wide, std.f64.INFINITY)
@@ -532,7 +550,7 @@ pub fn App.cable_wires(s: App, m: DiskMap, mut out: Vec<Wire>, mut whose: Vec<u6
         if (near > 0.0) != top { continue }
         let l = all.links[i]
         let (a, b) = (l.user.to_u64(), l.used.to_u64())
-        let there = std.f64.max(s.link_on[i], glow) * std.f64.min(s.light_of(a), s.light_of(b))
+        let there = std.f64.max(s.link_on[i], glow) * std.f64.min(s.light_of(a), s.light_of(b)) * s.wired_()
         if there < 0.01 { continue }
         let r = c.now()
         for j in 0..10 { r.p[j] = on_screen(all, m, r.p[j]) }

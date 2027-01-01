@@ -39,6 +39,7 @@ static const struct { NSString *__unsafe_unretained name; int box; NSString *__u
     { @"chevron", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M9 5l7 7-7 7'/></g>" },
     { @"back", 24, @"<g fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M15 5l-7 7 7 7'/></g>" },
     { @"chevron-down", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M5 9l7 7 7-7'/></g>" },
+    { @"shape", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 4h7v9H4zM4 17h7v3H4z'/><circle cx='17.500' cy='7.500' r='3.500'/><circle cx='17.500' cy='17' r='3'/></g>" },
     { @"density", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 4.500h16M4 11h16M4 15.500h16M4 19h16'/></g>" },
     { @"filter", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 6h16M7 12h10M10 18h4'/></g>" },
     { @"package", 24, @"<g fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9'/></g>" },

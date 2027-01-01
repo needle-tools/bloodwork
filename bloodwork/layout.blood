@@ -546,7 +546,10 @@ pub fn spread(mut ports: Vec<Port>) {
 priv struct End { tie: u64, out: bool, angle: f64, weight: f64, far: f64 }
 
 /// Gives every node its ports and every tie its curve. Ties name nodes by position in `nodes`.
-pub fn wire_up(nodes: Vec<Node>, phases: Vec<f64>, ties: Vec<Tie>) -> Wiring {
+pub fn wire_up(nodes: Vec<Node>, phases: Vec<f64>, ties: Vec<Tie>) -> Wiring { wire_on(nodes, phases, ties, [], 0.0) }
+
+/// The same for cells that aren't round, with their sides and how round their corners are.
+pub fn wire_on(nodes: Vec<Node>, phases: Vec<f64>, ties: Vec<Tie>, forms: Vec<Form>, soft: f64) -> Wiring {
     let w = Wiring {}
     let ends: Vec<Vec<End>> = []
     for _i in 0..nodes.len() { ends.push([]) }
@@ -602,6 +605,12 @@ pub fn wire_up(nodes: Vec<Node>, phases: Vec<f64>, ties: Vec<Tie>) -> Wiring {
             let p = sorted[s]
             let rim = hull_radius(node.r, p.angle - turn, phases[i]) - port_depth(node.r, p.out, p.gap)
             p.hull = along(Pt { x: node.x, y: node.y }, p.angle, rim)
+            if i < forms.len() && forms[i].sides.len() > 0 {
+                // There it goes straight out from the side it's on.
+                let (far, way) = rim_of(forms[i].sides, soft, p.angle)
+                p.hull = along(along(Pt { x: node.x, y: node.y }, p.angle, far * node.r), way, -port_depth(node.r, p.out, p.gap))
+                p.angle = way
+            }
             p.dot = along(p.hull, p.angle, -std.f64.min(5.5, std.f64.max(2.2, node.r * 0.12)))
             for t in ties_of[order[(s + seam) % order.len()].0] { if p.out { from[t] = w.ports.len() } else { to[t] = w.ports.len() } }
             w.ports.push(p)

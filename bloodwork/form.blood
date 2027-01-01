@@ -1,0 +1,458 @@
+/// The shapes cells can have besides round: rectangles whose area is exactly their size, and a tissue in which every
+/// cell touches its neighbours. Both are lists of straight sides, which the shader rounds off at the corners.
+namespace bloodwork
+
+@derive(Copy, Eq)
+pub enum Packing { Round, Grid, Tissue }
+
+/// How round corners are, as a share of the radius.
+pub const GRID_SOFT: f64 = 0.16
+pub const TISSUE_SOFT: f64 = 0.55
+/// Rectangles all shrink by the same share, so the space between them leaves their sizes right.
+priv const GRID_SHARE: f64 = 0.985
+/// Space between two cells of a tissue, and between two that belong to different clusters, for a cell of usual size.
+priv const SEAM: f64 = 0.045
+priv const BORDER: f64 = 0.17
+
+/// A cell with straight sides. `at` is its middle and the biggest circle around that, and the sides are in units of that
+/// circle: which way each faces and how far away it is.
+pub struct Form {
+    pub at: Spot = Spot {}
+    pub sides: Vec<Quad> = []
+    /// How far its corners reach to the sides and up or down, and how big it is with the space around it.
+    pub ext: Pt = Pt { x: 1.0, y: 1.0 }
+    pub full: f64 = 0.0
+}
+
+pub fn box_sides(x: f64, y: f64) -> Vec<Quad> {
+    [Quad { a: 1.0, b: 0.0, c: x.to_f32() }, Quad { a: 0.0, b: 1.0, c: y.to_f32() }, Quad { a: -1.0, b: 0.0, c: x.to_f32() }, Quad { a: 0.0, b: -1.0, c: y.to_f32() }]
+}
+
+/// How far a cell reaches to the sides and up or down from its middle, going straight.
+pub fn reach_of(sides: [Quad]) -> Pt {
+    let (x, y) = (std.f64.INFINITY, std.f64.INFINITY)
+    for s in sides {
+        let (a, b, c) = (std.f64.abs(s.a.to_f64()), std.f64.abs(s.b.to_f64()), s.c.to_f64())
+        if a > 0.001 { x = std.f64.min(x, c / a) }
+        if b > 0.001 { y = std.f64.min(y, c / b) }
+    }
+    Pt { x, y }
+}
+
+/// How far inside a point is, in the cell's own units. Below 0 it's outside. The shader has the same. Its corners are round
+/// because it's the shape with all sides moved in by `soft`, and everything that's as near to that.
+pub fn inside_by(sides: [Quad], soft: f64, x: f64, y: f64) -> f64 {
+    let most = -std.f64.INFINITY
+    for s in sides { most = std.f64.max(most, x * s.a.to_f64() + y * s.b.to_f64() - s.c.to_f64() + soft) }
+    if most <= 0.0 { return soft - most }
+    // Beyond the ends of two sides it's the corner between them that counts. That can be any two, as round corners leave
+    // out short sides.
+    let far = most
+    for i in 0..sides.len() {
+        let (a, b) = (sides[i].a.to_f64(), sides[i].b.to_f64())
+        let one = x * a + y * b - sides[i].c.to_f64() + soft
+        if one <= 0.0 { continue }
+        for s in sides {
+            let d = x * s.a.to_f64() + y * s.b.to_f64() - s.c.to_f64() + soft
+            let turn = a * s.a.to_f64() + b * s.b.to_f64()
+            if d > one * turn && one > d * turn && turn < 0.9999 && turn > -0.9999 { far = std.f64.max(far, std.f64.sqrt((one * one + d * d - 2.0 * one * d * turn) / (1.0 - turn * turn))) }
+        }
+    }
+    soft - far
+}
+
+/// How far the outline is from the middle in some direction.
+pub fn rim_at(sides: [Quad], soft: f64, angle: f64) -> f64 {
+    let (x, y) = (std.f64.cos(angle), std.f64.sin(angle))
+    let (low, high) = (0.0f64, std.f64.INFINITY)
+    for s in sides { let to = x * s.a.to_f64() + y * s.b.to_f64(); if to > 0.0001 { high = std.f64.min(high, s.c.to_f64() / to) } }
+    if high == std.f64.INFINITY { return 1.0 }
+    for _i in 0..22 { let mid = (low + high) / 2.0; if inside_by(sides, soft, x * mid, y * mid) > 0.0 { low = mid } else { high = mid } }
+    low
+}
+
+/// The corners of a cell, in its own units.
+pub fn corners_of(sides: [Quad]) -> Vec<Pt> {
+    let all: Vec<Corner> = square(1.0e9)
+    for s in sides { slice(mut all, s.a.to_f64(), s.b.to_f64(), s.c.to_f64(), 0) }
+    all.map({ c => c.at })
+}
+
+/// How long a rectangle is for its width.
+priv fn longish(w: f64, h: f64) -> f64 { if w <= 0.0 || h <= 0.0 { std.f64.INFINITY } else { std.f64.max(w / h, h / w) } }
+
+/// Rectangles in the box from `left`,`low`, as big as their weights say. Everything stays about where `places` has it, so
+/// neighbours are still neighbours: the box is cut in two again and again, where neither part gets long and thin.
+pub fn treemap(weights: Vec<f64>, places: Vec<Pt>, left: f64, low: f64, wide: f64, high: f64) -> Vec<(f64, f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64, f64)> = Vec.filled(weights.len(), (left + wide / 2.0, low + high / 2.0, 0.0f64, 0.0f64))
+    let all: Vec<u64> = []
+    for i in 0..weights.len() { if weights[i] > 0.0 { all.push(i) } }
+    if all.len() == 0 { return out }
+    let open: Vec<(Vec<u64>, (f64, f64, f64, f64))> = [(all, (left, low, wide, high))]
+    let at: u64 = 0
+    while at < open.len() {
+        let (ids, b) = open[at].clone()
+        at += 1
+        if ids.len() == 1 { out[ids[0]] = b; continue }
+        let sum: f64 = 0.0
+        for i in ids { sum += weights[i] }
+        let (least, cut, flat, best): (f64, f64, bool, Vec<u64>) = (std.f64.INFINITY, 0.5, false, [])
+        let many: u64 = 1
+        for down in [false, true] {
+            let row = ids.clone()
+            row.sort_by_key({ i => ((if down { places[i].y } else { places[i].x }) * 1.0e9).to_i64() })
+            let part: f64 = 0.0
+            for k in 1..row.len() {
+                part += weights[row[k - 1]] / sum
+                let (one, two) = if down { (longish(b.2, b.3 * part), longish(b.2, b.3 * (1.0 - part))) } else { (longish(b.2 * part, b.3), longish(b.2 * (1.0 - part), b.3)) }
+                // One on its own stays as long as it is now. More can still be cut the other way.
+                let cost = std.f64.max(if k == 1 { one * one } else { one }, if k + 1 == row.len() { two * two } else { two })
+                if cost < least { least = cost; cut = part; flat = down; many = k; best = row.clone() }
+            }
+        }
+        if best.len() == 0 { best = ids.clone() }
+        let (a, z): (Vec<u64>, Vec<u64>) = ([], [])
+        for k in 0..best.len() { if k < many { a.push(best[k]) } else { z.push(best[k]) } }
+        if flat {
+            open.push((a, (b.0, b.1, b.2, b.3 * cut))); open.push((z, (b.0, b.1 + b.3 * cut, b.2, b.3 * (1.0 - cut))))
+        } else {
+            open.push((a, (b.0, b.1, b.2 * cut, b.3))); open.push((z, (b.0 + b.2 * cut, b.1, b.2 * (1.0 - cut), b.3)))
+        }
+    }
+    out
+}
+
+pub fn box_form(b: (f64, f64, f64, f64)) -> Form {
+    let (hx, hy) = (b.2 / 2.0 * GRID_SHARE, b.3 / 2.0 * GRID_SHARE)
+    let r = std.f64.min(hx, hy)
+    if r <= 0.0 { return Form { at: Spot { x: b.0 + b.2 / 2.0, y: b.1 + b.3 / 2.0, r: 0.0 }, sides: box_sides(1.0, 1.0) } }
+    Form { at: Spot { x: b.0 + b.2 / 2.0, y: b.1 + b.3 / 2.0, r }, sides: box_sides(hx / r, hy / r), ext: Pt { x: hx / r, y: hy / r }, full: b.2 * b.3 }
+}
+
+/// A corner of a cell, with what's on the other side of the line that starts there.
+@derive(Copy)
+struct Corner { at: Pt, next: u64 }
+
+/// How wide everything is for its height when cells have straight sides: as a window.
+priv const WIDE_BOX: f64 = 1.6
+/// Half the width and height of that, as big as the round cells with the room they need.
+pub fn box_for(half: Pt) -> Pt { let high = std.f64.sqrt(half.x * half.y / WIDE_BOX); Pt { x: high * WIDE_BOX, y: high } }
+pub fn corners_for(box: Pt) -> Vec<Pt> { [Pt { x: -box.x, y: -box.y }, Pt { x: box.x, y: -box.y }, Pt { x: box.x, y: box.y }, Pt { x: -box.x, y: box.y }] }
+/// Places for circles in there. They still don't touch.
+pub fn into_box(all: Vec<Spot>, half: Pt) -> Vec<Spot> {
+    let to = box_for(half)
+    let (kx, ky) = (to.x / half.x, to.y / half.y)
+    [Spot { x: p.x * kx, y: p.y * ky, r: p.r * std.f64.min(kx, ky) } for p in all]
+}
+
+/// What's outside of all cells.
+priv const OUTSIDE: u64 = 0xFFFF_FFFF
+
+priv fn square(r: f64) -> Vec<Corner> {
+    [Corner { at: Pt { x: -r, y: -r }, next: OUTSIDE }, Corner { at: Pt { x: r, y: -r }, next: OUTSIDE }, Corner { at: Pt { x: r, y: r }, next: OUTSIDE }, Corner { at: Pt { x: -r, y: r }, next: OUTSIDE }]
+}
+
+/// Takes away what's further than `c` in the direction `a`,`b`.
+priv fn slice(mut all: Vec<Corner>, a: f64, b: f64, c: f64, next: u64) {
+    let any = false
+    for k in all { if k.at.x * a + k.at.y * b > c { any = true; break } }
+    if !any { return }
+    let out: Vec<Corner> = Vec.with_capacity(all.len() + 1)
+    for i in 0..all.len() {
+        let (p, q) = (all[i], all[if i + 1 == all.len() { 0 } else { i + 1 }])
+        let (dp, dq) = (p.at.x * a + p.at.y * b - c, q.at.x * a + q.at.y * b - c)
+        if dp <= 0.0 { out.push(p) }
+        if (dp <= 0.0) == (dq <= 0.0) { continue }
+        let t = dp / (dp - dq)
+        out.push(Corner { at: Pt { x: p.at.x + (q.at.x - p.at.x) * t, y: p.at.y + (q.at.y - p.at.y) * t }, next: if dp <= 0.0 { next } else { p.next } })
+    }
+    all = move out
+}
+
+/// The area and the middle of a shape.
+priv fn measure_of(all: Vec<Corner>) -> (f64, Pt) {
+    let (area, x, y) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..all.len() {
+        let (p, q) = (all[i].at, all[if i + 1 == all.len() { 0 } else { i + 1 }].at)
+        let k = p.x * q.y - q.x * p.y
+        area += k; x += (p.x + q.x) * k; y += (p.y + q.y) * k
+    }
+    if area <= 0.0 { return (0.0, Pt {}) }
+    (area / 2.0, Pt { x: x / (3.0 * area), y: y / (3.0 * area) })
+}
+
+/// Where the cells of a tissue are, sorted into squares, so each only looks at those around it.
+/// The few that reach much further than that are in a list of their own, which everyone looks at.
+struct Yard { x: f64, y: f64, step: f64, w: u64, h: u64, first: Vec<u64>, ids: Vec<u64>, heaviest: f64, big: Vec<u64> }
+
+priv fn yard_of(at: Vec<Pt>, weight: Vec<f64>, low: Pt, high: Pt) -> Yard {
+    let step = std.f64.max(1.0e-12, std.f64.sqrt((high.x - low.x) * (high.y - low.y) / at.len().to_f64()) * 1.3)
+    let (w, h) = (std.f64.ceil((high.x - low.x) / step).to_u64() + 1, std.f64.ceil((high.y - low.y) / step).to_u64() + 1)
+    let y = Yard { x: low.x, y: low.y, step, w, h, first: Vec.filled(w * h + 1, 0u64), ids: [], heaviest: -std.f64.INFINITY, big: [] }
+    let much: f64 = 0.0
+    for w in weight { much += w }
+    much = much / at.len().to_f64() + step * step
+    for i in 0..at.len() { if weight[i] > much { y.big.push(i) } else { y.first[y.slot(at[i]) + 1] += 1 } }
+    for i in 0..w * h { y.first[i + 1] += y.first[i] }
+    y.ids = Vec.filled(at.len() - y.big.len(), 0u64)
+    let next = y.first.clone()
+    for i in 0..at.len() { if weight[i] > much { continue }; let k = y.slot(at[i]); y.ids[next[k]] = i; next[k] += 1; y.heaviest = std.f64.max(y.heaviest, weight[i]) }
+    y
+}
+priv fn Yard.slot(y: Yard, p: Pt) -> u64 { let (i, k) = y.square_of(p); k * y.w + i }
+priv fn Yard.square_of(y: Yard, p: Pt) -> (u64, u64) {
+    (std.num.min(y.w - 1, std.f64.max(0.0, (p.x - y.x) / y.step).to_u64()), std.num.min(y.h - 1, std.f64.max(0.0, (p.y - y.y) / y.step).to_u64()))
+}
+
+/// The part of `around` that's nearer to `me` than to any other, where heavy ones reach further.
+priv fn cell_of(me: u64, at: Vec<Pt>, weight: Vec<f64>, y: Yard, around: Vec<Corner>) -> Vec<Corner> {
+    let (p, w) = (at[me], weight[me])
+    let out: Vec<Corner> = Vec.with_capacity(12)
+    for c in around { out.push(Corner { at: Pt { x: c.at.x - p.x, y: c.at.y - p.y }, next: c.next }) }
+    let far = corners_reach(out)
+    for o in y.big { if o != me { if !bite(mut out, mut far, p, w, at[o], weight[o], o) { return out } } }
+    let (i, k) = y.square_of(p)
+    for ring in 0..std.num.max(y.w, y.h) {
+        if ring > 1 {
+            // Whoever is this far away can't take anything from it any more.
+            let near = (ring - 1).to_f64() * y.step
+            let more = w - y.heaviest
+            if (if more > near * near { std.f64.sqrt(more) } else { (near * near + more) / (2.0 * near) }) >= far { break }
+        }
+        for b in (if k > ring { k - ring } else { 0 })..std.num.min(y.h, k + ring + 1) {
+            let whole = b + ring == k || b == k + ring
+            for a in (if i > ring { i - ring } else { 0 })..std.num.min(y.w, i + ring + 1) {
+                if !whole && a + ring != i && a != i + ring { continue }
+                let slot = b * y.w + a
+                for n in y.first[slot]..y.first[slot + 1] {
+                    let o = y.ids[n]
+                    if o != me { if !bite(mut out, mut far, p, w, at[o], weight[o], o) { return out } }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How far its corners are from where it is.
+priv fn corners_reach(all: Vec<Corner>) -> f64 {
+    let far: f64 = 0.0
+    for c in all { far = std.f64.max(far, c.at.x * c.at.x + c.at.y * c.at.y) }
+    std.f64.sqrt(far)
+}
+
+/// Takes away what's `o`'s. False when nothing is left.
+priv fn bite(mut all: Vec<Corner>, mut far: f64, p: Pt, w: f64, q: Pt, v: f64, o: u64) -> bool {
+    let (dx, dy) = (q.x - p.x, q.y - p.y)
+    let d = std.f64.sqrt(dx * dx + dy * dy)
+    if d < 1.0e-12 { return true }
+    let c = (d * d + w - v) / (2.0 * d)
+    if c >= far { return true }
+    slice(mut all, dx / d, dy / d, c, o)
+    far = corners_reach(all)
+    all.len() > 0
+}
+
+/// How often the cells of a tissue move to the middle of the room they got, and how often each time their sizes
+/// are put right: not at all
+/// until the first `LOOSE` moves filled the empty places, roughly while they still move, and then for good.
+priv const SHIFTS: u64 = 6
+priv const LOOSE: u64 = 3
+priv const ROUGH: u64 = 2
+priv const ROUNDS: u64 = 12
+
+/// The cells for some weights: how big each is, where its middle is, what's around it and how much goes over to that for each
+/// bit of weight, and how big a circle fits around the middle.
+struct Laid { area: Vec<f64>, mid: Vec<Pt>, first: Vec<u64>, other: Vec<u64>, much: Vec<f64>, fits: Vec<f64>, least: f64 }
+
+priv fn lay_cells(at: Vec<Pt>, weight: Vec<f64>, want: Vec<f64>, low: Pt, high: Pt, room: Vec<Corner>) -> Laid {
+    let n = at.len()
+    let y = yard_of(at, weight, low, high)
+    let out = Laid { area: Vec.with_capacity(n), mid: Vec.with_capacity(n), first: [0], other: [], much: [], fits: Vec.with_capacity(n), least: std.f64.INFINITY }
+    for i in 0..n {
+        let c = cell_of(i, at, weight, y, room)
+        let (area, to) = measure_of(c)
+        let fits = std.f64.INFINITY
+        for k in 0..c.len() {
+            let (a, b) = (c[k].at, c[if k + 1 == c.len() { 0 } else { k + 1 }].at)
+            let long = std.f64.hypot(b.x - a.x, b.y - a.y)
+            if long < 1.0e-12 { continue }
+            fits = std.f64.min(fits, ((a.x - to.x) * (b.y - a.y) - (a.y - to.y) * (b.x - a.x)) / long)
+            if c[k].next == OUTSIDE { continue }
+            let o = at[c[k].next]
+            out.other.push(c[k].next)
+            out.much.push(long / (2.0 * std.f64.hypot(o.x - at[i].x, o.y - at[i].y)))
+        }
+        out.area.push(area)
+        out.mid.push(Pt { x: at[i].x + to.x, y: at[i].y + to.y })
+        out.first.push(out.other.len())
+        out.fits.push(if area > 0.0 { std.f64.max(0.0, fits) } else { 0.0 })
+        out.least = std.f64.min(out.least, area / want[i])
+    }
+    out
+}
+
+/// A tissue on its way, for doing it a bit at a time.
+pub struct Dough {
+    room: Vec<Corner> = []
+    all: f64 = 0.0
+    low: Pt = Pt {}
+    high: Pt = Pt {}
+    want: Vec<f64> = []
+    weight: Vec<f64> = []
+    at: Vec<Pt> = []
+    clan: Vec<u64> = []
+    now: Laid = Laid { area: [], mid: [], first: [], other: [], much: [], fits: [], least: 0.0 }
+    /// What the weights should become, and how much of that is tried next.
+    more: Vec<f64> = []
+    part: f64 = 1.0
+    floor: f64 = 0.0
+    shift: u64 = 0
+    round: u64 = 0
+    pub done: bool = false
+}
+
+/// Fills the shape with these corners with one cell for each of `start`, which are circles that don't overlap. Their areas are
+/// what the sizes go by, and each stays as near to where it was as it can. `clan` says which of them belong together.
+pub fn tissue(around: Vec<Pt>, start: Vec<Spot>, clan: Vec<u64>) -> Vec<Form> {
+    let d = knead(around, start, clan)
+    while !d.done { d.step() }
+    d.forms()
+}
+
+pub fn knead(around: Vec<Pt>, start: Vec<Spot>, clan: Vec<u64>) -> Dough {
+    let n = start.len()
+    let d = Dough { clan: clan.clone(), low: Pt { x: std.f64.INFINITY, y: std.f64.INFINITY }, high: Pt { x: -std.f64.INFINITY, y: -std.f64.INFINITY } }
+    for p in around { d.room.push(Corner { at: p, next: OUTSIDE }) }
+    let (all, mid) = measure_of(d.room)
+    d.all = all
+    if n == 0 || all <= 0.0 { d.done = true; return d }
+    for p in around { d.low = Pt { x: std.f64.min(d.low.x, p.x), y: std.f64.min(d.low.y, p.y) }; d.high = Pt { x: std.f64.max(d.high.x, p.x), y: std.f64.max(d.high.y, p.y) } }
+    let total: f64 = 0.0
+    for k in start { total += k.r * k.r }
+    for i in 0..n {
+        d.want.push(start[i].r * start[i].r / total * all)
+        // A circle that touches no other is always inside the cell around it, so everyone has one to begin with.
+        d.weight.push(start[i].r * start[i].r)
+        // No two in one place, and none outside.
+        let (turn, off) = (i.to_f64() * 2.399963, 1.0e-6 * (d.high.x - d.low.x))
+        let p = Pt { x: start[i].x + std.f64.cos(turn) * off, y: start[i].y + std.f64.sin(turn) * off }
+        for _k in 0..40 { if inside_of(d.room, p) { break }; p = Pt { x: p.x + (mid.x - p.x) * 0.1, y: p.y + (mid.y - p.y) * 0.1 } }
+        d.at.push(p)
+    }
+    d.settle()
+    d
+}
+
+priv fn Dough.lay(d: Dough, weight: Vec<f64>) -> Laid { lay_cells(d.at, weight, d.want, d.low, d.high, d.room) }
+/// Starts over from where the cells are now.
+priv fn Dough.settle(mut d: Dough) { d.now = d.lay(d.weight); d.floor = std.f64.min(0.5, d.now.least * 0.5); d.round = 0; d.aim() }
+
+/// Works out how the weights have to change, or goes on when the sizes are right.
+priv fn Dough.aim(mut d: Dough) {
+    let short: Vec<f64> = Vec.with_capacity(d.want.len())
+    let worst: f64 = 0.0
+    for i in 0..d.want.len() { short.push(d.want[i] - d.now.area[i]); worst = std.f64.max(worst, std.f64.abs(short[i]) / d.want[i]) }
+    if worst < (if d.shift == SHIFTS { 0.02 } else { 0.25 }) || d.round >= (if d.shift == SHIFTS { ROUNDS } else if d.shift < LOOSE { 0 } else { ROUGH }) { d.more = []; return }
+    d.more = evened(d.now.first, d.now.other, d.now.much, short)
+    d.part = 1.0
+}
+
+/// Does a bit more of it: lays all cells once.
+pub fn Dough.step(mut d: Dough) {
+    if d.done { return }
+    if d.more.len() == 0 {
+        if d.shift >= SHIFTS || d.now.least <= 0.0 { d.done = true; return }
+        d.shift += 1
+        // The circles that fit into the cells don't overlap either.
+        for i in 0..d.at.len() { d.at[i] = d.now.mid[i]; d.weight[i] = d.now.fits[i] * d.now.fits[i] }
+        d.settle()
+        return
+    }
+    // As far as it goes without anyone getting too small.
+    let next: Vec<f64> = Vec.with_capacity(d.want.len())
+    for i in 0..d.want.len() { next.push(d.weight[i] + d.more[i] * d.part) }
+    let then = d.lay(next)
+    if then.least >= d.floor && then.least > 0.0 { d.weight = move next; d.now = move then; d.round += 1; d.aim() }
+    else { d.part *= 0.5; if d.part < 0.01 { d.more = [] } }
+}
+
+/// The cells as they are now.
+pub fn Dough.forms(d: Dough) -> Vec<Form> {
+    let n = d.at.len()
+    let out: Vec<Form> = []
+    if n == 0 { return out }
+    let (at, weight, clan, room, all) = (d.at.clone(), d.weight.clone(), d.clan.clone(), d.room.clone(), d.all)
+    let y = yard_of(at, weight, d.low, d.high)
+    let usual = std.f64.sqrt(all / n.to_f64() / PI)
+    for i in 0..n {
+        let c = cell_of(i, at, weight, y, room)
+        let (area, to) = measure_of(c)
+        let here = Pt { x: at[i].x + to.x, y: at[i].y + to.y }
+        if area <= 0.0 { out.push(Form { at: Spot { x: here.x, y: here.y, r: 0.0 }, sides: box_sides(1.0, 1.0) }); continue }
+        // Small cells are closer together.
+        let own = std.f64.sqrt(area / PI)
+        let lines: Vec<(f64, f64, f64)> = []
+        let r = std.f64.INFINITY
+        for k in 0..c.len() {
+            let (a, b) = (c[k].at, c[if k + 1 == c.len() { 0 } else { k + 1 }].at)
+            let long = std.f64.hypot(b.x - a.x, b.y - a.y)
+            if long < own * 1.0e-6 { continue }
+            let (nx, ny) = ((b.y - a.y) / long, (a.x - b.x) / long)
+            let gap = (if c[k].next != OUTSIDE && clan[c[k].next] != clan[i] { BORDER } else { SEAM }) * std.f64.min(own, usual)
+            let d = (a.x - to.x) * nx + (a.y - to.y) * ny - gap / 2.0
+            r = std.f64.min(r, d)
+            lines.push((nx, ny, d))
+        }
+        if r <= own * 0.02 { out.push(Form { at: Spot { x: here.x, y: here.y, r: own * 0.02 }, sides: box_sides(1.0, 1.0) }); continue }
+        out.push(Form { at: Spot { x: here.x, y: here.y, r }, sides: [Quad { a: l.0.to_f32(), b: l.1.to_f32(), c: (l.2 / r).to_f32() } for l in lines], ext: ext_of(c, to, r), full: area })
+    }
+    out
+}
+
+/// How much more weight everyone needs so that each gets what it's `short` of, when all change at once. Its neighbours are
+/// `other` from `first`, and `much` is what goes over from one to the other for each bit of weight between them.
+priv fn evened(first: Vec<u64>, other: Vec<u64>, much: Vec<f64>, short: Vec<f64>) -> Vec<f64> {
+    let n = short.len()
+    let x: Vec<f64> = Vec.filled(n, 0.0f64)
+    let whole: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { let sum: f64 = 1.0e-12; for k in first[i]..first[i + 1] { sum += much[k] }; whole.push(sum) }
+    let left = short.clone()
+    let (way, pull): (Vec<f64>, Vec<f64>) = ([], Vec.filled(n, 0.0f64))
+    let size: f64 = 0.0
+    for i in 0..n { way.push(left[i] / whole[i]); size += left[i] * way[i] }
+    let goal = size * 1.0e-6
+    for _round in 0..60 {
+        if size <= goal { break }
+        let along_ = 0.0f64
+        for i in 0..n {
+            let sum = whole[i] * way[i]
+            for k in first[i]..first[i + 1] { sum -= much[k] * way[other[k]] }
+            pull[i] = sum
+            along_ += sum * way[i]
+        }
+        if along_ <= 0.0 { break }
+        let step = size / along_
+        let next: f64 = 0.0
+        for i in 0..n { x[i] += step * way[i]; left[i] -= step * pull[i]; next += left[i] * left[i] / whole[i] }
+        let keep = next / size
+        for i in 0..n { way[i] = left[i] / whole[i] + keep * way[i] }
+        size = next
+    }
+    x
+}
+
+/// How far corners are to the sides and up or down, in units of `r`.
+priv fn ext_of(all: Vec<Corner>, mid: Pt, r: f64) -> Pt {
+    let out = Pt { x: 1.0, y: 1.0 }
+    for c in all { out.x = std.f64.max(out.x, std.f64.abs(c.at.x - mid.x) / r); out.y = std.f64.max(out.y, std.f64.abs(c.at.y - mid.y) / r) }
+    out
+}
+
+priv fn inside_of(all: Vec<Corner>, p: Pt) -> bool {
+    for i in 0..all.len() {
+        let (a, b) = (all[i].at, all[if i + 1 == all.len() { 0 } else { i + 1 }].at)
+        if (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) <= 0.0 { return false }
+    }
+    true
+}

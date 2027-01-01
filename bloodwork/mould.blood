@@ -1,0 +1,223 @@
+/// Cells as rectangles or as a tissue. They keep their round arrangement, and go over from that to the other shape and back.
+namespace bloodwork
+
+/// How much of a cell what's in it takes, so its own edge stays visible. The same everywhere, so areas at one depth compare.
+priv const GRID_INSIDE: f64 = 0.965
+priv const TISSUE_INSIDE: f64 = 0.94
+/// The share of a cluster's rectangle its projects take.
+priv const CLAN_SHARE: f64 = 0.975
+
+/// Where the cells of one folder are when they aren't round, and where they were before.
+pub struct Shaped {
+    key: u64 = 0
+    pub forms: Vec<Form> = []
+    was: Vec<Spot> = []
+    /// A tissue that isn't finished yet, and what it's for.
+    dough: Option<Dough> = .None
+    kneads: u64 = 0
+}
+
+/// Which shape a setting from -1 to 1 goes towards.
+pub fn packing_of(form: f64) -> Packing { if form < 0.0 { .Grid } else if form > 0.0 { .Tissue } else { .Round } }
+pub fn softness(form: f64) -> f64 { if form < 0.0 { GRID_SOFT } else { TISSUE_SOFT } }
+/// An open cell has tighter corners, so what's in it doesn't stick out. The shader has the same.
+priv fn softness_in(form: f64, open: f64) -> f64 { softness(form) + ((if form < 0.0 { 0.10 } else { 0.19 }) - softness(form)) * open }
+
+priv fn stirred_in(h: u64, n: u64) -> u64 { (h ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15u64).rotate_left(23) }
+priv fn key_of(way: Packing, sides: Vec<Quad>) -> u64 {
+    let h = stirred_in(if way == .Grid { 7 } else { 11 }, sides.len())
+    for s in sides { for x in [s.a, s.b, s.c] { h = stirred_in(h, std.f64.max(0.0, (x.to_f64() + 4096.0) * 1.0e5).to_u64()) } }
+    h
+}
+
+/// Rectangles for `weights` in a box, about where `places` has them. Those of a clan are together in one of their own.
+pub fn boxes_of(weights: Vec<f64>, places: Vec<Pt>, clans: Vec<u64>, half: Pt) -> Vec<Form> {
+    let n = weights.len()
+    let out: Vec<Form> = []
+    for _i in 0..n { out.push(Form {}) }
+    let many: u64 = 1
+    for c in clans { many = std.num.max(many, c + 1) }
+    let (sums, mids): (Vec<f64>, Vec<Pt>) = (Vec.filled(many, 0.0f64), Vec.filled(many, Pt { x: 0.0, y: 0.0 }))
+    let mine: Vec<Vec<u64>> = []
+    for _c in 0..many { mine.push([]) }
+    for i in 0..n {
+        let w = weights[i]
+        if w <= 0.0 { continue }
+        let c = if clans.len() == n { clans[i] } else { 0 }
+        sums[c] += w; mids[c].x += places[i].x * w; mids[c].y += places[i].y * w
+        mine[c].push(i)
+    }
+    for c in 0..many { if sums[c] > 0.0 { mids[c].x /= sums[c]; mids[c].y /= sums[c] } }
+    let boxes = treemap(sums, mids, -half.x, -half.y, half.x * 2.0, half.y * 2.0)
+    let part = if many > 1 { CLAN_SHARE } else { 1.0 }
+    for c in 0..many {
+        let b = boxes[c]
+        let (w, h) = (b.2 * part, b.3 * part)
+        let inner = treemap([weights[i] for i in mine[c]], [places[i] for i in mine[c]], b.0 + (b.2 - w) / 2.0, b.1 + (b.3 - h) / 2.0, w, h)
+        for q in 0..mine[c].len() { out[mine[c][q]] = box_form(inner[q]) }
+    }
+    out
+}
+
+/// What's inside a cell with these sides.
+priv fn filled(way: Packing, kids: Vec<Kid>, sides: Vec<Quad>) -> Vec<Form> {
+    if way == .Grid {
+        let to = reach_of(sides)
+        return boxes_of([std.f64.max(0.0, k.weight.to_f64()) for k in kids], [Pt { x: k.spot.x, y: k.spot.y } for k in kids], [], Pt { x: to.x * GRID_INSIDE, y: to.y * GRID_INSIDE })
+    }
+    let d = dough_of(kids, sides)
+    while !d.done { d.step() }
+    d.forms()
+}
+priv fn dough_of(kids: Vec<Kid>, sides: Vec<Quad>) -> Dough {
+    let around = [Pt { x: p.x * TISSUE_INSIDE, y: p.y * TISSUE_INSIDE } for p in corners_of(sides)]
+    knead(around, [Spot { x: k.spot.x * TISSUE_INSIDE, y: k.spot.y * TISSUE_INSIDE, r: k.spot.r * TISSUE_INSIDE } for k in kids], Vec.filled(kids.len(), 0u64))
+}
+
+/// The same as `fit`, but stops at `until` and goes on the next time. True once it fits.
+pub fn Shaped.fit_by(mut s: Shaped, way: Packing, kids: Vec<Kid>, sides: Vec<Quad>, until: u64) -> bool {
+    if s.fits(way, kids.len(), sides) { return true }
+    if way != .Tissue { s.fit(way, kids, sides); return true }
+    let key = key_of(way, sides)
+    if s.kneads != key || s.dough is .None { if std.perf.now_ns() >= until { return false }; s.kneads = key; s.dough = .Some(dough_of(kids, sides)) }
+    let .Some(d) = std.mem.take(mut s.dough) else { return false }
+    while !d.done && std.perf.now_ns() < until { d.step() }
+    if !d.done { s.dough = .Some(d); return false }
+    s.forms = d.forms()
+    s.key = key
+    if s.was.len() != kids.len() { s.was = [] }
+    true
+}
+
+/// Makes sure the cells of `kids` have a shape that fits a parent with these sides.
+pub fn Shaped.fit(mut s: Shaped, way: Packing, kids: Vec<Kid>, sides: Vec<Quad>) {
+    let key = key_of(way, sides)
+    if s.key == key && s.forms.len() == kids.len() { return }
+    s.forms = filled(way, kids, sides)
+    s.key = key
+    if s.was.len() != kids.len() { s.was = [] }
+}
+
+/// Whether that has been worked out.
+pub fn Shaped.fits(s: Shaped, way: Packing, many: u64, sides: Vec<Quad>) -> bool { s.forms.len() == many && s.key == key_of(way, sides) }
+
+/// Takes over where the cells were from the arrangement before this one. `from` has its place there for each, or NOWHERE.
+pub fn Shaped.comes_from(mut s: Shaped, old: Shaped, from: Vec<u64>, part: f64) {
+    s.was = []
+    if old.forms.len() == 0 { return }
+    for i in from { s.was.push(if i < old.forms.len() { old.at(i, part) } else { Spot {} }) }
+}
+
+/// Where cell `i` is, `part` of the way from where it was.
+pub fn Shaped.at(s: Shaped, i: u64, part: f64) -> Spot {
+    let to = s.forms[i].at
+    if part >= 1.0 || i >= s.was.len() { return to }
+    between(if s.was[i].r > 0.0 { s.was[i] } else { Spot { x: to.x, y: to.y, r: 0.0 } }, to, part)
+}
+
+/// Between its round place and the other one.
+pub fn Shaped.seat(s: Shaped, form: f64, round: Spot, i: u64, part: f64) -> Spot {
+    if form == 0.0 || i >= s.forms.len() { return round }
+    between(round, s.at(i, part), std.f64.abs(form))
+}
+
+/// How far a cell reaches, and how far straight to the sides and up, for its name. In units of its radius.
+pub fn Shaped.sizes(s: Shaped, form: f64, i: u64) -> (Pt, Pt) {
+    if form == 0.0 || i >= s.forms.len() { return (Pt { x: 1.0, y: 1.0 }, Pt { x: 1.0, y: 1.0 }) }
+    let (t, to) = (std.f64.abs(form), reach_of(s.forms[i].sides))
+    (s.forms[i].ext, Pt { x: 1.0 + (to.x - 1.0) * t, y: 1.0 + (to.y - 1.0) * t })
+}
+
+/// Adds the sides of cell `i`, and says how many those are.
+pub fn Shaped.add_sides(s: Shaped, form: f64, i: u64, mut out: Vec<Quad>) -> u32 {
+    if form == 0.0 || i >= s.forms.len() { return 0u32 }
+    for q in s.forms[i].sides { out.push(q) }
+    s.forms[i].sides.len().to_u32()
+}
+pub fn Shaped.sides_at(s: Shaped, form: f64, i: u64) -> Vec<Quad> { if form == 0.0 || i >= s.forms.len() { [] } else { s.forms[i].sides.clone() } }
+
+/// Whether a point is on a cell, as the shader draws it.
+pub fn DiskMap.is_on(m: DiskMap, d: Drawn, x: f64, y: f64) -> bool {
+    let (px, py) = ((x - d.x) / d.r, (y - d.y) / d.r)
+    if m.form == 0.0 || d.sides == 0u32 { return px * px + py * py <= 1.0 }
+    if std.f64.abs(px) > d.ext.x || std.f64.abs(py) > d.ext.y { return false }
+    let t = std.f64.abs(m.form)
+    let flat = inside_by(m.sides.view_of()[d.side.to_u64()..(d.side + d.sides).to_u64()], softness_in(m.form, d.open), px, py)
+    (1.0 - std.f64.hypot(px, py)) * (1.0 - t) + flat * t >= 0.0
+}
+
+/// Works out the other shape of the outermost cells: `rounds` are their usual places, and those not `kept` aren't there.
+/// `ready` is the tissue when it's known. A big one takes a few frames. True when they changed.
+pub fn DiskMap.mould_tops(mut m: DiskMap, way: Packing, rounds: Vec<Spot>, clans: Vec<u64>, kept: Vec<bool>, ready: Vec<Form>) -> bool {
+    if way == .Round || rounds.len() != m.tops.len() || rounds.len() == 0 { return false }
+    let n = rounds.len()
+    let key = stirred_in(stirred_in(key_of(way, []), n), (m.half.x * 1.0e7).to_u64())
+    let all = true
+    for i in 0..n { let there = i >= kept.len() || kept[i]; if !there { all = false }; key = stirred_in(key, m.tops[i].id.to_u64() * 2 + (if there { 1 } else { 0 })) }
+    if m.tops_shape.key == key && m.tops_shape.forms.len() == n { m.kneaded = .None; return false }
+    let some: Vec<u64> = []
+    for i in 0..n { if i >= kept.len() || kept[i] { some.push(i) } }
+    let made: Vec<Form> = []
+    if way == .Grid { made = boxes_of([std.f64.max(0.0, m.tops[i].weight.to_f64()) for i in some], [Pt { x: rounds[i].x, y: rounds[i].y } for i in some], if clans.len() == n { [clans[i] for i in some] } else { [] }, box_for(m.half)) }
+    else if all && ready.len() == n { made = ready.clone() }
+    else {
+        if m.kneading != key || m.kneaded is .None {
+            m.kneading = key
+            m.kneaded = .Some(knead(corners_for(box_for(m.half)), into_box([rounds[i] for i in some], m.half), if clans.len() == n { [clans[i] for i in some] } else { Vec.filled(some.len(), 0u64) }))
+        }
+        let from = std.perf.now_ns()
+        let .Some(d) = std.mem.take(mut m.kneaded) else { return false }
+        while !d.done && (m.now == 0 || std.perf.now_ns() - from < KNEAD_NS) { d.step() }
+        if !d.done { m.kneaded = .Some(d); m.pending = true; return false }
+        made = d.forms()
+    }
+    let part = m.along_(m.tops_turned, TURN_NS)
+    let (old, same) = (m.tops_shape.forms.len() == n, m.tops_way == way)
+    let next = Shaped { key }
+    for _i in 0..n { next.forms.push(Form {}) }
+    for k in 0..some.len() { next.forms[some[k]] = made[k].clone() }
+    if old && same { for i in 0..n {
+        next.was.push(m.tops_shape.at(i, part))
+        // What a filter takes away fades where it is.
+        if next.forms[i].sides.len() == 0 { next.forms[i] = m.tops_shape.forms[i].clone() }
+    } }
+    m.tops_shape = move next
+    m.tops_way = way
+    m.tops_turned = if old && same { m.now } else { 0 }
+    true
+}
+priv const KNEAD_NS: u64 = 3_000_000
+
+/// Where outermost cell `i` is between its round place and the other one.
+pub fn DiskMap.top_seat(mut m: DiskMap, i: u64, round: Spot) -> Spot {
+    if m.form == 0.0 { return round }
+    let part = m.along_(m.tops_turned, TURN_NS)
+    m.tops_shape.seat(m.form, round, i, part)
+}
+pub fn DiskMap.top_sides(m: DiskMap, i: u64) -> Vec<Quad> { if i < m.tops_shape.forms.len() { m.tops_shape.forms[i].sides.clone() } else { [] } }
+
+/// Half the width and height of everything in the shape it has now.
+pub fn DiskMap.half_now(m: DiskMap) -> Pt {
+    if m.form == 0.0 { return m.half }
+    let (to, t) = (box_for(m.half), std.f64.abs(m.form))
+    Pt { x: m.half.x + (to.x - m.half.x) * t, y: m.half.y + (to.y - m.half.y) * t }
+}
+
+/// The sides of the whole disk, which has no cell of its own.
+pub fn DiskMap.whole_sides(m: DiskMap) -> Vec<Quad> { let to = box_for(m.half_to); box_sides(to.x, to.y) }
+
+/// The outline of a cell in some direction, in units of its radius, and which way it faces there. Both with y up.
+pub fn rim_of(sides: Vec<Quad>, soft: f64, angle: f64) -> (f64, f64) {
+    let far = rim_at(sides, soft, -angle)
+    let (x, y) = (std.f64.cos(angle) * far, -std.f64.sin(angle) * far)
+    let e = 1.0e-4
+    let (nx, ny) = (inside_by(sides, soft, x - e, y) - inside_by(sides, soft, x + e, y), inside_by(sides, soft, x, y - e) - inside_by(sides, soft, x, y + e))
+    (far, std.f64.atan2(-ny, nx))
+}
+
+/// Takes on a shape. The view of everything follows it.
+pub fn DiskMap.to_form(mut m: DiskMap, form: f64) {
+    let home = m.at_home()
+    m.form = form
+    if home { m.cam = m.home() }
+}

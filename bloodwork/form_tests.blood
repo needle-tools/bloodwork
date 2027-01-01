@@ -1,0 +1,104 @@
+namespace bloodwork
+
+priv fn extent_of(f: Form) -> f64 {
+    let (all, sum) = (corners_of(f.sides), 0.0f64)
+    for i in 0..all.len() { let (p, q) = (all[i], all[(i + 1) % all.len()]); sum += p.x * q.y - q.x * p.y }
+    sum / 2.0 * f.at.r * f.at.r
+}
+priv fn room(x: f64, y: f64) -> Vec<Pt> { [Pt { x: -x, y: -y }, Pt { x, y: -y }, Pt { x, y }, Pt { x: -x, y }] }
+priv fn near_to(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+test "rectangles are exactly as big as their sizes, however different those are" {
+    let sizes: Vec<f64> = [5.0e9, 2.0e9, 1.0e9, 4.0e8, 3.0e7, 3.0e7, 1000.0]
+    let all = treemap(sizes, pack([std.f64.sqrt(k) for k in sizes]).map({ p => Pt { x: p.x, y: p.y } }), -1.6, -1.0, 3.2, 2.0)
+    let sum: f64 = 0.0
+    for k in sizes { sum += k }
+    let whole = extent_of(box_form(all[0])) / sizes[0]
+    for i in 0..all.len() {
+        let b = all[i]
+        assert near_to(b.2 * b.3 / 6.4, sizes[i] / sum, 1.0e-9)
+        assert near_to(extent_of(box_form(b)) / sizes[i] / whole, 1.0, 1.0e-4)
+        assert b.0 >= -1.6 - 1.0e-9 && b.1 >= -1.0 - 1.0e-9 && b.0 + b.2 <= 1.6 + 1.0e-9 && b.1 + b.3 <= 1.0 + 1.0e-9
+        for k in 0..i { let o = all[k]; assert b.0 >= o.0 + o.2 - 1.0e-9 || o.0 >= b.0 + b.2 - 1.0e-9 || b.1 >= o.1 + o.3 - 1.0e-9 || o.1 >= b.1 + b.3 - 1.0e-9 }
+    }
+}
+
+test "nothing in a treemap is fine, and so are sizes of nothing" {
+    assert treemap([], [], 0.0, 0.0, 1.0, 1.0).len() == 0
+    assert treemap([0.0, 0.0], [Pt { x: 0.0, y: 0.0 }, Pt { x: 1.0, y: 0.0 }], 0.0, 0.0, 1.0, 1.0).len() == 2
+}
+
+test "rectangles stay about where the round cells are, and don't get long and thin" {
+    let radii: Vec<f64> = []
+    for i in 0..200u64 { radii.push(std.f64.sqrt(1.0 + 400.0 / (1.0 + i.to_f64()))) }
+    let round = pack(radii)
+    let all = treemap([r * r for r in radii], round.map({ p => Pt { x: p.x, y: p.y } }), -1.0, -1.0, 2.0, 2.0)
+    let (moved, long): (f64, u64) = (0.0, 0)
+    for i in 0..200 {
+        let b = all[i]
+        moved += std.f64.hypot(b.0 + b.2 / 2.0 - round[i].x, b.1 + b.3 / 2.0 - round[i].y) / 200.0
+        if std.f64.max(b.2 / b.3, b.3 / b.2) > 3.0 { long += 1 }
+    }
+    assert moved < 0.35
+    assert long < 20
+}
+
+test "the cells of a tissue fill the room, have the sizes they should and don't overlap" {
+    let (radii, sizes): (Vec<f64>, Vec<f64>) = ([], [])
+    for i in 0..120u64 { radii.push(std.f64.sqrt(1.0 + 40.0 / (1.0 + i.to_f64()))); sizes.push(radii[i] * radii[i]) }
+    let all = tissue(room(1.6, 1.0), pack(radii), Vec.filled(120, 0u64))
+    let (sum, got): (f64, f64) = (0.0, 0.0)
+    for k in sizes { sum += k }
+    for f in all { got += extent_of(f) }
+    assert got > 6.4 * 0.88 && got < 6.4
+    for i in 0..all.len() {
+        let share = all[i].full / 6.4 / (sizes[i] / sum)
+        assert share > 0.97 && share < 1.03
+        for k in 0..i {
+            let (a, b) = (all[i].clone(), all[k].clone())
+            assert inside_by(a.sides, 0.0, (b.at.x - a.at.x) / a.at.r, (b.at.y - a.at.y) / a.at.r) < 0.0
+        }
+    }
+}
+
+test "a tissue leaves more room between clusters" {
+    let all = tissue(room(0.9, 0.3), [Spot { x: -0.6, y: 0.0, r: 0.2 }, Spot { x: 0.0, y: 0.0, r: 0.2 }, Spot { x: 0.6, y: 0.0, r: 0.2 }], [0, 0, 1])
+    assert side_of(all[2], -1.0) - side_of(all[1], 1.0) > (side_of(all[1], -1.0) - side_of(all[0], 1.0)) * 2.0
+}
+priv fn side_of(f: Form, a: f64) -> f64 { f.at.x + a * reach_to(f, a) }
+priv fn reach_to(f: Form, a: f64) -> f64 { for s in f.sides { if s.a.to_f64() * a > 0.99 { return s.c.to_f64() * f.at.r } }; 0.0 }
+
+test "a tissue copes with one cell, and with many in one place" {
+    assert tissue(room(1.0, 1.0), [Spot { x: 0.0, y: 0.0, r: 1.0 }], [0]).len() == 1
+    let all = tissue(room(1.0, 1.0), Vec.filled(9, Spot { x: 5.0, y: 5.0, r: 0.1 }), Vec.filled(9, 0u64))
+    for f in all { assert f.at.r > 0.1 && std.f64.abs(f.at.x) < 1.0 }
+}
+
+test "the outline of a cell is where its inside ends" {
+    let sides = box_sides(2.0, 1.0)
+    assert near_to(rim_at(sides, 0.2, 0.0), 2.0, 1.0e-4) && near_to(rim_at(sides, 0.2, PI / 2.0), 1.0, 1.0e-4)
+    // Its corners are round.
+    let corner = rim_at(sides, 0.2, std.f64.atan2(1.0, 2.0))
+    assert corner < std.f64.hypot(2.0, 1.0) - 0.05 && corner > 2.0
+    let r = reach_of(sides)
+    assert near_to(r.x, 2.0, 1.0e-6) && near_to(r.y, 1.0, 1.0e-6)
+}
+
+test "how far inside a point is never changes by more than the way there" {
+    // Cells of a tissue have very short sides, too, which round corners leave out.
+    let radii: Vec<f64> = []
+    for i in 0..60u64 { radii.push(std.f64.sqrt(1.0 + 60.0 / (1.0 + i.to_f64()))) }
+    let worst: f64 = 0.0
+    for soft in [GRID_SOFT, 0.19, TISSUE_SOFT] { for f in tissue(room(1.6, 1.0), pack(radii), Vec.filled(60, 0u64)) {
+        for k in 0..40u64 {
+            let y = (k.to_f64() / 20.0 - 1.0) * f.ext.y * 1.1
+            let was = inside_by(f.sides, soft, -f.ext.x * 1.1, y)
+            for i in 1..400u64 {
+                let now = inside_by(f.sides, soft, (i.to_f64() / 200.0 - 1.0) * f.ext.x * 1.1, y)
+                worst = std.f64.max(worst, std.f64.abs(now - was) / (f.ext.x * 1.1 / 200.0))
+                was = now
+            }
+        }
+    } }
+    assert worst < 1.001
+}
