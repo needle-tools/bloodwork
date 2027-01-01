@@ -125,3 +125,23 @@ test "coming back after a very large build doesn't hold up the window" {
         let _ = Gate.into_inner(move live)
     }
 }
+
+test "a window waits a moment for a short step, and goes on without the lock during a long one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (held, gets_it) in [(2i64, true), (2_000, false)] {
+            let g = Gate.new(0u64)
+            let has = std.sync.Atomic.new(false)
+            let got = false
+            scope {
+                let other = fork { g.with { mut v => v += 1; has.store(true, std.sync.Ordering.Release); std.time.sleep(std.time.millis(held)) } }
+                while !has.load(std.sync.Ordering.Acquire) { std.time.sleep(std.time.nanos(20_000)) }
+                let from = std.perf.now_ns()
+                got = g.first_within(200_000_000, { mut v => v += 1 }) is .Some
+                if !gets_it { assert std.perf.now_ns() - from < 1_500_000_000 }
+                std.tasks.Task.join_ok(move other)
+            }
+            assert got == gets_it
+            let _ = Gate.into_inner(move g)
+        }
+    }
+}

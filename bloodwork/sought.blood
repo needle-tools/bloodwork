@@ -48,17 +48,17 @@ pub fn filter_chips(query: str) -> Vec<(str, bool, Msg)> {
     out
 }
 
-/// Adds what's in the folders below to each.
-pub fn Tree.sums_up(t: Tree, mut sums: Vec<i64>) {
-    if sums.len() != t.size() { return }
+/// Adds what's in the folders below to each. `ups` has the folder each one is in.
+pub fn sum_up_to(ups: Vec<u32>, mut sums: Vec<i64>) {
+    if sums.len() != ups.len() { return }
     // From the last to the first. A folder almost always comes after the one it's in, and when it doesn't, what it
     // has goes further up right away, to the first one that's still to come.
     let i = sums.len()
     while i > 0 {
         i -= 1
         let much = sums[i]
-        let at = t.up(i.to_u32())
-        while much != 0 && at != NONE { sums[at.to_u64()] += much; if at.to_u64() < i { break }; at = t.up(at) }
+        let at = ups[i]
+        while much != 0 && at != NONE { sums[at.to_u64()] += much; if at.to_u64() < i { break }; at = ups[at.to_u64()] }
     }
 }
 
@@ -66,28 +66,80 @@ pub fn Tree.sums_up(t: Tree, mut sums: Vec<i64>) {
 pub fn Tree.seek_files(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool, most: u64 = LISTED, naming: bool = true) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } { let desk = Desk {}; t.seek_files_on(query, l, now, home, light, most, naming, mut desk) }
 /// The same with what the last search worked with.
 pub fn Tree.seek_files_on(t: Tree, query: str, l: Lay, now: i64, home: str, light: bool, most: u64, naming: bool, mut desk: Desk) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
-    let began = std.perf.now_ns()
-    let out = Sought { query: query.clone(), early: !t.shelf.on || (naming && t.nameless() * 20 > t.live) }
+    let q = Quest.new(query, l, now, home, light, most)
+    q.early = !t.shelf.on || (naming && t.nameless() * 20 > t.live)
+    if !q.any { return q.nothing() }
+    std.mem.swap(mut q.hunt.desk, mut desk)
+    q.hunt.run(t, l)
+    let out = t.describe(q, l)
+    q.light_up(mut out)
+    std.mem.swap(mut q.hunt.desk, mut desk)
+    out
+}
+
+/// A search for files, with how what's found is shown.
+pub struct Quest { pub hunt: Hunt, pub any: bool, pub early: bool = false, query: str, folders: bool, by_change: bool, now: i64, home: str, light: bool, most: u64, began: u64 }
+pub fn Quest.new(query: str, l: Lay, now: i64, home: str, light: bool, most: u64) -> Quest needs { std.sys.Clock } {
     let w = Wish.read(query, now, home)
-    if !w.any() { return out }
     w.within = l.within.clone()
-    let h = t.hunt_on(w, if light { 0 } else if w.filters > 0 { most } else { 6 }, light, l, now, mut desk)
-    out.nearly = h.nearly; out.count = h.count; out.bytes = h.bytes; out.dir_count = h.dir_count
-    for c in h.hits {
+    Quest {
+        hunt: Hunt.new(w, if light { 0 } else if w.filters > 0 { most } else { 6 }, light, now), any: w.any(), query: query.clone(), folders: w.folders,
+        by_change: w.rank == .Newest || w.rank == .Oldest || w.since > 0 || w.until >= 0, now, home: home.clone(), light, most, began: std.perf.now_ns()
+    }
+}
+pub fn Quest.nothing(q: Quest) -> Sought { Sought { query: q.query.clone(), early: q.early } }
+
+/// What was found, as it's shown. Only while the index is as it was for the last step.
+pub fn Tree.describe(t: Tree, q: Quest, l: Lay) -> Sought needs { FileSys, std.sys.Clock } {
+    let (out, now) = (q.nothing(), q.now)
+    out.nearly = q.hunt.out.nearly; out.count = q.hunt.out.count; out.bytes = q.hunt.out.bytes; out.dir_count = q.hunt.out.dir_count
+    for c in q.hunt.out.hits {
         let path = t.catch_path(c)
         // What the order goes by.
-        let by_change = w.rank == .Newest || w.rank == .Oldest || w.since > 0 || w.until >= 0 || l.used[c.dir.to_u64()] == NEVER
-        let when = ", ${ago_text(if by_change { c.time } else { l.touched(c.dir, c.time, now) }, now)}"
-        out.files.push(Goal { name: name_part(path), about: about_it(path, home, "${size_text(c.size)}$when"), icon: file_look(path).0, go: .ShowFull(path) })
+        let when = ", ${ago_text(if q.by_change || l.used[c.dir.to_u64()] == NEVER { c.time } else { l.touched(c.dir, c.time, now) }, now)}"
+        out.files.push(Goal { name: name_part(path), about: about_it(path, q.home, "${size_text(c.size)}$when"), icon: file_look(path).0, go: .ShowFull(path) })
     }
-    for i in 0..std.num.min(h.dirs.len(), if w.folders { most } else { 4u64 }) {
-        let (id, path) = (h.dirs[i], path_str(t, h.dirs[i]))
+    for i in 0..std.num.min(q.hunt.out.dirs.len(), if q.folders { q.most } else { 4u64 }) {
+        let id = q.hunt.out.dirs[i]
+        let path = path_str(t, id)
         let used = l.used[id.to_u64()]
         let when = if used > NEVER { ", ${ago_text(used.to_i64(), now)}" } else { "" }
-        out.dirs.push(Goal { name: name_part(path), about: about_it(path, home, "${size_text(t.total(id))}$when"), icon: "folder", go: .GoThere(id) })
+        out.dirs.push(Goal { name: name_part(path), about: about_it(path, q.home, "${size_text(t.total(id))}$when"), icon: "folder", go: .GoThere(id) })
     }
-    if light && h.sifter is .Some(f) { let g = f.clone(); g.by = query.clone(); t.sums_up(mut g.sums); out.sifter = .Some(move g) }
-    out.took = (std.perf.now_ns() - began) / 1000
+    out.took = (std.perf.now_ns() - q.began) / 1000
+    out
+}
+/// Adds what the map needs to show only this.
+pub fn Quest.light_up(mut q: Quest, mut out: Sought) {
+    if !q.light { return }
+    let sifter = std.mem.take(mut q.hunt.out.sifter)
+    if sifter is .Some(f) { let g = f.clone(); g.by = q.query.clone(); sum_up_to(q.hunt.desk.ups, mut g.sums); out.sifter = .Some(move g) }
+}
+
+/// The same in short steps, so the window gets the index in between.
+pub fn seek_by_turns(live: Gate<Live>, query: str, mut l: Lay, now: i64, home: str, light: bool, most: u64, mut desk: Desk) -> Sought needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+    let q = Quest.new(query, l, now, home, light, most)
+    let (on, naming, alive) = live.with { mut v => (v.index.tree.shelf.on, v.naming, v.index.tree.live) }
+    q.early = !on
+    if on && naming { let u = Unnamed {}; by_turns(live, { mut v => v.index.tree.look_unnamed(mut u) }); q.early = u.ids.len() * 20 > alive }
+    if !q.any { return q.nothing() }
+    std.mem.swap(mut q.hunt.desk, mut desk)
+    let out = q.nothing()
+    loop {
+        let more = live.with { mut v =>
+            l.add_new(v.index.tree)
+            keep_up(mut l.rolls, v.index.tree.shelf.stocks)
+            let more = q.hunt.step(v.index.tree, l)
+            if !more { out = v.index.tree.describe(q, l) }
+            more
+        }
+        if !more { break }
+        q.hunt.think(l)
+        // `Gate` only puts the window first. Other threads need a moment to get their turn.
+        std.time.sleep(std.time.nanos(50_000))
+    }
+    q.light_up(mut out)
+    std.mem.swap(mut q.hunt.desk, mut desk)
     out
 }
 
@@ -135,14 +187,10 @@ pub fn run_seeker(live: Gate<Live>, study: Gate<Study>, home: str) needs { FileS
         // Which folders are full of other people's files, and which projects are in use, hardly changes.
         if stale { known = uses.clone() }
         if stale || lay.calm.len() == 0 { let rolls = std.mem.take(mut lay.rolls); lay = Lay {}; lay = lay_by_turns(live, known, today); lay.rolls = move rolls; calm_at = now }
-        let found: Option<Sought> = live.with { mut l =>
-            lay.add_new(l.index.tree)
-            keep_up(mut lay.rolls, l.index.tree.shelf.stocks)
-            lay.within = within.clone()
-            // Only the map waits for what it shows itself, whatever someone types next.
-            lay.turn = if light { .None } else { .Some(turn) }
-            if words == "" { .None } else { .Some(l.index.tree.seek_files_on(words, lay, today, home, light, most, l.naming, mut desk)) }
-        }
+        lay.within = within.clone()
+        // Only the map waits for what it shows itself, whatever someone types next.
+        lay.turn = if light { .None } else { .Some(turn) }
+        let found: Option<Sought> = if words == "" { .None } else { .Some(seek_by_turns(live, words, mut lay, today, home, light, most, mut desk)) }
         if found is .Some && !is_late(lay.turn) {
             study.with { mut s => std.mem.swap(mut s.sought, mut found) }
             DesktopSys.send('l')

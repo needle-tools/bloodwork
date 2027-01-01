@@ -34,7 +34,9 @@ test "what's lit up counts in every folder above it, whichever number a folder h
         sums = Vec.filled(t.size(), 0i64)
         let (a, c) = (t.locate(std.bytes.of_str("$dir/a")).0, t.locate(std.bytes.of_str("$dir/a/b/c")).0)
         sums[a.to_u64()] = 5; sums[c.to_u64()] = 7
-        t.sums_up(mut sums)
+        let ups: Vec<u32> = Vec.filled(t.size(), NONE)
+        t.fill_ups(0, mut ups)
+        sum_up_to(ups, mut sums)
         assert sums[0] == 12 && sums[a.to_u64()] == 12
         let listed = t.seek_files("kind:3d by:size", t.lay([], 0), 0, dir, false)
         assert listed.files.map({ f => f.name.clone() }) == ["two.glb", "one.glb"] && listed.files[1].about.starts_with("~/a/b/c, ")
@@ -177,4 +179,21 @@ test "a filter of the disk takes the place of the one before, and the rest stays
     // Every step is one that the search understands.
     for k in SIZES_SHOWN { if k.0 != "" { assert Wish.read(k.0, 1_000_000_000, "/Users/ada").filters == 1 } }
     for k in TIMES_SHOWN { if k.0 != "" { assert Wish.read(k.0, 1_000_000_000, "/Users/ada").filters == 1 } }
+}
+
+test "the app's search in steps lists the same as one in one go" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks, DiskSys, EventSys } { try { std.r#test.with_temp_dir("bloodwork-turns", |raw: str| {
+        let dir = tidy_path(raw)
+        for f in ["bread.txt", "oven/bread.glb", "oven/rye/loaf.glb"] { std.sys.Fs.make_dir_all(dir_part("$dir/$f"))?; std.sys.Fs.write_atomic("$dir/$f", Vec.filled(700u64, 1u8))? }
+        let live = Gate.new(Live { index: index_of(dir), place: Place {}, phase: .Live })
+        for q in ["bread", "kind:3d", "oven/", "", "braed"] { for light in [false, true] {
+            let (l, desk) = (live.with { mut v => v.index.tree.lay([], 0) }, Desk {})
+            let a = seek_by_turns(live, q, mut l, 0, dir, light, 50, mut desk)
+            let b = live.with { mut v => v.index.tree.seek_files(q, l, 0, dir, light, 50) }
+            assert a.count == b.count && a.bytes == b.bytes && a.nearly == b.nearly && a.early == b.early && a.dir_count == b.dir_count
+            assert a.files.map({ g => "${g.name}|${g.about}" }) == b.files.map({ g => "${g.name}|${g.about}" }) && a.dirs.map({ g => g.about.clone() }) == b.dirs.map({ g => g.about.clone() })
+            if a.sifter is .Some(f) { if b.sifter is .Some(g) { assert f.sums == g.sums } else { assert false } } else { assert b.sifter is .None }
+        } }
+        let _ = Gate.into_inner(move live)
+    })? } catch { std.sys.IoError { .. } => assert false } }
 }

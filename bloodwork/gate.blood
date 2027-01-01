@@ -52,3 +52,17 @@ pub fn Gate.try_first<T: ?Discard + std.Portable, R: ?Discard>(g: Gate<T>, body:
     if got is .Some(_) { g.due.store(0u32, std.sync.Ordering.Release) }
     move got
 }
+/// Locks from the window's thread, and gives up after `limit` nanoseconds. Like `try_first`, that reserves the lock for the next try.
+@inline
+pub fn Gate.first_within<T: ?Discard + std.Portable, R: ?Discard>(g: Gate<T>, limit: u64, body: (mut T) -> R from { body } fails E) -> Option<R> fails E {
+    let from = std.perf.now_ns()
+    g.due.store(1u32, std.sync.Ordering.Release)
+    loop {
+        match move g.inner.try_with(body)? {
+            .Some(r) => { g.due.store(0u32, std.sync.Ordering.Release); return .Some(move r) }
+            .None => {}
+        }
+        if std.perf.now_ns() - from >= limit { return .None }
+        let _ = g.bell.wait_timeout(ASIDE_NS)
+    }
+}

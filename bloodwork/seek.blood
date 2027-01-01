@@ -95,14 +95,13 @@ priv fn look_at_folders(t: Tree, ask: Vec<u8>) -> Vec<u32> needs { std.tasks.Tas
     out
 }
 
-/// The same for each name of a file, those in files first.
-priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: Option<u64>, rolls: Vec<Roll>, mut out: Vec<u32>) needs { FileSys, std.tasks.Tasks } {
-    fit_to(mut out, t.shelf.names(), 0u32)
+/// The same for the names of files `begin` to `end`, those in files first.
+priv fn look_at_files(t: Tree, ask: Vec<u8>, table: Vec<u64>, want: u64, turn: Option<u64>, rolls: Vec<Roll>, begin: u64, end: u64, mut out: Vec<u32>) needs { FileSys, std.tasks.Tasks } {
     let first_late = t.shelf.names_late()
-    std.tasks.par_for_chunks_mut(mut out, NAMES_AT_ONCE, { i, mut part =>
+    std.tasks.par_for_chunks_mut(mut out[begin..end], NAMES_AT_ONCE, { i, mut part =>
         if is_late(turn) { return }
         for q in 0..part.len { part[q] = 0u32 }
-        let from = i * NAMES_AT_ONCE
+        let from = begin + i * NAMES_AT_ONCE
         let to = from + part.len
         for q in 0..t.shelf.bases.len() {
             let b = t.shelf.bases[q]
@@ -187,27 +186,28 @@ priv fn Tree.ends_with(t: Tree, id: u32, steps: Vec<str>, n: u64) -> bool {
     true
 }
 
-/// What holds for each folder with all that's above it.
-priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16)>, calm: Vec<u8>, mut desk: Desk) needs { std.tasks.Tasks } {
-    let n = t.size()
-    let (m, all, ups, done) = (std.mem.take(mut desk.m), std.mem.take(mut desk.all), std.mem.take(mut desk.ups), std.mem.take(mut desk.done))
-    fit_to(mut m.dirs, n, 0u16); fit_to(mut m.near, n, 0u8); fit_to(mut m.own, n, 0u16); fit_to(mut all, n, 0u32); fit_to(mut ups, n, NONE); fit_to(mut done, n, false)
+/// Gives each folder what its own name says. A file gets something for a folder that fits, less than for its own name.
+priv fn Desk.mark_own(mut desk: Desk, look: Vec<u32>, top: u32, calm: Vec<u8>) needs { std.tasks.Tasks } {
+    let n = desk.ups.len()
+    let (m, all) = (std.mem.take(mut desk.m), std.mem.take(mut desk.all))
+    fit_to(mut m.near, n, 0u8); fit_to(mut m.own, n, 0u16)
     // Only a word with a path in it has these.
     if m.ready.len() > 0 { desk.ready = std.mem.take(mut m.ready) }
-    // What a name says goes to the folders that have it. A file gets something for a folder that fits, less than for its own name.
     if look.any({ x => x != 0u32 }) {
-        std.tasks.par_for_chunks_mut(mut all, FOLDERS_AT_ONCE, { i, mut part => t.fill_names(i * FOLDERS_AT_ONCE, mut part); for k in 0..part.len { part[k] = look[part[k].to_u64()] } })
+        std.tasks.par_for_chunks_mut(mut all, FOLDERS_AT_ONCE, { _i, mut part => for k in 0..part.len { part[k] = look[part[k].to_u64()] } })
         std.tasks.par_for_chunks_mut(mut m.own, FOLDERS_AT_ONCE, { i, mut part => for k in 0..part.len { part[k] = (all[i * FOLDERS_AT_ONCE + k] & 0xFFFFu32).to_u16() } })
         std.tasks.par_for_chunks_mut(mut m.near, FOLDERS_AT_ONCE, { i, mut part => for k in 0..part.len { let at = i * FOLDERS_AT_ONCE + k; part[k] = std.num.min(255u32, calm[at].to_u32() + ((all[at] >> 16u32) & 0xFFu32) * 2u32 / 5u32).to_u8() } })
     } else { let _ = std.slice.copy_bytes(mut m.near.view_of_mut(), calm); for x in mut m.own { x = 0u16 } }
-    if n > 0 { let top = if look.len() > 0 { look[t.name_id(0u32).to_u64()] } else { 0u32 }; m.near[0] = std.num.min(255u32, 100u32 + ((top >> 16u32) & 0xFFu32) * 2u32 / 5u32).to_u8() }
-    for s in slashed { t.path_marks(mut m, mut desk.said, std.mem.take(mut desk.ready), s.0, s.1) }
-    let there = if from_top(w.inside) { t.locate(std.bytes.of_str(w.inside)) } else { (NONE, false) }
-    if there.1 { m.own[there.0.to_u64()] = m.own[there.0.to_u64()] | IN_BIT }
-    // Hidden folders aren't looked into.
-    for id in t.unseen() { m.own[id.to_u64()] = m.own[id.to_u64()] | DEAD_BIT }
+    if n > 0 { m.near[0] = std.num.min(255u32, 100u32 + ((top >> 16u32) & 0xFFu32) * 2u32 / 5u32).to_u8() }
+    desk.m = move m; desk.all = move all
+}
+
+/// Passes on to each folder what holds for those above it. With `within`, folders outside of those count as hidden.
+priv fn Desk.pass_down(mut desk: Desk, within: Vec<u32>, narrow: bool) {
+    let (m, ups, done) = (std.mem.take(mut desk.m), std.mem.take(mut desk.ups), std.mem.take(mut desk.done))
+    let n = ups.len()
+    fit_to(mut m.dirs, n, 0u16); fit_to(mut done, n, false)
     // Parents first. Almost always they have the smaller number, so there's rarely anything to climb.
-    std.tasks.par_for_chunks_mut(mut ups, FOLDERS_AT_ONCE, { i, mut part => t.fill_ups(i * FOLDERS_AT_ONCE, mut part) })
     let climb: Vec<u64> = []
     // Which ones it was already the turn of. That's only asked once one came before its own.
     let early = false
@@ -226,18 +226,17 @@ priv fn Tree.fold_marks(t: Tree, w: Wish, look: Vec<u32>, slashed: Vec<(str, u16
         }
     }
     if early { for x in mut done { x = false } }
-    if w.within.len() > 0 {
-        // What's outside counts as hidden.
+    if narrow {
         let seen: Vec<bool> = Vec.filled(n, false)
-        for f in w.within { let (id, whole) = t.locate(std.bytes.of_str(f)); if whole && id != NONE { seen[id.to_u64()] = true } }
-        t.each_up({ from, ups => for q in 0..ups.len {
-            let (i, at) = (from + q, ups[q])
+        for id in within { seen[id.to_u64()] = true }
+        for i in 0..n {
+            let at = ups[i]
             // The first one above that's in it or not already says so.
-            while !seen[i] && at != NONE { if seen[at.to_u64()] { seen[i] = true }; if at.to_u64() < i { break }; at = t.up(at) }
+            while !seen[i] && at != NONE { if seen[at.to_u64()] { seen[i] = true }; if at.to_u64() < i { break }; at = ups[at.to_u64()] }
             if !seen[i] { m.dirs[i] = m.dirs[i] | DEAD_BIT }
-        } })
+        }
     }
-    desk.m = move m; desk.all = move all; desk.ups = move ups; desk.done = move done
+    desk.m = move m; desk.ups = move ups; desk.done = move done
 }
 
 /// What it takes to say what folders are worth: the parent and the name of each, which names are other people's, and when each was used last.
@@ -284,63 +283,208 @@ priv fn Grounds.go_down(g: Grounds, with_: |u64, u32| -> ()) {
 pub fn Tree.calmness(t: Tree) -> Vec<u8> { t.lay([], 0).calm }
 
 /// Finds what's asked for. `most` is how many files to name, and `sums` whether each folder should say how much of it was found.
-pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { let desk = Desk {}; t.look_in_turn(w, most, sums, calm, .None, [], mut desk) }
-/// The same, but what it finds is of no use once `is_late` says so.
-priv fn Tree.look_in_turn(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>, turn: Option<u64>, rolls: Vec<Roll>, mut desk: Desk) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
-    let out = Harvest { kinds: Vec.filled(KINDS_WIDE, 0u64) }
-    if !t.shelf.on || !w.any() { return out }
-    let began = std.perf.now_ns()
-    // What each word asks of names, and what of folders.
-    let (names_, folders_): (Vec<u8>, Vec<u8>) = ([], [])
-    let slashed: Vec<(str, u16)> = []
-    let full: u16 = 0u16
+pub fn Tree.look_for(t: Tree, w: Wish, most: u64, sums: bool, calm: Vec<u8>) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+    let h = Hunt.new(w, most, sums, 0)
+    h.plain = true; h.room = most
+    h.run(t, Lay { near: calm.clone() })
+    std.mem.replace(mut h.out, Harvest {})
+}
+
+@derive(std.Eq, Copy)
+priv enum Stage { Names, Called, Ups, Folders, Paths, Totals, Files, Done }
+/// A search in short steps, so the index is free in between. `step` needs the index, and `think` doesn't.
+/// If names or folders got other numbers between two steps, it starts over.
+pub struct Hunt {
+    w: Wish
+    /// What's looked for right now: `w`, or the same with errors allowed.
+    how: Wish
+    most: u64
+    room: u64
+    sums: bool
+    now: i64
+    /// Only the files and folders, in the order of their scores.
+    plain: bool = false
+    stage: Stage = .Names
+    /// How far the stage is.
+    at: u64 = 0
+    shape: Vec<u64> = []
+    begun: bool = false
+    /// How often it started over.
+    pub again: u64 = 0
+    /// What each word asks of names of files, and of folders.
+    names: Vec<u8> = []
+    folders: Vec<u8> = []
+    slashed: Vec<(str, u16)> = []
+    full: u16 = 0u16
+    kinds: u64 = 0
+    table: Vec<u64> = []
+    /// Nothing had the words as they are, so now errors are allowed.
+    eased: bool = false
+    /// Any folder with the word after `in:` in its name will do, since none is called exactly that.
+    loose: bool = false
+    about: Vec<u32> = []
+    top: u32 = 0u32
+    within: Vec<u32> = []
+    best: Vec<(i64, u32)> = []
+    least: i64 = 0
+    jobs: Vec<(u64, u64)> = []
+    each: Vec<i64> = []
+    /// Microseconds the longest step took.
+    pub longest: u64 = 0
+    pub desk: Desk = Desk {}
+    pub out: Harvest = Harvest {}
+}
+pub fn Hunt.new(w: Wish, most: u64, sums: bool, now: i64) -> Hunt {
+    let sorting = w.rank == .Best && w.words.len() > 0 && most > 0
+    Hunt { w: w.clone(), how: w.clone(), most, room: if sorting { std.num.max(most, SORTED) } else { most }, sums, now }
+}
+/// What has to stay the same between two steps.
+priv fn Tree.shape(t: Tree) -> Vec<u64> { [t.shelf.renumbered, t.size(), t.names.many(), t.shelf.names()] }
+
+/// Everything in one go.
+pub fn Hunt.run(mut h: Hunt, t: Tree, l: Lay) needs { FileSys, std.tasks.Tasks, std.sys.Clock } { while h.step(t, l) { h.think(l) } }
+
+/// Starts looking for `h.how`.
+priv fn Hunt.begin(mut h: Hunt) {
+    let (names, folders): (Vec<u8>, Vec<u8>) = ([], [])
+    h.slashed = []; h.full = 0u16; h.loose = false
     let k: u64 = 0
-    for word in w.words {
+    for word in h.how.words {
         if k >= MOST_WORDS { break }
         let bit = (1u64 << k.to_u32()).to_u16()
-        full = full | bit
+        h.full = h.full | bit
         let steps = steps_of(word)
-        if steps.len() > 0 && slashed.len() == 0 {
-            slashed.push((word.clone(), bit))
-            if steps[steps.len() - 1] != "" { ask_for(mut names_, 14u8, 1u8, std.bytes.of_str(steps[steps.len() - 1])) }
+        if steps.len() > 0 && h.slashed.len() == 0 {
+            h.slashed.push((word.clone(), bit))
+            if steps[steps.len() - 1] != "" { ask_for(mut names, 14u8, 1u8, std.bytes.of_str(steps[steps.len() - 1])) }
         } else {
             let plain = std.bytes.of_str(word.replace("/", ""))
             // Not for words with digits: 2025 isn't nearly 2026.
-            let how = if w.errors && plain.len() > 2 && !plain.any({ c => c == ' ' || (c >= '0' && c <= '9') }) { 4u8 } else { 0u8 }
-            ask_for(mut names_, k.to_u8(), how, plain)
-            ask_for(mut folders_, k.to_u8(), how, plain)
+            let how = if h.how.errors && plain.len() > 2 && !plain.any({ c => c == ' ' || (c >= '0' && c <= '9') }) { 4u8 } else { 0u8 }
+            ask_for(mut names, k.to_u8(), how, plain)
+            ask_for(mut folders, k.to_u8(), how, plain)
         }
         k += 1
     }
-    for word in w.without { ask_for(mut names_, 15u8, 0u8, std.bytes.of_str(word)); ask_for(mut folders_, 15u8, 0u8, std.bytes.of_str(word)) }
-    if w.inside != "" { full = full | IN_BIT; if !from_top(w.inside) { ask_for(mut folders_, 13u8, 3u8, std.bytes.of_str(w.inside)) } }
-    let want = w.kinds | (if w.ends.len() > 0 { 1u64 << CHOSEN.to_u32() } else { 0u64 })
-    if want != 0 { full = full | KIND_BIT }
+    for word in h.how.without { ask_for(mut names, 15u8, 0u8, std.bytes.of_str(word)); ask_for(mut folders, 15u8, 0u8, std.bytes.of_str(word)) }
+    if h.how.inside != "" { h.full = h.full | IN_BIT; if !from_top(h.how.inside) { ask_for(mut folders, 13u8, 3u8, std.bytes.of_str(h.how.inside)) } }
+    h.kinds = h.how.kinds | (if h.how.ends.len() > 0 { 1u64 << CHOSEN.to_u32() } else { 0u64 })
+    if h.kinds != 0 { h.full = h.full | KIND_BIT }
     // Working out the kind of every name takes longer than looking for a word in it.
-    let table: Vec<u64> = if want != 0 { ending_table(w.ends) } else { [] }
+    h.table = if h.kinds != 0 { ending_table(h.how.ends) } else { [] }
+    h.names = move names; h.folders = move folders
+    h.out = Harvest { kinds: Vec.filled(KINDS_WIDE, 0u64), took: [0, 0, 0] }
+    h.turn_to(.Names)
+}
+priv fn Hunt.turn_to(mut h: Hunt, stage: Stage) { h.stage = stage; h.at = 0 }
 
-    look_at_files(t, names_, table, want, turn, rolls, mut desk.look)
-    if is_late(turn) { return out }
-    let named = std.perf.now_ns()
-    let about = look_at_folders(t, folders_)
-    t.fold_marks(w, about, slashed, calm, mut desk)
-    if w.inside != "" && !from_top(w.inside) && !desk.m.own.any({ x => (x & IN_BIT) != 0u16 }) {
-        // No folder is called exactly that, so any with it in its name will do.
-        let again: Vec<u8> = std.slice.to_vec(folders_)
-        ask_for(mut again, 13u8, 0u8, std.bytes.of_str(w.inside))
-        about = look_at_folders(t, again)
-        t.fold_marks(w, about, slashed, calm, mut desk)
+/// Does a bit more, and says whether there's more to do. Then it's the turn of `think`.
+pub fn Hunt.step(mut h: Hunt, t: Tree, l: Lay) -> bool needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+    if h.stage == .Done { return false }
+    let shape = t.shape()
+    if !h.begun || shape != h.shape {
+        if h.begun { h.again += 1 }
+        h.begun = true; h.shape = move shape; h.how = h.w.clone(); h.eased = false
+        h.begin()
+        if !t.shelf.on || !h.w.any() { h.stage = .Done; return false }
     }
-    t.folders_like(w, desk.m, full, most, mut out)
-    let folded = std.perf.now_ns()
-    if is_late(turn) { return out }
-    if !w.folders {
-        let (each, limits) = t.go_through_files(w, desk.m, full, desk.look, most, sums, turn, rolls, mut out)
-        if sums { out.sifter = .Some(Sifter { sums: each, dirs: std.mem.take(mut desk.m.dirs), ready: std.mem.take(mut desk.m.ready), names: names_.clone(), table: std.slice.to_vec(table), kinds: want, want: limits }) }
+    // Where a lot changes, it would start over forever.
+    if h.again > 2 { while h.go_on(t, l) { h.think(l) }; return false }
+    h.go_on(t, l)
+}
+
+priv fn Hunt.go_on(mut h: Hunt, t: Tree, l: Lay) -> bool needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
+    if is_late(l.turn) { h.out = Harvest { kinds: Vec.filled(KINDS_WIDE, 0u64) }; h.stage = .Done; return false }
+    let began = std.perf.now_ns()
+    let part: u64 = match h.stage { .Names => 0, .Files => 2, _ => 1 }
+    match h.stage {
+        .Names => {
+            let n = t.shelf.names()
+            fit_to(mut h.desk.look, n, 0u32)
+            let to = std.num.min(n, h.at + NAMES_AT_ONCE * CHUNKS_A_STEP)
+            look_at_files(t, h.names, h.table, h.kinds, l.turn, l.rolls, h.at, to, mut h.desk.look)
+            h.at = to
+            if to >= n { h.turn_to(.Called) }
+        }
+        .Called => {
+            h.about = look_at_folders(t, h.folders)
+            h.top = if h.about.len() > 0 && t.size() > 0 { h.about[t.name_id(0u32).to_u64()] } else { 0u32 }
+            h.turn_to(.Ups)
+        }
+        // All at once: with folders moving in between, one could be inside itself.
+        .Ups => {
+            fit_to(mut h.desk.ups, t.size(), NONE)
+            std.tasks.par_for_chunks_mut(mut h.desk.ups, FOLDERS_AT_ONCE, { i, mut part => t.fill_ups(i * FOLDERS_AT_ONCE, mut part) })
+            h.turn_to(.Folders)
+        }
+        .Folders => {
+            fit_to(mut h.desk.all, t.size(), 0u32)
+            if h.about.any({ x => x != 0u32 }) { std.tasks.par_for_chunks_mut(mut h.desk.all, FOLDERS_AT_ONCE, { i, mut part => t.fill_names(i * FOLDERS_AT_ONCE, mut part) }) }
+            h.turn_to(.Paths)
+        }
+        .Paths => {
+            let m = std.mem.take(mut h.desk.m)
+            for s in h.slashed { t.path_marks(mut m, mut h.desk.said, std.mem.take(mut h.desk.ready), s.0, s.1) }
+            let there = if from_top(h.how.inside) { t.locate(std.bytes.of_str(h.how.inside)) } else { (NONE, false) }
+            if there.1 { m.own[there.0.to_u64()] = m.own[there.0.to_u64()] | IN_BIT }
+            // Hidden folders aren't looked into.
+            for id in t.unseen() { m.own[id.to_u64()] = m.own[id.to_u64()] | DEAD_BIT }
+            h.within.clear()
+            for f in h.how.within { let (id, whole) = t.locate(std.bytes.of_str(f)); if whole && id != NONE { h.within.push(id) } }
+            h.desk.m = move m
+            h.best = []; h.least = -0x7FFF_FFFF_FFFF_FFFFi64
+            h.turn_to(.Totals)
+        }
+        .Totals => if h.weigh_folders(t, began + STEP_NS) {
+            if h.how.folders { h.finish(t, l) } else {
+                h.jobs = t.shelf.portions()
+                h.each = if h.sums { Vec.filled(t.size(), 0i64) } else { [] }
+                h.turn_to(.Files)
+            }
+        }
+        .Files => {
+            let to = std.num.min(h.jobs.len(), h.at + CHUNKS_A_STEP)
+            h.go_through_files(t, l, h.at, to)
+            h.at = to
+            if to >= h.jobs.len() { h.finish(t, l) }
+        }
+        .Done => {}
     }
-    let done = std.perf.now_ns()
-    out.took = [(named - began) / 1000, (folded - named) / 1000, (done - folded) / 1000]
-    out
+    let took = (std.perf.now_ns() - began) / 1000
+    if h.out.took.len() == 3 { h.out.took[part] += took }
+    h.longest = std.num.max(h.longest, took)
+    h.stage != .Done
+}
+/// How many portions are gone through in one step.
+priv const CHUNKS_A_STEP: u64 = 32
+priv const STEP_NS: u64 = 3_000_000
+
+/// What's left to do after a step, without the index.
+pub fn Hunt.think(mut h: Hunt, l: Lay) needs { std.tasks.Tasks, std.sys.Clock } {
+    if h.at != 0 { return }
+    let began = std.perf.now_ns()
+    if h.stage == .Paths { h.desk.mark_own(h.about, h.top, l.near) }
+    if h.stage == .Totals {
+        if !h.loose && h.how.inside != "" && !from_top(h.how.inside) && !h.desk.m.own.any({ x => (x & IN_BIT) != 0u16 }) {
+            h.loose = true
+            ask_for(mut h.folders, 13u8, 0u8, std.bytes.of_str(h.how.inside))
+            h.turn_to(.Called)
+        } else { h.desk.pass_down(h.within, h.how.within.len() > 0) }
+    }
+    if h.out.took.len() == 3 { h.out.took[1] += (std.perf.now_ns() - began) / 1000 }
+}
+
+/// The end of a search: with errors allowed if nothing was found, or else what was found in order.
+priv fn Hunt.finish(mut h: Hunt, t: Tree, l: Lay) needs { FileSys } {
+    // The same order every time, also among equals.
+    h.out.hits.sort_by({ a, b => if a.score != b.score { b.score.cmp(a.score) } else if a.run != b.run { a.run.cmp(b.run) } else { a.file.cmp(b.file) } })
+    h.out.hits.truncate(h.room)
+    if h.sums && !h.how.folders { h.out.sifter = .Some(Sifter { sums: std.mem.take(mut h.each), dirs: std.mem.take(mut h.desk.m.dirs), ready: std.mem.take(mut h.desk.m.ready), names: h.names.clone(), table: h.table.clone(), kinds: h.kinds, want: h.limits() }) }
+    h.stage = .Done
+    if h.plain { return }
+    if h.out.count == 0 && h.out.dir_count == 0 && h.w.words.len() > 0 && !h.eased { h.how = h.w.eased(); h.eased = true; h.begin(); return }
+    h.out.nearly = h.eased && (h.out.count > 0 || h.out.dir_count > 0)
+    if h.w.rank == .Best && h.w.words.len() > 0 && h.most > 0 { h.by_fit(t, l) }
 }
 
 /// How many files are put in order by how their names fit.
@@ -430,67 +574,80 @@ priv fn in_order_of_fit(names: Vec<(bool, Option<Fit>, i64)>) -> Vec<u64> {
 pub fn Tree.hunt(t: Tree, w: Wish, most: u64, sums: bool, l: Lay, now: i64) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } { let desk = Desk {}; t.hunt_on(w, most, sums, l, now, mut desk) }
 /// The same with what the last search worked with.
 pub fn Tree.hunt_on(t: Tree, w: Wish, most: u64, sums: bool, l: Lay, now: i64, mut desk: Desk) -> Harvest needs { FileSys, std.tasks.Tasks, std.sys.Clock } {
-    let sorting = w.rank == .Best && w.words.len() > 0 && most > 0
-    let room = if sorting { std.num.max(most, SORTED) } else { most }
-    let (how, out) = (w.clone(), t.look_in_turn(w, room, sums, l.near, l.turn, l.rolls, mut desk))
-    if is_late(l.turn) { return out }
-    if out.count == 0 && out.dir_count == 0 && w.words.len() > 0 {
-        let eased = w.eased()
-        let h = t.look_in_turn(eased, room, sums, l.near, l.turn, l.rolls, mut desk)
-        if h.count > 0 || h.dir_count > 0 { how = move eased; out = move h; out.nearly = true }
-    }
-    if !sorting { return out }
-    let q = how.needle()
+    let h = Hunt.new(w, most, sums, now)
+    std.mem.swap(mut h.desk, mut desk)
+    h.run(t, l)
+    std.mem.swap(mut h.desk, mut desk)
+    std.mem.replace(mut h.out, Harvest {})
+}
+
+/// Puts the best ones in the order their names fit.
+priv fn Hunt.by_fit(mut h: Hunt, t: Tree, l: Lay) needs { FileSys } {
+    let q = h.how.needle()
     let names: Vec<(bool, Option<Fit>, i64)> = []
     let peek = Peek {}
-    for c in out.hits { names.push((l.calm[c.dir.to_u64()] <= 40u8, q.fit(t.shelf.name_from(l.rolls, mut peek, c.run, c.name), how.errors), l.touched(c.dir, c.time, now))) }
-    let hits = out.hits.clone()
-    out.hits = in_order_of_fit(names).map({ i => hits[i] })
+    for c in h.out.hits { names.push((l.calm[c.dir.to_u64()] <= 40u8, q.fit(t.shelf.name_from(l.rolls, mut peek, c.run, c.name), h.how.errors), l.touched(c.dir, c.time, h.now))) }
+    let hits = h.out.hits.clone()
+    h.out.hits = in_order_of_fit(names).map({ i => hits[i] })
     names = []
-    for d in out.dirs { names.push((l.calm[d.to_u64()] <= 40u8, q.fit(std.text.from_utf8_lossy(t.name(d)), how.errors), l.used[d.to_u64()].to_i64())) }
-    let dirs = out.dirs.clone()
-    out.dirs = in_order_of_fit(names).map({ i => dirs[i] })
-    out.hits.truncate(most)
-    out
+    for d in h.out.dirs { names.push((l.calm[d.to_u64()] <= 40u8, q.fit(std.text.from_utf8_lossy(t.name(d)), h.how.errors), l.used[d.to_u64()].to_i64())) }
+    let dirs = h.out.dirs.clone()
+    h.out.dirs = in_order_of_fit(names).map({ i => dirs[i] })
+    h.out.hits.truncate(h.most)
 }
 
-/// Folders whose own name has something of what's asked, and whose path has the rest.
-priv fn Tree.folders_like(t: Tree, w: Wish, m: Marks, full: u16, most: u64, mut out: Harvest) {
-    if w.only == .Files || (full & KIND_BIT) != 0u16 || (w.words.len() == 0 && !w.folders) || w.since > 0 || w.until >= 0 { return }
+/// Folders whose own name has something of what's asked, and whose path has the rest. Says whether that's all of them.
+priv fn Hunt.weigh_folders(mut h: Hunt, t: Tree, until: u64) -> bool needs { std.sys.Clock } {
+    let full = h.full
+    if h.how.only == .Files || (full & KIND_BIT) != 0u16 || (h.how.words.len() == 0 && !h.how.folders) || h.how.since > 0 || h.how.until >= 0 { return true }
     let words = full & ~IN_BIT
-    let top: Vec<(i64, u32)> = []
-    let keep = if w.folders { std.num.max(most, 2000u64) } else { SORTED }
-    let least = -0x7FFF_FFFF_FFFF_FFFFi64
-    for i in 1..t.size() {
-        if (m.dirs[i] & (full | DEAD_BIT)) != full || (words != 0u16 && (m.own[i] & words) == 0u16) { continue }
-        let total = t.total(i.to_u32())
-        if total < w.least || (w.most >= 0 && total > w.most) { continue }
-        out.dir_count += 1
-        let key = match w.rank { .Smallest => -total, .Best => m.near[i].to_i64() * 1_000_000_000 + std.num.min(total / 1000, 999_999_999), _ => total }
-        if top.len() >= keep * 2 { top.sort_by_key({ x => -x.0 }); top.truncate(keep); least = top[keep - 1].0 }
-        if top.len() >= keep && key <= least { continue }
-        top.push((key, i.to_u32()))
+    let keep = if h.how.folders { std.num.max(h.room, 2000u64) } else { SORTED }
+    let (i, n) = (std.num.max(h.at, 1u64), t.size())
+    while i < n {
+        if i % 4096 == 0 && std.perf.now_ns() > until { h.at = i; return false }
+        let id = i
+        i += 1
+        if (h.desk.m.dirs[id] & (full | DEAD_BIT)) != full || (words != 0u16 && (h.desk.m.own[id] & words) == 0u16) { continue }
+        let total = t.total(id.to_u32())
+        if total < h.how.least || (h.how.most >= 0 && total > h.how.most) { continue }
+        h.out.dir_count += 1
+        let key = match h.how.rank { .Smallest => -total, .Best => h.desk.m.near[id].to_i64() * 1_000_000_000 + std.num.min(total / 1000, 999_999_999), _ => total }
+        if h.best.len() >= keep * 2 { h.best.sort_by_key({ x => -x.0 }); h.best.truncate(keep); h.least = h.best[keep - 1].0 }
+        if h.best.len() >= keep && key <= h.least { continue }
+        h.best.push((key, id.to_u32()))
     }
-    top.sort_by_key({ x => -x.0 })
-    top.truncate(keep)
-    out.dirs = top.map({ x => x.1 })
+    h.best.sort_by_key({ x => -x.0 })
+    h.best.truncate(keep)
+    h.out.dirs = h.best.map({ x => x.1 })
+    true
 }
 
-priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u32>, most: u64, sums: bool, turn: Option<u64>, rolls: Vec<Roll>, mut out: Harvest) -> (Vec<i64>, Vec<u32>) needs { FileSys, std.tasks.Tasks } {
-    let want: Vec<u32> = [
-        full.to_u32(), (full & IN_BIT).to_u32(), small_size(w.least), if w.most >= 0 { small_size(w.most) } else { 0xFFFF_FFFFu32 },
+priv fn Hunt.limits(h: Hunt) -> Vec<u32> {
+    let w = h.how
+    [
+        h.full.to_u32(), (h.full & IN_BIT).to_u32(), small_size(w.least), if w.most >= 0 { small_size(w.most) } else { 0xFFFF_FFFFu32 },
         small_time(w.since), if w.until >= 0 { small_time(w.until) } else { 0xFFFF_FFFFu32 },
-        match w.rank { .Best => 0u32, .Biggest => 1u32, .Newest => 2u32, .Smallest => 3u32, .Oldest => 4u32 }, most.to_u32()
+        match w.rank { .Best => 0u32, .Biggest => 1u32, .Newest => 2u32, .Smallest => 3u32, .Oldest => 4u32 }, h.room.to_u32()
     ]
+}
+
+/// All runs of files in portions: the file they're in, or NOWHERE for those in memory, and the first one.
+priv fn Shelf.portions(s: Shelf) -> Vec<(u64, u64)> {
     let jobs: Vec<(u64, u64)> = []
-    for b in 0..t.shelf.bases.len() { let from: u64 = 0; while from < t.shelf.bases[b].runs { jobs.push((b, from)); from += RUNS_AT_ONCE } }
-    let late = t.shelf.lines.len() / LINE_WIDE
+    for b in 0..s.bases.len() { let from: u64 = 0; while from < s.bases[b].runs { jobs.push((b, from)); from += RUNS_AT_ONCE } }
+    let late = s.lines.len() / LINE_WIDE
     let from: u64 = 0
     while from < late { jobs.push((NOWHERE, from)); from += RUNS_AT_ONCE }
+    jobs
+}
+
+/// What each thread found in portions `begin` to `end`, and how much of it is in which folder.
+priv fn Tree.look_through(t: Tree, jobs: Vec<(u64, u64)>, begin: u64, end: u64, m: Marks, look: Vec<u32>, want: Vec<u32>, most: u64, sums: bool, turn: Option<u64>, rolls: Vec<Roll>) -> Vec<(Vec<u64>, Vec<(u32, u64)>)> needs { FileSys, std.tasks.Tasks } {
+    let late = t.shelf.lines.len() / LINE_WIDE
     let room = HITS_AT + most * HIT_WIDE
-    let next = std.sync.Atomic.new(0u64)
+    let next = std.sync.Atomic.new(begin)
     let first_late = t.shelf.names_late()
-    let parts = std.tasks.run_workers<(Vec<u64>, Vec<(u32, u64)>)>(LOOK_LANES, { _lane =>
+    std.tasks.run_workers<(Vec<u64>, Vec<(u32, u64)>)>(LOOK_LANES, { _lane =>
         let got: Vec<u64> = Vec.filled(room, 0u64)
         let each: Vec<(u32, u64)> = []
         let runs: Vec<u64> = Vec.filled(if sums { RUNS_AT_ONCE } else { 0u64 }, 0u64)
@@ -502,7 +659,7 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
         let ready: Vec<u16> = Vec.filled(if m.ready.len() > 0 { RUNS_AT_ONCE } else { 0u64 }, 0u16)
         loop {
             let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            if i >= jobs.len() || is_late(turn) { break }
+            if i >= end || is_late(turn) { break }
             let (b, a) = jobs[i]
             for r in mut runs { r = 0 }
             let n = std.num.min((if b == NOWHERE { late } else { t.shelf.bases[b].runs }) - a, RUNS_AT_ONCE)
@@ -557,22 +714,20 @@ priv fn Tree.go_through_files(t: Tree, w: Wish, m: Marks, full: u16, look: Vec<u
         }
         (got, each)
     })
-    let all: Vec<i64> = if sums { Vec.filled(t.size(), 0i64) } else { [] }
+}
+priv fn Hunt.go_through_files(mut h: Hunt, t: Tree, l: Lay, begin: u64, end: u64) needs { FileSys, std.tasks.Tasks } {
+    let parts = t.look_through(h.jobs, begin, end, h.desk.m, h.desk.look, h.limits(), h.room, h.sums, l.turn, l.rolls)
     for (p, each) in parts {
-        out.count += p[0]
-        out.bytes += p[1].to_i64()
-        for i in 0..KINDS_WIDE { out.kinds[i] += p[2 + i] }
+        h.out.count += p[0]
+        h.out.bytes += p[1].to_i64()
+        for i in 0..KINDS_WIDE { h.out.kinds[i] += p[2 + i] }
         for i in 0..p[HITS_AT - 1] {
             let q = HITS_AT + i * HIT_WIDE
             let run = p[q + 2].to_u32()
-            out.hits.push(Catch { score: p[q], file: p[q + 1].to_u32(), run, dir: t.shelf.folder_of(run), name: (p[q + 3] >> 32u32).to_u32(), size: full_size((p[q + 3] & 0xFFFF_FFFF).to_u32()), time: p[q + 4].to_i64() })
+            h.out.hits.push(Catch { score: p[q], file: p[q + 1].to_u32(), run, dir: t.shelf.folder_of(run), name: (p[q + 3] >> 32u32).to_u32(), size: full_size((p[q + 3] & 0xFFFF_FFFF).to_u32()), time: p[q + 4].to_i64() })
         }
-        for (d, b) in each { all[d.to_u64()] = b.to_i64() }
+        for (d, b) in each { h.each[d.to_u64()] = b.to_i64() }
     }
-    // The same order every time, also among equals.
-    out.hits.sort_by({ a, b => if a.score != b.score { b.score.cmp(a.score) } else if a.run != b.run { a.run.cmp(b.run) } else { a.file.cmp(b.file) } })
-    out.hits.truncate(most)
-    (all, want)
 }
 
 /// Where a file that was found is.

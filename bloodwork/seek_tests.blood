@@ -300,3 +300,34 @@ test "sizes fit into 32 bits and keep their order" {
     assert full_size(small_size(4_096_000_000_000)) == 4_096_000_000_000
     assert small_size(3_000_000_000) > small_size(2_100_000_000)
 }
+
+test "a search in steps finds the same as one in one go, whatever changes in between" {
+    provide { FileSys, std.sys.Host, std.tasks.PoolTasks } { try { std.r#test.with_temp_dir("bloodwork-steps", |dir: str| {
+        let d = Dice { at: 5 }
+        let t = Tree.new("/r")
+        t.keep_files()
+        let shed = Shed {}
+        for i in 1u32..9_000 { let up = if i < 40u32 { 0u32 } else { d.next(i.to_u64()).to_u32() }; shed.put(mut t, mut d, i, up) }
+        assert t.tidy(0u32, "$dir/index-1.bin", 1) is .Some
+        let id: u64 = 2
+        for word in ["castle", "d2/castle", "castel", "in:d25 glb", "kind:3d", "nothere", "d1/"] {
+            // 0: nothing changes. 1: folders come, a few times. 2: names get other numbers once. 3: folders come after every step.
+            for how in 0..4 {
+                let (h, l, steps) = (Hunt.new(Wish.read(word, 0, ""), 50, true, 0), t.lay([], 0), 0u64)
+                loop {
+                    l.add_new(t)
+                    if !h.step(t, l) { break }
+                    h.think(l)
+                    steps += 1
+                    if how == 3 || (how == 1 && steps % 3 == 0 && steps < 8) { let new = t.size().to_u32(); let up = d.next(new.to_u64()).to_u32(); shed.put(mut t, mut d, new, up) }
+                    if how == 2 && steps == 4 { assert t.tidy(0u32, "$dir/index-1.bin", id) is .Some; id += 1 }
+                }
+                assert (how == 0) == (h.again == 0)
+                let fresh = t.hunt(Wish.read(word, 0, ""), 50, true, t.lay([], 0), 0)
+                assert h.out.count == fresh.count && h.out.bytes == fresh.bytes && h.out.dirs == fresh.dirs && h.out.nearly == fresh.nearly
+                assert h.out.hits.map({ c => t.catch_path(c) }) == fresh.hits.map({ c => t.catch_path(c) })
+                if h.out.sifter is .Some(f) { if fresh.sifter is .Some(g) { assert f.sums == g.sums } else { assert false } } else { assert fresh.sifter is .None }
+            }
+        }
+    })? } catch { std.sys.IoError { .. } => assert false } }
+}
