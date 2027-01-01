@@ -155,30 +155,90 @@ fn sided(first: u32, n: u32, p: vec2f, soft: f32, beyond: f32) -> f32 {
   }
   return soft - far; }
 
-// How many corners a cell is drawn with, and how far outside of it there can still be something of its line.
-const CORNERS = 30u;
+// How far outside of a cell there can still be something of its line, with straight sides and round.
 const OUTSIDE = 8.0;
+const AROUND = 4.0;
+// A round one is drawn as a fan of this many parts.
+const PARTS = 12u;
+// This far inside its outline a cell surely covers what's below it.
+const INSIDE = 6.0;
 struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) i: u32 }
+// Later cells are on top of earlier ones, and all of them on top of what has no depth.
+fn placed(q: vec2f, i: u32) -> vec4f { return vec4f(clip(q).xy, f32(min(i, 65534u) + 1u) / 65536.0, 1.0); }
+fn outline(c: Cell, angle: f32) -> f32 {
+  let a = angle - c.turn;
+  return c.r * (c.base + 0.045 * cos(3.0 * a + c.phase) + 0.026 * sin(2.0 * a - c.phase) + 0.012 * cos(5.0 * a + c.phase)); }
+fn softness(c: Cell) -> f32 { return select(mix(0.55, 0.19, c.open), mix(0.16, 0.10, c.open), frame.form < 0.0); }
+// How deep the sockets in straight sides can get, and how high the bumps. Ones that overlap add up.
+fn depths(c: Cell) -> vec2f {
+  let n = c.dents >> 24u; let first = c.dents & 0xffffffu; var most = vec2f(0.0);
+  for (var k = 0u; k < n; k++) {
+    let s = kernels[first + k * 2u]; var sum = vec2f(0.0);
+    for (var m = 0u; m < n; m++) {
+      let o = kernels[first + m * 2u];
+      if (n > 24u || distance(o.xy, s.xy) < (o.z + s.z) * 3.2) { sum += max(vec2f(o.w, -o.w), vec2f(0.0)); }
+    }
+    most = max(most, sum);
+  }
+  return most * c.r; }
+// A corner of a round cell's fan, y up: past everything of its outline up to the next corners, or within all of it.
+fn round_corner(c: Cell, v: u32, within: bool) -> vec2f {
+  if (v % 3u == 0u) { return vec2f(0.0); }
+  let angle = f32(v / 3u + v % 3u - 1u) / f32(PARTS) * 6.2831853;
+  var high = 0.0; var low = 1.0e9;
+  for (var k = 0; k < 9; k++) { let far = outline(c, angle + f32(k - 4) * 0.1308997); high = max(high, far); low = min(low, far); }
+  var bump = 0.0; var socket = 0.0;
+  for (var k = 0u; k < c.ports; k++) {
+    let s = shapes[c.port + k]; let d = angle - s.x;
+    if (abs(d - 6.2831853 * round(d / 6.2831853)) < 0.5236 + s.y * 1.07) { bump = max(bump, -s.z * c.r); socket = max(socket, s.z * c.r); }
+  }
+  // Between the places it looks at, the outline can go this much further.
+  let between = 0.002 * c.r;
+  let far = select((high + bump + between + AROUND) / cos(3.14159265 / f32(PARTS)), max(0.0, low - socket - between - INSIDE), within);
+  return vec2f(cos(angle), sin(angle)) * far; }
+// Where sides `k` and the next one meet when both are moved by `by`, y down and in units of the radius.
+fn meeting(first: u32, n: u32, k: u32, by: f32) -> vec2f {
+  let a = kernels[first + k]; let b = kernels[first + (k + 1u) % n]; let far = vec2f(a.z, b.z) + by; let across = a.x * b.y - b.x * a.y;
+  return vec2f(far.x * b.y - far.y * a.y, a.x * far.y - b.x * far.x) / select(across, 1.0, abs(across) < 0.00001); }
 @vertex fn cell_v(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> CellOut {
   // Nothing to draw where it isn't in this plane at all.
-  let c = cells[i]; let there = select(0.0, 1.0, cell_plane(c) > 0.003); let n = c.side >> 24u;
-  // One with straight sides is drawn as what it is. At an angle, most of the box around it would be empty.
-  if (abs(frame.form) >= 1.0 && n >= 3u && n <= CORNERS / 3u + 2u) {
+  let c = cells[i]; let there = select(0.0, 1.0, cell_plane(c) > 0.003); let n = c.side >> 24u; var q = vec2f(0.0);
+  // Drawn as what it is, as most of a box around it would be empty.
+  if (abs(frame.form) >= 1.0 && n >= 3u) {
     let t = v / 3u; if (t + 2u >= n) { return CellOut(vec4f(0.0), vec2f(0.0), i); }
-    let k = select(0u, t + v % 3u, v % 3u > 0u); let first = c.side & 0xffffffu;
-    let a = kernels[first + k]; let b = kernels[first + (k + 1u) % n];
     // With room for its line, and for bumps.
-    let room = OUTSIDE + select(0.0, 0.1 * c.r, (c.dents >> 24u) > 0u);
-    let far = vec2f(a.z, b.z) * c.r + room; let across = a.x * b.y - b.x * a.y;
-    let q = vec2f(far.x * b.y - far.y * a.y, a.x * far.y - b.x * far.x) / select(across, 1.0, abs(across) < 0.00001) * there;
-    return CellOut(clip(c.at + q), vec2f(q.x, -q.y), i);
+    q = meeting(c.side & 0xffffffu, n, select(0u, t + v % 3u, v % 3u > 0u), (OUTSIDE + depths(c).y) / max(c.r, 0.001)) * c.r;
+  } else if ((n == 0u || frame.form == 0.0) && c.r > 10.0) {
+    if (v >= PARTS * 3u) { return CellOut(vec4f(0.0), vec2f(0.0), i); }
+    q = round_corner(c, v, false) * vec2f(1.0, -1.0);
+  } else { q = corner(min(v, 5u)) * (max(vec2f(c.r), c.ext) * 1.16 + 3.0); }
+  q *= there;
+  return CellOut(placed(c.at + q, i), vec2f(q.x, -q.y), i); }
+// Only the part of a cell that hides all below it. Drawn first and without colour, so nothing is worked out that's covered later.
+@vertex fn hide_v(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f {
+  let c = cells[i]; let n = c.side >> 24u; let none = vec4f(0.0);
+  if (cell_plane(c) < 0.999 || c.r < 16.0) { return none; }
+  if (n == 0u || frame.form == 0.0) {
+    if (v >= PARTS * 3u) { return none; }
+    return placed(c.at + round_corner(c, v, true) * vec2f(1.0, -1.0), i);
   }
-  let q = corner(min(v, 5u)) * (max(vec2f(c.r), c.ext) * 1.16 + 3.0) * there;
-  return CellOut(clip(c.at + q), vec2f(q.x, -q.y), i); }
+  let t = v / 3u; if (abs(frame.form) < 1.0 || n < 3u || t + 2u >= n) { return none; }
+  // Every corner is within the outline, and that bulges outwards everywhere, so what's between them is as well.
+  let first = c.side & 0xffffffu; let soft = softness(c); let less = (INSIDE + depths(c).x) / c.r; let in_ = max(soft, less);
+  for (var k = 0u; k < n; k++) { if (kernels[first + k].z <= in_) { return none; } }
+  let k = select(0u, t + v % 3u, v % 3u > 0u); var q = meeting(first, n, k, -in_);
+  // Where round corners leave out a side, two others are what counts there.
+  var part = 1.0;
+  for (var m = 0u; m < n; m++) { let s = kernels[first + m]; let d = dot(q, s.xy); if (d > s.z - in_) { part = min(part, (s.z - in_) / d); } }
+  q *= part;
+  let out = kernels[first + k].xy + kernels[first + (k + 1u) % n].xy;
+  q += out / max(length(out), 0.0001) * max(0.0, soft - less) * 0.98;
+  return placed(c.at + q * c.r, i); }
+@fragment fn hide_f() {}
 @fragment fn cell_f(in: CellOut) -> @location(0) vec4f {
   let c = cells[in.i]; let r = c.r; let p = in.p; let far = length(p); let seed = c.phase / 6.2831853;
-  let angle = atan2(p.y, p.x); let a = angle - c.turn;
-  var hull = r * (c.base + 0.045 * cos(3.0 * a + c.phase) + 0.026 * sin(2.0 * a - c.phase) + 0.012 * cos(5.0 * a + c.phase));
+  let angle = atan2(p.y, p.x);
+  var hull = outline(c, angle);
   // Sockets where wires leave, bumps where they arrive.
   var deep = 0.0; var gate = 0.0; var gate_tint = vec3f(0.0); var mouth = 1.0;
   for (var k = 0u; k < c.ports; k++) {
@@ -199,7 +259,7 @@ struct CellOut { @builtin(position) pos: vec4f, @location(0) p: vec2f, @location
   var d = hull - far;
   if (much > 0.0) {
     let u = p / max(r, 0.001);
-    var flat = sided(c.side & 0xffffffu, c.side >> 24u, u, select(mix(0.55, 0.19, c.open), mix(0.16, 0.10, c.open), frame.form < 0.0), OUTSIDE / max(r, 0.001) + select(0.0, 0.1, (c.dents >> 24u) > 0u)) * r;
+    var flat = sided(c.side & 0xffffffu, c.side >> 24u, u, softness(c), OUTSIDE / max(r, 0.001) + select(0.0, 0.1, (c.dents >> 24u) > 0u)) * r;
     if (much > 0.5) { gate = 0.0; mouth = 1.0; }
     var cut = 0.0; let first = c.dents & 0xffffffu;
     for (var k = 0u; k < (c.dents >> 24u); k++) {

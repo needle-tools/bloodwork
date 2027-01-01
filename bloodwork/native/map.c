@@ -48,10 +48,10 @@ static struct {
     WGPUBindGroupLayout layout, blur_layout, show_layout;
     // The picture, and two small soft copies that are made from each other.
     WGPUBindGroup group, below_group, blur_group[3], sunk_group[2], left_group, show_group;
-    WGPUTextureView specimen, tissue, icons, scene, prior, soft[3], sunk[2];
+    WGPUTextureView specimen, tissue, icons, scene, prior, soft[3], sunk[2], depth_of, sunk_depth;
     WGPUTexture scene_of, prior_of;
     WGPUSampler around, flat;
-    WGPURenderPipeline ground, tile, cell, wire, mark, down, across, along, show, print, bokeh, compose, left;
+    WGPURenderPipeline ground, tile, cell, wire, hide, over_wire, mark, down, across, along, show, print, bokeh, compose, left;
     // What the ui draws on the map, and its panels while there's glass over them. Each has soft copies, as the picture does.
     WGPURenderPipeline thin, thin_across, thin_along, over[2];
     struct { WGPUTextureView all, soft[3]; WGPUBindGroup blur[3], show; } veil[2];
@@ -189,14 +189,21 @@ static void make_pictures(WGPUQueue queue) {
 // ---- The pipelines
 
 // Each pipeline takes a while, so all of them are made at the same time.
-typedef struct { WGPURenderPipeline *out; WGPUShaderModule module; WGPUPipelineLayout layout; const char *vs, *fs; WGPUPrimitiveTopology shape; WGPUTextureFormat format; bool ready; } Making;
-static struct { Making of[24]; uint32_t count; } K;
-static void pipeline(WGPURenderPipeline *out, WGPUShaderModule module, WGPUPipelineLayout layout, const char *vs, const char *fs,
-                     WGPUPrimitiveTopology shape, WGPUTextureFormat format, bool ready) {
+// How something takes part in what the insides of cells hide: not at all, as such an inside, as something that can be below
+// one, or as something that's above all of them.
+typedef enum { NO_DEPTH, HIDES, BELOW, ABOVE } Depth;
+typedef struct { WGPURenderPipeline *out; WGPUShaderModule module; WGPUPipelineLayout layout; const char *vs, *fs; WGPUPrimitiveTopology shape; WGPUTextureFormat format; bool ready; Depth depth; } Making;
+static struct { Making of[32]; uint32_t count; } K;
+static void pipeline_in(WGPURenderPipeline *out, WGPUShaderModule module, WGPUPipelineLayout layout, const char *vs, const char *fs,
+                        WGPUPrimitiveTopology shape, WGPUTextureFormat format, bool ready, Depth depth) {
     if (K.count == sizeof K.of / sizeof *K.of) abort();
     wgpuShaderModuleAddRef(module);
     wgpuPipelineLayoutAddRef(layout);
-    K.of[K.count++] = (Making){ out, module, layout, vs, fs, shape, format, ready };
+    K.of[K.count++] = (Making){ out, module, layout, vs, fs, shape, format, ready, depth };
+}
+static void pipeline(WGPURenderPipeline *out, WGPUShaderModule module, WGPUPipelineLayout layout, const char *vs, const char *fs,
+                     WGPUPrimitiveTopology shape, WGPUTextureFormat format, bool ready) {
+    pipeline_in(out, module, layout, vs, fs, shape, format, ready, NO_DEPTH);
 }
 
 static void make_pipeline(const Making *k) {
@@ -207,7 +214,7 @@ static void make_pipeline(const Making *k) {
     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
     target.format = k->format;
     target.blend = &blend;
-    target.writeMask = WGPUColorWriteMask_All;
+    target.writeMask = k->depth == HIDES ? WGPUColorWriteMask_None : WGPUColorWriteMask_All;
     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
     frag.module = k->module;
     frag.entryPoint = sv(k->fs);
@@ -222,6 +229,11 @@ static void make_pipeline(const Making *k) {
     desc.multisample.count = 1;
     desc.multisample.mask = 0xFFFFFFFFu;
     desc.fragment = &frag;
+    WGPUDepthStencilState depth = WGPU_DEPTH_STENCIL_STATE_INIT;
+    depth.format = WGPUTextureFormat_Depth32Float;
+    depth.depthWriteEnabled = k->depth == HIDES ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+    depth.depthCompare = k->depth == ABOVE ? WGPUCompareFunction_Always : WGPUCompareFunction_GreaterEqual;
+    if (k->depth != NO_DEPTH) desc.depthStencil = &depth;
     *k->out = wgpuDeviceCreateRenderPipeline(M.device, &desc);
     wgpuShaderModuleRelease(k->module);
     wgpuPipelineLayoutRelease(k->layout);
@@ -251,6 +263,7 @@ static void fit_sunk(bool there);
 static void fit_veil(int i, bool there);
 static void drop_scene(void) {
     if (!M.scene) return;
+    wgpuTextureViewRelease(M.depth_of);
     wgpuTextureViewRelease(M.scene); wgpuTextureViewRelease(M.soft[0]); wgpuTextureViewRelease(M.soft[1]); wgpuTextureViewRelease(M.soft[2]);
     for (int i = 0; i < 3; i++) wgpuBindGroupRelease(M.blur_group[i]);
     wgpuBindGroupRelease(M.show_group);
@@ -272,7 +285,7 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     drop_scene();
     pages_release();
     if (M.device) {
-        wgpuRenderPipelineRelease(M.ground); wgpuRenderPipelineRelease(M.tile); wgpuRenderPipelineRelease(M.cell);
+        wgpuRenderPipelineRelease(M.ground); wgpuRenderPipelineRelease(M.tile); wgpuRenderPipelineRelease(M.cell); wgpuRenderPipelineRelease(M.hide); wgpuRenderPipelineRelease(M.over_wire);
         wgpuRenderPipelineRelease(M.wire); wgpuRenderPipelineRelease(M.mark); wgpuRenderPipelineRelease(M.show);
         wgpuRenderPipelineRelease(M.down); wgpuRenderPipelineRelease(M.across); wgpuRenderPipelineRelease(M.along); wgpuRenderPipelineRelease(M.print);
         wgpuRenderPipelineRelease(M.bokeh); wgpuRenderPipelineRelease(M.compose); wgpuRenderPipelineRelease(M.left); wgpuBufferRelease(M.below);
@@ -326,19 +339,21 @@ static void prepare(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format
     both[1] = M.show_layout;
     WGPUPipelineLayout show = wgpuDeviceCreatePipelineLayout(device, &pd);
     const WGPUTextureFormat deep = WGPUTextureFormat_RGBA16Float;
-    pipeline(&M.ground, module, layout, "full_v", "ground_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    pipeline(&M.tile, module, layout, "tile_v", "tile_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    pipeline(&M.cell, module, layout, "cell_v", "cell_f", WGPUPrimitiveTopology_TriangleList, deep, false);
-    pipeline(&M.wire, module, layout, "wire_v", "wire_f", WGPUPrimitiveTopology_TriangleStrip, deep, false);
-    pipeline(&M.mark, module, layout, "mark_v", "mark_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline_in(&M.ground, module, layout, "full_v", "ground_f", WGPUPrimitiveTopology_TriangleList, deep, false, BELOW);
+    pipeline_in(&M.tile, module, layout, "tile_v", "tile_f", WGPUPrimitiveTopology_TriangleList, deep, false, BELOW);
+    pipeline_in(&M.hide, module, layout, "hide_v", "hide_f", WGPUPrimitiveTopology_TriangleList, deep, false, HIDES);
+    pipeline_in(&M.cell, module, layout, "cell_v", "cell_f", WGPUPrimitiveTopology_TriangleList, deep, false, BELOW);
+    pipeline_in(&M.wire, module, layout, "wire_v", "wire_f", WGPUPrimitiveTopology_TriangleStrip, deep, false, BELOW);
+    pipeline_in(&M.over_wire, module, layout, "wire_v", "wire_f", WGPUPrimitiveTopology_TriangleStrip, deep, false, ABOVE);
+    pipeline_in(&M.mark, module, layout, "mark_v", "mark_f", WGPUPrimitiveTopology_TriangleList, deep, false, ABOVE);
     pipeline(&M.show, module, show, "full_v", "show_f", WGPUPrimitiveTopology_TriangleList, format, false);
     pipeline(&M.print, module, show, "full_v", "show_f", WGPUPrimitiveTopology_TriangleList, WGPUTextureFormat_BGRA8Unorm, false);
     pipeline(&M.down, module, blur, "full_v", "down_f", WGPUPrimitiveTopology_TriangleList, deep, false);
     pipeline(&M.across, module, blur, "full_v", "across_f", WGPUPrimitiveTopology_TriangleList, deep, false);
     pipeline(&M.along, module, blur, "full_v", "along_f", WGPUPrimitiveTopology_TriangleList, deep, false);
     pipeline(&M.bokeh, module, blur, "full_v", "bokeh_f", WGPUPrimitiveTopology_TriangleList, deep, true);
-    pipeline(&M.compose, module, blur, "full_v", "below_f", WGPUPrimitiveTopology_TriangleList, deep, true);
-    pipeline(&M.left, module, blur, "full_v", "left_f", WGPUPrimitiveTopology_TriangleList, deep, false);
+    pipeline_in(&M.compose, module, blur, "full_v", "below_f", WGPUPrimitiveTopology_TriangleList, deep, true, BELOW);
+    pipeline_in(&M.left, module, blur, "full_v", "left_f", WGPUPrimitiveTopology_TriangleList, deep, false, ABOVE);
     pipeline(&M.thin, module, blur, "full_v", "thin_down_f", WGPUPrimitiveTopology_TriangleList, deep, true);
     pipeline(&M.thin_across, module, blur, "full_v", "thin_across_f", WGPUPrimitiveTopology_TriangleList, deep, true);
     pipeline(&M.thin_along, module, blur, "full_v", "thin_along_f", WGPUPrimitiveTopology_TriangleList, deep, true);
@@ -403,12 +418,23 @@ static WGPUTextureView target_as(WGPUTextureFormat format, uint32_t width, uint3
     return view;
 }
 
+static WGPUTextureView depth_target(uint32_t width, uint32_t height) {
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ width, height, 1 };
+    td.format = WGPUTextureFormat_Depth32Float; td.usage = WGPUTextureUsage_RenderAttachment;
+    WGPUTexture texture = wgpuDeviceCreateTexture(M.device, &td);
+    WGPUTextureView view = wgpuTextureCreateView(texture, NULL);
+    wgpuTextureRelease(texture);
+    return view;
+}
+
 static WGPUTextureView target_of(uint32_t width, uint32_t height, WGPUTexture *keep) { return target_as(WGPUTextureFormat_RGBA16Float, width, height, keep); }
 
 // What's out of focus only needs room while there is something. Half as many points each way are plenty
 // for something soft.
 static void fit_sunk(bool there) {
     if (there == (M.sunk[0] != NULL)) return;
+    if (there) M.sunk_depth = depth_target((M.w + 1) / 2, (M.h + 1) / 2); else wgpuTextureViewRelease(M.sunk_depth);
     WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
     WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     gd.layout = M.blur_layout; gd.entryCount = 1; gd.entries = &e;
@@ -462,6 +488,7 @@ static void fit_scene(uint32_t width, uint32_t height) {
     drop_scene();
     M.w = width; M.h = height; M.dirty = true;
     M.scene = target_of(width, height, &M.scene_of);
+    M.depth_of = depth_target(width, height);
     M.hold = 0; M.held = 0; M.turned = 0;
     for (int i = 0; i < 3; i++) M.soft[i] = target_of(width / 4 + 1, height / 4 + 1, NULL);
     WGPUBindGroupEntry e[5];
@@ -476,14 +503,18 @@ static void fit_scene(uint32_t width, uint32_t height) {
 
 typedef struct { WGPURenderPipeline line; uint32_t corners, count, first; } Step;
 
-static WGPURenderPassEncoder begin(WGPUCommandEncoder encoder, WGPUTextureView to) {
+static WGPURenderPassEncoder begin_in(WGPUCommandEncoder encoder, WGPUTextureView to, WGPUTextureView depth) {
     WGPURenderPassColorAttachment at = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     at.view = to; at.loadOp = WGPULoadOp_Clear; at.storeOp = WGPUStoreOp_Store;
     at.clearValue = (WGPUColor){ 0, 0, 0, 0 };
     WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rd.colorAttachmentCount = 1; rd.colorAttachments = &at;
+    WGPURenderPassDepthStencilAttachment d = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    d.view = depth; d.depthLoadOp = WGPULoadOp_Clear; d.depthStoreOp = WGPUStoreOp_Discard; d.depthClearValue = 0.0f;
+    if (depth) rd.depthStencilAttachment = &d;
     return wgpuCommandEncoderBeginRenderPass(encoder, &rd);
 }
+static WGPURenderPassEncoder begin(WGPUCommandEncoder encoder, WGPUTextureView to) { return begin_in(encoder, to, NULL); }
 
 static void run(WGPURenderPassEncoder p, const Step *steps, size_t count) {
     for (size_t i = 0; i < count; i++) {
@@ -613,9 +644,16 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         // Wires run under the cells they join. Their ends sit on top.
         uint32_t wires = (uint32_t)M.list[WIRES].count, under = (uint32_t)M.under;
         const Step ground = { M.ground, 3, 1, 0 }, compose = { M.compose, 3, 1, 0 };
+        // Enough corners for the cell with the most sides.
+        uint32_t sides = 14;
+        for (uint64_t i = 0; i < M.list[CELLS].count; i++) {
+            const uint32_t n = ((const uint32_t *)M.list[CELLS].data)[i * SIZE[CELLS] / 4 + 20] >> 24;
+            if (n > sides) sides = n;
+        }
+        const uint32_t corners = 3 * (sides - 2);
         const Step things[] = {
-            { M.tile, 6, (uint32_t)M.list[TILES].count, 0 }, { M.wire, 82, under, 0 },
-            { M.cell, 30, (uint32_t)M.list[CELLS].count, 0 }, { M.wire, 82, wires - under, under }, { M.mark, 6, (uint32_t)M.list[MARKS].count, 0 },
+            { M.hide, corners, (uint32_t)M.list[CELLS].count, 0 }, { M.tile, 6, (uint32_t)M.list[TILES].count, 0 }, { M.wire, 82, under, 0 },
+            { M.cell, corners, (uint32_t)M.list[CELLS].count, 0 }, { M.over_wire, 82, wires - under, under }, { M.mark, 6, (uint32_t)M.list[MARKS].count, 0 },
         };
         const size_t many = sizeof things / sizeof *things;
         WGPURenderPassEncoder p;
@@ -623,18 +661,19 @@ static void draw(void *ctx, WGPUDevice device, WGPUQueue queue, WGPURenderPassEn
         const bool sunk = M.depth > 0.003f;
         fit_sunk(sunk);
         if (sunk) {
-            p = begin(encoder, M.sunk[0]);
+            p = begin_in(encoder, M.sunk[0], M.sunk_depth);
             wgpuRenderPassEncoderSetBindGroup(p, 0, M.below_group, 0, NULL);
             run(p, things, many);
             wgpuRenderPassEncoderEnd(p);
             wgpuRenderPassEncoderRelease(p);
             fill(encoder, M.sunk[1], M.bokeh, M.below_group, M.sunk_group[0]);
         }
-        p = begin(encoder, M.scene);
+        p = begin_in(encoder, M.scene, M.depth_of);
         wgpuRenderPassEncoderSetBindGroup(p, 0, M.group, 0, NULL);
+        run(p, things, 1);
         run(p, &ground, 1);
         if (sunk) { wgpuRenderPassEncoderSetBindGroup(p, 1, M.sunk_group[1], 0, NULL); run(p, &compose, 1); }
-        run(p, things, many);
+        run(p, things + 1, many - 1);
         pages_draw(p, false);
         if (left > 0.0f) {
             wgpuRenderPassEncoderSetBindGroup(p, 0, M.group, 0, NULL);
