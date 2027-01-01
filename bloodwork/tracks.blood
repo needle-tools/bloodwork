@@ -434,8 +434,17 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
     let changed = false
     let w = std.mem.replace(mut s.watch, Watch {})
     let (only, apart, ours) = (w.only.clone(), w.apart, w.ours.clone())
-    let stirred: Vec<u32> = []
-    for id in std.mem.take(mut w.stirred) { if id.to_u64() < t.size() && !t.is_free(id) && !stirred.contains(id) { stirred.push(id) } }
+    // Which project each changed folder is in. A build changes very many at once, and some of them again and again.
+    let stirred: Vec<(u32, u32)> = []
+    let changes = std.mem.take(mut w.stirred)
+    if changes.len() > 0 && w.tracks.any({ k => k.r.going.len() > 0 || k.toils.len() > 0 || k.deeds.any({ d => d.ended == 0 }) }) {
+        let met: Map<u32, bool> = Map.new<u32, bool>()
+        for id in changes {
+            if id.to_u64() >= t.size() || t.is_free(id) || met.contains(id) { continue }
+            met.insert(id, true)
+            stirred.push((id, s.home_of(t, id)))
+        }
+    }
     for k in mut w.tracks {
         let been = k.been.len()
         let (was, places) = (k.part, k.next.len())
@@ -458,7 +467,7 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
         for i in 0..k.toils.len() { let at = k.toils[i].at.folder; if k.toils[i].over < 0.0 && at != NONE && !t.is_free(at) { homes.push(s.home_of(t, at)) } }
         if homes.len() > 0 && stirred.len() > 0 {
             let there: Vec<Stay> = []
-            for id in stirred { if homes.contains(s.home_of(t, id)) { there.push(Stay { path: "", kind: EDIT, folder: id }) } }
+            for id in stirred { if homes.contains(id.1) { there.push(Stay { path: "", kind: EDIT, folder: id.0 }) } }
             k.glint(there, WROTE)
         }
         if k.toil_on(ms) { s.easing = true }
@@ -494,13 +503,16 @@ pub fn App.watch_on(mut s: App, t: Tree, version: u64, ms: f64, study: Mutex<Stu
         if !any { for c in mut w.cast { c = true } }
     }
     s.watch = move w
+    s.lap("watch marks")
     s.load_line(root, study)
+    s.lap("watch line")
     // With one to follow, the top says where that is.
     if s.selected == NONE || s.selected == 0u32 {
         let at = s.one_at()
         if at != s.watch.at { s.watch.at = at; let _ = s.locate_at(t, at) }
     }
     s.log_on(ms, study)
+    s.lap("watch steps")
     s.recap_on(t, version, ms)
     s.steer(t, ms)
 }

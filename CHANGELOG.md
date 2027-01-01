@@ -16,6 +16,7 @@
 ### Fixed
 
 - Fixed subagents missing from the map when their files aren't on it. They now show up next to the session that started them.
+- Fixed the window freezing for many seconds while following sessions, after a build or install had changed very many folders.
 
 ## 1.4.1 – 2026-12-30 – A better file viewer
 

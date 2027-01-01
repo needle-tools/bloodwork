@@ -303,3 +303,67 @@ test "a subagent at work has its name on the map, beside the session that starte
         assert s.watch.tags.len() == 1 && s.watch.helpers_of(boss) == 0
     }
 }
+
+/// A tree with many folders below one project.
+priv fn wide_tree(many: u64) -> Tree {
+    let t = Tree.new("/w")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 10, 1u32, ["shop"]), mut more)
+    let _ = t.merge(listing(t.child(0u32, "shop"), true, 10, 1u32, ["f$i" for i in 0..many]), mut more)
+    t
+}
+
+test "folders that changed while nobody looked aren't shown as being written now" {
+    provide { DesktopSys, LexSys, EventSys } {
+        let (s, study) = (App {}, Mutex.new(Study {}))
+        let l = Live { index: Index { tree: wide_tree(3), dev: 0u32 }, place: Place { event: 1 }, phase: .Live }
+        s.full.list.push(Project { id: l.index.tree.child(0u32, "shop"), name: "shop", path: "/w/shop" })
+        s.start_watch([], study)
+        l.changed = [2u32, 3u32]
+        s.shown = false
+        s.tell_study(mut l, study)
+        assert s.watch.stirred.len() == 0
+        l.changed = [2u32, 3u32]
+        s.shown = true
+        s.tell_study(mut l, study)
+        assert s.watch.stirred.len() == 2
+        let _ = Mutex.into_inner(move study)
+    }
+}
+
+test "a build that changes very many folders doesn't hold up the window" {
+    provide { DesktopSys, LexSys, EventSys } {
+        let (s, study) = (App {}, Mutex.new(Study {}))
+        let t = wide_tree(150_000)
+        s.start_watch([], study)
+        // Someone runs a command in the folder all of that is in.
+        let shop = t.child(0u32, "shop")
+        s.mode = .Disk
+        s.watch.tracks = [Track { been: [Stay { path: "/w/shop", kind: READ, folder: shop }], deeds: [Deed { id: 5, act: .Run, what: "make", folder: "/w/shop" }] }]
+        for _k in 0..2 { for i in 0..150_000u64 { s.watch.stirred.push((i + 2).to_u32()) } }
+        s.watch.much = 1.0
+        let from = std.perf.now_ns()
+        s.watch_on(t, 1, 16.0, study)
+        // Checking each against all the others took seconds.
+        assert std.perf.now_ns() - from < 400_000_000
+        assert s.watch.stirred.len() == 0
+        let _ = Mutex.into_inner(move study)
+    }
+}
+
+test "a folder that's written where a command runs lights up once" {
+    provide { DesktopSys, LexSys, EventSys } {
+        let (s, study) = (App { mode: .Projects }, Mutex.new(Study {}))
+        let t = wide_tree(3)
+        let shop = t.child(0u32, "shop")
+        s.full.list.push(Project { id: shop, name: "shop", path: "/w/shop" }); s.by_id.insert(shop, 0)
+        s.watch.on = true; s.watch.much = 1.0
+        s.watch.tracks = [Track { been: [Stay { path: "/w/shop", kind: READ, folder: shop }], deeds: [Deed { id: 5, act: .Run, what: "make", folder: "/w/shop" }] }]
+        // The command has its place first.
+        s.watch_on(t, 1, 16.0, study)
+        s.watch.stirred = [3u32, 2u32, 3u32, 3u32]
+        s.watch_on(t, 1, 16.0, study)
+        assert [ g.at.folder for g in s.watch.tracks[0].glints ] == [3u32, 2u32]
+        let _ = Mutex.into_inner(move study)
+    }
+}
