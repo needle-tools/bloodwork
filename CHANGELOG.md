@@ -7,13 +7,16 @@
 - Added two new layouts for the projects and disk maps: a treemap, where the area of each rectangle is its exact size on disk, and a dense layout with room for more names. Project clusters stay together in every layout.
 - Added a slider for how many connections between projects are visible, from none to all. With a project selected, it sets how many levels of dependencies you see.
 - Hover a connection to get a button for each of its two projects, right along the line. Click one to go there, or click the connection to see where the dependency is declared.
+- See which skills an agent loaded: each one is a step of its own, and the details of a session list all of them.
 
 ### Improved
 
+- Sessions now have the icon of their agent everywhere: on the map, in lists, in search and in the menu bar.
 - Connections between projects are now hidden until you select a project. Show more of them with the new slider in the layout panel.
 - Subagents at work now have their name on the map, and their marks are easier to see. Click one to see its steps.
 - Sessions below the map now show how many of their subagents are at work.
 - Replays now mark the changes made by subagents.
+- Reports from subagents and workflows now have readable titles.
 - The map now stays put while you look at it: when files or projects change, what you selected or zoomed into keeps its place on screen.
 - The first scan of a whole disk now shows its percentage and the remaining time.
 - Images now fill their cell in the treemap layout.

@@ -1,0 +1,31 @@
+namespace nicify
+
+priv fn use_it(name: str, input: str) -> Use { tool(name, input, "") }
+priv fn run_it(command: str) -> Use { use_it("Bash", "{\"command\":${std.json.encode(command)}}") }
+
+test "reading the file of a skill is said with the skill's name" {
+    for (command, text) in [
+        ("cat ~/.made-up/skills/brew-tea/SKILL.md", "Read skill brew-tea")
+        ("sed -n 1,80p /opt/skills/brew-tea/SKILL.md", "Read skill brew-tea")
+        ("cat brew-tea/SKILL.md bake-bread/SKILL.md", "Read skills brew-tea, bake-bread")
+        ("cat SKILL.md", "Read SKILL.md")
+    ] { assert run_it(command).text == text }
+    let u = use_it("Read", "{\"file_path\":\"/opt/skills/brew-tea/SKILL.md\"}")
+    assert u.text == "Read skill brew-tea" && u.icon == "skill"
+    // The file is still known, so it can be shown and opened.
+    assert u.parts.any({ p => if p is .Path { path, .. } { path == "/opt/skills/brew-tea/SKILL.md" } else { false } })
+}
+
+test "all ways to load a skill count, and writing one doesn't" {
+    assert skills_of(use_it("Skill", "{\"skill\":\"brew-tea\"}")) == ["brew-tea"]
+    assert skills_of(use_it("Read", "{\"file_path\":\"/opt/skills/brew-tea/SKILL.md\"}")) == ["brew-tea"]
+    assert skills_of(run_it("cat a/brew-tea/SKILL.md; git status; cat a/bake-bread/SKILL.md a/brew-tea/SKILL.md")) == ["brew-tea", "bake-bread"]
+    assert skills_of(use_it("Write", "{\"file_path\":\"/opt/skills/brew-tea/SKILL.md\",\"content\":\"x\"}")).len() == 0
+    assert skills_of(run_it("cat notes.md")).len() == 0
+    assert skill_at("$$DIR/SKILL.md") == "" && skill_at("skills/*/SKILL.md") == ""
+}
+
+test "a report of a subagent and a workflow have words" {
+    assert use_it("SubagentHandback", "{\"message\":\"All cups are clean.\\nMore below.\"}").text == "Report back · All cups are clean."
+    assert use_it("Workflow", "{\"scriptPath\":\"/tmp/flows/wash-up.js\",\"args\":[]}").text == "Run workflow · wash-up.js"
+}

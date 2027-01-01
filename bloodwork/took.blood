@@ -10,6 +10,8 @@ pub struct Took {
     pub in_tools: i64 = 0
     /// What tools did, the most first, and how often.
     pub did: Vec<nicify.Count> = []
+    /// The skills it used, the most first, and how often it loaded each.
+    pub skills: Vec<(str, u64)> = []
     pub usage: nicify.Usage = nicify.Usage {}
     pub cost: nicify.Cost = .Unknown
     /// Models whose price isn't known.
@@ -29,7 +31,7 @@ pub struct Took {
 pub struct RoundTook { pub at: i64, pub facts: Vec<(str, str)> }
 
 /// A session, read once for everything there's to tell.
-pub struct SessionRead { pub steps: nicify.Steps, pub memory: nicify.Memory, pub rounds: Vec<RoundTook> = [], pub did: Vec<nicify.Count> = [] }
+pub struct SessionRead { pub steps: nicify.Steps, pub memory: nicify.Memory, pub rounds: Vec<RoundTook> = [], pub did: Vec<nicify.Count> = [], pub skills: Vec<(str, u64)> = [] }
 
 /// Reads the transcript of a session, and those of the ones it started.
 pub fn hear_session(file: str, helpers: Vec<str>) -> SessionRead needs { std.sys.Fs, UnpackSys } {
@@ -77,6 +79,11 @@ priv fn SessionRead.add_counts(mut h: SessionRead, o: nicify.Overview) {
         if q == NOWHERE { h.did.push(c.clone()) } else { h.did[q].count += c.count }
     }
     h.did.sort_by({ a, b => b.count.cmp(a.count) })
+    for k in o.skills() {
+        let q = h.skills.find_index({ x => x.0 == k.0 }) ?? NOWHERE
+        if q == NOWHERE { h.skills.push(k.clone()) } else { h.skills[q] = (k.0.clone(), h.skills[q].1 + k.1) }
+    }
+    h.skills.sort_by({ a, b => b.1.cmp(a.1) })
 }
 
 /// What was done in a stretch of a session.
@@ -144,7 +151,7 @@ pub fn took_of(h: SessionRead) -> Took {
     }
     holds.sort_by_key({ x => -(x.1.to_i64()) })
     let largest = [(b.tool.clone(), nicify.about_tokens(b.chars)) for b in held.biggest]
-    Took { holds, largest, rounds: h.rounds.clone(), in_tools: c.in_tools, did: h.did.clone(), known: true, worked: c.worked, waited: c.waited, usage: t.usage(), cost: t.cost(), unpriced: t.unpriced(), context: t.context, helpers: t.helped.count }
+    Took { holds, largest, rounds: h.rounds.clone(), in_tools: c.in_tools, did: h.did.clone(), skills: h.skills.clone(), known: true, worked: c.worked, waited: c.waited, usage: t.usage(), cost: t.cost(), unpriced: t.unpriced(), context: t.context, helpers: t.helped.count }
 }
 
 /// `$4.20`, or how much at least when a part has no price. Nothing when none has.

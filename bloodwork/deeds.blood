@@ -2,14 +2,14 @@
 namespace bloodwork
 
 @derive(Copy, Eq)
-pub enum Act { Read, Search, Edit, New, Gone, Run, Test, Build, Install, Commit, Push, Git, Web, Data, Wait, Helper, Say }
+pub enum Act { Read, Search, Edit, New, Gone, Run, Test, Build, Install, Commit, Push, Git, Web, Data, Wait, Helper, Skill, Say }
 
 pub fn Act.icon(a: Act) -> str {
-    match a { .Read => "file", .Search => "search", .Edit => "changed", .New => "new", .Gone => "gone", .Run => "run", .Test => "test", .Build => "build", .Install => "package", .Commit | .Git => "commit", .Push => "push", .Web => "web", .Data => "data", .Wait => "clock", .Helper => "helper", .Say => "said" }
+    match a { .Read => "file", .Search => "search", .Edit => "changed", .New => "new", .Gone => "gone", .Run => "run", .Test => "test", .Build => "build", .Install => "package", .Commit | .Git => "commit", .Push => "push", .Web => "web", .Skill => "skill", .Data => "data", .Wait => "clock", .Helper => "helper", .Say => "said" }
 }
 pub const GREW_LINES: u32 = 0x9fe08a
 pub fn Act.tint(a: Act) -> u32 {
-    match a { .Read | .Search | .Git | .Web => LOOKED, .Edit => WROTE, .New => GREW_LINES, .Gone => GONE, .Commit | .Push => KEPT_, .Test => 0xc4a4ffu32, .Build | .Install => 0xff9d88u32, _ => SAID }
+    match a { .Read | .Search | .Git | .Web => LOOKED, .Edit => WROTE, .New => GREW_LINES, .Gone => GONE, .Commit | .Push => KEPT_, .Skill => 0xf0cf7au32, .Test => 0xc4a4ffu32, .Build | .Install => 0xff9d88u32, _ => SAID }
 }
 /// Something that changes files leaves a mark where they are.
 pub fn Act.changes(a: Act) -> bool { a == .Edit || a == .New || a == .Gone }
@@ -306,6 +306,8 @@ priv fn act_of_did(d: nicify.Did) -> (Act, u64) {
             .Build => (.Build, 80), .Install => (.Install, 75), .Change => (.Edit, 57), .Pack | .Copy => (.New, 40), .Compare | .Look => (.Read, 20), .Read => (.Read, 25)
             .Stop => (.Run, 40), .Device => (.Run, 46), .Web | .Repo => (.Web, 55), .Script => (.Run, 42), .Run => (.Run, 24), .Wait => (.Wait, 10)
         }
+        // What it learns says more than what else it looks at.
+        .Read { targets, .. } => if targets.any({ t => nicify.skill_at(t) != "" }) { (.Skill, 35) } else { (.Read, 25) }
         _ => (.Read, 25)
     }
 }
@@ -347,7 +349,7 @@ pub fn command_told(command: str) -> (Act, str) { let n = nicify.nicify(command)
 /// What a tool that runs no command does, by the picture that goes with it.
 priv fn act_of_icon(u: nicify.Use) -> Act {
     if u.text.starts_with("Start helper") || u.text.starts_with("Message ") { return .Helper }
-    match u.icon { "search" => .Search, "read" => .Read, "wait_for" => .Wait, "fetch" | "navigate_page" => .Web, "database" => .Data, "git" => .Git, _ => .Run }
+    match u.icon { "skill" => .Skill, "search" => .Search, "read" => .Read, "wait_for" => .Wait, "fetch" | "navigate_page" => .Web, "database" => .Data, "git" => .Git, _ => .Run }
 }
 
 /// What the main action is in the words that an agent has for a command. They come first; what's done says the rest.
@@ -375,6 +377,7 @@ priv fn act_in_words(about: str, d: Deed, u: nicify.Use) -> Act {
     // Git, searches and little programs are only how it reads, unless the words are about commits.
     if d.act == .Git && looks && !words.any({ w => is_among(w, OF_COMMITS) }) { return .Read }
     if (d.act == .Run || d.act == .Search) && is_among(first, "read show list view print see outline look") { return .Read }
+    if d.act == .Skill { return .Skill }
     if d.act != .Gone && d.act != .Wait && !(looks && d.act.changes()) { return d.act }
     let (best, much): (Act, u64) = (if looks { .Read } else if d.act == .Wait { .Run } else { d.act }, 0)
     for x in u.did { let (act, n) = act_of_did(x); if n > much && !act.changes() && act != .Wait { best = act; much = n } }
@@ -407,7 +410,7 @@ fn deed_as(u: nicify.Use, cwd: str) -> Deed {
     // What else a command does says more than what it clears away.
     let clears = d.act != .Gone && u.did.any({ x => x is .Files { work: .Delete, .. } })
     if clears { files.retain({ f => f.change != .Deleted }) }
-    if files.len() > 0 && (d.act == .Run || d.act == .Read || d.act == .Search || d.act.changes()) {
+    if files.len() > 0 && (d.act == .Run || d.act == .Read || d.act == .Search || d.act == .Skill || d.act.changes()) {
         let f = files[0]
         // What it writes says more than the script or the look at something that's also in it.
         let name = name_part(f.path)
@@ -464,6 +467,9 @@ fn deed_with(line: [u8], tool: str, input: u64, cwd: str, u: nicify.Use) -> Deed
     for other in ["filePath", "notebook_path", "path"] { if path == "" { path = nicify.line_text_in(line, input, std.bytes.of_str(other), 4000) } }
     if path != "" { path = full_path(path, cwd) }
     let short = name_part(path)
+    let skill = if name == "read" { nicify.skill_at(path) } else { "" }
+    if skill != "" { return Deed { act: .Skill, what: skill, path } }
+    if name == "skill" { let all = nicify.skills_of(u); return Deed { act: .Skill, what: if all.len() == 0 { "Use a skill" } else { shorter(all[0], 60) } } }
     if name == "read" || name == "list" || name == "ls" { return Deed { act: .Read, what: short, path } }
     if name == "edit" || name == "write" || name == "multiedit" || name == "notebookedit" || name == "apply_patch" || name == "patch" {
         let (act, plus, minus) = change_in(line, input)

@@ -228,7 +228,7 @@ static void fill(Sheet *s, int range, double shown) {
         }
     }
     const size_t last = *r ? cut(r, L'\n', lines, SESSIONS) : 0;
-    for (size_t i = 0; i < last; i++) if (cut(lines[i], L'\t', f, 4) == 4) s->last[s->last_count++] = (Row){ .name = f[0], .more = f[1], .note = f[2], .id = f[3], .on = true, .two = *f[2] != 0 };
+    for (size_t i = 0; i < last; i++) if (cut(lines[i], L'\t', f, 5) == 5) s->last[s->last_count++] = (Row){ .name = f[0], .more = f[1], .note = f[2], .id = f[3], .on = true, .two = *f[2] != 0 };
 }
 
 // ---- Drawing

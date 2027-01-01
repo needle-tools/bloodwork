@@ -46,6 +46,7 @@ pub struct Overview {
     priv sorts: Map<str, u64> = Map.new<str, u64>()
     priv spoken: Map<str, u64> = Map.new<str, u64>()
     priv away: Vec<str> = []
+    priv skilled: Map<str, u64> = Map.new<str, u64>()
     priv touched: Vec<Touch> = []
     priv awaited: Map<u64, Awaited> = Map.new<u64, Awaited>()
 }
@@ -152,6 +153,7 @@ fn Overview.use_(mut o: Overview, id: u64, at: i64, name: str, input: str, names
     for c in calls {
         let u = use_of_call(c)
         let n = if u.command != "" { nicify(u.command) } else { Nice {} }
+        for s in skills_of(Use { did: n.did.clone(), calls: [c.clone()] }) { o.skilled.insert(s.clone(), (o.skilled.get_str(s) ?? 0) + 1) }
         let host = n.host.clone()
         let language = n.language.clone()
         for d in u.did {
@@ -173,7 +175,7 @@ fn Overview.use_(mut o: Overview, id: u64, at: i64, name: str, input: str, names
             o.touch(id, FileUse { path: path_from(folder, e.path), label: last_names(e.path, 1), how: .Changed, change: .Some(e.change), plus: e.plus, minus: e.minus })
         }
         a.edits += edits.len()
-        let reads = u.icon == "read" || u.icon == "search"
+        let reads = u.icon == "read" || u.icon == "search" || u.icon == "skill"
         let content = reads && (u.text.starts_with("Read ") || u.text.starts_with("Search "))
         for p in u.parts {
             let f = match p {
@@ -191,6 +193,9 @@ fn Overview.use_(mut o: Overview, id: u64, at: i64, name: str, input: str, names
     }
     if answers && id != 0 && !o.awaited.contains(id) { o.awaited.insert(id, move a) }
 }
+
+/// The skills that were used, and how often each was loaded.
+pub fn Overview.skills(o: Overview) -> Vec<(str, u64)> { let out: Vec<(str, u64)> = []; for (name, n) in o.skilled.entries() { out.push((name.clone(), n)) }; out }
 
 /// Notes a file. A path that only looks like one gets its own sort, and streams are left out.
 fn Overview.touch(mut o: Overview, by: u64, move f: FileUse) {
@@ -299,6 +304,7 @@ fn tool_category(u: Use, edits: bool) -> str {
     if name == SCRIPT { return "codex_tool_script" }
     let t = low_case(u.text)
     if edits { return "edit" }
+    if u.icon == "skill" { return "skill" }
     if name.contains("image") || t.contains("image") { return "image" }
     if name.contains("browser") || name.contains("page") { return "browser" }
     if t.starts_with("read ") { return "read" }
@@ -314,7 +320,7 @@ fn tool_category(u: Use, edits: bool) -> str {
 /// The words and the picture for a sort of tool.
 fn about_sort(sort: str) -> (str, str) {
     match sort {
-        "thinking" => ("thinking", "thinking"), "edit" => ("edit", "apply_patch"), "read" => ("read", "read"), "search" => ("search", "search"), "git" => ("git check", "git"), "test" => ("test", "test")
+        "thinking" => ("thinking", "thinking"), "skill" => ("skill", "skill"), "edit" => ("edit", "apply_patch"), "read" => ("read", "read"), "search" => ("search", "search"), "git" => ("git check", "git"), "test" => ("test", "test")
         "browser" => ("browser action", "list_pages"), "computer_use" => ("computer use action", "computer_use"), "codex_tool_script" => ("tool script", "codex_tool_script"), "docker" => ("docker action", "docker")
         "database" => ("database query", "database"), "file" => ("file operation", "filesystem_create"), "image" => ("image operation", "image_generation_call"), _ => ("command", "exec_command")
     }

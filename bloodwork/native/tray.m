@@ -383,13 +383,15 @@ static void fill_movers(void) {
     }
 }
 
-// Filled when something is going on in it.
-static NSImage *session_dot(bool now) {
-    return [NSImage imageWithSize:NSMakeSize(12, 12) flipped:NO drawingHandler:^BOOL(NSRect box) {
-        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(box, 3, 3)];
-        dot.lineWidth = 1;
+NSImage *bloodwork_icon(NSString *name);
+
+// The sign of its agent, and bright when something is going on in it.
+static NSImage *session_sign(NSString *agent, bool now) {
+    NSImage *sign = bloodwork_icon(agent);
+    return [NSImage imageWithSize:NSMakeSize(13, 13) flipped:NO drawingHandler:^BOOL(NSRect box) {
+        [sign drawInRect:box];
         [(now ? NSColor.labelColor : NSColor.tertiaryLabelColor) set];
-        if (now) [dot fill]; else [dot stroke];
+        NSRectFillUsingOperation(box, NSCompositingOperationSourceIn);
         return YES;
     }];
 }
@@ -406,10 +408,10 @@ static NSString *ago(double at) {
 static void fill_recent(void) {
     for (NSUInteger i = 0; i < 3; i++) {
         NSArray<NSString *> *f = (g_shows & 4) && i < g_sessions.count ? [g_sessions[i] componentsSeparatedByString:@"\t"] : @[];
-        g_recent[i].hidden = f.count != 4;
-        if (f.count != 4) continue;
+        g_recent[i].hidden = f.count != 5;
+        if (f.count != 5) continue;
         NSString *when = ago(f[1].doubleValue);
-        g_recent[i].image = session_dot([when isEqualToString:@"now"]);
+        g_recent[i].image = session_sign(f[4], [when isEqualToString:@"now"]);
         g_recent[i].attributedTitle = mover_title(@[f[0], when, @"", f[2]], false);
         g_recent[i].toolTip = [f[0] stringByAppendingString:@"\nShow on the map"];
         g_recent[i].representedObject = f[3];
