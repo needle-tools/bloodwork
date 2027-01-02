@@ -89,6 +89,51 @@ pub fn Shaped.at(s: Shaped, i: u64, part: f64) -> Spot {
     between(if s.was[i].r > 0.0 { s.was[i] } else { Spot { x: to.x, y: to.y, r: 0.0 } }, to, part)
 }
 
+/// How far inside its outline a point of a cell is while that's partly round, in units of its radius.
+priv fn from_edge(sides: [Quad], soft: f64, t: f64, x: f64, y: f64) -> f64 { (1.0 - std.f64.hypot(x, y)) * (1.0 - t) + inside_by(sides, soft, x, y) * t }
+
+/// How what's in a cell goes from one shape to the other: how far it is, and how much smaller it gets to stay inside.
+@derive(Copy)
+pub struct Inside { pub part: f64 = 0.0, pub tight: f64 = 1.0 }
+
+/// Places are in units of the cell they're in, and that changes its size on the way. A long thin one is tiny by that measure,
+/// so what's in it would fly far out of it. `into` is how much of its size a cell has from its other shape, which makes
+/// everything go straight there. `rounds` are the places in the round shape.
+pub fn Shaped.inside(s: Shaped, form: f64, into: f64, sides: Vec<Quad>, rounds: Vec<Spot>, part: f64) -> Inside {
+    let t = std.f64.abs(form)
+    if t == 0.0 || t >= 1.0 { return Inside { part: t } }
+    let h = Inside { part: into }
+    if sides.len() == 0 || rounds.len() > s.forms.len() { return h }
+    // The same outline as in `is_on`. Everything stays about as far from it as it is in both shapes.
+    let soft = softness_in(form, 1.0)
+    let middle = from_edge(sides, soft, t, 0.0, 0.0)
+    for i in 0..rounds.len() {
+        let (round, to) = (rounds[i], s.at(i, part))
+        let least = std.f64.min(middle, (1.0 - std.f64.hypot(round.x, round.y)) * (1.0 - t) + inside_by(sides, soft, to.x, to.y) * t) * 0.85
+        let p = between(round, to, into)
+        if from_edge(sides, soft, t, p.x * h.tight, p.y * h.tight) >= least { continue }
+        let (low, high) = (0.0f64, h.tight)
+        for _k in 0..24 { let k = (low + high) / 2.0; if from_edge(sides, soft, t, p.x * k, p.y * k) >= least { low = k } else { high = k } }
+        h.tight = low
+    }
+    h
+}
+
+/// Where cell `i` is in a cell that's partly in its other shape.
+pub fn Shaped.seat_in(s: Shaped, h: Inside, round: Spot, i: u64, part: f64) -> Spot {
+    if h.part == 0.0 || i >= s.forms.len() { return round }
+    let p = between(round, s.at(i, part), h.part)
+    if h.tight >= 1.0 { p } else { Spot { x: p.x * h.tight, y: p.y * h.tight, r: p.r * h.tight } }
+}
+/// How much of the size of cell `i` is from its other shape.
+pub fn Shaped.into_(s: Shaped, h: Inside, round: Spot, i: u64, part: f64) -> f64 {
+    if i >= s.forms.len() { return h.part }
+    let to = s.at(i, part).r * h.part
+    let all = round.r * (1.0 - h.part) + to
+    if all > 0.0 { to / all } else { h.part }
+}
+pub fn on_the_way(form: f64) -> bool { form != 0.0 && std.f64.abs(form) < 1.0 }
+
 /// Between its round place and the other one.
 pub fn Shaped.seat(s: Shaped, form: f64, round: Spot, i: u64, part: f64) -> Spot {
     if form == 0.0 || i >= s.forms.len() { return round }
@@ -118,9 +163,7 @@ pub fn DiskMap.is_on(m: DiskMap, d: Drawn, x: f64, y: f64) -> bool {
     let (px, py) = ((x - d.x) / d.r, (y - d.y) / d.r)
     if m.form == 0.0 || d.sides == 0u32 { return px * px + py * py <= 1.0 }
     if std.f64.abs(px) > d.ext.x || std.f64.abs(py) > d.ext.y { return false }
-    let t = std.f64.abs(m.form)
-    let flat = inside_by(m.sides.view_of()[d.side.to_u64()..(d.side + d.sides).to_u64()], softness_in(m.form, d.open), px, py)
-    (1.0 - std.f64.hypot(px, py)) * (1.0 - t) + flat * t >= 0.0
+    from_edge(m.sides.view_of()[d.side.to_u64()..(d.side + d.sides).to_u64()], softness_in(m.form, d.open), std.f64.abs(m.form), px, py) >= 0.0
 }
 
 /// Works out the other shape of the outermost cells: `rounds` are their usual places, and those not `kept` aren't there.
@@ -169,6 +212,12 @@ pub fn DiskMap.top_seat(mut m: DiskMap, i: u64, round: Spot) -> Spot {
     if m.form == 0.0 { return round }
     let part = m.along_(m.tops_turned, TURN_NS)
     m.tops_shape.seat(m.form, round, i, part)
+}
+/// How much of its size that has from the other one.
+pub fn DiskMap.top_into(mut m: DiskMap, i: u64) -> f64 {
+    let t = std.f64.abs(m.form)
+    if t == 0.0 || t >= 1.0 || i >= m.tops_shape.forms.len() || m.tops[i].spot.r <= 0.0 { return t }
+    std.f64.min(1.0, m.tops_shape.at(i, m.along_(m.tops_turned, TURN_NS)).r * t / m.tops[i].spot.r)
 }
 pub fn DiskMap.top_sides(m: DiskMap, i: u64) -> Vec<Quad> { if i < m.tops_shape.forms.len() { m.tops_shape.forms[i].sides.clone() } else { [] } }
 

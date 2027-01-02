@@ -184,3 +184,55 @@ test "a thin cell reaches no further than that while it changes its shape" {
         for x in [far * 1.001, far * 1.5, far * 4.0] { assert (1.0 - x) * (1.0 - t) + inside_by(sides, GRID_SOFT, x, 0.0) * t < 0.0 }
     }
 }
+
+/// A folder that's tiny next to the other one, so as a rectangle it's very long and thin, with a lot in it.
+priv fn lopsided() -> Tree {
+    let t = Tree.new("/disk")
+    let more: Vec<u32> = []
+    let _ = t.merge(listing(0u32, true, 1_000, 1u32, ["huge", "thin"]), mut more)
+    let _ = t.merge(listing(t.child(0u32, "huge"), true, 900_000_000, 2u32, []), mut more)
+    let thin = t.child(0u32, "thin")
+    let names: Vec<str> = []
+    for i in 0..24 { names.push("part${i}") }
+    let _ = t.merge(listing(thin, true, 1_000, 2u32, names.clone()), mut more)
+    for n in names { let _ = t.merge(listing(t.child(thin, n), true, 200_000, 3u32, []), mut more) }
+    t
+}
+
+test "what's in a cell stays in it on the way from one shape to another" {
+    let t = lopsided()
+    let thin = t.child(0u32, "thin")
+    for side in [-1.0f64, 1.0] { for k in 0..41 {
+        let form = side * k.to_f64() / 40.0
+        let m = shaped_as(t, form)
+        // Near enough to see all of it.
+        let .Some(seat) = m.where_is(t, thin, "") else { assert false }
+        m.w = 1.0e6; m.h = 1.0e6
+        m.cam = Camera { x: seat.x, y: seat.y, zoom: 300.0 / seat.r }
+        m.layout(t, 1); m.layout(t, 1)
+        let (around, many) = (cell_on(m, thin), 0u64)
+        assert around.id == thin
+        for d in m.cells { if d.up == thin { many += 1; assert m.is_on(around, d.x, d.y) } }
+        assert many > 0
+        // It's found where it's drawn.
+        for d in m.cells { if d.up == thin && d.id != REST && d.id != FILES {
+            let .Some(at) = m.where_is(t, d.id, "") else { assert false }
+            assert std.f64.abs(m.cx() + (at.x - m.cam.x) * m.cam.zoom - d.x) < 0.01 && std.f64.abs(at.r * m.cam.zoom - d.r) < 0.01
+        } }
+    } }
+}
+
+test "every part of the map can be moved to, however far it's zoomed in" {
+    let t = little_disk()
+    for form in [-1.0f64, 0.0, 1.0] {
+        let m = shaped_as(t, form)
+        m.zoom_at(m.cx(), m.cy(), 200.0)
+        for to in [Pt { x: 1.0, y: 1.0 }, Pt { x: -1.0, y: -1.0 }] {
+            for _i in 0..4000 { m.pan(-400.0 * to.x, -400.0 * to.y) }
+            let half = m.half_now()
+            assert m.cam.x * to.x >= half.x * 0.999 && m.cam.y * to.y >= half.y * 0.999
+            // But not away from it.
+            assert m.cam.x * to.x <= std.f64.max(1.0, half.x) * 1.001 && m.cam.y * to.y <= std.f64.max(1.0, half.y) * 1.001
+        }
+    }
+}

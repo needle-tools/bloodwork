@@ -65,6 +65,9 @@ pub struct Nest {
     shape: Shaped = Shaped {}
 }
 
+priv fn Nest.inside(n: Nest, form: f64, into: f64, sides: Vec<Quad>, turn: f64) -> Inside {
+    n.shape.inside(form, into, sides, if on_the_way(form) { [between(k.was, k.spot, turn) for k in n.kids] } else { [] }, turn)
+}
 priv fn Nest.mould(mut n: Nest, way: Packing, sides: Vec<Quad>) { if !n.shape.fits(way, n.kids.len(), sides) { n.shape.fit(way, n.kids.clone(), sides) } }
 
 priv const BORN_NS: f64 = 260_000_000.0
@@ -156,6 +159,8 @@ pub struct Drawn {
     pub sides: u32 = 0
     pub ext: Pt = Pt { x: 1.0, y: 1.0 }
     pub reach: Pt = Pt { x: 1.0, y: 1.0 }
+    /// How much of its size is from its other shape.
+    pub into: f64 = 0.0
 }
 
 /// A cubic curve, bent sideways in the middle, as the shader reads it. With both ends in one place
@@ -425,9 +430,9 @@ pub fn outer_look(t: Tree, id: u32) -> Look { let up = t.up(id); folder_look(t, 
 
 /// The outermost cell that a folder is in, given the folder and all around it: where it is, and its place in `chain`.
 /// What's in a project is there, even when a folder beside the projects has all of it, too.
-priv fn DiskMap.outer(m: DiskMap, chain: Vec<u32>) -> Option<(Spot, u64, Vec<Quad>)> {
-    for n in 0..chain.len() { let k = chain.len() - 1 - n; for i in 0..m.tops.len() { if m.tops[i].id == chain[k] { return .Some((m.tops[i].spot, k, m.top_sides(i))) } } }
-    for n in 0..chain.len() { let k = chain.len() - 1 - n; for c in m.guests { if c.id == chain[k] { return .Some((c.spot, k, [])) } } }
+priv fn DiskMap.outer(mut m: DiskMap, chain: Vec<u32>) -> Option<(Spot, u64, Vec<Quad>, f64)> {
+    for n in 0..chain.len() { let k = chain.len() - 1 - n; for i in 0..m.tops.len() { if m.tops[i].id == chain[k] { return .Some((m.tops[i].spot, k, m.top_sides(i), m.top_into(i))) } } }
+    for n in 0..chain.len() { let k = chain.len() - 1 - n; for c in m.guests { if c.id == chain[k] { return .Some((c.spot, k, [], std.f64.abs(m.form))) } } }
     .None
 }
 
@@ -559,18 +564,19 @@ pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
         if r <= 0.0 || m.is_off(x, y, r, ext) { continue }
         let (side, sides) = (m.sides.len(), 0u64)
         if m.form != 0.0 && i < m.tops_shape.forms.len() { for q in m.tops_shape.forms[i].sides { m.sides.push(q) }; sides = m.sides.len() - side }
-        m.cells.push(Drawn { id: k.id, up: NONE, weight: k.weight, depth: 0u32, x, y, r, open: 0.0, alpha: k.there, look: k.look, top: i, side: side.to_u32(), sides: sides.to_u32(), ext, reach })
+        let into = m.top_into(i)
+        m.cells.push(Drawn { id: k.id, up: NONE, weight: k.weight, depth: 0u32, x, y, r, open: 0.0, alpha: k.there, look: k.look, top: i, side: side.to_u32(), sides: sides.to_u32(), ext, reach, into })
     }
     for k in m.guests {
         let (x, y, r) = (m.cx() + (k.spot.x - c.x) * c.zoom, m.cy() + (k.spot.y - c.y) * c.zoom, k.spot.r * c.zoom)
         if k.there < 0.02 || r < MIN_RADIUS || x + r < 0.0 || y + r < 0.0 || x - r > m.w || y - r > m.h { continue }
-        m.cells.push(Drawn { id: k.id, up: NONE, weight: k.weight, depth: 1u32, x, y, r, open: 0.0, alpha: k.there * in_sight(r), look: k.look, top: NOWHERE })
+        m.cells.push(Drawn { id: k.id, up: NONE, weight: k.weight, depth: 1u32, x, y, r, open: 0.0, alpha: k.there * in_sight(r), look: k.look, top: NOWHERE, into: std.f64.abs(m.form) })
     }
     if m.tops.len() == 0 && !m.bounded {
         if m.form != 0.0 { m.sides = m.whole_sides() }
         m.cells.push(Drawn {
             id: 0u32, up: NONE, weight: t.total(0u32), depth: 0u32, sides: m.sides.len().to_u32()
-            x: m.cx() - c.x * c.zoom, y: m.cy() - c.y * c.zoom, r: c.zoom, open: 1.0, alpha: 1.0, look: Look { tint: 0x243447, phase: 1.0 }
+            x: m.cx() - c.x * c.zoom, y: m.cy() - c.y * c.zoom, r: c.zoom, open: 1.0, alpha: 1.0, look: Look { tint: 0x243447, phase: 1.0 }, into: std.f64.abs(m.form)
         })
     }
     // The list grows while it's walked, which puts cells in drawing order by depth.
@@ -600,9 +606,11 @@ pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
         let fresh: Vec<Drawn> = []
         let sides: Vec<Quad> = []
         if m.nest_on(home, page) is .Some(ix) {
+            let in_ = m.nests[ix].inside(m.form, d.into, if on_the_way(m.form) { m.sides_of(d) } else { [] }, turn)
             for n in 0..m.nests[ix].kids.len() {
                 let k = m.nests[ix].kids[n]
-                let at = m.nests[ix].shape.seat(m.form, between(k.was, k.spot, turn), n, turn)
+                let round = between(k.was, k.spot, turn)
+                let at = m.nests[ix].shape.seat_in(in_, round, n, turn)
                 let (ext, reach) = m.nests[ix].shape.sizes(m.form, n)
                 let x = d.x + at.x * within
                 let y = d.y + at.y * within
@@ -610,7 +618,7 @@ pub fn DiskMap.layout(mut m: DiskMap, t: Tree, version: u64) {
                 if r < MIN_RADIUS || m.is_off(x, y, r, ext) { continue }
                 let side = m.sides.len() + sides.len()
                 let many = m.nests[ix].shape.add_sides(m.form, n, mut sides)
-                fresh.push(Drawn { id: k.id, up: home, weight: k.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: k.look, top: d.top, page: if k.id == REST { page.to_u32() + 1u32 } else { 0u32 }, side: side.to_u32(), sides: many, ext, reach })
+                fresh.push(Drawn { id: k.id, up: home, weight: k.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: k.look, top: d.top, into: m.nests[ix].shape.into_(in_, round, n, turn), page: if k.id == REST { page.to_u32() + 1u32 } else { 0u32 }, side: side.to_u32(), sides: many, ext, reach })
             }
         }
         for f in fresh { m.cells.push(f) }
@@ -635,9 +643,11 @@ priv fn DiskMap.open_files(mut m: DiskMap, t: Tree, at: u64, folder: u32, part: 
     m.shelf[k].turn_to_part(page)
     let sides: Vec<Quad> = []
     if m.form != 0.0 && d.sides > 0u32 { if !m.shelf[k].shape_part(page, packing_of(m.form), m.sides_of(d), if m.now == 0 { u64.MAX } else { m.began + MOULD_NS }) { m.pending = true } }
+    let in_ = m.shelf[k].inside(page, m.form, d.into, if on_the_way(m.form) { m.sides_of(d) } else { [] }, turn)
     for i in 0..m.shelf[k].parts[page].len() {
         let n = m.shelf[k].parts[page][i]
-        let spot = m.shelf[k].shapes[page].seat(m.form, between(n.was, n.spot, turn), i, turn)
+        let round = between(n.was, n.spot, turn)
+        let spot = m.shelf[k].shapes[page].seat_in(in_, round, i, turn)
         let (ext, reach) = m.shelf[k].shapes[page].sizes(m.form, i)
         let x = d.x + spot.x * d.r
         let y = d.y + spot.y * d.r
@@ -645,7 +655,7 @@ priv fn DiskMap.open_files(mut m: DiskMap, t: Tree, at: u64, folder: u32, part: 
         if r < MIN_RADIUS || m.is_off(x, y, r, ext) { continue }
         let side = m.sides.len() + sides.len()
         let many = m.shelf[k].shapes[page].add_sides(m.form, i, mut sides)
-        fresh.push(Drawn { id: LEAF, up: folder, weight: n.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: n.look, top: d.top, leaf: n.id, page: if n.id == NONE { d.page + 1u32 } else { 0u32 }, side: side.to_u32(), sides: many, ext, reach })
+        fresh.push(Drawn { id: LEAF, up: folder, weight: n.weight, depth: d.depth + 1u32, x, y, r, open: 0.0, alpha: d.alpha * open * in_sight(r), look: n.look, top: d.top, leaf: n.id, into: m.shelf[k].shapes[page].into_(in_, round, i, turn), page: if n.id == NONE { d.page + 1u32 } else { 0u32 }, side: side.to_u32(), sides: many, ext, reach })
     }
     for f in fresh { m.cells.push(f) }
     for q in sides { m.sides.push(q) }
@@ -697,10 +707,12 @@ pub fn DiskMap.zoom_at(mut m: DiskMap, x: f64, y: f64, factor: f64) {
     m.hold()
 }
 
-/// Keeps the root cell from being dragged out of sight.
+/// Keeps everything from being dragged out of sight. All of it can be in the middle, and it's wider in some shapes.
 priv fn DiskMap.hold(mut m: DiskMap) {
-    let away = std.f64.hypot(m.cam.x, m.cam.y)
-    if away > 1.0 { m.cam.x /= away; m.cam.y /= away }
+    let half = m.half_now()
+    let (wide, high) = (std.f64.max(1.0, half.x), std.f64.max(1.0, half.y))
+    m.cam.x = std.f64.max(-wide, std.f64.min(wide, m.cam.x))
+    m.cam.y = std.f64.max(-high, std.f64.min(high, m.cam.y))
 }
 
 pub fn DiskMap.free_w(m: DiskMap) -> f64 { std.f64.max(120.0, m.w - m.left - m.right) }
@@ -761,7 +773,8 @@ pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
     let within: f64 = 1.0
     // Start at the outermost cell the folder is in.
     let (form, sides) = (m.form_to, m.whole_sides())
-    if m.outer(chain) is .Some(o) { x = o.0.x; y = o.0.y; r = o.0.r; up = chain[o.1]; skip = chain.len() - o.1; within = 1.0 - 0.04 * (1.0 - std.f64.abs(form)); sides = o.2.clone() }
+    let into = std.f64.abs(form)
+    if m.outer(chain) is .Some(o) { into = o.3; x = o.0.x; y = o.0.y; r = o.0.r; up = chain[o.1]; skip = chain.len() - o.1; within = 1.0 - 0.04 * (1.0 - std.f64.abs(form)); sides = o.2.clone() }
     if (m.tops.len() > 0 || m.bounded) && skip == 0 { return m.home() }
     for k in skip..chain.len() {
         let kid = chain[chain.len() - 1 - k]
@@ -776,7 +789,7 @@ pub fn DiskMap.frame(mut m: DiskMap, t: Tree, id: u32, version: u64) -> Camera {
                 let at = m.nests[ix].kids.find_index({ n => n.id == kid }) ?? NOWHERE
                 found = at != NOWHERE
                 if !found { at = m.nests[ix].kids.find_index({ n => n.id == REST }) ?? NOWHERE }
-                if at != NOWHERE { spot = m.nests[ix].shape.seat(form, m.nests[ix].kids[at].spot, at, 1.0); sides = m.nests[ix].shape.sides_at(form, at) }
+                if at != NOWHERE { let (in_, round) = (m.nests[ix].inside(form, into, sides, 1.0), m.nests[ix].kids[at].spot); spot = m.nests[ix].shape.seat_in(in_, round, at, 1.0); into = m.nests[ix].shape.into_(in_, round, at, 1.0); sides = m.nests[ix].shape.sides_at(form, at) }
             }
             // Among the smaller ones it's further in.
             last = found || spot.r == 0.0
@@ -826,17 +839,17 @@ pub fn DiskMap.where_is(mut m: DiskMap, t: Tree, folder: u32, name: str) -> Opti
     while at != 0u32 && at != NONE { chain.push(at); at = t.up(at) }
     let here = Spot { x: 0.0, y: 0.0, r: 1.0 }
     let (up, skip, within) = (0u32, 0u64, 1.0f64)
-    let sides = m.whole_sides()
-    if m.outer(chain) is .Some(o) { here = o.0; up = chain[o.1]; skip = chain.len() - o.1; within = 1.0 - 0.04 * (1.0 - std.f64.abs(m.form)); sides = o.2.clone() }
+    let (sides, into) = (m.whole_sides(), std.f64.abs(m.form))
+    if m.outer(chain) is .Some(o) { into = o.3; here = o.0; up = chain[o.1]; skip = chain.len() - o.1; within = 1.0 - 0.04 * (1.0 - std.f64.abs(m.form)); sides = o.2.clone() }
     if (m.tops.len() > 0 || m.bounded) && skip == 0 { return .None }
     for k in skip..chain.len() {
         let kid = chain[chain.len() - 1 - k]
-        let .Some(next) = m.step_to(here, up, kid, within, mut sides) else { return .None }
+        let .Some(next) = m.step_to(here, up, kid, within, mut sides, mut into) else { return .None }
         here = next; up = kid; within = 1.0
     }
     if name == "" { return .Some(here) }
     // Its files have a cell of their own, unless there's nothing else in the folder.
-    if m.nest_of(up) is .Some(ix) { if m.nests[ix].kids.len() != 1 || m.nests[ix].kids[0].id != FILES { let .Some(next) = m.step_to(here, up, FILES, within, mut sides) else { return .None }; here = next } }
+    if m.nest_of(up) is .Some(ix) { if m.nests[ix].kids.len() != 1 || m.nests[ix].kids[0].id != FILES { let .Some(next) = m.step_to(here, up, FILES, within, mut sides, mut into) else { return .None }; here = next } }
     let .Some(k) = m.leaves_of(folder) else { return .None }
     let turn = m.along_(m.shelf[k].turned, TURN_NS)
     let page: u64 = 0
@@ -844,17 +857,20 @@ pub fn DiskMap.where_is(mut m: DiskMap, t: Tree, folder: u32, name: str) -> Opti
         m.shelf[k].turn_to_part(page)
         let next: Option<Spot> = .None
         if m.form != 0.0 && sides.len() > 0 { let _ = m.shelf[k].shape_part(page, packing_of(m.form), sides, u64.MAX) }
-        let inner = sides.clone()
+        let (inner, deep) = (sides.clone(), into)
+        let in_ = m.shelf[k].inside(page, m.form, into, sides, turn)
         for i in 0..m.shelf[k].parts[page].len() {
             let n = m.shelf[k].parts[page][i]
             if n.id != NONE { if m.shelf[k].files[n.id.to_u64()].name != name { continue } }
-            let p = m.shelf[k].shapes[page].seat(m.form, between(n.was, n.spot, turn), i, turn)
+            let round = between(n.was, n.spot, turn)
+            let p = m.shelf[k].shapes[page].seat_in(in_, round, i, turn)
             let there = Spot { x: here.x + p.x * here.r, y: here.y + p.y * here.r, r: p.r * here.r }
             if n.id != NONE { m.found = m.shelf[k].shapes[page].sizes(m.form, i).1; return .Some(there) }
             next = .Some(there)
             inner = m.shelf[k].shapes[page].sides_at(m.form, i)
+            deep = m.shelf[k].shapes[page].into_(in_, round, i, turn)
         }
-        sides = move inner
+        sides = move inner; into = deep
         let .Some(deeper) = next else { return .None }
         here = deeper
         page += 1
@@ -862,25 +878,28 @@ pub fn DiskMap.where_is(mut m: DiskMap, t: Tree, folder: u32, name: str) -> Opti
 }
 
 /// Where cell `kid` of `up` is, when `up` is at `here` with these sides. They become those of `kid`.
-priv fn DiskMap.step_to(mut m: DiskMap, here: Spot, up: u32, kid: u32, within: f64, mut sides: Vec<Quad>) -> Option<Spot> {
+priv fn DiskMap.step_to(mut m: DiskMap, here: Spot, up: u32, kid: u32, within: f64, mut sides: Vec<Quad>, mut into: f64) -> Option<Spot> {
     let (at, wide, page) = (here, within, 0u64)
     loop {
         let .Some(ix) = m.nest_on(up, page) else { return .None }
         let turn = m.along_(m.nests[ix].turned, TURN_NS)
         let next: Option<Spot> = .None
         if m.form != 0.0 && sides.len() > 0 { m.nests[ix].mould(packing_of(m.form), sides) }
-        let inner = sides.clone()
+        let (inner, deep) = (sides.clone(), into)
+        let in_ = m.nests[ix].inside(m.form, into, sides, turn)
         for i in 0..m.nests[ix].kids.len() {
             let n = m.nests[ix].kids[i]
             if n.id != kid && n.id != REST { continue }
-            let p = m.nests[ix].shape.seat(m.form, between(n.was, n.spot, turn), i, turn)
+            let round = between(n.was, n.spot, turn)
+            let p = m.nests[ix].shape.seat_in(in_, round, i, turn)
             let r = at.r * wide
             let there = Spot { x: at.x + p.x * r, y: at.y + p.y * r, r: p.r * r }
-            if n.id == kid { sides = m.nests[ix].shape.sides_at(m.form, i); return .Some(there) }
+            if n.id == kid { sides = m.nests[ix].shape.sides_at(m.form, i); into = m.nests[ix].shape.into_(in_, round, i, turn); return .Some(there) }
             next = .Some(there)
             inner = m.nests[ix].shape.sides_at(m.form, i)
+            deep = m.nests[ix].shape.into_(in_, round, i, turn)
         }
-        sides = move inner
+        sides = move inner; into = deep
         let .Some(deeper) = next else { return .None }
         at = deeper; wide = 1.0; page += 1
     }
